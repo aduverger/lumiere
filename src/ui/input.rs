@@ -1678,9 +1678,10 @@ fn open_url(url: &str) -> std::io::Result<()> {
 fn generate_file_anchor(filename: &str) -> String {
     use sha2::{Digest, Sha256};
 
-    let mut hasher = Sha256::new();
-    hasher.update(filename.as_bytes());
-    format!("{:x}", hasher.finalize())
+    Sha256::digest(filename.as_bytes())
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -1697,6 +1698,14 @@ mod tests {
             ["/opt/My Editor/bin/edit", "-w"]
         );
         assert_eq!(editor_words("it's"), ["it's"]);
+    }
+
+    #[test]
+    fn test_generate_file_anchor_produces_lowercase_sha256_hex() {
+        assert_eq!(
+            generate_file_anchor(""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 
     fn state_with_file(old_content: &str, new_content: &str) -> AppState {

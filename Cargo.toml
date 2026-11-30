@@ -71,7 +71,7 @@ tree-sitter-cpp = "0.23"
 arboard = { version = "3.4", features = ["wayland-data-control"] }
 nucleo-matcher = "0.3"
 ratatui-textarea = "0.9"
-sha2 = "0.10"
+sha2 = "0.11"
 shlex = "2.0"
 git2 = { version = "0.21", default-features = false, features = ["vendored-libgit2"] }
 jj-lib = { version = "0.47.1", features = ["git"], optional = true }
