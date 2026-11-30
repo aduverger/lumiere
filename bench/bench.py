@@ -432,9 +432,163 @@ def measure_once(tool, repositories, state_folder):
 
 UNITS = {"peak memory": "MB", "idle processor": "%", "scroll output": "KB"}
 
+DEFAULT_THRESHOLDS = {
+    "time_pct": 15.0,
+    "time_floor_ms": 5.0,
+    "memory_pct": 5.0,
+    "memory_floor_mb": 1.0,
+    "output_pct": 5.0,
+    "output_floor_kb": 0.5,
+    "idle_cpu_floor": 1.0,
+}
+
 
 def unit_of(metric):
     return next((unit for start, unit in UNITS.items() if metric.startswith(start)), "ms")
+
+
+def save_result(label, tool_name, command, metrics):
+    result = {
+        "label": label,
+        "tool": tool_name,
+        "command": command,
+        "date": time.strftime("%Y-%m-%d %H:%M"),
+        "processors": os.cpu_count(),
+        "metrics": metrics,
+    }
+    RESULTS.mkdir(exist_ok=True)
+    (RESULTS / f"{label}.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+def metric_regressed(metric, old, new, thresholds):
+    delta = new - old
+    unit = unit_of(metric)
+    if unit == "%":
+        return delta >= thresholds["idle_cpu_floor"]
+    if unit == "MB":
+        pct_limit = thresholds["memory_pct"] / 100.0
+        floor = thresholds["memory_floor_mb"]
+    elif unit == "KB":
+        pct_limit = thresholds["output_pct"] / 100.0
+        floor = thresholds["output_floor_kb"]
+    else:
+        pct_limit = thresholds["time_pct"] / 100.0
+        floor = thresholds["time_floor_ms"]
+    if delta < floor:
+        return False
+    if old <= 0:
+        return True
+    return delta / old > pct_limit
+
+
+def evaluate_comparison(before, after, thresholds):
+    rows = []
+    for metric, values in before["metrics"].items():
+        if metric not in after["metrics"]:
+            continue
+        old = statistics.median(values)
+        new = statistics.median(after["metrics"][metric])
+        unit = unit_of(metric)
+        delta = new - old
+        pct = (delta / old * 100.0) if old else None
+        regressed = metric_regressed(metric, old, new, thresholds)
+        improved = not regressed and metric_regressed(metric, new, old, thresholds)
+        rows.append(
+            {
+                "metric": metric,
+                "unit": unit,
+                "old": old,
+                "new": new,
+                "delta": delta,
+                "pct": pct,
+                "regressed": regressed,
+                "improved": improved,
+            }
+        )
+    return rows
+
+
+def format_change(row):
+    if row["pct"] is None:
+        return f"{row['delta']:+.1f} {row['unit']}"
+    return f"{row['pct']:+.1f}%"
+
+
+def render_markdown_comparison(rows, base_label, pr_label, thresholds):
+    regressions = [r for r in rows if r["regressed"]]
+    if regressions:
+        status_line = f"**Status:** ❌ {len(regressions)} regression(s) exceeded threshold"
+    else:
+        status_line = "**Status:** ✅ No regressions detected"
+    rules = (
+        f"Thresholds: latency `>{thresholds['time_pct']:.0f}%` and `≥{thresholds['time_floor_ms']:.0f} ms`, "
+        f"memory `>{thresholds['memory_pct']:.0f}%` and `≥{thresholds['memory_floor_mb']:.1f} MB`, "
+        f"scroll output `>{thresholds['output_pct']:.0f}%` and `≥{thresholds['output_floor_kb']:.1f} KB`, "
+        f"idle CPU `≥+{thresholds['idle_cpu_floor']:.1f}%`."
+    )
+    lines = [
+        status_line,
+        "",
+        rules,
+        "",
+        f"| Metric | `{base_label}` | `{pr_label}` | Change | Result |",
+        "| :--- | ---: | ---: | ---: | :---: |",
+    ]
+    for row in rows:
+        unit = row["unit"]
+        if row["regressed"]:
+            badge = "❌ regression"
+        elif row["improved"]:
+            badge = "🚀 faster"
+        else:
+            badge = "✅"
+        lines.append(
+            f"| {row['metric']} | {row['old']:.1f} {unit} | {row['new']:.1f} {unit} | {format_change(row)} | {badge} |"
+        )
+    return "\n".join(lines) + "\n"
+
+
+def print_pair_comparison(rows, base_label, pr_label):
+    print(f"{'metric':<34} {base_label:>12} {pr_label:>12} {'change':>9}  status")
+    for row in rows:
+        unit = row["unit"]
+        status = "REGRESSION" if row["regressed"] else ("improved" if row["improved"] else "ok")
+        print(
+            f"{row['metric']:<34} {row['old']:>9.1f} {unit:<2} {row['new']:>9.1f} {unit:<2} {format_change(row):>9}  {status}"
+        )
+
+
+def thresholds_from_args(arguments):
+    return {
+        "time_pct": arguments.time_threshold,
+        "time_floor_ms": arguments.time_floor_ms,
+        "memory_pct": arguments.memory_threshold,
+        "memory_floor_mb": arguments.memory_floor_mb,
+        "output_pct": arguments.output_threshold,
+        "output_floor_kb": arguments.output_floor_kb,
+        "idle_cpu_floor": arguments.idle_cpu_floor,
+    }
+
+
+def add_threshold_args(parser):
+    parser.add_argument("--markdown", help="write a Markdown comparison table to this path")
+    parser.add_argument(
+        "--fail-on-regression",
+        action="store_true",
+        help="exit with status 3 if any metric exceeds its regression threshold",
+    )
+    parser.add_argument("--time-threshold", type=float, default=DEFAULT_THRESHOLDS["time_pct"])
+    parser.add_argument("--time-floor-ms", type=float, default=DEFAULT_THRESHOLDS["time_floor_ms"])
+    parser.add_argument("--memory-threshold", type=float, default=DEFAULT_THRESHOLDS["memory_pct"])
+    parser.add_argument(
+        "--memory-floor-mb", type=float, default=DEFAULT_THRESHOLDS["memory_floor_mb"]
+    )
+    parser.add_argument("--output-threshold", type=float, default=DEFAULT_THRESHOLDS["output_pct"])
+    parser.add_argument(
+        "--output-floor-kb", type=float, default=DEFAULT_THRESHOLDS["output_floor_kb"]
+    )
+    parser.add_argument("--idle-cpu-floor", type=float, default=DEFAULT_THRESHOLDS["idle_cpu_floor"])
 
 
 def run(arguments):
@@ -452,16 +606,7 @@ def run(arguments):
                 metrics.setdefault(metric, []).append(round(value, 1))
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    result = {
-        "label": arguments.label,
-        "tool": arguments.tool,
-        "command": tool["command"],
-        "date": time.strftime("%Y-%m-%d %H:%M"),
-        "processors": os.cpu_count(),
-        "metrics": metrics,
-    }
-    RESULTS.mkdir(exist_ok=True)
-    (RESULTS / f"{arguments.label}.json").write_text(json.dumps(result, indent=2) + "\n")
+    save_result(arguments.label, arguments.tool, tool["command"], metrics)
     print(f"{'metric':<34} {'median':>10} {'min':>10} {'max':>10}")
     for metric, values in metrics.items():
         unit = unit_of(metric)
@@ -470,19 +615,56 @@ def run(arguments):
         )
 
 
+def ab(arguments):
+    base_tool = dict(TOOLS[arguments.tool])
+    pr_tool = dict(TOOLS[arguments.tool])
+    base_tool["command"] = [str(Path(arguments.base_bin).resolve())] + base_tool["command"][1:]
+    pr_tool["command"] = [str(Path(arguments.pr_bin).resolve())] + pr_tool["command"][1:]
+    work = Path(tempfile.mkdtemp(prefix="lumiere-bench-"))
+    try:
+        print("building the test repositories...", file=sys.stderr)
+        build_repositories(work / "repositories")
+        base_metrics = {}
+        pr_metrics = {}
+        for number in range(arguments.runs):
+            order = (
+                ((arguments.base_label, base_tool, base_metrics), (arguments.pr_label, pr_tool, pr_metrics))
+                if number % 2 == 0
+                else ((arguments.pr_label, pr_tool, pr_metrics), (arguments.base_label, base_tool, base_metrics))
+            )
+            for label, tool, store in order:
+                print(f"run {number + 1} of {arguments.runs} ({label})", file=sys.stderr)
+                state_dir = work / f"state-{label}"
+                for metric, value in measure_once(tool, work / "repositories", state_dir).items():
+                    store.setdefault(metric, []).append(round(value, 1))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    base_result = save_result(arguments.base_label, arguments.tool, base_tool["command"], base_metrics)
+    pr_result = save_result(arguments.pr_label, arguments.tool, pr_tool["command"], pr_metrics)
+    thresholds = thresholds_from_args(arguments)
+    rows = evaluate_comparison(base_result, pr_result, thresholds)
+    print_pair_comparison(rows, arguments.base_label, arguments.pr_label)
+    if arguments.markdown:
+        md = render_markdown_comparison(rows, arguments.base_label, arguments.pr_label, thresholds)
+        Path(arguments.markdown).write_text(md)
+    if arguments.fail_on_regression and any(r["regressed"] for r in rows):
+        sys.exit(3)
+
+
 def compare(arguments):
     labels = arguments.labels
     loaded = [json.loads((RESULTS / f"{label}.json").read_text()) for label in labels]
     if len(labels) == 2:
         before, after = loaded
-        print(f"{'metric':<34} {labels[0]:>12} {labels[1]:>12} {'change':>9}")
-        for metric, values in before["metrics"].items():
-            if metric not in after["metrics"]:
-                continue
-            old, new = statistics.median(values), statistics.median(after["metrics"][metric])
-            change = f"{(new - old) / old * 100:+.0f}%" if old else "n/a"
-            unit = unit_of(metric)
-            print(f"{metric:<34} {old:>9.0f} {unit:<2} {new:>9.0f} {unit:<2} {change:>9}")
+        thresholds = thresholds_from_args(arguments)
+        rows = evaluate_comparison(before, after, thresholds)
+        print_pair_comparison(rows, labels[0], labels[1])
+        if arguments.markdown:
+            md = render_markdown_comparison(rows, labels[0], labels[1], thresholds)
+            Path(arguments.markdown).write_text(md)
+        if arguments.fail_on_regression and any(r["regressed"] for r in rows):
+            sys.exit(3)
         return
 
     all_metrics = list(dict.fromkeys(m for r in loaded for m in r["metrics"]))
@@ -509,8 +691,20 @@ def main():
     run_parser.add_argument("--bin", help="program to run instead of the one on PATH")
     run_parser.add_argument("--runs", type=int, default=5)
     run_parser.set_defaults(action=run)
+    ab_parser = commands.add_parser(
+        "ab", help="interleave base and PR binaries on the same repositories and compare"
+    )
+    ab_parser.add_argument("--base-bin", required=True, help="baseline binary path")
+    ab_parser.add_argument("--pr-bin", required=True, help="candidate binary path")
+    ab_parser.add_argument("--base-label", default="base")
+    ab_parser.add_argument("--pr-label", default="pr")
+    ab_parser.add_argument("--tool", default="lumiere", choices=sorted(TOOLS))
+    ab_parser.add_argument("--runs", type=int, default=5)
+    add_threshold_args(ab_parser)
+    ab_parser.set_defaults(action=ab)
     compare_parser = commands.add_parser("compare", help="compare two or more saved results")
     compare_parser.add_argument("labels", nargs="+")
+    add_threshold_args(compare_parser)
     compare_parser.set_defaults(action=compare)
     arguments = parser.parse_args()
     arguments.action(arguments)
