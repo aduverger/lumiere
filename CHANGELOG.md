@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.2](https://github.com/aduverger/lumiere/compare/v0.1.1...v0.1.2) - 2026-11-30
+
+### Added
+
+- *(install)* add install.sh and tabbed install switcher in docs ([#72](https://github.com/aduverger/lumiere/pull/72))
+
+### Fixed
+
+- *(deps)* upgrade jj-lib to 0.47.1 and migrate chrono to jiff ([#78](https://github.com/aduverger/lumiere/pull/78))
+- *(deps)* upgrade git2 to 0.21 and notify to 8.2 ([#76](https://github.com/aduverger/lumiere/pull/76))
+- *(deps)* update transitive crates for RustSec advisories ([#75](https://github.com/aduverger/lumiere/pull/75))
+
+### Other
+
+- *(deps)* bump sha2 from 0.10.9 to 0.11.1 ([#88](https://github.com/aduverger/lumiere/pull/88))
+- *(deps)* bump pollster from 0.4.0 to 1.0.1 ([#89](https://github.com/aduverger/lumiere/pull/89))
+- *(deps)* bump dirs from 6.0.0 to 7.0.0 ([#90](https://github.com/aduverger/lumiere/pull/90))
+- *(deps)* upgrade tree-sitter to 0.27 and group tree-sitter updates ([#85](https://github.com/aduverger/lumiere/pull/85))
+- *(bench)* add same-runner TUI A/B and Gungraun microbenchmark CI ([#84](https://github.com/aduverger/lumiere/pull/84))
+- *(deps)* bump shlex from 1.3.0 to 2.0.1 ([#82](https://github.com/aduverger/lumiere/pull/82))
+- *(deps)* bump notify from 8.2.0 to 8.2.2 in the minor-and-patch group ([#79](https://github.com/aduverger/lumiere/pull/79))
+- *(ui)* replace spinoff with stdlib spinner to drop paste ([#77](https://github.com/aduverger/lumiere/pull/77))
+
 ## [0.1.1](https://github.com/aduverger/lumiere/compare/v0.1.0...v0.1.1) - 2026-11-27
 
 ### Added
