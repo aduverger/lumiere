@@ -491,6 +491,25 @@ impl VcsBackend for JjBackend {
     fn working_tree_root(&self) -> &Path {
         self.workspace.workspace_root()
     }
+
+    fn repository_common_dir(&self) -> &Path {
+        self.workspace.repo_path()
+    }
+
+    fn resolve_branch_name(&self, reference: &str) -> Option<String> {
+        let reference = reference.trim();
+        self.repo
+            .view()
+            .local_bookmarks()
+            .find(|(name, _)| name.as_str() == reference)
+            .map(|(name, _)| name.as_str().to_string())
+    }
+
+    fn working_copy_review_id(&self) -> Option<String> {
+        self.resolve_single_commit("@")
+            .ok()
+            .map(|commit| commit.change_id().hex())
+    }
 }
 
 #[cfg(test)]

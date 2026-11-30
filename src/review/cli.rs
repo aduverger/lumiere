@@ -1,10 +1,11 @@
-//! `lumiere thread`: CLI interface used by coding agents to inspect and reply to review threads.
+//! `lumiere thread` and `lumiere review`: CLI interfaces for inspecting and replying
+//! to review threads and managing persisted review sessions.
 
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
-use super::store::ThreadStore;
+use super::store::{current_review_target, Review, ReviewStore, ReviewTarget};
 use super::thread::{AnnotationTarget, Comment, Thread};
 use super::workspace::Workspace;
 use crate::vcs::{self, VcsBackendType};
@@ -12,6 +13,8 @@ use crate::vcs::{self, VcsBackendType};
 pub struct ReviewRepository {
     name: String,
     root: PathBuf,
+    common_dir: PathBuf,
+    active_target: ReviewTarget,
 }
 
 pub fn repositories_at(
@@ -20,37 +23,92 @@ pub fn repositories_at(
 ) -> Result<Vec<ReviewRepository>, String> {
     if let Some(workspace) = Workspace::discover(path, vcs_override) {
         return Ok(workspace
-            .repository_roots()
-            .into_iter()
-            .map(|(name, root)| ReviewRepository {
-                name,
-                root: without_trailing_slash(&root),
+            .repositories()
+            .iter()
+            .map(|repo| match &repo.backend {
+                Ok(backend) => ReviewRepository {
+                    name: repo.name.clone(),
+                    root: without_trailing_slash(backend.working_tree_root()),
+                    common_dir: without_trailing_slash(backend.repository_common_dir()),
+                    active_target: current_review_target(backend.as_ref()),
+                },
+                Err(_) => {
+                    let root = without_trailing_slash(&repo.path);
+                    ReviewRepository {
+                        name: repo.name.clone(),
+                        common_dir: root.clone(),
+                        root,
+                        active_target: ReviewTarget::Detached,
+                    }
+                }
             })
             .collect());
     }
     let backend = vcs::get_backend(path, vcs_override).map_err(|error| error.to_string())?;
     let root = without_trailing_slash(backend.working_tree_root());
+    let common_dir = without_trailing_slash(backend.repository_common_dir());
+    let active_target = current_review_target(backend.as_ref());
     let name = root.file_name().map_or_else(
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    Ok(vec![ReviewRepository { name, root }])
+    Ok(vec![ReviewRepository {
+        name,
+        root,
+        common_dir,
+        active_target,
+    }])
 }
 
 fn without_trailing_slash(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn visible_threads(repository: &ReviewRepository, awaiting: bool) -> Result<Vec<Thread>, String> {
-    let threads = ThreadStore::for_repository(&repository.root)?.load()?;
-    Ok(threads
+fn candidate_targets(repository: &ReviewRepository) -> Result<Vec<ReviewTarget>, String> {
+    let mut targets = vec![repository.active_target.clone()];
+    for review in ReviewStore::list_for_repository(&repository.common_dir)? {
+        if review.target != repository.active_target {
+            targets.push(review.target);
+        }
+    }
+    Ok(targets)
+}
+
+fn visible_threads(
+    repository: &ReviewRepository,
+    awaiting: bool,
+    all_reviews: bool,
+) -> Result<Vec<(ReviewTarget, Thread)>, String> {
+    let reviews = if all_reviews {
+        let mut all = ReviewStore::list_for_repository(&repository.common_dir)?;
+        all.sort_by_key(|r| r.target != repository.active_target);
+        all
+    } else {
+        let review =
+            ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
+                .load()?;
+        if review.threads.is_empty() {
+            Vec::new()
+        } else {
+            vec![review]
+        }
+    };
+
+    Ok(reviews
         .into_iter()
-        .filter(|thread| thread.sent_comments().next().is_some())
-        .filter(|thread| !awaiting || thread.awaiting_agent())
+        .flat_map(|review| {
+            let target = review.target;
+            review
+                .threads
+                .into_iter()
+                .filter(|thread| thread.sent_comments().next().is_some())
+                .filter(move |thread| !awaiting || thread.awaiting_agent())
+                .map(move |thread| (target.clone(), thread))
+        })
         .collect())
 }
 
-fn thread_json(repository: &ReviewRepository, thread: &Thread) -> Value {
+fn thread_json(repository: &ReviewRepository, target: &ReviewTarget, thread: &Thread) -> Value {
     let (side, start_line, end_line) = match &thread.target {
         AnnotationTarget::File => (Value::Null, Value::Null, Value::Null),
         AnnotationTarget::LineRange {
@@ -63,6 +121,7 @@ fn thread_json(repository: &ReviewRepository, thread: &Thread) -> Value {
         "id": thread.id,
         "repository": repository.name,
         "repository_path": repository.root,
+        "review_target": target.key(),
         "file": thread.filename,
         "side": side,
         "start_line": start_line,
@@ -101,19 +160,29 @@ pub fn show(
     json: bool,
 ) -> Result<String, String> {
     for repository in repositories {
-        let threads = visible_threads(repository, false)?;
-        let Some(thread) = threads.iter().find(|thread| thread.id == thread_id) else {
-            continue;
-        };
-        if json {
-            return serde_json::to_string_pretty(&thread_json(repository, thread))
+        for target in candidate_targets(repository)? {
+            let review = ReviewStore::for_repository(&repository.common_dir, target)?.load()?;
+            let Some(thread) = review
+                .threads
+                .iter()
+                .find(|t| t.id == thread_id && t.sent_comments().next().is_some())
+            else {
+                continue;
+            };
+            if json {
+                return serde_json::to_string_pretty(&thread_json(
+                    repository,
+                    &review.target,
+                    thread,
+                ))
                 .map_err(|error| error.to_string());
+            }
+            return Ok(format!(
+                "{}\n\n{}",
+                repository_heading(repository),
+                thread.describe(thread.sent_comments())
+            ));
         }
-        return Ok(format!(
-            "{}\n\n{}",
-            repository_heading(repository),
-            thread.describe(thread.sent_comments())
-        ));
     }
     Err(no_such_thread(thread_id))
 }
@@ -121,18 +190,26 @@ pub fn show(
 pub fn list(
     repositories: &[ReviewRepository],
     awaiting: bool,
+    all_reviews: bool,
     json: bool,
 ) -> Result<String, String> {
     let mut json_threads = Vec::new();
     let mut sections = Vec::new();
     for repository in repositories {
-        let threads = visible_threads(repository, awaiting)?;
+        let threads = visible_threads(repository, awaiting, all_reviews)?;
         if threads.is_empty() {
             continue;
         }
-        json_threads.extend(threads.iter().map(|thread| thread_json(repository, thread)));
+        json_threads.extend(
+            threads
+                .iter()
+                .map(|(target, thread)| thread_json(repository, target, thread)),
+        );
         let mut section = repository_heading(repository);
-        for thread in &threads {
+        for (target, thread) in &threads {
+            if all_reviews && target != &repository.active_target {
+                section.push_str(&format!("\n\n[{}]", target.display_label()));
+            }
             section.push_str(&format!("\n\n{}", thread.describe(thread.sent_comments())));
         }
         sections.push(section);
@@ -163,42 +240,186 @@ pub fn reply(
     }
 
     for repository in repositories {
-        let store = ThreadStore::for_repository(&repository.root)?;
-        let (_, outcome) = store.update(|threads| {
-            let thread = threads
-                .iter_mut()
-                .find(|t| t.id == thread_id && t.sent_comments().next().is_some())?;
-            if thread.resolved {
-                return Some(Err(format!("thread {thread_id} is resolved")));
+        for target in candidate_targets(repository)? {
+            let store = ReviewStore::for_repository(&repository.common_dir, target)?;
+            let (_, outcome) = store.update(None, |review| {
+                let thread = review
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == thread_id && t.sent_comments().next().is_some())?;
+                if thread.resolved {
+                    return Some(Err(format!("thread {thread_id} is resolved")));
+                }
+                thread.add_agent_reply(Comment::agent(body.to_string(), author_name.to_string()));
+                Some(Ok(format!(
+                    "Replied to thread {thread_id} on {}.",
+                    thread.filename
+                )))
+            })?;
+            if let Some(outcome) = outcome {
+                return outcome;
             }
-            thread.add_agent_reply(Comment::agent(body.to_string(), author_name.to_string()));
-            Some(Ok(format!(
-                "Replied to thread {thread_id} on {}.",
-                thread.filename
-            )))
-        })?;
-        if let Some(outcome) = outcome {
-            return outcome;
         }
     }
     Err(no_such_thread(thread_id))
 }
 
+fn review_json(repository: &ReviewRepository, review: &Review) -> Value {
+    let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
+    let awaiting_agent = review.threads.iter().filter(|t| t.awaiting_agent()).count();
+    json!({
+        "repository": repository.name,
+        "repository_path": repository.root,
+        "target": review.target.key(),
+        "current": review.target == repository.active_target,
+        "threads": review.threads.len(),
+        "open_threads": open_threads,
+        "awaiting_agent": awaiting_agent,
+        "viewed_files": review.viewed.viewed_file_count(),
+        "last_seen_head": review.last_seen_head,
+        "updated_at": review.updated_at,
+    })
+}
+
+fn count_noun(count: usize, singular: &str) -> String {
+    format!("{count} {singular}{}", if count == 1 { "" } else { "s" })
+}
+
+fn format_review_line(review: &Review, is_current: bool) -> String {
+    let mut line = review.target.display_label();
+    if is_current {
+        line.push_str(" (current)");
+    }
+    let thread_count = review.threads.len();
+    let awaiting = review.threads.iter().filter(|t| t.awaiting_agent()).count();
+    let mut thread_part = count_noun(thread_count, "thread");
+    if awaiting > 0 {
+        thread_part.push_str(&format!(" ({awaiting} awaiting)"));
+    }
+    let viewed_part = count_noun(review.viewed.viewed_file_count(), "viewed file");
+    format!("{line} · {thread_part} · {viewed_part}")
+}
+
+pub fn list_reviews(repositories: &[ReviewRepository], json: bool) -> Result<String, String> {
+    let mut json_reviews = Vec::new();
+    let mut sections = Vec::new();
+    for repository in repositories {
+        let mut reviews = ReviewStore::list_for_repository(&repository.common_dir)?;
+        if reviews.is_empty() {
+            continue;
+        }
+        reviews.sort_by(|a, b| {
+            let a_cur = a.target == repository.active_target;
+            let b_cur = b.target == repository.active_target;
+            b_cur
+                .cmp(&a_cur)
+                .then_with(|| b.updated_at.cmp(&a.updated_at))
+                .then_with(|| a.target.key().cmp(&b.target.key()))
+        });
+        json_reviews.extend(reviews.iter().map(|review| review_json(repository, review)));
+        let mut section = repository_heading(repository);
+        for review in &reviews {
+            let is_current = review.target == repository.active_target;
+            section.push_str(&format!("\n{}", format_review_line(review, is_current)));
+        }
+        sections.push(section);
+    }
+
+    if json {
+        return serde_json::to_string_pretty(&json_reviews).map_err(|error| error.to_string());
+    }
+    if sections.is_empty() {
+        return Ok("No stored reviews.".to_string());
+    }
+    Ok(sections.join("\n\n"))
+}
+
+pub fn clear_reviews(
+    repositories: &[ReviewRepository],
+    target_query: Option<&str>,
+    all: bool,
+) -> Result<String, String> {
+    if all {
+        let mut cleared = 0usize;
+        for repository in repositories {
+            cleared += ReviewStore::clear_all_for_repository(&repository.common_dir)?;
+        }
+        return Ok(if cleared == 0 {
+            "No stored reviews to clear.".to_string()
+        } else {
+            format!("Cleared {}.", count_noun(cleared, "review"))
+        });
+    }
+
+    if let Some(query) = target_query {
+        let mut cleared_labels = Vec::new();
+        for repository in repositories {
+            for review in ReviewStore::list_for_repository(&repository.common_dir)? {
+                if review.target.matches_query(query)
+                    && ReviewStore::for_repository(&repository.common_dir, review.target.clone())?
+                        .clear()?
+                {
+                    cleared_labels.push(review.target.display_label());
+                }
+            }
+        }
+        if cleared_labels.is_empty() {
+            return Err(format!(
+                "no stored review matches '{query}'; run `lumiere review list` to see stored reviews"
+            ));
+        }
+        return Ok(format!("Cleared review {}.", cleared_labels.join(", ")));
+    }
+
+    let mut cleared_labels = Vec::new();
+    for repository in repositories {
+        if ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
+            .clear()?
+        {
+            cleared_labels.push(repository.active_target.display_label());
+        }
+    }
+    if cleared_labels.is_empty() {
+        if let [single] = repositories {
+            return Ok(format!(
+                "No stored review for {}.",
+                single.active_target.display_label()
+            ));
+        }
+        return Ok("No stored review for the current branch.".to_string());
+    }
+    Ok(format!("Cleared review {}.", cleared_labels.join(", ")))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
     use std::fs;
 
     use tempfile::TempDir;
 
     use super::*;
     use crate::diff::DiffPanelFocus;
+    use crate::review::{diff_fingerprint, ViewedFileState, ViewedScope};
     use crate::vcs::test_utils::git;
+    use crate::vcs::{GitBackend, VcsBackend};
 
     fn create_repository(parent: &Path, name: &str) -> PathBuf {
         let dir = parent.join(name);
         fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "user.name", "Test User"]);
+        fs::write(dir.join("README.md"), "init\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "init"]);
         dir
+    }
+
+    fn store_for(repository_root: &Path) -> ReviewStore {
+        let backend = GitBackend::new(repository_root).unwrap();
+        let target = current_review_target(&backend);
+        ReviewStore::for_repository(backend.repository_common_dir(), target).unwrap()
     }
 
     fn store_thread(repository_root: &Path, body: &str, queued: bool) -> String {
@@ -213,18 +434,14 @@ mod tests {
             Comment::human(body.to_string(), queued),
         );
         let thread_id = thread.id.clone();
-        ThreadStore::for_repository(repository_root)
-            .unwrap()
-            .update(|threads| threads.push(thread.clone()))
+        store_for(repository_root)
+            .update(None, |review| review.threads.push(thread.clone()))
             .unwrap();
         thread_id
     }
 
     fn stored_threads(repository_root: &Path) -> Vec<Thread> {
-        ThreadStore::for_repository(repository_root)
-            .unwrap()
-            .load()
-            .unwrap()
+        store_for(repository_root).load().unwrap().threads
     }
 
     #[test]
@@ -235,8 +452,9 @@ mod tests {
         store_thread(&root, "not sent yet", true);
         let repositories = repositories_at(&root, None).unwrap();
 
-        let text = list(&repositories, true, false).unwrap();
-        let json: Value = serde_json::from_str(&list(&repositories, false, true).unwrap()).unwrap();
+        let text = list(&repositories, true, false, false).unwrap();
+        let json: Value =
+            serde_json::from_str(&list(&repositories, false, false, true).unwrap()).unwrap();
 
         assert_eq!(
             text,
@@ -256,6 +474,10 @@ mod tests {
         assert_eq!(json[0]["anchored_code"], "    run();");
         assert_eq!(json[0]["awaiting_agent"], true);
         assert_eq!(json[0]["comments"][0]["body"], "why not async?");
+        assert!(json[0]["review_target"]
+            .as_str()
+            .unwrap()
+            .starts_with("branch:"));
     }
 
     #[test]
@@ -294,7 +516,7 @@ mod tests {
             .starts_with("no thread nope here"));
         assert!(show(&repositories, &unsent_id, false).is_err());
 
-        let list_text = list(&repositories, true, false).unwrap();
+        let list_text = list(&repositories, true, false, false).unwrap();
         assert!(!list_text.contains("/)"));
         assert!(list_text.contains("# Repository: api ("));
         assert!(!list_text.contains("# Repository: web ("));
@@ -306,9 +528,8 @@ mod tests {
         let root = create_repository(parent.path(), "api");
         let unsent_id = store_thread(&root, "not sent yet", true);
         let resolved_id = store_thread(&root, "done", false);
-        ThreadStore::for_repository(&root)
-            .unwrap()
-            .update(|threads| threads[1].resolved = true)
+        store_for(&root)
+            .update(None, |review| review.threads[1].resolved = true)
             .unwrap();
         let repositories = repositories_at(&root, None).unwrap();
 
@@ -323,5 +544,77 @@ mod tests {
             "the reply is empty"
         );
         assert!(stored_threads(&root).iter().all(|t| t.comments.len() == 1));
+    }
+
+    #[test]
+    fn test_review_list_clear_and_branch_isolated_thread_listing() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+
+        // Create a thread and viewed file on branch `feat/alpha`.
+        git(&root, &["checkout", "-b", "feat/alpha"]);
+        let alpha_thread = store_thread(&root, "alpha note", false);
+        store_for(&root)
+            .update(None, |review| {
+                review.viewed.set_file_state(
+                    ViewedScope::Files,
+                    "src/api.rs".to_string(),
+                    ViewedFileState {
+                        fingerprint: diff_fingerprint("a", "b"),
+                        viewed: true,
+                        hunks: BTreeSet::new(),
+                    },
+                );
+            })
+            .unwrap();
+
+        // Switch to `feat/beta` and create a separate thread.
+        git(&root, &["checkout", "-b", "feat/beta"]);
+        let beta_thread = store_thread(&root, "beta note", false);
+
+        let repos = repositories_at(&root, None).unwrap();
+
+        // Default `thread list` shows only current branch (`feat/beta`).
+        let active_only = list(&repos, false, false, false).unwrap();
+        assert!(active_only.contains("beta note"));
+        assert!(!active_only.contains("alpha note"));
+
+        // `thread list --all` shows both branches.
+        let all_threads = list(&repos, false, true, false).unwrap();
+        assert!(all_threads.contains("beta note"));
+        assert!(all_threads.contains("alpha note"));
+
+        // `thread show` / `reply` still find `alpha_thread` by explicit ID.
+        assert!(show(&repos, &alpha_thread, false)
+            .unwrap()
+            .contains("alpha note"));
+        assert!(show(&repos, &beta_thread, false)
+            .unwrap()
+            .contains("beta note"));
+
+        // `review list` reports both reviews with `(current)` on `feat/beta`.
+        let reviews_text = list_reviews(&repos, false).unwrap();
+        assert!(reviews_text
+            .contains("branch:feat/beta (current) · 1 thread (1 awaiting) · 0 viewed files"));
+        assert!(reviews_text.contains("branch:feat/alpha · 1 thread (1 awaiting) · 1 viewed file"));
+
+        let reviews_json: Value =
+            serde_json::from_str(&list_reviews(&repos, true).unwrap()).unwrap();
+        assert_eq!(reviews_json.as_array().map(Vec::len), Some(2));
+        assert_eq!(reviews_json[0]["target"], "branch:feat/beta");
+        assert_eq!(reviews_json[0]["current"], true);
+
+        // `review clear --target feat/alpha` clears only alpha.
+        let cleared_alpha = clear_reviews(&repos, Some("feat/alpha"), false).unwrap();
+        assert_eq!(cleared_alpha, "Cleared review branch:feat/alpha.");
+        let remaining = list_reviews(&repos, false).unwrap();
+        assert!(remaining.contains("branch:feat/beta"));
+        assert!(!remaining.contains("branch:feat/alpha"));
+
+        // Default `review clear` clears current branch (`feat/beta`).
+        let cleared_beta = clear_reviews(&repos, None, false).unwrap();
+        assert_eq!(cleared_beta, "Cleared review branch:feat/beta.");
+        assert_eq!(list_reviews(&repos, false).unwrap(), "No stored reviews.");
+        assert!(clear_reviews(&repos, Some("missing"), false).is_err());
     }
 }

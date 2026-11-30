@@ -1,3 +1,6 @@
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use super::{
@@ -423,6 +426,144 @@ pub fn find_hunk_starts(lines: &[DiffLine]) -> Vec<usize> {
     hunks
 }
 
+const HUNK_FINGERPRINT_CONTEXT_LINES: usize = 2;
+
+#[derive(
+    Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
+pub struct HunkFingerprint {
+    pub change: String,
+    pub context: String,
+}
+
+fn short_hex(hasher: Sha256) -> String {
+    hasher.finalize()[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn feed_opt_line(hasher: &mut Sha256, line: Option<&(usize, String)>) {
+    match line {
+        Some((_, text)) => {
+            hasher.update([1u8]);
+            hasher.update((text.len() as u64).to_le_bytes());
+            hasher.update(text.as_bytes());
+        }
+        None => hasher.update([0u8]),
+    }
+}
+
+fn is_plain_equal(row: &DiffLine) -> bool {
+    matches!(row.change_type, ChangeType::Equal) && row.hidden_lines == 0
+}
+
+fn feed_context_row(hasher: &mut Sha256, row: &DiffLine) {
+    let text = row
+        .new_line
+        .as_ref()
+        .or(row.old_line.as_ref())
+        .map_or("", |(_, s)| s.as_str());
+    hasher.update((text.len() as u64).to_le_bytes());
+    hasher.update(text.as_bytes());
+}
+
+/// Content-based fingerprints for each hunk in `rows` (never hashing line numbers).
+/// Uses at most 2 contiguous unchanged rows on each side, producing identical
+/// fingerprints in both hunks-only (`HUNK_CONTEXT_ROWS = 3`) and full-file views.
+pub fn compute_hunk_fingerprints(rows: &[DiffLine], hunks: &[usize]) -> Vec<HunkFingerprint> {
+    hunks
+        .iter()
+        .map(|&start| {
+            let mut end = start;
+            while end < rows.len() && !matches!(rows[end].change_type, ChangeType::Equal) {
+                end += 1;
+            }
+
+            let mut change_hasher = Sha256::new();
+            for row in &rows[start..end] {
+                let tag = match row.change_type {
+                    ChangeType::Equal => 0u8,
+                    ChangeType::Delete => 1u8,
+                    ChangeType::Insert => 2u8,
+                    ChangeType::Modified => 3u8,
+                };
+                change_hasher.update([tag]);
+                feed_opt_line(&mut change_hasher, row.old_line.as_ref());
+                feed_opt_line(&mut change_hasher, row.new_line.as_ref());
+            }
+
+            let mut before_start = start;
+            while before_start > 0
+                && start - before_start < HUNK_FINGERPRINT_CONTEXT_LINES
+                && is_plain_equal(&rows[before_start - 1])
+            {
+                before_start -= 1;
+            }
+
+            let mut after_end = end;
+            while after_end < rows.len()
+                && after_end - end < HUNK_FINGERPRINT_CONTEXT_LINES
+                && is_plain_equal(&rows[after_end])
+            {
+                after_end += 1;
+            }
+
+            let mut context_hasher = Sha256::new();
+            context_hasher.update([0x01]);
+            for row in &rows[before_start..start] {
+                feed_context_row(&mut context_hasher, row);
+            }
+            context_hasher.update([0x02]);
+            for row in &rows[end..after_end] {
+                feed_context_row(&mut context_hasher, row);
+            }
+
+            HunkFingerprint {
+                change: short_hex(change_hasher),
+                context: short_hex(context_hasher),
+            }
+        })
+        .collect()
+}
+
+/// Matches saved viewed hunk fingerprints against current hunks:
+/// 1. Exact `(change, context)` matches (distinguishes duplicate hunks in one file).
+/// 2. Unique `change`-only fallback (survives edits to adjacent unchanged lines).
+pub fn match_viewed_hunks(
+    current: &[HunkFingerprint],
+    saved: &BTreeSet<HunkFingerprint>,
+) -> HashSet<usize> {
+    if current.is_empty() || saved.is_empty() {
+        return HashSet::new();
+    }
+
+    let mut matched_indices = HashSet::new();
+    let mut current_change_counts: HashMap<&str, usize> = HashMap::new();
+    for (idx, fp) in current.iter().enumerate() {
+        *current_change_counts.entry(fp.change.as_str()).or_insert(0) += 1;
+        if saved.contains(fp) {
+            matched_indices.insert(idx);
+        }
+    }
+
+    let mut saved_change_counts: HashMap<&str, usize> = HashMap::new();
+    for fp in saved {
+        *saved_change_counts.entry(fp.change.as_str()).or_insert(0) += 1;
+    }
+
+    for (idx, fp) in current.iter().enumerate() {
+        if !matched_indices.contains(&idx)
+            && current_change_counts.get(fp.change.as_str()) == Some(&1)
+            && saved_change_counts.get(fp.change.as_str()) == Some(&1)
+        {
+            matched_indices.insert(idx);
+        }
+    }
+
+    matched_indices
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -553,6 +694,58 @@ mod tests {
                 added: 3,
                 removed: 2,
             }
+        );
+    }
+
+    #[test]
+    fn test_hunk_fingerprints_survive_line_shifts_adjacent_edits_and_distinguish_duplicates() {
+        let fps_of = |old: &str, new: &str, hunks_only: bool| {
+            let mut rows = compute_side_by_side(old, new, 4);
+            if hunks_only {
+                rows = hide_unchanged_rows(rows, HUNK_CONTEXT_ROWS, |_| false);
+            }
+            let hunks = find_hunk_starts(&rows);
+            compute_hunk_fingerprints(&rows, &hunks)
+        };
+
+        let old_base = "fn top() {\n    a = 1;\n}\n\n\n\n\n\n\nfn bottom() {\n    b = 1;\n}\n";
+        let new_v1 = "fn top() {\n    a = 2;\n}\n\n\n\n\n\n\nfn bottom() {\n    b = 2;\n}\n";
+        let full_fps = fps_of(old_base, new_v1, false);
+        let hunks_only_fps = fps_of(old_base, new_v1, true);
+        assert_eq!(full_fps.len(), 2);
+        assert_eq!(full_fps, hunks_only_fps);
+
+        // Save bottom hunk (index 1) as viewed.
+        let saved = BTreeSet::from([full_fps[1].clone()]);
+
+        // Edit top hunk to add 5 lines (shifting bottom hunk's line numbers and adding an extra hunk above).
+        let new_v2 = "fn top() {\n    a = 3;\n    extra1();\n    extra2();\n    extra3();\n    extra4();\n    extra5();\n}\n\n\n\n\n\n\nfn bottom() {\n    b = 2;\n}\n";
+        let shifted_fps = fps_of(old_base, new_v2, true);
+        assert_eq!(match_viewed_hunks(&shifted_fps, &saved), HashSet::from([1]));
+
+        // Editing an adjacent context line near a unique hunk still matches via `change`-only fallback.
+        let adj_fps = fps_of(
+            "fn bottom_renamed() {\n    b = 1;\n}\n",
+            "fn bottom_renamed() {\n    b = 2;\n}\n",
+            false,
+        );
+        assert_eq!(match_viewed_hunks(&adj_fps, &saved), HashSet::from([0]));
+
+        // Editing the actual hunk text invalidates it.
+        let new_v3 = "fn top() {\n    a = 2;\n}\n\n\n\n\n\n\nfn bottom() {\n    b = 99;\n}\n";
+        assert!(match_viewed_hunks(&fps_of(old_base, new_v3, true), &saved).is_empty());
+
+        // Duplicate identical hunks in different functions: marking only the first must not match the second.
+        let dup_old = "fn alpha() {\n    x = 1;\n}\n\n\n\n\n\n\nfn beta() {\n    x = 1;\n}\n";
+        let dup_new = "fn alpha() {\n    x = 2;\n}\n\n\n\n\n\n\nfn beta() {\n    x = 2;\n}\n";
+        let dup_fps = fps_of(dup_old, dup_new, true);
+        assert_eq!(dup_fps.len(), 2);
+        assert_eq!(dup_fps[0].change, dup_fps[1].change);
+        assert_ne!(dup_fps[0].context, dup_fps[1].context);
+        let only_first = BTreeSet::from([dup_fps[0].clone()]);
+        assert_eq!(
+            match_viewed_hunks(&dup_fps, &only_first),
+            HashSet::from([0])
         );
     }
 }

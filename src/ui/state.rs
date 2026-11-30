@@ -6,12 +6,16 @@ use tree_sitter::{Parser, Tree};
 use crate::diff::context::get_language_context;
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
-    count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
-    ComputedDiff, DiffFullscreen, DiffLine, DiffOptions, DiffPanelFocus, DiffSource,
-    DiffViewSettings, FileDiff, FileStatus, LineStats,
+    compute_hunk_fingerprints, compute_side_by_side, count_added_removed, find_hunk_starts,
+    get_current_branch, load_all_file_contents, load_file_content, load_selected_file_contents,
+    match_viewed_hunks, ComputedDiff, DiffFullscreen, DiffLine, DiffOptions, DiffPanelFocus,
+    DiffSource, DiffViewSettings, FileDiff, FileStatus, HunkFingerprint, LineStats,
 };
-use crate::review::store::{StoreStamp, ThreadStore};
-use crate::review::{anchor_text_for, refresh_anchors, AnnotationTarget, Comment, Thread};
+use crate::review::{
+    anchor_context_for, anchor_text_for, diff_fingerprint, refresh_anchors, AnnotationTarget,
+    Comment, ReviewStore, ReviewTarget, StoreStamp, Thread, ViewedFileState, ViewedScope,
+    ViewedState,
+};
 use crate::search::SearchState;
 use crate::ui::coordinates::{CursorPosition, Selection, SelectionMode, ThreadHitRect};
 use crate::vcs::{StackedCommitInfo, VcsBackend};
@@ -266,9 +270,10 @@ pub struct AppState {
     pub watching: bool,
     pub focused_hunk: Option<usize>,
     pub threads: Vec<Thread>,
-    thread_store: Option<ThreadStore>,
-    thread_store_stamp: Option<StoreStamp>,
-    pub thread_store_error: Option<String>,
+    review_store: Option<ReviewStore>,
+    review_store_stamp: Option<StoreStamp>,
+    pub review_store_error: Option<String>,
+    last_seen_head: Option<String>,
     pub stacked_mode: bool,
     pub stacked_commits: Vec<StackedCommitInfo>,
     pub current_commit_index: usize,
@@ -383,9 +388,10 @@ impl AppState {
             watching: false,
             focused_hunk: None,
             threads: Vec::new(),
-            thread_store: None,
-            thread_store_stamp: None,
-            thread_store_error: None,
+            review_store: None,
+            review_store_stamp: None,
+            review_store_error: None,
+            last_seen_head: None,
             stacked_mode: false,
             stacked_commits: Vec::new(),
             current_commit_index: 0,
@@ -472,6 +478,12 @@ impl AppState {
         }
     }
 
+    pub fn ensure_files_loaded(&mut self, indices: &[usize], backend: &dyn VcsBackend) {
+        if load_selected_file_contents(&mut self.file_diffs, indices, &self.diff_source, backend) {
+            self.sync_sidebar_statuses();
+        }
+    }
+
     pub fn ensure_all_loaded(&mut self, backend: &dyn VcsBackend) {
         load_all_file_contents(&mut self.file_diffs, &self.diff_source, backend);
         self.sync_sidebar_statuses();
@@ -508,11 +520,218 @@ impl AppState {
         }
     }
 
-    pub fn attach_thread_store(&mut self, backend: &dyn VcsBackend) {
-        match ThreadStore::for_repository(backend.working_tree_root()) {
-            Ok(store) => self.open_thread_store_inner(store, Some(backend)),
-            Err(error) => self.thread_store_error = Some(error),
+    pub fn attach_review_store(&mut self, target: ReviewTarget, backend: &dyn VcsBackend) {
+        self.last_seen_head = backend.working_copy_review_id();
+        match ReviewStore::for_repository(backend.repository_common_dir(), target) {
+            Ok(store) => self.open_review_store_inner(store, Some(backend)),
+            Err(error) => self.review_store_error = Some(error),
         }
+    }
+
+    pub fn open_review_store(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
+        self.open_review_store_inner(store, backend);
+    }
+
+    pub fn review_target(&self) -> Option<&ReviewTarget> {
+        self.review_store.as_ref().map(ReviewStore::target)
+    }
+
+    pub fn detach_review_store(&mut self) {
+        self.review_store = None;
+        self.review_store_stamp = None;
+        self.threads.clear();
+        self.viewed_files.clear();
+        self.viewed_hunks.clear();
+    }
+
+    fn open_review_store_inner(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
+        let stamp = store.stamp();
+        match store.load() {
+            Ok(review) => {
+                self.threads = review.threads;
+                self.review_store_stamp = stamp;
+                self.review_store = Some(store);
+                if let Some(backend) = backend {
+                    self.ensure_loaded_for_threads(backend);
+                }
+                self.apply_viewed_state(&review.viewed, backend);
+                self.refresh_thread_anchors();
+            }
+            Err(error) => self.review_store_error = Some(error),
+        }
+    }
+
+    fn stop_saving_review(&mut self, error: String) {
+        self.review_store = None;
+        self.review_store_stamp = None;
+        self.review_store_error = Some(error);
+    }
+
+    fn current_viewed_commit(&self) -> Option<String> {
+        self.current_commit().map(|c| c.commit_id.clone())
+    }
+
+    fn hunk_fingerprints_for_file(&self, file_index: usize) -> Vec<HunkFingerprint> {
+        if let Some(cached) = self
+            .cached_diff
+            .as_ref()
+            .filter(|c| c.file_index == file_index)
+        {
+            return compute_hunk_fingerprints(&cached.rows, &cached.hunks);
+        }
+        let Some(diff) = self.file_diffs.get(file_index) else {
+            return Vec::new();
+        };
+        let rows = compute_side_by_side(
+            &diff.old_content,
+            &diff.new_content,
+            self.settings.tab_width,
+        );
+        let hunks = find_hunk_starts(&rows);
+        compute_hunk_fingerprints(&rows, &hunks)
+    }
+
+    fn apply_viewed_state(&mut self, persisted: &ViewedState, backend: Option<&dyn VcsBackend>) {
+        self.viewed_files.clear();
+        self.viewed_hunks.clear();
+        let commit_id = self.current_viewed_commit();
+        let Some(entries) = persisted.entries(viewed_scope(commit_id.as_deref())) else {
+            return;
+        };
+        if entries.is_empty() {
+            return;
+        }
+        let candidate_indices: Vec<usize> = self
+            .file_diffs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, diff)| entries.contains_key(&diff.filename).then_some(idx))
+            .collect();
+        if candidate_indices.is_empty() {
+            return;
+        }
+        if let Some(backend) = backend {
+            self.ensure_files_loaded(&candidate_indices, backend);
+        }
+        for idx in candidate_indices {
+            let diff = &self.file_diffs[idx];
+            let Some(entry) = entries.get(&diff.filename) else {
+                continue;
+            };
+            if entry.viewed
+                && entry.fingerprint == diff_fingerprint(&diff.old_content, &diff.new_content)
+            {
+                self.viewed_files.insert(idx);
+            }
+            if !entry.hunks.is_empty() {
+                let current_fps = self.hunk_fingerprints_for_file(idx);
+                let matched = match_viewed_hunks(&current_fps, &entry.hunks);
+                if !matched.is_empty() {
+                    self.viewed_hunks.insert(diff.filename.clone(), matched);
+                }
+            }
+        }
+    }
+
+    fn persist_viewed_for_indices(&mut self, indices: &[usize], backend: Option<&dyn VcsBackend>) {
+        if self.review_store.is_none() || indices.is_empty() {
+            return;
+        }
+        if let Some(backend) = backend {
+            self.ensure_files_loaded(indices, backend);
+        }
+        let updates: Vec<(String, ViewedFileState)> = indices
+            .iter()
+            .copied()
+            .filter_map(|idx| {
+                let diff = self.file_diffs.get(idx)?;
+                let hunks = self
+                    .viewed_hunks
+                    .get(&diff.filename)
+                    .filter(|set| !set.is_empty())
+                    .map(|set| {
+                        let fps = self.hunk_fingerprints_for_file(idx);
+                        set.iter()
+                            .filter_map(|&hunk_idx| fps.get(hunk_idx).cloned())
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Some((
+                    diff.filename.clone(),
+                    ViewedFileState {
+                        fingerprint: diff_fingerprint(&diff.old_content, &diff.new_content),
+                        viewed: self.viewed_files.contains(&idx),
+                        hunks,
+                    },
+                ))
+            })
+            .collect();
+        let commit_id = self.current_viewed_commit();
+        let head = backend
+            .and_then(VcsBackend::working_copy_review_id)
+            .or_else(|| self.last_seen_head.clone());
+        if let Some(store) = &self.review_store {
+            match store.update(head.as_deref(), |review| {
+                let scope = viewed_scope(commit_id.as_deref());
+                for (filename, entry) in updates {
+                    review.viewed.set_file_state(scope, filename, entry);
+                }
+            }) {
+                Ok((review, ())) => {
+                    self.threads = review.threads;
+                    self.review_store_stamp = store.stamp();
+                }
+                Err(error) => self.stop_saving_review(error),
+            }
+        }
+    }
+
+    pub fn set_files_viewed(
+        &mut self,
+        file_indices: &[usize],
+        viewed: bool,
+        backend: Option<&dyn VcsBackend>,
+    ) {
+        for &idx in file_indices {
+            if idx >= self.file_diffs.len() {
+                continue;
+            }
+            if viewed {
+                self.viewed_files.insert(idx);
+            } else {
+                self.viewed_files.remove(&idx);
+            }
+        }
+        self.persist_viewed_for_indices(file_indices, backend);
+    }
+
+    pub fn toggle_hunk_viewed(
+        &mut self,
+        file_index: usize,
+        hunk_idx: usize,
+        backend: Option<&dyn VcsBackend>,
+    ) -> bool {
+        let Some(filename) = self.file_diffs.get(file_index).map(|d| d.filename.clone()) else {
+            return false;
+        };
+        let now_viewed = {
+            let entry = self.viewed_hunks.entry(filename.clone()).or_default();
+            if entry.remove(&hunk_idx) {
+                false
+            } else {
+                entry.insert(hunk_idx);
+                true
+            }
+        };
+        if self
+            .viewed_hunks
+            .get(&filename)
+            .is_some_and(HashSet::is_empty)
+        {
+            self.viewed_hunks.remove(&filename);
+        }
+        self.persist_viewed_for_indices(&[file_index], backend);
+        now_viewed
     }
 
     pub fn refresh_branch(&mut self, backend: &dyn VcsBackend) {
@@ -943,7 +1162,7 @@ impl AppState {
     }
 
     pub fn save_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode {
+        if !self.stacked_mode || self.review_store.is_some() {
             return;
         }
         if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
@@ -958,7 +1177,7 @@ impl AppState {
     }
 
     pub fn load_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode {
+        if !self.stacked_mode || self.review_store.is_some() {
             return;
         }
         if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
@@ -1019,25 +1238,70 @@ impl AppState {
         }
 
         self.file_diffs = file_diffs;
+        self.invalidate_cache();
         (self.total_added, self.total_removed, self.stats_ready) =
             initial_total_stats(&self.file_diffs, &self.diff_source);
         self.sidebar_items = build_file_tree(&self.file_diffs);
 
-        let filenames: HashSet<&str> = self
-            .file_diffs
-            .iter()
-            .map(|f| f.filename.as_str())
-            .collect();
-        self.viewed_hunks
-            .retain(|fname, _| filenames.contains(fname.as_str()));
+        let persisted_viewed = if self.review_store.is_some() {
+            let head = backend
+                .and_then(VcsBackend::working_copy_review_id)
+                .or_else(|| self.last_seen_head.clone());
+            self.last_seen_head = head.clone();
+            let result = match changed_files {
+                Some(changed) if !self.stacked_mode => {
+                    let store = self.review_store.as_ref().unwrap();
+                    store
+                        .update(head.as_deref(), |review| {
+                            review
+                                .viewed
+                                .unmark_files_viewed(ViewedScope::Files, changed.iter());
+                        })
+                        .map(|(review, ())| {
+                            let stamp = store.stamp();
+                            (review, stamp)
+                        })
+                }
+                _ => {
+                    let store = self.review_store.as_ref().unwrap();
+                    let stamp = store.stamp();
+                    store.load().map(|review| (review, stamp))
+                }
+            };
+            match result {
+                Ok((review, stamp)) => {
+                    self.threads = review.threads;
+                    self.review_store_stamp = stamp;
+                    Some(review.viewed)
+                }
+                Err(error) => {
+                    self.stop_saving_review(error);
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
-        self.viewed_files = self
-            .file_diffs
-            .iter()
-            .enumerate()
-            .filter(|(_, f)| viewed_filenames.contains(&f.filename))
-            .map(|(i, _)| i)
-            .collect();
+        if let Some(persisted) = persisted_viewed {
+            self.apply_viewed_state(&persisted, backend);
+        } else {
+            let filenames: HashSet<&str> = self
+                .file_diffs
+                .iter()
+                .map(|f| f.filename.as_str())
+                .collect();
+            self.viewed_hunks
+                .retain(|fname, _| filenames.contains(fname.as_str()));
+
+            self.viewed_files = self
+                .file_diffs
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| viewed_filenames.contains(&f.filename))
+                .map(|(i, _)| i)
+                .collect();
+        }
 
         if let Some(name) = old_filename {
             self.current_file = self
@@ -1097,59 +1361,34 @@ impl AppState {
         self.focused_hunk = (!hunks.is_empty()).then_some(0);
     }
 
-    pub fn open_thread_store(&mut self, store: ThreadStore) {
-        self.open_thread_store_inner(store, None);
-    }
-
-    fn open_thread_store_inner(&mut self, store: ThreadStore, backend: Option<&dyn VcsBackend>) {
-        let stamp = store.stamp();
-        match store.load() {
-            Ok(threads) => {
-                self.threads = threads;
-                self.thread_store_stamp = stamp;
-                self.thread_store = Some(store);
-                if let Some(backend) = backend {
-                    self.ensure_loaded_for_threads(backend);
-                }
-                self.refresh_thread_anchors();
-            }
-            Err(error) => self.thread_store_error = Some(error),
-        }
-    }
-
-    pub fn reload_threads_if_changed(&mut self) -> bool {
-        let Some(store) = &self.thread_store else {
+    pub fn reload_review_if_changed(&mut self) -> bool {
+        let Some(store) = &self.review_store else {
             return false;
         };
         let stamp = store.stamp();
-        if stamp == self.thread_store_stamp {
+        if stamp == self.review_store_stamp {
             return false;
         }
         match store.load() {
-            Ok(threads) => {
-                self.threads = threads;
-                self.thread_store_stamp = stamp;
+            Ok(review) => {
+                self.threads = review.threads;
+                self.review_store_stamp = stamp;
             }
-            Err(error) => self.stop_saving_threads(error),
+            Err(error) => self.stop_saving_review(error),
         }
         true
     }
 
-    fn stop_saving_threads(&mut self, error: String) {
-        self.thread_store = None;
-        self.thread_store_stamp = None;
-        self.thread_store_error = Some(error);
-    }
-
     fn change_threads<T>(&mut self, change: impl Fn(&mut Vec<Thread>) -> T) -> T {
-        if let Some(store) = &self.thread_store {
-            match store.update(&change) {
-                Ok((threads, outcome)) => {
-                    self.threads = threads;
-                    self.thread_store_stamp = store.stamp();
+        let head = self.last_seen_head.clone();
+        if let Some(store) = &self.review_store {
+            match store.update(head.as_deref(), |review| change(&mut review.threads)) {
+                Ok((review, outcome)) => {
+                    self.threads = review.threads;
+                    self.review_store_stamp = store.stamp();
                     return outcome;
                 }
-                Err(error) => self.stop_saving_threads(error),
+                Err(error) => self.stop_saving_review(error),
             }
         }
         change(&mut self.threads)
@@ -1189,8 +1428,17 @@ impl AppState {
         body: String,
     ) -> (String, String) {
         let anchor_text = anchor_text_for(&self.file_diffs, &filename, &target);
+        let (context_before, context_after) =
+            anchor_context_for(&self.file_diffs, &filename, &target);
         let comment = Comment::human(body, true);
-        let thread = Thread::new(filename, target, anchor_text, comment);
+        let thread = Thread::with_context(
+            filename,
+            target,
+            anchor_text,
+            context_before,
+            context_after,
+            comment,
+        );
         let ids = (thread.id.clone(), thread.comments[0].id.clone());
         self.change_threads(|threads| threads.push(thread.clone()));
         ids
@@ -1315,6 +1563,13 @@ impl AppState {
         }
 
         result.trim_end().to_string()
+    }
+}
+
+fn viewed_scope(commit_id: Option<&str>) -> ViewedScope<'_> {
+    match commit_id {
+        Some(id) => ViewedScope::Commit(id),
+        None => ViewedScope::Files,
     }
 }
 
@@ -1558,9 +1813,13 @@ mod tests {
     #[test]
     fn test_threads_persist_and_pick_up_external_replies() {
         let dir = TempDir::new().unwrap();
+        let target = ReviewTarget::branch("main");
         let open_state = || {
             let mut state = AppState::new(vec![make_file_diff("a.rs")], None);
-            state.open_thread_store(ThreadStore::for_repository(dir.path()).unwrap());
+            state.open_review_store(
+                ReviewStore::for_repository(dir.path(), target.clone()).unwrap(),
+                None,
+            );
             state
         };
         let mut state = open_state();
@@ -1576,16 +1835,17 @@ mod tests {
                 .collect()
         };
         let reply_as_agent = |body: &str| {
-            ThreadStore::for_repository(dir.path())
+            ReviewStore::for_repository(dir.path(), target.clone())
                 .unwrap()
-                .update(|threads| {
-                    threads[0].add_agent_reply(Comment::agent(body.to_string(), "pi".to_string()))
+                .update(None, |review| {
+                    review.threads[0]
+                        .add_agent_reply(Comment::agent(body.to_string(), "pi".to_string()))
                 })
                 .unwrap();
         };
 
         reply_as_agent("because");
-        assert!(state.reload_threads_if_changed());
+        assert!(state.reload_review_if_changed());
         assert_eq!(bodies(&state), vec!["why?", "because"]);
 
         reply_as_agent("and also");
@@ -1680,5 +1940,82 @@ mod tests {
         );
         state.reload(vec![no_hunks], None);
         assert_eq!(state.focused_hunk, None);
+    }
+
+    #[test]
+    fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store() {
+        let state_dir = TempDir::new().unwrap();
+        let repo_dir = TempDir::new().unwrap();
+        let diff_a = |new: &str| {
+            FileDiff::from_contents("a.rs".to_string(), "old a\n".to_string(), new.to_string())
+        };
+        let diff_b = |new: &str| {
+            FileDiff::from_contents("b.rs".to_string(), "old b\n".to_string(), new.to_string())
+        };
+        let target = ReviewTarget::branch("main");
+
+        let mut state = AppState::new(vec![diff_a("v1\n"), diff_b("v1\n")], None);
+        state.open_review_store(
+            ReviewStore::in_state_dir(state_dir.path(), repo_dir.path(), target.clone()),
+            None,
+        );
+        state.set_files_viewed(&[0, 1], true, None);
+        assert!(state.toggle_hunk_viewed(0, 0, None));
+
+        // Watch reload with `a.rs` modified unmarks the file and invalidates the modified hunk.
+        state.reload(
+            vec![diff_a("v2\n"), diff_b("v1\n")],
+            Some(&HashSet::from(["a.rs".to_string()])),
+        );
+        assert!(!state.viewed_files.contains(&0));
+        assert!(!state.viewed_hunks.contains_key("a.rs"));
+        assert!(state.viewed_files.contains(&1));
+
+        // Manual reload (`changed_files = None`) detects content change on `b.rs` via fingerprint.
+        state.reload(vec![diff_a("v2\n"), diff_b("v2\n")], None);
+        assert!(!state.viewed_files.contains(&1));
+
+        // Corrupt/newer schema version records error without breaking in-memory toggles.
+        let store = ReviewStore::in_state_dir(state_dir.path(), repo_dir.path(), target);
+        store
+            .update(None, |review| {
+                review.viewed.set_file_state(
+                    ViewedScope::Files,
+                    "a.rs".to_string(),
+                    ViewedFileState {
+                        fingerprint: diff_fingerprint("old a\n", "v1\n"),
+                        viewed: true,
+                        hunks: BTreeSet::new(),
+                    },
+                );
+            })
+            .unwrap();
+        let reviews_dir = std::fs::read_dir(state_dir.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+            .join("reviews");
+        let review_json = std::fs::read_dir(&reviews_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| p.extension().and_then(|s| s.to_str()) == Some("json"))
+            .unwrap();
+        let newer = std::fs::read_to_string(&review_json)
+            .unwrap()
+            .replace("\"version\": 1", "\"version\": 99");
+        std::fs::write(&review_json, &newer).unwrap();
+
+        let mut bad_state = AppState::new(vec![diff_a("v1\n")], None);
+        bad_state.open_review_store(store, None);
+        assert!(bad_state
+            .review_store_error
+            .as_deref()
+            .is_some_and(|err| err.contains("schema version 99")));
+        bad_state.set_files_viewed(&[0], true, None);
+        assert!(bad_state.viewed_files.contains(&0));
+        assert_eq!(std::fs::read_to_string(&review_json).unwrap(), newer);
     }
 }
