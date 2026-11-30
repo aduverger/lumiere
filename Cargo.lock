@@ -2211,7 +2211,7 @@ dependencies = [
  "itertools 0.15.0",
  "jiff",
  "jj-core-proc-macros",
- "pollster 1.0.3",
+ "pollster",
  "ref-cast",
  "regex",
  "serde",
@@ -2247,7 +2247,7 @@ dependencies = [
  "jj-core",
  "jj-local-util",
  "maplit",
- "pollster 1.0.3",
+ "pollster",
  "prost",
  "ref-cast",
  "smallvec",
@@ -2285,7 +2285,7 @@ dependencies = [
  "jj-core",
  "jj-local-util",
  "once_cell",
- "pollster 1.0.3",
+ "pollster",
  "prost",
  "smallvec",
  "tempfile",
@@ -2320,7 +2320,7 @@ dependencies = [
  "maplit",
  "memchr",
  "once_cell",
- "pollster 1.0.3",
+ "pollster",
  "prost",
  "rand 0.10.4",
  "rand_chacha",
@@ -2568,7 +2568,7 @@ dependencies = [
  "jj-lib",
  "notify",
  "nucleo-matcher",
- "pollster 0.4.0",
+ "pollster",
  "pulldown-cmark",
  "ratatui",
  "ratatui-textarea",
@@ -3179,15 +3179,9 @@ dependencies = [
 
 [[package]]
 name = "pollster"
-version = "0.4.0"
+version = "1.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
-
-[[package]]
-name = "pollster"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7e9b9cf600136f5b976fbc5727d58c26e1ecab8ee23088d44ef1c7af793550ab"
+checksum = "bc6355899e1c9462875b6757c79f3caa011a1fdae12bbb1a2e72dd1f234f8336"
 
 [[package]]
 name = "portable-atomic"
