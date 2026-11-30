@@ -1,0 +1,300 @@
+name: Benchmarks
+
+on:
+  pull_request:
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "*.md"
+      - "LICENSE"
+  push:
+    branches: [main]
+    paths-ignore:
+      - "docs/**"
+      - "assets/**"
+      - "*.md"
+      - "LICENSE"
+  workflow_dispatch:
+
+concurrency:
+  group: bench-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+  pull-requests: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  microbench:
+    name: Rust Microbenchmarks (Gungraun)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-micro
+      - name: Setup Gungraun & Valgrind
+        uses: gungraun/setup-gungraun@v1
+        with:
+          runner-version: auto
+          valgrind-version: latest
+
+      - name: Run Gungraun benchmarks
+        id: run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          GUNGRAUN_HOME: /tmp/gungraun-home
+        run: |
+          set +e
+          mkdir -p "$GUNGRAUN_HOME"
+          STATUS=0
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            if git cat-file -e "${BASE_SHA}:benches/core.rs" 2>/dev/null; then
+              echo "Running baseline microbenchmarks at base ${BASE_SHA:0:8}..."
+              git checkout --detach "$BASE_SHA"
+              cargo bench --locked --bench core -- \
+                --home "$GUNGRAUN_HOME" \
+                --save-baseline=base >/tmp/gungraun-base.txt 2>&1
+              BASE_STATUS=$?
+              git checkout --detach "$HEAD_SHA"
+              if [ "$BASE_STATUS" -ne 0 ]; then
+                cat /tmp/gungraun-base.txt
+                exit "$BASE_STATUS"
+              fi
+
+              echo "Running PR microbenchmarks against base..."
+              cargo bench --locked --bench core -- \
+                --home "$GUNGRAUN_HOME" \
+                --baseline=base \
+                --callgrind-limits='ir=1.0%,EstimatedCycles=2.0%' \
+                --regression-fail-fast=false 2>&1 | tee /tmp/gungraun.txt
+              STATUS=${PIPESTATUS[0]}
+              MODE="compare"
+            else
+              echo "Base commit ${BASE_SHA:0:8} does not have benches/core.rs yet; running PR microbenchmarks only."
+              cargo bench --locked --bench core -- \
+                --home "$GUNGRAUN_HOME" 2>&1 | tee /tmp/gungraun.txt
+              STATUS=${PIPESTATUS[0]}
+              MODE="bootstrap"
+            fi
+          else
+            cargo bench --locked --bench core -- \
+              --home "$GUNGRAUN_HOME" \
+              --save-baseline=main 2>&1 | tee /tmp/gungraun.txt
+            STATUS=${PIPESTATUS[0]}
+            MODE="main"
+          fi
+
+          {
+            echo "### Rust Microbenchmarks (Gungraun)"
+            echo ""
+            if [ "$MODE" = "compare" ]; then
+              if [ "$STATUS" -eq 0 ]; then
+                echo "**Status:** ✅ No regressions detected (limits: \`Ir <= +1.0%\`, \`EstimatedCycles <= +2.0%\`)"
+              else
+                echo "**Status:** ❌ Regression or failure detected (exit code \`$STATUS\`, limits: \`Ir <= +1.0%\`, \`EstimatedCycles <= +2.0%\`)"
+              fi
+            elif [ "$MODE" = "bootstrap" ]; then
+              echo "**Status:** ℹ️ Baseline not yet on \`main\` — ran PR microbenchmarks to verify execution."
+            else
+              echo "**Status:** Recorded \`main\` microbenchmark run."
+            fi
+            echo ""
+            echo "<details>"
+            echo "<summary>Full Gungraun Callgrind output</summary>"
+            echo ""
+            echo '```text'
+            sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/gungraun.txt
+            echo '```'
+            echo "</details>"
+          } > /tmp/microbench.md
+
+          cat /tmp/microbench.md >> "$GITHUB_STEP_SUMMARY"
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          marker = "<!-- lumiere-bench-micro -->"
+          body = marker + "\n" + open("/tmp/microbench.md").read()
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+
+          listing = subprocess.run(
+              ["gh", "api", f"repos/{repo}/issues/{pr}/comments", "--paginate"],
+              capture_output=True,
+              text=True,
+          )
+          if listing.returncode != 0:
+              print("Skipping PR comment (insufficient token permissions or API error).")
+              raise SystemExit(0)
+
+          existing_id = None
+          for comment in json.loads(listing.stdout):
+              if marker in (comment.get("body") or ""):
+                  existing_id = comment["id"]
+                  break
+
+          if existing_id is not None:
+              res = subprocess.run(
+                  ["gh", "api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}"],
+                  capture_output=True,
+                  text=True,
+              )
+          else:
+              res = subprocess.run(
+                  ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f", f"body={body}"],
+                  capture_output=True,
+                  text=True,
+              )
+          if res.returncode != 0:
+              print("Skipping PR comment:", res.stderr.strip())
+          PY
+
+      - name: Enforce microbenchmark gate
+        if: steps.run.outputs.exit_code != '0'
+        run: exit ${{ steps.run.outputs.exit_code }}
+
+  tui-bench:
+    name: TUI End-to-End Benchmarks (A/B)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: bench-tui
+
+      - name: Build and benchmark
+        id: run
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set +e
+          STATUS=0
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            echo "Building PR release binary (${HEAD_SHA:0:8})..."
+            cargo build --locked --release --bin lumiere || exit $?
+            cp target/release/lumiere /tmp/lumiere-pr
+
+            echo "Building base release binary (${BASE_SHA:0:8})..."
+            git checkout --detach "$BASE_SHA"
+            cargo build --locked --release --bin lumiere
+            BASE_BUILD=$?
+            if [ "$BASE_BUILD" -eq 0 ]; then
+              cp target/release/lumiere /tmp/lumiere-base
+            fi
+            git checkout --detach "$HEAD_SHA"
+            if [ "$BASE_BUILD" -ne 0 ]; then
+              exit "$BASE_BUILD"
+            fi
+
+            python3 bench/bench.py ab \
+              --base-bin /tmp/lumiere-base \
+              --pr-bin /tmp/lumiere-pr \
+              --base-label base \
+              --pr-label pr \
+              --runs 5 \
+              --markdown /tmp/tui-body.md \
+              --fail-on-regression
+            STATUS=$?
+
+            {
+              echo "### TUI End-to-End Benchmarks (same-runner A/B, median of 5)"
+              echo ""
+              cat /tmp/tui-body.md
+            } > /tmp/tui-bench.md
+          else
+            cargo build --locked --release --bin lumiere || exit $?
+            python3 bench/bench.py run main --bin target/release/lumiere --runs 5 | tee /tmp/tui-main.txt
+            STATUS=${PIPESTATUS[0]}
+            {
+              echo "### TUI End-to-End Benchmarks (\`main\`, median of 5)"
+              echo ""
+              echo '```text'
+              cat /tmp/tui-main.txt
+              echo '```'
+            } > /tmp/tui-bench.md
+          fi
+
+          cat /tmp/tui-bench.md >> "$GITHUB_STEP_SUMMARY"
+          echo "exit_code=$STATUS" >> "$GITHUB_OUTPUT"
+
+      - name: Upload benchmark JSON results
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: tui-bench-results
+          path: bench/results/*.json
+          if-no-files-found: ignore
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          REPO: ${{ github.repository }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          marker = "<!-- lumiere-bench-tui -->"
+          body = marker + "\n" + open("/tmp/tui-bench.md").read()
+          repo = os.environ["REPO"]
+          pr = os.environ["PR_NUMBER"]
+
+          listing = subprocess.run(
+              ["gh", "api", f"repos/{repo}/issues/{pr}/comments", "--paginate"],
+              capture_output=True,
+              text=True,
+          )
+          if listing.returncode != 0:
+              print("Skipping PR comment (insufficient token permissions or API error).")
+              raise SystemExit(0)
+
+          existing_id = None
+          for comment in json.loads(listing.stdout):
+              if marker in (comment.get("body") or ""):
+                  existing_id = comment["id"]
+                  break
+
+          if existing_id is not None:
+              res = subprocess.run(
+                  ["gh", "api", "-X", "PATCH", f"repos/{repo}/issues/comments/{existing_id}", "-f", f"body={body}"],
+                  capture_output=True,
+                  text=True,
+              )
+          else:
+              res = subprocess.run(
+                  ["gh", "api", "-X", "POST", f"repos/{repo}/issues/{pr}/comments", "-f", f"body={body}"],
+                  capture_output=True,
+                  text=True,
+              )
+          if res.returncode != 0:
+              print("Skipping PR comment:", res.stderr.strip())
+          PY
+
+      - name: Enforce TUI benchmark gate
+        if: steps.run.outputs.exit_code != '0'
+        run: exit ${{ steps.run.outputs.exit_code }}

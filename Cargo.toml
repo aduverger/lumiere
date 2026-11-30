@@ -86,13 +86,21 @@ default = ["jj"]
 jj = ["jj-lib", "jiff", "pollster", "futures"]
 
 [dev-dependencies]
+gungraun = "0.20"
 tempfile = "3"
+
+[[bench]]
+name = "core"
+harness = false
 
 [lints.rust]
 unsafe_code = "deny"
 
 [lints.clippy]
 all = "warn"
+
+[profile.bench]
+debug = true
 
 [profile.release]
 lto = true

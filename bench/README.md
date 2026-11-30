@@ -7,7 +7,10 @@ after.
 python3 bench/bench.py run before                      # the lumiere on PATH
 python3 bench/bench.py run after --bin target/release/lumiere
 python3 bench/bench.py compare before after
+python3 bench/bench.py ab --base-bin /path/to/base --pr-bin target/release/lumiere --fail-on-regression
 ```
+
+For deterministic instruction-count microbenchmarks (diffing, highlighting, and Ratatui frame rendering via Valgrind/Callgrind), see `benches/core.rs` (`cargo bench --bench core` with `valgrind` and `gungraun-runner` installed). Both suites run on pull requests in `.github/workflows/bench.yml`.
 
 Linux only. Needs Python 3 and Git. A run takes about two minutes.
 
