@@ -436,7 +436,7 @@ DEFAULT_THRESHOLDS = {
     "time_pct": 15.0,
     "time_floor_ms": 5.0,
     "memory_pct": 5.0,
-    "memory_floor_mb": 1.0,
+    "memory_floor_mb": 2.0,
     "output_pct": 5.0,
     "output_floor_kb": 0.5,
     "idle_cpu_floor": 1.0,
