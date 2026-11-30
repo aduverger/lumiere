@@ -510,9 +510,10 @@ def evaluate_comparison(before, after, thresholds):
 
 
 def format_change(row):
-    if row["pct"] is None:
-        return f"{row['delta']:+.1f} {row['unit']}"
-    return f"{row['pct']:+.1f}%"
+    delta = f"{row['delta']:+.1f} {row['unit']}"
+    if row["pct"] is None or row["unit"] == "%":
+        return delta
+    return f"{delta} ({row['pct']:+.1f}%)"
 
 
 def render_markdown_comparison(rows, base_label, pr_label, thresholds):
@@ -550,12 +551,12 @@ def render_markdown_comparison(rows, base_label, pr_label, thresholds):
 
 
 def print_pair_comparison(rows, base_label, pr_label):
-    print(f"{'metric':<34} {base_label:>12} {pr_label:>12} {'change':>9}  status")
+    print(f"{'metric':<34} {base_label:>12} {pr_label:>12} {'change':>20}  status")
     for row in rows:
         unit = row["unit"]
         status = "REGRESSION" if row["regressed"] else ("improved" if row["improved"] else "ok")
         print(
-            f"{row['metric']:<34} {row['old']:>9.1f} {unit:<2} {row['new']:>9.1f} {unit:<2} {format_change(row):>9}  {status}"
+            f"{row['metric']:<34} {row['old']:>9.1f} {unit:<2} {row['new']:>9.1f} {unit:<2} {format_change(row):>20}  {status}"
         )
 
 
