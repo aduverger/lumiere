@@ -61,9 +61,9 @@ jobs:
             if git cat-file -e "${BASE_SHA}:benches/core.rs" 2>/dev/null; then
               echo "Running baseline microbenchmarks at base ${BASE_SHA:0:8}..."
               git checkout --detach "$BASE_SHA"
-              cargo bench --locked --bench core -- \
+              cargo bench --quiet --locked --bench core -- \
                 --home "$GUNGRAUN_HOME" \
-                --save-baseline=base >/tmp/gungraun-base.txt 2>&1
+                --save-baseline=base >/tmp/gungraun-base.txt
               BASE_STATUS=$?
               git checkout --detach "$HEAD_SHA"
               if [ "$BASE_STATUS" -ne 0 ]; then
@@ -72,26 +72,32 @@ jobs:
               fi
 
               echo "Running PR microbenchmarks against base..."
-              cargo bench --locked --bench core -- \
+              cargo bench --quiet --locked --bench core -- \
                 --home "$GUNGRAUN_HOME" \
                 --baseline=base \
                 --callgrind-limits='ir=1.0%,EstimatedCycles=2.0%' \
-                --regression-fail-fast=false 2>&1 | tee /tmp/gungraun.txt
+                --regression-fail-fast=false | tee /tmp/gungraun.txt
               STATUS=${PIPESTATUS[0]}
               MODE="compare"
             else
               echo "Base commit ${BASE_SHA:0:8} does not have benches/core.rs yet; running PR microbenchmarks only."
-              cargo bench --locked --bench core -- \
-                --home "$GUNGRAUN_HOME" 2>&1 | tee /tmp/gungraun.txt
+              cargo bench --quiet --locked --bench core -- \
+                --home "$GUNGRAUN_HOME" | tee /tmp/gungraun.txt
               STATUS=${PIPESTATUS[0]}
               MODE="bootstrap"
             fi
           else
-            cargo bench --locked --bench core -- \
+            cargo bench --quiet --locked --bench core -- \
               --home "$GUNGRAUN_HOME" \
-              --save-baseline=main 2>&1 | tee /tmp/gungraun.txt
+              --save-baseline=main | tee /tmp/gungraun.txt
             STATUS=${PIPESTATUS[0]}
             MODE="main"
+          fi
+
+          sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/gungraun.txt > /tmp/gungraun-clean.txt
+          if [ "$STATUS" -eq 0 ] && grep -Eq 'Instructions:[[:space:]]+0\|' /tmp/gungraun-clean.txt; then
+            echo "ERROR: Gungraun recorded 0 instructions (check debug symbols / strip settings)." >&2
+            STATUS=1
           fi
 
           {
@@ -104,7 +110,11 @@ jobs:
                 echo "**Status:** ❌ Regression or failure detected (exit code \`$STATUS\`, limits: \`Ir <= +1.0%\`, \`EstimatedCycles <= +2.0%\`)"
               fi
             elif [ "$MODE" = "bootstrap" ]; then
-              echo "**Status:** ℹ️ Baseline not yet on \`main\` — ran PR microbenchmarks to verify execution."
+              if [ "$STATUS" -eq 0 ]; then
+                echo "**Status:** ℹ️ Baseline not yet on \`main\` — ran PR microbenchmarks to verify execution."
+              else
+                echo "**Status:** ❌ Microbenchmark verification failed (exit code \`$STATUS\`)"
+              fi
             else
               echo "**Status:** Recorded \`main\` microbenchmark run."
             fi
@@ -113,7 +123,7 @@ jobs:
             echo "<summary>Full Gungraun Callgrind output</summary>"
             echo ""
             echo '```text'
-            sed -E 's/\x1b\[[0-9;]*[a-zA-Z]//g' /tmp/gungraun.txt
+            cat /tmp/gungraun-clean.txt
             echo '```'
             echo "</details>"
           } > /tmp/microbench.md
