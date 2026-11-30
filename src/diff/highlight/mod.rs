@@ -55,7 +55,7 @@ fn highlight_code(code: &str, filename: &str) -> Vec<(String, Option<usize>)> {
     SNIPPET_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, code.as_bytes(), None, |_| None)
+            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
         else {
             return code.lines().map(|l| (l.to_string(), None)).collect();
         };
@@ -92,7 +92,9 @@ impl FileHighlighter {
 
         let mut highlighter = Highlighter::new();
         let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, content.as_bytes(), None, |_| None)
+            highlighter.highlight(&lang_config.config, content.as_bytes(), None, None, |_| {
+                None
+            })
         else {
             return Self::default();
         };
@@ -217,7 +219,7 @@ pub fn highlight_code_lines(
     SNIPPET_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, code.as_bytes(), None, |_| None)
+            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
         else {
             return plain_code_lines(code, base_style);
         };
