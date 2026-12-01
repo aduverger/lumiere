@@ -135,7 +135,7 @@ fn truncation_indicator_row(
     t: &theme::Theme,
 ) -> Vec<Span<'static>> {
     let suffix = if count == 1 { "" } else { "s" };
-    let with_hint = format!("⋯ {count} {singular_label}{suffix} (t to view)");
+    let with_hint = format!("⋯ {count} {singular_label}{suffix} (enter to view)");
     let text = if Span::raw(&with_hint).width() <= text_width {
         with_hint
     } else {
@@ -463,7 +463,7 @@ mod tests {
         }
 
         let texts: Vec<String> = rows.iter().map(line_text).collect();
-        assert!(texts[1].contains("⋯ 2 earlier comments (t to view)"));
+        assert!(texts[1].contains("⋯ 2 earlier comments (enter to view)"));
         let all = texts.join("\n");
         assert!(!all.contains("first comment"));
         assert!(!all.contains("second comment"));
@@ -494,7 +494,7 @@ mod tests {
         assert!(single_texts[1].contains("pi"));
         assert!(single_texts[2].contains("line 01"));
         assert!(single_texts[5].contains("line 04"));
-        assert!(single_texts[6].contains("⋯ 11 more lines (t to view)"));
+        assert!(single_texts[6].contains("⋯ 11 more lines (enter to view)"));
 
         thread
             .comments
@@ -502,8 +502,8 @@ mod tests {
         let multi = thread_rows(&thread, None, width, 8, 4, t);
         assert_eq!(multi.len(), 8);
         let multi_texts: Vec<String> = multi.iter().map(line_text).collect();
-        assert!(multi_texts[1].contains("⋯ 1 earlier comment (t to view)"));
-        assert!(multi_texts[6].contains("⋯ 12 more lines (t to view)"));
+        assert!(multi_texts[1].contains("⋯ 1 earlier comment (enter to view)"));
+        assert!(multi_texts[6].contains("⋯ 12 more lines (enter to view)"));
     }
 
     #[test]

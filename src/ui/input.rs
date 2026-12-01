@@ -1301,6 +1301,17 @@ impl<'a> App<'a> {
                             }
                         }
                     }
+                } else if let Some(thread_id) =
+                    target_at_cursor(&mut self.state).and_then(|(filename, target)| {
+                        thread_at_cursor(&self.state, &filename, &target, true)
+                            .map(|thread| thread.id.clone())
+                    })
+                {
+                    self.active_modal = Some(Modal::thread_view(
+                        thread_id,
+                        self.state.settings.tab_width,
+                        false,
+                    ));
                 }
             }
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size.height),
@@ -1326,22 +1337,6 @@ impl<'a> App<'a> {
                 }
                 if had_selection {
                     self.state.clear_selection();
-                }
-            }
-            KeyCode::Char('t') => {
-                let thread_id = target_at_cursor(&mut self.state).and_then(|(filename, target)| {
-                    thread_at_cursor(&self.state, &filename, &target, true)
-                        .map(|thread| thread.id.clone())
-                });
-                match thread_id {
-                    Some(thread_id) => {
-                        self.active_modal = Some(Modal::thread_view(
-                            thread_id,
-                            self.state.settings.tab_width,
-                            false,
-                        ));
-                    }
-                    None => self.set_notice("no thread here"),
                 }
             }
             KeyCode::Char('x') => {

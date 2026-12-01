@@ -1219,6 +1219,36 @@ mod tests {
     }
 
     #[test]
+    fn test_enter_opens_thread_modal_in_diff_view_and_is_noop_without_thread() {
+        let (dir, backend) = init_repo_with_diff();
+        let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+            root: dir.path().to_path_buf(),
+        });
+        let mut app = test_app(&backend, host, dir.path());
+        let screen = Rect::new(0, 0, 120, 30);
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+        assert!(app.active_modal.is_none());
+        assert!(app.notice.is_none());
+
+        let (filename, target) = crate::ui::input::target_at_cursor(&mut app.state).unwrap();
+        let (thread_id, _) = app
+            .state
+            .add_thread(filename, target, "check this hunk".to_string());
+
+        app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE), screen);
+        assert!(app.active_modal.is_none());
+
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+        match &app.active_modal {
+            Some(Modal {
+                content: ModalContent::ThreadView(view),
+            }) => assert_eq!(view.thread_id, thread_id),
+            _ => panic!("expected thread modal on Enter"),
+        }
+    }
+
+    #[test]
     fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
         let dir = TempDir::new().unwrap();
         let p = dir.path();

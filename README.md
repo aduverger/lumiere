@@ -174,7 +174,7 @@ Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` o
 | Key | Effect |
 | --- | --- |
 | `i` | Start a thread, reply to an open thread, or edit an unsent comment |
-| `Enter` | Save the comment and send it to the attached agent now |
+| `Enter` | Open the focused thread modal (or save and send the comment when typing) |
 | `Option+Enter`, `Ctrl+S` | Save the comment as queued |
 | `Shift+Enter`, `Ctrl+J` | Insert a new line |
 | `s` | Send all queued comments together as one message |
