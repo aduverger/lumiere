@@ -29,29 +29,30 @@ python3 bench/bench.py compare baseline candidate
 > [!TIP]
 > For side-by-side benchmark numbers comparing **Lumiere** against **plannotator-tui**, **hunk**, and **lumen**, see [Comparison — Performance comparison](../comparison.md#performance-comparison).
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) for `lumiere 0.1.0`:
+Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) for `lumiere 0.2.0`:
 
 | Metric | Median |
 |---|---:|
-| Start (`small` repo, 3 files) | **23.0 ms** |
-| Peak memory (`small` repo) | **12.2 MB** |
-| Start (`small` repo, `--watch`) | **19.4 ms** |
-| File change to screen (`--watch`) | 508.3 ms |
+| Start (`small` repo, 3 files) | **21.7 ms** |
+| Peak memory (`small` repo) | **12.1 MB** |
+| Start (`small` repo, `--watch`) | **18.0 ms** |
+| File change to screen (`--watch`) | 504.1 ms |
 | Idle CPU (`--watch`, over 4 s) | **0.0%** |
-| Start (`many` repo, 300 files) | **27.7 ms** |
-| First key answered (`many`) | **10.4 ms** |
-| Next file (`many`) | **4.6 ms** |
-| Sidebar toggle (`many`, 300 files) | **1.6 ms** |
-| Start (`many` repo, `--watch`) | **24.7 ms** |
-| Start (`large` repo, 360k lines) | **23.7 ms** |
-| Open the 360k-line file (`5.3 MiB`) | **166.5 ms** |
-| Toggle full-file view (`z`, `5.3 MiB`) | **110.2 ms** |
+| Start (`many` repo, 300 files) | **25.2 ms** |
+| First key answered (`many`) | **10.5 ms** |
+| Next file (`many`) | **4.5 ms** |
+| Sidebar toggle (`many`, 300 files) | **1.5 ms** |
+| Start (`many` repo, `--watch`) | **31.2 ms** |
+| Start (`large` repo, 360k lines) | **21.8 ms** |
+| Open the 360k-line file (`5.3 MiB`) | **168.3 ms** |
+| Toggle full-file view (`z`, `5.3 MiB`) | **110.1 ms** |
 | Peak memory (`large` repo) | 155.7 MB |
-| Start (`large` repo, `--watch`) | **20.3 ms** |
-| Start (`ignored` repo, 8k `.venv` dirs) | **24.4 ms** |
-| Start (`ignored` repo, `--watch`) | **22.4 ms** |
-| Scroll step, median / p95 (6k-line file) | **0.7 ms** / **0.9 ms** |
-| Terminal resize (`140×40 ↔ 100×30`) | **3.1 ms** |
+| Start (`large` repo, `--watch`) | **20.5 ms** |
+| Start (`ignored` repo, 8k `.venv` dirs) | **22.8 ms** |
+| Start (`ignored` repo, `--watch`) | **22.9 ms** |
+| Scroll step, median / p95 (6k-line file) | **1.9 ms** / **2.7 ms** |
+| Scroll output (PTY bytes/frame) | **8.4 KB** |
+| Terminal resize (`140×40 ↔ 100×30`) | **2.9 ms** |
 
 > [!NOTE]
 > `file change to screen, watch` is bounded below by the 500 ms `GATHERING_TIME` debounce window in `diff::watcher` so atomic editor save-and-rename sequences settle into a single reload.

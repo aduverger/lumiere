@@ -115,7 +115,7 @@ How Lumiere compares to other interactive terminal code-review TUIs on **feature
 
 ### Performance
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`bench/bench.py`](bench/bench.py) against official release binaries (`lumiere 0.1.0`, `hunk 0.25.0`, `plannotator-tui 0.12.0`, `lumen 2.32.0`):
+Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`bench/bench.py`](bench/bench.py) against official release binaries (`lumiere 0.2.0`, `hunk 0.25.0`, `plannotator-tui 0.15.1`, `lumen 2.32.0`):
 
 <p align="center">
   <picture>
@@ -125,7 +125,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`bench/bench.py`](bench/ben
   </picture>
 </p>
 
-<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>166.5 ms</strong> (33.9× faster than lumen; skipped by hunk), and toggles full-file view in <strong>110.2 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a> and <a href="docs/src/comparison.md">docs/src/comparison.md</a>.</sub>
+<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>168.3 ms</strong> (33.4× faster than lumen; skipped by hunk), and toggles full-file view in <strong>110.1 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a> and <a href="docs/src/comparison.md">docs/src/comparison.md</a>.</sub>
 
 ---
 
