@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/aduverger/lumiere/compare/v0.2.0...v0.2.1) - 2026-12-01
+
+### Added
+
+- *(ui)* adopt Lumiere brand palette and semantic theme tokens ([#95](https://github.com/aduverger/lumiere/pull/95))
+
 ## [0.2.0](https://github.com/aduverger/lumiere/compare/v0.1.2...v0.2.0) - 2026-12-01
 
 ### Added
