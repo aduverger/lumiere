@@ -1239,6 +1239,14 @@ mod tests {
         app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE), screen);
         assert!(app.active_modal.is_none());
 
+        app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+        assert!(app.active_modal.is_none());
+        assert_eq!(
+            app.state.focused_panel,
+            crate::ui::state::FocusedPanel::DiffView
+        );
+
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
         match &app.active_modal {
             Some(Modal {

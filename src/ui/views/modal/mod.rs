@@ -1258,5 +1258,10 @@ mod tests {
             buf.cell((modal_x + 3, divider_y)).unwrap().fg,
             t.ui.border_unfocused
         );
+
+        let mut narrow = Terminal::new(TestBackend::new(20, 12)).expect("narrow terminal");
+        narrow
+            .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
+            .expect("narrow draw");
     }
 }
