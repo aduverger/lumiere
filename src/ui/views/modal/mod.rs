@@ -1290,4 +1290,38 @@ mod tests {
             .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
             .expect("narrow draw");
     }
+
+    #[test]
+    fn test_threads_list_modal_highlights_selected_row_with_accent_bar_and_preserves_columns() {
+        let t = theme::get();
+        let items = vec![
+            "src/app.rs:L10 [new] | you: first preview | 18:00".to_string(),
+            "src/lib.rs:L20 [new] | pi: second preview | 18:05".to_string(),
+        ];
+        let modal = Modal::annotations("Threads (2)", items, Vec::new(), 0);
+        let mut terminal = Terminal::new(TestBackend::new(90, 16)).expect("terminal");
+        terminal
+            .draw(|frame| modal.render(frame, &[], None))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+
+        let (sel_x, sel_y) = (0..16u16)
+            .find_map(|y| {
+                (0..90u16).find_map(|x| (buf.cell((x, y))?.symbol() == "▌").then_some((x, y)))
+            })
+            .expect("selected row accent bar");
+        let bar = buf.cell((sel_x, sel_y)).unwrap();
+        assert_eq!(bar.fg, t.ui.accent);
+        assert_eq!(bar.bg, t.ui.selection_bg);
+
+        let loc_cell = buf.cell((sel_x + 1, sel_y)).unwrap();
+        assert_eq!(loc_cell.symbol(), "s");
+        assert_eq!(loc_cell.fg, t.ui.text_primary);
+        assert_eq!(loc_cell.bg, t.ui.selection_bg);
+
+        let unsel_cell = buf.cell((sel_x + 1, sel_y + 1)).unwrap();
+        assert_eq!(unsel_cell.symbol(), "s");
+        assert_eq!(unsel_cell.fg, t.ui.text_secondary);
+        assert_eq!(unsel_cell.bg, t.ui.bg);
+    }
 }

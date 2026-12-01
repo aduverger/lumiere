@@ -1194,20 +1194,49 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_lumiere_presets_parse_and_use_brand_anchors() {
-        assert_eq!(
-            "lumiere-dark".parse::<ThemePreset>(),
-            Ok(ThemePreset::DefaultDark)
-        );
-        assert_eq!(
-            "lumiere-light".parse::<ThemePreset>(),
-            Ok(ThemePreset::DefaultLight)
-        );
-        assert_eq!("dark".parse::<ThemePreset>(), Ok(ThemePreset::DefaultDark));
-        assert_eq!(
-            "light".parse::<ThemePreset>(),
-            Ok(ThemePreset::DefaultLight)
-        );
+    fn test_presets_parse_and_satisfy_rgb_and_brand_invariants() {
+        let cases = [
+            ("lumiere-dark", ThemePreset::DefaultDark),
+            ("default-dark", ThemePreset::DefaultDark),
+            ("dark", ThemePreset::DefaultDark),
+            ("lumiere-light", ThemePreset::DefaultLight),
+            ("default-light", ThemePreset::DefaultLight),
+            ("light", ThemePreset::DefaultLight),
+            ("catppuccin-mocha", ThemePreset::CatppuccinMocha),
+            ("catppuccin-latte", ThemePreset::CatppuccinLatte),
+            ("dracula", ThemePreset::Dracula),
+            ("nord", ThemePreset::Nord),
+            ("gruvbox-dark", ThemePreset::GruvboxDark),
+            ("gruvbox-light", ThemePreset::GruvboxLight),
+            ("one-dark", ThemePreset::OneDark),
+            ("solarized-dark", ThemePreset::SolarizedDark),
+            ("solarized-light", ThemePreset::SolarizedLight),
+            ("flexoki-dark", ThemePreset::FlexokiDark),
+            ("flexoki-light", ThemePreset::FlexokiLight),
+        ];
+        for (name, expected) in cases {
+            assert_eq!(name.parse::<ThemePreset>(), Ok(expected), "preset {name}");
+            let theme = Theme::from_preset(expected);
+            for color in [
+                theme.ui.bg,
+                theme.ui.surface_code,
+                theme.ui.surface_inline_code,
+                theme.ui.selection_bg,
+                theme.ui.border,
+                theme.ui.border_focused,
+                theme.ui.accent,
+                theme.diff.selection_tint,
+            ] {
+                assert!(
+                    matches!(color, Color::Rgb(_, _, _)),
+                    "preset {name} leaked non-RGB color {color:?}"
+                );
+            }
+            assert_ne!(theme.ui.surface_code, theme.ui.bg, "preset {name}");
+            assert_ne!(theme.ui.surface_inline_code, theme.ui.bg, "preset {name}");
+            assert_ne!(theme.ui.selection_bg, theme.ui.bg, "preset {name}");
+        }
+        assert!("nonexistent-theme".parse::<ThemePreset>().is_err());
 
         let dark = Theme::dark();
         assert_eq!(dark.ui.bg, rgb(0x111418));
