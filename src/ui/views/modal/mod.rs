@@ -1198,4 +1198,65 @@ mod tests {
             assert_eq!(buf.cell((x, top_pad_row)).unwrap().symbol(), " ");
         }
     }
+
+    #[test]
+    fn test_thread_modal_colors_status_badges_separates_comments_and_pads_horizontally() {
+        let t = theme::get();
+        let mut thread = Thread::new(
+            "src/app.rs".to_string(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("first turn".to_string(), false),
+        );
+        thread.outdated = true;
+        thread.resolved = true;
+        thread
+            .comments
+            .push(Comment::agent("second turn".to_string(), "pi".to_string()));
+
+        let modal = Modal::thread_view(thread.id.clone(), 4, false);
+        let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
+        terminal
+            .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+
+        let (modal_x, modal_y) = (0..20u16)
+            .find_map(|y| {
+                (0..90u16).find_map(|x| (buf.cell((x, y))?.symbol() == "╭").then_some((x, y)))
+            })
+            .expect("modal top-left");
+        let title_row: String = (0..90u16)
+            .map(|x| buf.cell((x, modal_y)).unwrap().symbol())
+            .collect();
+        let outdated_x = title_row.find("outdated").expect("outdated in title") as u16;
+        let resolved_x = title_row.find("resolved").expect("resolved in title") as u16;
+        assert_eq!(
+            buf.cell((outdated_x, modal_y)).unwrap().fg,
+            t.ui.status_modified
+        );
+        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().fg, t.ui.viewed);
+
+        let rows: Vec<String> = (0..20u16)
+            .map(|y| {
+                (0..90u16)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect()
+            })
+            .collect();
+        let first_turn_y = rows
+            .iter()
+            .position(|row| row.contains("first turn"))
+            .expect("first turn row") as u16;
+        assert_eq!(buf.cell((modal_x + 1, first_turn_y)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((modal_x + 2, first_turn_y)).unwrap().symbol(), " ");
+        assert_eq!(buf.cell((modal_x + 3, first_turn_y)).unwrap().symbol(), "f");
+
+        let divider_y = first_turn_y + 1;
+        assert_eq!(buf.cell((modal_x + 3, divider_y)).unwrap().symbol(), "─");
+        assert_eq!(
+            buf.cell((modal_x + 3, divider_y)).unwrap().fg,
+            t.ui.border_unfocused
+        );
+    }
 }

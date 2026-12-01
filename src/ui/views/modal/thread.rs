@@ -142,36 +142,10 @@ impl ThreadViewState {
         editor: Option<&AnnotationEditor>,
     ) {
         let t = theme::get();
-        let line_display = thread.line_range_display();
-        let location = if line_display.is_empty() {
-            thread.filename.clone()
-        } else {
-            format!("{}:{line_display}", thread.filename)
-        };
-        let comment_noun = if thread.comments.len() == 1 {
-            "comment"
-        } else {
-            "comments"
-        };
-        let mut title = format!(
-            "{location} [{}] · {} {comment_noun}",
-            thread.target_label(),
-            thread.comments.len(),
-        );
-        if thread.outdated {
-            title.push_str(" · outdated");
-        }
-        if thread.resolved {
-            title.push_str(" · resolved");
-        }
-        if thread.awaiting_agent() {
-            title.push_str(" · awaiting agent");
-        }
-        let title = truncate_with_ellipsis(&title, area.width.saturating_sub(4) as usize);
+        let title_line = build_title_line(thread, area.width.saturating_sub(4) as usize, t);
 
         let block = Block::default()
-            .title(format!(" {title} "))
-            .title_style(Style::default().fg(t.ui.text_secondary).bold())
+            .title(title_line)
             .borders(Borders::ALL)
             .border_type(BorderType::Rounded)
             .border_style(Style::default().fg(t.ui.border_focused))
@@ -215,7 +189,7 @@ impl ThreadViewState {
             (chunks[0], None)
         } else {
             self.last_editor_rect.set(None);
-            if inner.height >= 5 && inner.width >= 5 {
+            if inner.height >= 5 && inner.width >= 7 {
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
@@ -237,11 +211,11 @@ impl ThreadViewState {
             }
         };
 
-        let text_width = comments_area.width.saturating_sub(3).max(1) as usize;
+        let text_width = comments_area.width.saturating_sub(5).max(1) as usize;
         let mut lines: Vec<Line<'static>> = Vec::new();
         let pad_row = |spans: Vec<Span<'static>>| {
             let mut row = Vec::with_capacity(spans.len() + 1);
-            row.push(Span::raw(" "));
+            row.push(Span::raw("  "));
             row.extend(spans);
             Line::from(row)
         };
@@ -277,7 +251,10 @@ impl ThreadViewState {
             .filter(|c| Some(c.id.as_str()) != edited_comment_id);
         for (idx, comment) in visible_comments.enumerate() {
             if idx > 0 {
-                lines.push(Line::from(""));
+                lines.push(pad_row(vec![Span::styled(
+                    "─".repeat(text_width),
+                    Style::default().fg(t.ui.border_unfocused),
+                )]));
             }
             for row in render_comment_rows(comment, &thread.filename, text_width, self.tab_width, t)
             {
@@ -354,16 +331,78 @@ impl ThreadViewState {
     }
 }
 
+fn build_title_line(thread: &Thread, max_width: usize, t: &theme::Theme) -> Line<'static> {
+    let line_display = thread.line_range_display();
+    let location = if line_display.is_empty() {
+        thread.filename.clone()
+    } else {
+        format!("{}:{line_display}", thread.filename)
+    };
+    let comment_noun = if thread.comments.len() == 1 {
+        "comment"
+    } else {
+        "comments"
+    };
+    let base = format!(
+        "{location} [{}] · {} {comment_noun}",
+        thread.target_label(),
+        thread.comments.len(),
+    );
+
+    let mut badges: Vec<(&'static str, Color)> = Vec::new();
+    if thread.outdated {
+        badges.push(("outdated", t.ui.status_modified));
+    }
+    if thread.resolved {
+        badges.push(("resolved", t.ui.viewed));
+    }
+    if thread.awaiting_agent() {
+        badges.push(("awaiting agent", t.ui.status_modified));
+    }
+
+    let badge_width: usize = badges
+        .iter()
+        .map(|(label, _)| Span::raw(" · ").width() + Span::raw(*label).width())
+        .sum();
+    let base_style = Style::default().fg(t.ui.text_secondary).bold();
+    let sep_style = Style::default().fg(t.ui.text_muted);
+
+    let mut spans = vec![Span::raw(" ")];
+    if max_width > badge_width + 4 {
+        let base_budget = max_width - badge_width;
+        spans.push(Span::styled(
+            truncate_with_ellipsis(&base, base_budget),
+            base_style,
+        ));
+        for (label, color) in badges {
+            spans.push(Span::styled(" · ", sep_style));
+            spans.push(Span::styled(label, Style::default().fg(color).bold()));
+        }
+    } else {
+        let mut full = base;
+        for (label, _) in badges {
+            full.push_str(" · ");
+            full.push_str(label);
+        }
+        spans.push(Span::styled(
+            truncate_with_ellipsis(&full, max_width),
+            base_style,
+        ));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
+}
+
 fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
-    if area.height < 3 || area.width < 5 {
+    if area.height < 3 || area.width < 7 {
         return;
     }
 
     let t = theme::get();
     let border_style = Style::default().fg(t.ui.border_unfocused);
     let row_bg = Style::default().bg(t.ui.bg);
-    let border_width = area.width.saturating_sub(3) as usize;
-    let inner_width = area.width.saturating_sub(4) as usize;
+    let border_width = area.width.saturating_sub(5) as usize;
+    let inner_width = area.width.saturating_sub(6) as usize;
 
     let label = if has_draft {
         "Edit queued draft... (i / enter)"
@@ -375,18 +414,18 @@ fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
 
     let lines = vec![
         Line::from(vec![
-            Span::raw(" "),
+            Span::raw("  "),
             Span::styled(format!("┌{}┐", "─".repeat(border_width)), border_style),
         ]),
         Line::from(vec![
-            Span::raw(" "),
+            Span::raw("  "),
             Span::styled("│ ", border_style),
             Span::styled(placeholder, Style::default().fg(t.ui.text_muted).italic()),
             Span::raw(" ".repeat(pad)),
             Span::styled("│", border_style),
         ]),
         Line::from(vec![
-            Span::raw(" "),
+            Span::raw("  "),
             Span::styled(format!("└{}┘", "─".repeat(border_width)), border_style),
         ]),
     ];

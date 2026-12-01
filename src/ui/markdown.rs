@@ -1,4 +1,4 @@
-use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
 
 use crate::diff::highlight::highlight_code_lines;
@@ -244,6 +244,7 @@ impl<'a> MarkdownRenderer<'a> {
 
     fn take_prefixes(&mut self) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let muted = self.muted_style();
+        let marker_style = Style::default().fg(self.theme.ui.status_added);
         let mut first = Vec::new();
         let mut cont = Vec::new();
         for container in &mut self.containers {
@@ -258,7 +259,7 @@ impl<'a> MarkdownRenderer<'a> {
                 } => {
                     let indent = " ".repeat(str_width(marker));
                     if *first_line_pending {
-                        first.push(Span::styled(marker.clone(), muted));
+                        first.push(Span::styled(marker.clone(), marker_style));
                         *first_line_pending = false;
                     } else {
                         first.push(Span::raw(indent.clone()));
@@ -364,12 +365,10 @@ impl<'a> MarkdownRenderer<'a> {
                 }
                 let active = self.current_style();
                 let code_style = Style::default()
+                    .fg(self.theme.syntax.module)
                     .bg(self.theme.ui.code_bg)
                     .add_modifier(active.add_modifier);
-                let mut lines = highlight_code_lines(&normalized, None, self.filename, code_style);
-                if let Some(line) = lines.pop() {
-                    self.inline_spans.extend(line);
-                }
+                self.inline_spans.push(Span::styled(normalized, code_style));
                 self.last_content_end = Some(range.end);
             }
             Event::SoftBreak | Event::HardBreak => {
@@ -407,10 +406,19 @@ impl<'a> MarkdownRenderer<'a> {
     fn handle_start(&mut self, tag: Tag<'_>, start: usize) {
         match tag {
             Tag::Paragraph | Tag::HtmlBlock => self.start_block(start),
-            Tag::Heading { .. } => {
+            Tag::Heading { level, .. } => {
                 self.start_block(start);
-                self.style_stack
-                    .push(Style::default().fg(self.theme.ui.border_focused).bold());
+                let style = match level {
+                    HeadingLevel::H1 => Style::default()
+                        .fg(self.theme.ui.status_added)
+                        .bold()
+                        .underlined(),
+                    HeadingLevel::H2 => Style::default().fg(self.theme.ui.status_added).bold(),
+                    HeadingLevel::H3 | HeadingLevel::H4 | HeadingLevel::H5 | HeadingLevel::H6 => {
+                        Style::default().fg(self.theme.ui.highlight).bold()
+                    }
+                };
+                self.style_stack.push(style);
             }
             Tag::BlockQuote(_) => {
                 self.start_block(start);
@@ -440,6 +448,12 @@ impl<'a> MarkdownRenderer<'a> {
             }
             Tag::Item => {
                 self.start_block(start);
+                let unordered_depth = self
+                    .containers
+                    .iter()
+                    .filter(|c| matches!(c, Container::List { next_number: None }))
+                    .count()
+                    .saturating_sub(1);
                 let marker = match self.containers.iter_mut().rev().find_map(|c| match c {
                     Container::List { next_number } => Some(next_number),
                     _ => None,
@@ -449,7 +463,12 @@ impl<'a> MarkdownRenderer<'a> {
                         *number += 1;
                         label
                     }
-                    _ => "• ".to_string(),
+                    _ => match unordered_depth {
+                        0 => "• ",
+                        1 => "◦ ",
+                        _ => "▸ ",
+                    }
+                    .to_string(),
                 };
                 self.containers.push(Container::Item {
                     marker,
@@ -521,6 +540,19 @@ impl<'a> MarkdownRenderer<'a> {
         let code_style = Style::default().bg(self.theme.ui.code_bg);
         let highlighted_lines =
             highlight_code_lines(code, buf.language.as_deref(), self.filename, code_style);
+
+        if let Some(language) = buf.language.as_deref() {
+            let (mut row, _) = self.take_prefixes();
+            row.push(Span::styled(
+                "▎ ",
+                Style::default().fg(self.theme.ui.border_unfocused),
+            ));
+            row.push(Span::styled(
+                language.to_string(),
+                self.muted_style().italic(),
+            ));
+            self.rows.push(truncate_spans(&row, self.width));
+        }
 
         for line_spans in highlighted_lines {
             let (first_prefix, cont_prefix) = self.take_prefixes();
@@ -974,30 +1006,33 @@ mod tests {
     }
 
     #[test]
-    fn test_inline_code_highlighted_with_file_language_and_inherits_bold() {
+    fn test_inline_code_uses_uniform_accent_and_inherits_bold() {
         let t = theme::get();
         let rows = render_markdown(
             "Try `def xxx` and **`return 1`** here.",
             80,
             t.ui.text_primary,
-            "src/app.py",
+            "core/.env.default",
             4,
             t,
         );
         assert_eq!(rows.len(), 1);
         assert_eq!(row_text(&rows[0]), "Try def xxx and return 1 here.");
 
-        let def_span = rows[0].iter().find(|s| s.content == "def").expect("def");
-        assert_eq!(def_span.style.fg, Some(t.syntax.keyword));
-        assert_eq!(def_span.style.bg, Some(t.ui.code_bg));
-
-        let ret_span = rows[0]
+        let code_span = rows[0]
             .iter()
-            .find(|s| s.content == "return")
-            .expect("return");
-        assert_eq!(ret_span.style.fg, Some(t.syntax.keyword));
-        assert_eq!(ret_span.style.bg, Some(t.ui.code_bg));
-        assert!(ret_span.style.add_modifier.contains(Modifier::BOLD));
+            .find(|s| s.content == "def xxx")
+            .expect("def xxx");
+        assert_eq!(code_span.style.fg, Some(t.syntax.module));
+        assert_eq!(code_span.style.bg, Some(t.ui.code_bg));
+
+        let bold_code = rows[0]
+            .iter()
+            .find(|s| s.content == "return 1")
+            .expect("return 1");
+        assert_eq!(bold_code.style.fg, Some(t.syntax.module));
+        assert_eq!(bold_code.style.bg, Some(t.ui.code_bg));
+        assert!(bold_code.style.add_modifier.contains(Modifier::BOLD));
     }
 
     #[test]
@@ -1017,6 +1052,14 @@ mod tests {
             .any(|s| s.content == "def" && s.style.fg == Some(t.syntax.keyword)));
         assert!(def_row.iter().any(|s| s.style.bg == Some(t.ui.code_bg)));
 
+        let lang_row = rows
+            .iter()
+            .find(|r| row_text(r) == "▎ rust")
+            .expect("language header row");
+        assert!(lang_row
+            .iter()
+            .any(|s| s.content == "rust" && s.style.fg == Some(t.ui.text_muted)));
+
         let fn_row = rows
             .iter()
             .find(|r| row_text(r).contains("fn main()"))
@@ -1029,16 +1072,38 @@ mod tests {
     #[test]
     fn test_lists_headings_blockquotes_links_and_rules() {
         let t = theme::get();
-        let body = "## Plan\n\n- first bullet item that wraps cleanly\n  - nested item\n1. numbered item\n- [x] done\n\n> quoted note\n\nSee [docs](https://example.com) and <https://example.com>.\n\n---";
+        let body = "# Title\n\n## Plan\n\n### Details\n\n- first bullet item that wraps cleanly\n  - nested item\n    - deep item\n1. numbered item\n- [x] done\n\n> quoted note\n\nSee [docs](https://example.com) and <https://example.com>.\n\n---";
         let rows = render_markdown(body, 28, t.ui.text_primary, "src/a.rs", 4, t);
         assert_width_bound(&rows, 28);
 
         let text = rows_text(&rows);
-        assert_eq!(text[0], "Plan");
+        assert_eq!(text[0], "Title");
+        assert_eq!(rows[0][0].style.fg, Some(t.ui.status_added));
         assert!(rows[0][0].style.add_modifier.contains(Modifier::BOLD));
-        assert!(text.iter().any(|line| line.starts_with("• first bullet")));
+        assert!(rows[0][0].style.add_modifier.contains(Modifier::UNDERLINED));
+
+        let plan_idx = text.iter().position(|line| line == "Plan").expect("h2");
+        assert_eq!(rows[plan_idx][0].style.fg, Some(t.ui.status_added));
+        assert!(rows[plan_idx][0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+
+        let details_idx = text.iter().position(|line| line == "Details").expect("h3");
+        assert_eq!(rows[details_idx][0].style.fg, Some(t.ui.highlight));
+        assert!(rows[details_idx][0]
+            .style
+            .add_modifier
+            .contains(Modifier::BOLD));
+
+        let first_bullet = rows
+            .iter()
+            .find(|r| row_text(r).starts_with("• first bullet"))
+            .expect("first bullet");
+        assert_eq!(first_bullet[0].style.fg, Some(t.ui.status_added));
         assert!(text.iter().any(|line| line.starts_with("  wraps cleanly")));
-        assert!(text.iter().any(|line| line.starts_with("  • nested")));
+        assert!(text.iter().any(|line| line.starts_with("  ◦ nested")));
+        assert!(text.iter().any(|line| line.starts_with("    ▸ deep")));
         assert!(text.iter().any(|line| line.starts_with("1. numbered")));
         let done_idx = text
             .iter()
