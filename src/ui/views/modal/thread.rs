@@ -189,7 +189,7 @@ impl ThreadViewState {
             (chunks[0], None)
         } else {
             self.last_editor_rect.set(None);
-            if inner.height >= 5 && inner.width >= 7 {
+            if inner.height >= 5 && inner.width >= 8 {
                 let chunks = Layout::default()
                     .direction(Direction::Vertical)
                     .constraints([
@@ -394,15 +394,15 @@ fn build_title_line(thread: &Thread, max_width: usize, t: &theme::Theme) -> Line
 }
 
 fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
-    if area.height < 3 || area.width < 7 {
+    if area.height < 3 || area.width < 8 {
         return;
     }
 
     let t = theme::get();
     let border_style = Style::default().fg(t.ui.border_unfocused);
     let row_bg = Style::default().bg(t.ui.bg);
-    let border_width = area.width.saturating_sub(5) as usize;
-    let inner_width = area.width.saturating_sub(6) as usize;
+    let border_width = area.width.saturating_sub(6) as usize;
+    let inner_width = area.width.saturating_sub(7) as usize;
 
     let label = if has_draft {
         "Edit queued draft... (i / enter)"

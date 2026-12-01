@@ -414,9 +414,7 @@ impl<'a> MarkdownRenderer<'a> {
                         .bold()
                         .underlined(),
                     HeadingLevel::H2 => Style::default().fg(self.theme.ui.status_added).bold(),
-                    HeadingLevel::H3 | HeadingLevel::H4 | HeadingLevel::H5 | HeadingLevel::H6 => {
-                        Style::default().fg(self.theme.ui.highlight).bold()
-                    }
+                    _ => Style::default().fg(self.theme.ui.highlight).bold(),
                 };
                 self.style_stack.push(style);
             }
