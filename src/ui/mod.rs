@@ -1216,87 +1216,7 @@ mod tests {
     }
 
     #[test]
-    fn test_viewed_files_and_hunks_persist_across_restarts() {
-        let dir = TempDir::new().unwrap();
-        let p = dir.path();
-        git(p, &["init"]);
-        git(p, &["config", "user.email", "test@example.com"]);
-        git(p, &["config", "user.name", "Test User"]);
-        let b_base = "top 1\n".to_string() + &"keep\n".repeat(12) + "bottom 1\n";
-        std::fs::write(p.join("a.rs"), "old a\n").unwrap();
-        std::fs::write(p.join("b.rs"), &b_base).unwrap();
-        git(p, &["add", "."]);
-        git(p, &["commit", "-m", "init"]);
-
-        let b_updated = "top 2\n".to_string() + &"keep\n".repeat(12) + "bottom 2\n";
-        std::fs::write(p.join("a.rs"), "new a\n").unwrap();
-        std::fs::write(p.join("b.rs"), &b_updated).unwrap();
-
-        let screen = Rect::new(0, 0, 120, 30);
-        fn open_session(backend: &GitBackend) -> App<'_> {
-            let options = DiffOptions {
-                hunks_only: true,
-                ..DiffOptions::default()
-            };
-            let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-            App::new(options, None, file_diffs, diff_source, None, backend, None)
-        }
-
-        let backend = GitBackend::new(p).unwrap();
-        {
-            let mut app = open_session(&backend);
-            assert_eq!(
-                app.state.file_diffs[app.state.current_file].filename,
-                "a.rs"
-            );
-
-            // Mark `a.rs` as viewed (automatically advances to `b.rs`).
-            app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-            let a_idx = app
-                .state
-                .file_diffs
-                .iter()
-                .position(|d| d.filename == "a.rs")
-                .unwrap();
-            assert!(app.state.viewed_files.contains(&a_idx));
-            assert_eq!(
-                app.state.file_diffs[app.state.current_file].filename,
-                "b.rs"
-            );
-
-            // Mark hunk 0 of `b.rs` as viewed.
-            app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
-            assert!(app
-                .state
-                .viewed_hunks
-                .get("b.rs")
-                .is_some_and(|hunks| hunks.contains(&0)));
-        }
-
-        // Re-run lumiere diff on the same repo.
-        let reopened = open_session(&backend);
-        let a_idx = reopened
-            .state
-            .file_diffs
-            .iter()
-            .position(|d| d.filename == "a.rs")
-            .unwrap();
-        assert!(
-            reopened.state.viewed_files.contains(&a_idx),
-            "expected a.rs to remain viewed after restart"
-        );
-        assert!(
-            reopened
-                .state
-                .viewed_hunks
-                .get("b.rs")
-                .is_some_and(|hunks| hunks.contains(&0)),
-            "expected hunk 0 of b.rs to remain viewed after restart"
-        );
-    }
-
-    #[test]
-    fn test_sidebar_directory_toggle_persists_unloaded_files_and_edit_invalidates() {
+    fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
         let dir = TempDir::new().unwrap();
         let p = dir.path();
         git(p, &["init"]);
@@ -1337,10 +1257,17 @@ mod tests {
             assert!(!app.state.file_diffs[file_idx(&app, "dir/x.rs")].loaded);
             assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
 
-            // Mark hunk 0 of `a.rs` viewed.
+            // Mark hunk 0 of `a.rs` viewed (`m`), then mark `a.rs` viewed (`Space`, advances to `dir/x.rs`).
             app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+            app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+            assert!(app.state.viewed_files.contains(&file_idx(&app, "a.rs")));
+            assert_eq!(
+                app.state.file_diffs[app.state.current_file].filename,
+                "dir/x.rs"
+            );
 
-            // Focus sidebar, select `dir` directory, press Space to mark both unloaded files viewed.
+            // Focus sidebar, select `dir` directory, press Space to mark both files (with `dir/y.rs` still unloaded).
+            assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
             app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
             app.state.sidebar_selected = app.state.sidebar_visible_index_for_dir("dir").unwrap();
             app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
@@ -1348,9 +1275,13 @@ mod tests {
             assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/y.rs")));
         }
 
-        // Reopen with no edits: both directory files and `a.rs` hunk 0 stay viewed.
+        // Reopen with no edits: `a.rs`, `dir/x.rs`, `dir/y.rs`, and `a.rs` hunk 0 all stay viewed.
         {
             let reopened = open_session(&backend);
+            assert!(reopened
+                .state
+                .viewed_files
+                .contains(&file_idx(&reopened, "a.rs")));
             assert!(reopened
                 .state
                 .viewed_files
@@ -1371,6 +1302,10 @@ mod tests {
         std::fs::write(p.join("a.rs"), "a edited again\n").unwrap();
         {
             let mut after_edit = open_session(&backend);
+            assert!(!after_edit
+                .state
+                .viewed_files
+                .contains(&file_idx(&after_edit, "a.rs")));
             assert!(!after_edit
                 .state
                 .viewed_files
@@ -1591,6 +1526,7 @@ mod tests {
         }
 
         // Switch back to `branch-a`: `shared.rs` is STILL viewed and ONLY `branch-a`'s thread appears.
+        // Live branch switch while open (`poll_background_updates` reload) switches review cleanly without corrupting `branch-a`.
         git(&main_repo, &["checkout", "branch-a"]);
         {
             let backend = GitBackend::new(&main_repo).unwrap();
@@ -1600,12 +1536,34 @@ mod tests {
                 ..DiffOptions::default()
             };
             let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
-            let app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+            let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
             assert!(app.state.viewed_files.contains(&0));
             assert_eq!(app.state.threads.len(), 1);
             assert_eq!(app.state.threads[0].comments[0].body, "branch-a note");
             assert!(!app.state.threads[0].outdated);
+
+            git(&main_repo, &["checkout", "branch-b"]);
+            app.state.needs_reload = true;
+            app.poll_background_updates();
+            assert_eq!(
+                app.state.review_target(),
+                Some(&crate::review::ReviewTarget::branch("branch-b"))
+            );
+            assert!(app.state.viewed_files.contains(&0));
+            assert_eq!(app.state.threads.len(), 1);
+            assert_eq!(app.state.threads[0].comments[0].body, "branch-b note");
+
+            let stored_a = crate::review::ReviewStore::for_repository(
+                backend.repository_common_dir(),
+                crate::review::ReviewTarget::branch("branch-a"),
+            )
+            .unwrap()
+            .load()
+            .unwrap();
+            assert_eq!(stored_a.threads.len(), 1);
+            assert!(!stored_a.threads[0].outdated);
         }
+        git(&main_repo, &["checkout", "branch-a"]);
 
         // Reviewing `<base>..branch-b` while checked out on `branch-a` resolves to `branch-b`'s review!
         let (_, cross_branch) = open_range(&main_repo, &default_branch, "branch-b");
