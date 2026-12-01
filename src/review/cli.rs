@@ -64,14 +64,22 @@ fn without_trailing_slash(path: &Path) -> PathBuf {
     path.components().collect()
 }
 
-fn candidate_targets(repository: &ReviewRepository) -> Result<Vec<ReviewTarget>, String> {
-    let mut targets = vec![repository.active_target.clone()];
-    for review in ReviewStore::list_for_repository(&repository.common_dir)? {
-        if review.target != repository.active_target {
-            targets.push(review.target);
-        }
-    }
-    Ok(targets)
+fn sort_reviews_active_first(reviews: &mut [Review], active_target: &ReviewTarget) {
+    reviews.sort_by(|a, b| {
+        let a_cur = &a.target == active_target;
+        let b_cur = &b.target == active_target;
+        b_cur
+            .cmp(&a_cur)
+            .then_with(|| b.updated_at.cmp(&a.updated_at))
+            .then_with(|| a.target.key().cmp(&b.target.key()))
+    });
+}
+
+fn find_sent_thread<'a>(review: &'a Review, thread_id: &str) -> Option<&'a Thread> {
+    review
+        .threads
+        .iter()
+        .find(|t| t.id == thread_id && t.sent_comments().next().is_some())
 }
 
 fn visible_threads(
@@ -81,7 +89,7 @@ fn visible_threads(
 ) -> Result<Vec<(ReviewTarget, Thread)>, String> {
     let reviews = if all_reviews {
         let mut all = ReviewStore::list_for_repository(&repository.common_dir)?;
-        all.sort_by_key(|r| r.target != repository.active_target);
+        sort_reviews_active_first(&mut all, &repository.active_target);
         all
     } else {
         let review =
@@ -154,34 +162,42 @@ fn no_such_thread(thread_id: &str) -> String {
     format!("no thread {thread_id} here; run `lumiere thread list` to see the thread ids")
 }
 
+fn format_shown_thread(
+    repository: &ReviewRepository,
+    target: &ReviewTarget,
+    thread: &Thread,
+    json: bool,
+) -> Result<String, String> {
+    if json {
+        return serde_json::to_string_pretty(&thread_json(repository, target, thread))
+            .map_err(|error| error.to_string());
+    }
+    Ok(format!(
+        "{}\n\n{}",
+        repository_heading(repository),
+        thread.describe(thread.sent_comments())
+    ))
+}
+
 pub fn show(
     repositories: &[ReviewRepository],
     thread_id: &str,
     json: bool,
 ) -> Result<String, String> {
     for repository in repositories {
-        for target in candidate_targets(repository)? {
-            let review = ReviewStore::for_repository(&repository.common_dir, target)?.load()?;
-            let Some(thread) = review
-                .threads
-                .iter()
-                .find(|t| t.id == thread_id && t.sent_comments().next().is_some())
-            else {
+        let active =
+            ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
+                .load()?;
+        if let Some(thread) = find_sent_thread(&active, thread_id) {
+            return format_shown_thread(repository, &active.target, thread, json);
+        }
+        for review in ReviewStore::list_for_repository(&repository.common_dir)? {
+            if review.target == repository.active_target {
                 continue;
-            };
-            if json {
-                return serde_json::to_string_pretty(&thread_json(
-                    repository,
-                    &review.target,
-                    thread,
-                ))
-                .map_err(|error| error.to_string());
             }
-            return Ok(format!(
-                "{}\n\n{}",
-                repository_heading(repository),
-                thread.describe(thread.sent_comments())
-            ));
+            if let Some(thread) = find_sent_thread(&review, thread_id) {
+                return format_shown_thread(repository, &review.target, thread, json);
+            }
         }
     }
     Err(no_such_thread(thread_id))
@@ -228,6 +244,31 @@ pub fn list(
     Ok(sections.join("\n\n"))
 }
 
+fn reply_in_target(
+    repository: &ReviewRepository,
+    target: ReviewTarget,
+    thread_id: &str,
+    body: &str,
+    author_name: &str,
+) -> Result<Option<Result<String, String>>, String> {
+    let store = ReviewStore::for_repository(&repository.common_dir, target)?;
+    let (_, outcome) = store.update(None, |review| {
+        let thread = review
+            .threads
+            .iter_mut()
+            .find(|t| t.id == thread_id && t.sent_comments().next().is_some())?;
+        if thread.resolved {
+            return Some(Err(format!("thread {thread_id} is resolved")));
+        }
+        thread.add_agent_reply(Comment::agent(body.to_string(), author_name.to_string()));
+        Some(Ok(format!(
+            "Replied to thread {thread_id} on {}.",
+            thread.filename
+        )))
+    })?;
+    Ok(outcome)
+}
+
 pub fn reply(
     repositories: &[ReviewRepository],
     thread_id: &str,
@@ -240,23 +281,25 @@ pub fn reply(
     }
 
     for repository in repositories {
-        for target in candidate_targets(repository)? {
-            let store = ReviewStore::for_repository(&repository.common_dir, target)?;
-            let (_, outcome) = store.update(None, |review| {
-                let thread = review
-                    .threads
-                    .iter_mut()
-                    .find(|t| t.id == thread_id && t.sent_comments().next().is_some())?;
-                if thread.resolved {
-                    return Some(Err(format!("thread {thread_id} is resolved")));
-                }
-                thread.add_agent_reply(Comment::agent(body.to_string(), author_name.to_string()));
-                Some(Ok(format!(
-                    "Replied to thread {thread_id} on {}.",
-                    thread.filename
-                )))
-            })?;
-            if let Some(outcome) = outcome {
+        if let Some(outcome) = reply_in_target(
+            repository,
+            repository.active_target.clone(),
+            thread_id,
+            body,
+            author_name,
+        )? {
+            return outcome;
+        }
+        for review in ReviewStore::list_for_repository(&repository.common_dir)? {
+            if review.target == repository.active_target {
+                continue;
+            }
+            if find_sent_thread(&review, thread_id).is_none() {
+                continue;
+            }
+            if let Some(outcome) =
+                reply_in_target(repository, review.target, thread_id, body, author_name)?
+            {
                 return outcome;
             }
         }
@@ -308,14 +351,7 @@ pub fn list_reviews(repositories: &[ReviewRepository], json: bool) -> Result<Str
         if reviews.is_empty() {
             continue;
         }
-        reviews.sort_by(|a, b| {
-            let a_cur = a.target == repository.active_target;
-            let b_cur = b.target == repository.active_target;
-            b_cur
-                .cmp(&a_cur)
-                .then_with(|| b.updated_at.cmp(&a.updated_at))
-                .then_with(|| a.target.key().cmp(&b.target.key()))
-        });
+        sort_reviews_active_first(&mut reviews, &repository.active_target);
         json_reviews.extend(reviews.iter().map(|review| review_json(repository, review)));
         let mut section = repository_heading(repository);
         for review in &reviews {

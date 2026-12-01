@@ -214,34 +214,16 @@ impl ViewedState {
         }
     }
 
-    pub fn unmark_files_viewed<I, S>(&mut self, scope: ViewedScope<'_>, filenames: I)
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let unmark_in = |entries: &mut BTreeMap<String, ViewedFileState>, name: &str| {
-            let remove = if let Some(entry) = entries.get_mut(name) {
-                entry.viewed = false;
-                entry.is_empty()
-            } else {
-                false
-            };
-            if remove {
-                entries.remove(name);
-            }
-        };
-
+    fn mutate_existing_scope(
+        &mut self,
+        scope: ViewedScope<'_>,
+        mutate: impl FnOnce(&mut BTreeMap<String, ViewedFileState>),
+    ) {
         match scope {
-            ViewedScope::Files => {
-                for name in filenames {
-                    unmark_in(&mut self.files, name.as_ref());
-                }
-            }
+            ViewedScope::Files => mutate(&mut self.files),
             ViewedScope::Commit(commit_id) => {
                 if let Some(entries) = self.commits.get_mut(commit_id) {
-                    for name in filenames {
-                        unmark_in(entries, name.as_ref());
-                    }
+                    mutate(entries);
                     if entries.is_empty() {
                         self.commits.remove(commit_id);
                     }
@@ -250,28 +232,34 @@ impl ViewedState {
         }
     }
 
+    pub fn unmark_files_viewed<I, S>(&mut self, scope: ViewedScope<'_>, filenames: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        self.mutate_existing_scope(scope, |entries| {
+            for name in filenames {
+                let name = name.as_ref();
+                if let Some(entry) = entries.get_mut(name) {
+                    entry.viewed = false;
+                    if entry.is_empty() {
+                        entries.remove(name);
+                    }
+                }
+            }
+        });
+    }
+
     pub fn remove_files<I, S>(&mut self, scope: ViewedScope<'_>, filenames: I)
     where
         I: IntoIterator<Item = S>,
         S: AsRef<str>,
     {
-        match scope {
-            ViewedScope::Files => {
-                for name in filenames {
-                    self.files.remove(name.as_ref());
-                }
+        self.mutate_existing_scope(scope, |entries| {
+            for name in filenames {
+                entries.remove(name.as_ref());
             }
-            ViewedScope::Commit(commit_id) => {
-                if let Some(entries) = self.commits.get_mut(commit_id) {
-                    for name in filenames {
-                        entries.remove(name.as_ref());
-                    }
-                    if entries.is_empty() {
-                        self.commits.remove(commit_id);
-                    }
-                }
-            }
-        }
+        });
     }
 }
 
@@ -427,19 +415,9 @@ impl ReviewStore {
     }
 
     pub fn list_in_state_dir(state_dir: &Path, common_dir: &Path) -> Result<Vec<Review>, String> {
-        let (repo_dir, _) = repository_state_directory(state_dir, common_dir);
-        let reviews_dir = repo_dir.join("reviews");
-        let entries = match fs::read_dir(&reviews_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-            Err(error) => {
-                return Err(format!(
-                    "cannot list reviews in {}: {error}",
-                    reviews_dir.display()
-                ));
-            }
+        let Some(entries) = read_reviews_dir(state_dir, common_dir)? else {
+            return Ok(Vec::new());
         };
-
         let mut reviews = Vec::new();
         for entry in entries.flatten() {
             let path = entry.path();
@@ -465,19 +443,9 @@ impl ReviewStore {
     }
 
     pub fn clear_all_in_state_dir(state_dir: &Path, common_dir: &Path) -> Result<usize, String> {
-        let (repo_dir, _) = repository_state_directory(state_dir, common_dir);
-        let reviews_dir = repo_dir.join("reviews");
-        let entries = match fs::read_dir(&reviews_dir) {
-            Ok(entries) => entries,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
-            Err(error) => {
-                return Err(format!(
-                    "cannot list reviews in {}: {error}",
-                    reviews_dir.display()
-                ));
-            }
+        let Some(entries) = read_reviews_dir(state_dir, common_dir)? else {
+            return Ok(0);
         };
-
         let mut cleared = 0usize;
         for entry in entries.flatten() {
             let path = entry.path();
@@ -491,6 +459,19 @@ impl ReviewStore {
             }
         }
         Ok(cleared)
+    }
+}
+
+fn read_reviews_dir(state_dir: &Path, common_dir: &Path) -> Result<Option<fs::ReadDir>, String> {
+    let (repo_dir, _) = repository_state_directory(state_dir, common_dir);
+    let reviews_dir = repo_dir.join("reviews");
+    match fs::read_dir(&reviews_dir) {
+        Ok(entries) => Ok(Some(entries)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!(
+            "cannot list reviews in {}: {error}",
+            reviews_dir.display()
+        )),
     }
 }
 

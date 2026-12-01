@@ -1243,31 +1243,24 @@ impl AppState {
             initial_total_stats(&self.file_diffs, &self.diff_source);
         self.sidebar_items = build_file_tree(&self.file_diffs);
 
-        let persisted_viewed = if self.review_store.is_some() {
+        let persisted_viewed = if let Some(store) = &self.review_store {
             let head = backend
                 .and_then(VcsBackend::working_copy_review_id)
                 .or_else(|| self.last_seen_head.clone());
-            self.last_seen_head = head.clone();
             let result = match changed_files {
-                Some(changed) if !self.stacked_mode => {
-                    let store = self.review_store.as_ref().unwrap();
-                    store
-                        .update(head.as_deref(), |review| {
-                            review
-                                .viewed
-                                .unmark_files_viewed(ViewedScope::Files, changed.iter());
-                        })
-                        .map(|(review, ())| {
-                            let stamp = store.stamp();
-                            (review, stamp)
-                        })
-                }
+                Some(changed) if !self.stacked_mode => store
+                    .update(head.as_deref(), |review| {
+                        review
+                            .viewed
+                            .unmark_files_viewed(ViewedScope::Files, changed.iter());
+                    })
+                    .map(|(review, ())| (review, store.stamp())),
                 _ => {
-                    let store = self.review_store.as_ref().unwrap();
                     let stamp = store.stamp();
                     store.load().map(|review| (review, stamp))
                 }
             };
+            self.last_seen_head = head;
             match result {
                 Ok((review, stamp)) => {
                     self.threads = review.threads;
