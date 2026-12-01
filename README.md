@@ -191,14 +191,17 @@ Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` o
 - **Agent discovery:** Lumiere discovers coding agents running in [Rex](https://rex.dev) panes reporting [Program Status](https://www.superlogical.com/rex/docs/build/program-status) (such as pi, Claude Code, Codex 0.163+, and Antigravity). It auto-attaches to the most recently active agent whose working directory matches the reviewed repo or workspace; `--agent-target TARGET` pins one explicitly.
 - **Safety when the agent is waiting for input:** If the agent is waiting on a confirmation prompt, Lumiere holds comments in the queue instead of submitting into its prompt. Answer the agent, then press `s`.
 - **Without an agent:** `Enter` queues comments, and `s` exits and prints the queued review to stdout.
-- **Storage & outdated anchors:** Threads persist per repository outside the repo (`~/.local/state/lumiere/` on Linux) across every range you review. When files change, threads follow their lines if the anchored text moves cleanly; otherwise they are marked `outdated`.
+- **Storage & outdated anchors:** Threads and viewed file/hunk marks persist together per repository and target (`branch`, PR, or commit) outside the repo (`~/.local/state/lumiere/<repo-hash>/reviews/` on Linux, shared across linked `git worktree`s). Switching branches keeps each branch's review isolated. When files change, threads follow their lines (using surrounding context to disambiguate duplicate lines) or are marked `outdated`; edited files unmark at the file level while untouched hunks stay dimmed.
 
-Agents read and reply to threads with three subcommands:
+Agents and reviewers interact with stored threads and reviews via:
 
 ```bash
-lumiere thread list [--awaiting] [--json] [--repo PATH]
+lumiere thread list [--awaiting] [--all] [--json] [--repo PATH]
 lumiere thread show <thread-id> [--json] [--repo PATH]
 lumiere thread reply <thread-id> (--body TEXT | --stdin) [--repo PATH] [--author NAME]
+
+lumiere review list [--json] [--repo PATH]
+lumiere review clear [--target TARGET | --all] [--repo PATH]
 ```
 
 ### Multi-repository workspaces

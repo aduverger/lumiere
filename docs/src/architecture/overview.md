@@ -48,7 +48,7 @@ Turns VCS revisions (or GitHub PRs via `diff::github`) into `FileDiff` values an
 
 - `FileDiff` holds raw old/new text, `FileStatus`, and binary detection.
 - `ComputedDiff` caches side-by-side paired `DiffLine` rows, hunk start offsets, `LineStats` (`+added`/`-removed`), maximum line widths, and thread-pinned ranges so rendering and scrolling stay O(1) even on 360k-line files.
-- `diff::algo` implements side-by-side pairing, word-level emphasis via `similar`, hunk boundary detection, and hunks-only folding.
+- `diff::algo` implements side-by-side pairing, word-level emphasis via `similar`, hunk boundary detection, content-based `HunkFingerprint` matching, and hunks-only folding.
 - `diff::highlight` and `diff::context` provide lazy per-language Tree-sitter syntax highlighting (mapping capture indices directly against the active `ui::theme` palette) and enclosing scope headers.
 - `diff::watcher` debounces filesystem and VCS events (skipping gitignored directories on Linux).
 
@@ -56,9 +56,9 @@ Turns VCS revisions (or GitHub PRs via `diff::github`) into `FileDiff` values an
 
 Owns all review-workflow state independent of any terminal UI:
 
-- `Thread`, `Comment`, `Author`, and `AnnotationTarget` model line-range and file-level conversations plus anchor-text re-matching.
-- `ThreadStore` reads and writes versioned `threads.json` files safely across concurrent processes (`lumiere diff` and `lumiere thread reply`) using advisory file locks and atomic temp-file rename.
-- `review::cli` implements `lumiere thread {list, show, reply}` directly on top of `ThreadStore` and `Workspace`.
+- `Thread`, `Comment`, `Author`, and `AnnotationTarget` model line-range and file-level conversations plus context-aware anchor re-matching.
+- `ReviewStore` reads and writes versioned per-target `Review` JSON files (`threads` + `viewed` state) safely across concurrent processes (`lumiere diff`, `lumiere thread reply`, and `lumiere review clear`) using advisory file locks and atomic temp-file rename.
+- `review::cli` implements `lumiere thread {list, show, reply}` and `lumiere review {list, clear}` directly on top of `ReviewStore` and `Workspace`.
 - `review::agent` defines the host-agnostic `AgentHost` trait (`AgentTarget`, `AgentStatus`, `AgentState`), `AgentLink`, and non-blocking `AgentWorker`, with `review::agent::rex::RexHost` providing the Rex implementation.
 - `review::workspace` discovers sibling repositories under a workspace directory without importing any UI types.
 
@@ -72,7 +72,7 @@ Owns all review-workflow state independent of any terminal UI:
 Clean separation of lifecycle, state, input transitions, and pure rendering:
 
 - **`ui/mod.rs`:** `TerminalGuard` (RAII Drop + panic hook that restores raw mode, alternate screen, mouse capture, and kitty keyboard enhancement flags on error or unwind), `App` runtime container, non-blocking `AgentWorker` polling, and event-driven `dirty` redraw loop.
-- **`ui/state.rs` & `ui/workspace.rs`:** `AppState` (owns `ComputedDiff`, cached branch name, sidebar tree, selection, and thread store connection) and `WorkspaceSession` (parks/swaps `AppState` per repository).
+- **`ui/state.rs` & `ui/workspace.rs`:** `AppState` (owns `ComputedDiff`, cached branch name, sidebar tree, selection, and `ReviewStore` connection) and `WorkspaceSession` (parks/swaps `AppState` per repository).
 - **`ui/input.rs`:** Pure keyboard and mouse handlers returning `LoopAction` (`Continue`, `Quit`, `OpenExternalEditor`), decoupled from terminal I/O so entire user flows can be tested headlessly.
 - **`ui/views/`:** Stateless Ratatui rendering modules (`diff`, `diff_lines`, `overlays`, `sidebar`, `footer`, `header`, `modal/{mod, thread, global_search}`) driven by explicit input structs (`DiffRenderInput` -> `DiffRenderOutput`).
 

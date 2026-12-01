@@ -2,51 +2,68 @@
 
 Lumiere's review loop is designed so the interactive TUI (`lumiere diff`) and external agent commands (`lumiere thread ...`) can safely read and mutate the same conversation concurrently.
 
-## Data model (`src/review/thread.rs`)
+## Data model (`src/review/thread.rs` & `src/review/store.rs`)
 
-A repository's review state is a list of `Thread` records:
+Each review session is stored as a `Review` record scoped to `(repository_common_dir, ReviewTarget)` holding both `threads` and `viewed` state:
 
-- **`id`:** 8-hex-character random identifier (e.g. `1a2b3c4d`).
-- **`filename`:** Repository-relative path.
-- **`target`:** Either `AnnotationTarget::File` or `AnnotationTarget::LineRange { panel: Old | New, start_line, end_line }` (1-indexed inclusive).
-- **`anchor_text`:** Exact text of the anchored lines captured when the thread was created, used for relocating the thread across edits and showing context to agents.
-- **`outdated` / `resolved`:** Lifecycle flags.
-- **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, queued }`.
+- **`ReviewTarget`:** `Branch { name }`, `Pr { owner, repo, number }`, `Commit { sha }`, or `Detached`. Reviewing an explicit range such as `main..feat/auth` from `main` resolves to `Branch { name: "feat/auth" }`, sharing the same review as checking out `feat/auth`.
+- **`Thread` records:**
+  - **`id`:** 8-hex-character identifier (e.g. `1a2b3c4d`).
+  - **`file` (`filename`):** Repository-relative path.
+  - **`target`:** Either `AnnotationTarget::File` or `AnnotationTarget::LineRange { side: Old | New, start_line, end_line }` (1-indexed inclusive).
+  - **`anchor_text` / `context_before` / `context_after`:** Exact text of the anchored lines plus up to 2 surrounding lines on the same side, used for relocating threads across edits (including disambiguating duplicate lines) and showing context to agents.
+  - **`outdated` / `resolved`:** Lifecycle flags.
+  - **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, queued }`.
+- **`ViewedState`:**
+  - **`files` (`BTreeMap<path, ViewedFileState>`):** Stores a length-prefixed SHA-256 `fingerprint` of `(old_content, new_content)`, a `viewed` boolean, and a `BTreeSet<HunkFingerprint>` (`{ change, context }` text-only hashes without line numbers).
+  - **`commits`:** Per-commit map used by `--stacked` so each commit SHA tracks its own viewed files and hunks independently inside the branch's review.
 
-### Visibility and turn-taking semantics
+### Visibility, turn-taking, and staleness semantics
 
 - **Queued drafts (`queued: true`):** Newly created reviewer comments start queued until sent via `Enter` or `s`. All `lumiere thread` subcommands ignore queued comments, and a thread containing only queued comments is invisible to agents.
 - **Awaiting agent (`thread.awaiting_agent()`):** True when a thread is open (`!resolved`) and its most recent non-queued comment was written by `Author::Human`.
 - **Outdated anchor refresh (`refresh_anchors`):** On every diff reload:
   - File-level threads are outdated only if the file left the diff.
-  - Line-range threads check if the lines at `start_line..=end_line` still match `anchor_text`. If not, Lumiere searches the file on the same panel side for `anchor_text`: a **unique** match updates `start_line..=end_line` seamlessly; zero or multiple matches flag `outdated = true`.
+  - Line-range threads check if the lines at `start_line..=end_line` still match `anchor_text`. If not, Lumiere searches the same panel side for `anchor_text`: a unique match shifts `start_line..=end_line`; multiple matches are disambiguated with `context_before` and `context_after`; zero or still-ambiguous matches flag `outdated = true`.
+- **Viewed-file & viewed-hunk staleness (`match_viewed_hunks`):**
+  - A file remains marked viewed iff its `(old_content, new_content)` fingerprint still matches.
+  - Saved `HunkFingerprint`s match in two passes: (1) exact `(change, context)` match to distinguish duplicate hunks in different functions; (2) unique `change`-only fallback so edits to an adjacent unchanged line do not invalidate a unique hunk. Adding lines or editing another hunk unmarks the file checkbox while keeping untouched hunks dimmed.
 
 ## Concurrent persistence (`src/review/store.rs`)
 
-Threads are stored outside the repository working tree so Git status stays completely clean:
+Reviews are stored outside the repository working tree so Git status stays completely clean:
 
 ```text
-<state_dir>/lumiere/<sha256(canonical_repo_root)[..16]>/threads.json
+<state_dir>/lumiere/<sha256(canonical_common_dir)[..16]>/reviews/<sha256(target_key)[..16]>.json
 ```
 
-Where `<state_dir>` is `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and `~/Library/Application Support` on macOS.
+Where `<state_dir>` is `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and `~/Library/Application Support` on macOS. Hashing the shared VCS common directory (`git --git-common-dir` or `.jj/repo`) lets linked `git worktree` checkouts and Jujutsu workspaces share the same repository reviews. Empty reviews (zero threads and zero viewed marks) are never written — and are deleted if cleared — so untouched branches leave no files on disk.
 
 ### Schema (v1)
 
 ```json
 {
   "version": 1,
+  "repository": "/path/to/repo/.git",
+  "target": {
+    "kind": "branch",
+    "name": "feat/auth"
+  },
+  "last_seen_head": "a1b2c3d4...",
+  "updated_at": 1764000000,
   "threads": [
     {
       "id": "1a2b3c4d",
-      "filename": "src/ui/mod.rs",
+      "file": "src/ui/mod.rs",
       "target": {
         "kind": "line_range",
-        "panel": "new",
+        "side": "new",
         "start_line": 42,
         "end_line": 48
       },
       "anchor_text": "...",
+      "context_before": "...",
+      "context_after": "...",
       "created_at": 1764000000,
       "resolved": false,
       "outdated": false,
@@ -61,23 +78,34 @@ Where `<state_dir>` is `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and
         }
       ]
     }
-  ]
+  ],
+  "viewed": {
+    "files": {
+      "src/ui/mod.rs": {
+        "fingerprint": "9f86d081884c7d659a2feaa0c55ad015",
+        "viewed": true,
+        "hunks": [
+          { "change": "4b227777d4dd1fc6", "context": "e3b0c44298fc1c14" }
+        ]
+      }
+    }
+  }
 }
 ```
 
 ### Lock-and-rename concurrency protocol
 
-Every write goes through `ThreadStore::update`:
+Every write goes through `ReviewStore::update`:
 
-1. Acquire an exclusive OS advisory lock (`File::lock`, Rust 1.89+) on a sibling `threads.lock` file.
-2. Re-read the latest `threads.json` from disk inside the lock (so concurrent replies written by an agent seconds earlier are never clobbered).
+1. Acquire an exclusive OS advisory lock (`File::lock`, Rust 1.89+) on a sibling `<target-hash>.lock` file.
+2. Re-read the latest `<target-hash>.json` from disk inside the lock (so concurrent replies written by an agent or viewed marks toggled in another window are never clobbered).
 3. Reject files whose `version != 1` without overwriting them (forward-compatibility safety).
-4. Apply the mutation closure.
-5. Write serialized JSON to a unique sibling temp file (`threads.<pid>.<rand>.tmp`) and atomically `fs::rename` it over `threads.json`.
+4. Apply the mutation closure. If neither `threads` nor `viewed` changed, skip writing.
+5. If the review is now empty, remove `<target-hash>.json`; otherwise write serialized JSON to a sibling temp file (`<target-hash>.json.<pid>.tmp`) and atomically `fs::rename` it over `<target-hash>.json`.
 
 ### Live TUI pickup without filesystem watches
 
-On every loop tick, `AppState::reload_threads_if_changed()` compares `StoreStamp` (`(len, modified_time)` from a single `stat()` call) against the last loaded stamp. Whenever an agent runs `lumiere thread reply`, the stamp changes, Lumiere reloads `threads.json`, marks the frame `dirty`, and renders the reply live — even when `--watch` is off.
+On every loop tick, `AppState::reload_review_if_changed()` compares `StoreStamp` (`(modified_time, len)` from a single `stat()` call) against the last loaded stamp. Whenever an agent runs `lumiere thread reply`, a user runs `lumiere review clear`, or another Lumiere window updates the same review, the stamp changes and Lumiere reloads `threads` and `viewed` state (preserving GitHub-synced `viewed_files` in PR mode) and marks the frame `dirty` — even when `--watch` is off.
 
 ## Agent host architecture (`src/review/agent/`)
 

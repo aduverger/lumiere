@@ -49,6 +49,6 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 |---|---|
 | `LUMIERE_THEME` | Default theme when neither `--theme` nor `config.theme` is set |
 | `EDITOR` | External editor launched by <kbd>e</kbd> (supports arguments, e.g. `code --wait`; defaults to `vim`) |
-| `XDG_STATE_HOME` | Base directory for persisted `threads.json` files on Linux (defaults to `~/.local/state`) |
+| `XDG_STATE_HOME` | Base directory for persisted review files (`reviews/*.json`) on Linux (defaults to `~/.local/state`) |
 | `REX_SESSION` | Current Rex session ID used with `--agent-block` |
 | `LUMIERE_BIN` | Override binary path used by the `pi-extension/` `/lumiere` command |
