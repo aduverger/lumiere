@@ -40,7 +40,7 @@ lumiere diff --detect-pr
 
 4. **Review responses live.**
    - When an agent runs `lumiere thread reply <id> --body '...'`, Lumiere detects the file update and renders the reply live in your diff view.
-   - Press <kbd>t</kbd> on any thread (or click a `⋯` truncation row) to open the full scrollable thread modal with Markdown formatting and syntax-highlighted code snippets.
+   - Press <kbd>Enter</kbd> on any thread (or click a `⋯` truncation row) to open the full scrollable thread modal with Markdown formatting and syntax-highlighted code snippets.
    - Press <kbd>x</kbd> to resolve a thread once satisfied.
 
 5. **Mark files viewed and finish.**

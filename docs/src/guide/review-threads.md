@@ -33,9 +33,9 @@ Inside the inline comment editor:
 
 Inline thread boxes stay compact so they never overwhelm the diff:
 
-- Older comments fold into `⋯ N earlier comments (t to view)`.
-- Very long single comments fold trailing lines into `⋯ N more lines (t to view)`.
-- Press <kbd>t</kbd> on a thread (or click anywhere on an inline thread) to open the **focused Thread View modal**:
+- Older comments fold into `⋯ N earlier comments (enter to view)`.
+- Very long single comments fold trailing lines into `⋯ N more lines (enter to view)`.
+- Press <kbd>Enter</kbd> on a thread (or click anywhere on an inline thread) to open the **focused Thread View modal**:
   - Displays up to 8 lines of syntax-highlighted anchored code at the top.
   - Renders full CommonMark comments including headings, **bold**, *italic*, ~~strikethrough~~, bullet/numbered/task lists, blockquotes, links, inline code, and fenced code blocks highlighted with Tree-sitter (falling back to the reviewed file's language when a fence is untagged).
   - Opens pinned to the latest reply with an unfocused reply box docked at the bottom; scroll with <kbd>j</kbd>/<kbd>k</kbd>, arrows, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>/<kbd>G</kbd>, or the mouse wheel.

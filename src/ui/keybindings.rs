@@ -76,10 +76,9 @@ pub fn help_sections() -> Vec<KeyBindSection> {
             bindings: vec![
                 bind("y", "Copy selection (or filename)"),
                 bind("i", "Comment on selection / hunk / file, or reply"),
-                bind("enter", "In a comment: save and send to the agent"),
+                bind("enter", "Open thread in focused view (or send when typing)"),
                 bind("alt+enter / ctrl+s", "In a comment: save and queue"),
                 bind("shift+enter / ctrl+j", "In a comment: new line"),
-                bind("t", "Open thread in focused view"),
                 bind("x", "Resolve / reopen the thread here"),
                 bind(
                     "I",

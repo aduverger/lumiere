@@ -314,6 +314,12 @@ pub fn thread_at_cursor<'a>(
     state.thread_at(filename, &other_side_of_hunk, or_resolved)
 }
 
+pub fn thread_id_at_cursor(state: &mut AppState) -> Option<String> {
+    target_at_cursor(state).and_then(|(filename, target)| {
+        thread_at_cursor(state, &filename, &target, true).map(|thread| thread.id.clone())
+    })
+}
+
 pub fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
     let Some(thread) = state.thread_by_id(thread_id) else {
         return false;
@@ -1301,6 +1307,12 @@ impl<'a> App<'a> {
                             }
                         }
                     }
+                } else if let Some(thread_id) = thread_id_at_cursor(&mut self.state) {
+                    self.active_modal = Some(Modal::thread_view(
+                        thread_id,
+                        self.state.settings.tab_width,
+                        false,
+                    ));
                 }
             }
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size.height),
@@ -1328,32 +1340,10 @@ impl<'a> App<'a> {
                     self.state.clear_selection();
                 }
             }
-            KeyCode::Char('t') => {
-                let thread_id = target_at_cursor(&mut self.state).and_then(|(filename, target)| {
-                    thread_at_cursor(&self.state, &filename, &target, true)
-                        .map(|thread| thread.id.clone())
-                });
-                match thread_id {
-                    Some(thread_id) => {
-                        self.active_modal = Some(Modal::thread_view(
-                            thread_id,
-                            self.state.settings.tab_width,
-                            false,
-                        ));
-                    }
-                    None => self.set_notice("no thread here"),
-                }
-            }
-            KeyCode::Char('x') => {
-                let thread_id = target_at_cursor(&mut self.state).and_then(|(filename, target)| {
-                    thread_at_cursor(&self.state, &filename, &target, true)
-                        .map(|thread| thread.id.clone())
-                });
-                match thread_id {
-                    Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
-                    None => self.set_notice("no thread here"),
-                }
-            }
+            KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
+                Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
+                None => self.set_notice("no thread here"),
+            },
             KeyCode::Char('I') => {
                 if !self.state.threads.is_empty() {
                     self.active_modal = Some(threads_modal(
