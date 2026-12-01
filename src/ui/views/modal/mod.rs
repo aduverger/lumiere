@@ -129,10 +129,7 @@ fn rounded_block(title: &str, focused_border: bool) -> Block<'static> {
             t.ui.border_focused,
         )
     } else {
-        (
-            Style::default().fg(t.ui.border_focused).bold(),
-            t.ui.border_unfocused,
-        )
+        (Style::default().fg(t.ui.accent).bold(), t.ui.border)
     };
     Block::default()
         .title(format!(" {title} "))
@@ -678,9 +675,9 @@ fn render_confirm(frame: &mut Frame, area: Rect, title: &str, message: &str) {
         .collect();
     lines.push(Line::from(""));
     lines.push(Line::from(vec![
-        Span::styled("enter", Style::default().fg(t.ui.border_focused).bold()),
+        Span::styled("enter", Style::default().fg(t.ui.accent).bold()),
         Span::styled(" confirm  ", Style::default().fg(t.ui.text_muted)),
-        Span::styled("esc", Style::default().fg(t.ui.border_focused).bold()),
+        Span::styled("esc", Style::default().fg(t.ui.accent).bold()),
         Span::styled(" cancel", Style::default().fg(t.ui.text_muted)),
     ]));
     frame.render_widget(Paragraph::new(lines), inner);
@@ -696,12 +693,20 @@ fn render_select(frame: &mut Frame, area: Rect, title: &str, items: &[String], s
         .iter()
         .enumerate()
         .map(|(i, item)| {
-            let style = if i == selected {
-                Style::default().fg(t.ui.selection_fg).bg(t.ui.selection_bg)
+            if i == selected {
+                let bg = t.ui.selection_bg;
+                let pad = (inner.width as usize).saturating_sub(2 + Span::raw(item).width() + 1);
+                ListItem::new(Line::from(vec![
+                    Span::styled("▌ ", Style::default().fg(t.ui.accent).bg(bg)),
+                    Span::styled(
+                        format!("{item} "),
+                        Style::default().fg(t.ui.text_primary).bg(bg).bold(),
+                    ),
+                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+                ]))
             } else {
-                Style::default().fg(t.ui.text_primary)
-            };
-            ListItem::new(format!("  {item} ")).style(style)
+                ListItem::new(format!("  {item} ")).style(Style::default().fg(t.ui.text_primary))
+            }
         })
         .collect();
     frame.render_widget(List::new(list_items), inner);
@@ -729,13 +734,13 @@ fn render_keybindings(
         let section_label = format!("[{}]", section.title);
         lines.push(Line::from(Span::styled(
             format!("{section_label:>key_width$}"),
-            Style::default().fg(t.ui.highlight).bold(),
+            Style::default().fg(t.ui.accent).bold(),
         )));
         for bind in &section.bindings {
             lines.push(Line::from(vec![
                 Span::styled(
                     format!("{:>key_width$}", bind.key),
-                    Style::default().fg(t.ui.status_added),
+                    Style::default().fg(t.ui.accent_muted),
                 ),
                 Span::styled(KEYBINDINGS_GAP, Style::default()),
                 Span::styled(bind.description, Style::default().fg(t.ui.text_primary)),
@@ -757,7 +762,9 @@ fn render_keybindings(
             .begin_symbol(None)
             .end_symbol(None)
             .track_symbol(Some("│"))
-            .thumb_symbol("█");
+            .track_style(Style::default().fg(t.ui.border))
+            .thumb_symbol("█")
+            .thumb_style(Style::default().fg(t.ui.text_muted));
         let mut scrollbar_state =
             ScrollbarState::new(content_height.saturating_sub(visible_height) as usize)
                 .position(scroll as usize);
@@ -789,7 +796,7 @@ fn render_file_picker(
         .split(inner);
 
     let input_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(t.ui.status_added)),
+        Span::styled("> ", Style::default().fg(t.ui.accent).bold()),
         Span::styled(query, Style::default().fg(t.ui.text_primary)),
         Span::styled("_", Style::default().fg(t.ui.text_muted)),
     ]);
@@ -811,28 +818,41 @@ fn render_file_picker(
             let item = &items[idx];
             let is_selected = i == selected;
             let status_color = match item.status {
-                FileStatus::Added => t.ui.status_added,
-                FileStatus::Modified => t.ui.status_modified,
-                FileStatus::Deleted => t.ui.status_deleted,
+                FileStatus::Added => t.ui.added,
+                FileStatus::Modified => t.ui.modified,
+                FileStatus::Deleted => t.ui.deleted,
             };
             let viewed_char = if item.viewed { "✓" } else { " " };
-            let spans = if is_selected {
-                let selected_style = Style::default().fg(t.ui.selection_fg).bg(t.ui.selection_bg);
-                vec![
-                    Span::styled(format!(" {viewed_char} "), selected_style),
-                    Span::styled(format!("{} ", item.status.symbol()), selected_style),
-                    Span::styled(item.name.clone(), selected_style),
-                ]
+            let row_bg = is_selected.then_some(t.ui.selection_bg);
+            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+            let name_style = if is_selected {
+                with_bg(Style::default().fg(t.ui.text_primary).bold())
             } else {
-                vec![
-                    Span::styled(format!(" {viewed_char} "), Style::default().fg(t.ui.viewed)),
-                    Span::styled(
-                        format!("{} ", item.status.symbol()),
-                        Style::default().fg(status_color),
-                    ),
-                    Span::styled(item.name.clone(), Style::default().fg(t.ui.text_primary)),
-                ]
+                Style::default().fg(t.ui.text_primary)
             };
+            let mut spans = vec![
+                if is_selected {
+                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(
+                    format!("{viewed_char} "),
+                    with_bg(Style::default().fg(t.ui.added)),
+                ),
+                Span::styled(
+                    format!("{} ", item.status.symbol()),
+                    with_bg(Style::default().fg(status_color)),
+                ),
+                Span::styled(item.name.as_str(), name_style),
+            ];
+            if let Some(bg) = row_bg {
+                let pad =
+                    (chunks[2].width as usize).saturating_sub(5 + Span::raw(&item.name).width());
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                }
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -903,28 +923,33 @@ fn render_annotations(
                 + time_width;
             let padding = available_width.saturating_sub(used_width);
 
-            let spans = if is_selected {
-                let sel = Style::default().fg(t.ui.selection_fg).bg(t.ui.selection_bg);
-                vec![
-                    Span::styled(format!(" {truncated_location} "), sel),
-                    Span::styled(format!(" {truncated_preview}"), sel.italic()),
-                    Span::styled(" ".repeat(padding), Style::default().bg(t.ui.selection_bg)),
-                    Span::styled(format!(" {time} "), sel),
-                ]
+            let row_bg = is_selected.then_some(t.ui.selection_bg);
+            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+            let (location_style, preview_style) = if is_selected {
+                (
+                    with_bg(Style::default().fg(t.ui.text_primary).bold()),
+                    with_bg(Style::default().fg(t.ui.text_secondary).italic()),
+                )
             } else {
-                vec![
-                    Span::styled(
-                        format!(" {truncated_location} "),
-                        Style::default().fg(t.ui.text_secondary),
-                    ),
-                    Span::styled(
-                        format!(" {truncated_preview}"),
-                        Style::default().fg(t.ui.text_muted).italic(),
-                    ),
-                    Span::raw(" ".repeat(padding)),
-                    Span::styled(format!(" {time} "), Style::default().fg(t.ui.text_muted)),
-                ]
+                (
+                    Style::default().fg(t.ui.text_secondary),
+                    Style::default().fg(t.ui.text_muted).italic(),
+                )
             };
+            let spans = vec![
+                if is_selected {
+                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(format!("{truncated_location} "), location_style),
+                Span::styled(format!(" {truncated_preview}"), preview_style),
+                Span::styled(" ".repeat(padding), with_bg(Style::default())),
+                Span::styled(
+                    format!(" {time} "),
+                    with_bg(Style::default().fg(t.ui.text_muted)),
+                ),
+            ];
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -932,7 +957,7 @@ fn render_annotations(
     frame.render_widget(List::new(list_items), list_area);
 
     let muted = Style::default().fg(t.ui.text_muted);
-    let sep = Span::styled("│  ", Style::default().fg(t.ui.border_unfocused));
+    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
     let footer_text = Line::from(vec![
         Span::styled("enter", muted),
         Span::styled(" open  ", muted),
@@ -1167,12 +1192,8 @@ mod tests {
             .draw(|frame| {
                 let area = frame.area();
                 frame.render_widget(
-                    Paragraph::new("bg").style(
-                        Style::default()
-                            .fg(t.ui.status_added)
-                            .bg(t.diff.added_bg)
-                            .bold(),
-                    ),
+                    Paragraph::new("bg")
+                        .style(Style::default().fg(t.ui.added).bg(t.diff.added_bg).bold()),
                     area,
                 );
                 modal.render(frame, std::slice::from_ref(&thread), None);
@@ -1236,12 +1257,9 @@ mod tests {
         let outdated_x = col_of("outdated");
         let resolved_x = col_of("resolved");
         assert_eq!(buf.cell((outdated_x, modal_y)).unwrap().symbol(), "o");
-        assert_eq!(
-            buf.cell((outdated_x, modal_y)).unwrap().fg,
-            t.ui.status_modified
-        );
+        assert_eq!(buf.cell((outdated_x, modal_y)).unwrap().fg, t.ui.modified);
         assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().symbol(), "r");
-        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().fg, t.ui.viewed);
+        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().fg, t.ui.added);
 
         let rows: Vec<String> = (0..20u16)
             .map(|y| {
@@ -1260,14 +1278,45 @@ mod tests {
 
         let divider_y = first_turn_y + 1;
         assert_eq!(buf.cell((modal_x + 3, divider_y)).unwrap().symbol(), "─");
-        assert_eq!(
-            buf.cell((modal_x + 3, divider_y)).unwrap().fg,
-            t.ui.border_unfocused
-        );
+        assert_eq!(buf.cell((modal_x + 3, divider_y)).unwrap().fg, t.ui.border);
 
         let mut narrow = Terminal::new(TestBackend::new(20, 12)).expect("narrow terminal");
         narrow
             .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
             .expect("narrow draw");
+    }
+
+    #[test]
+    fn test_threads_list_modal_highlights_selected_row_with_accent_bar_and_preserves_columns() {
+        let t = theme::get();
+        let items = vec![
+            "src/app.rs:L10 [new] | you: first preview | 18:00".to_string(),
+            "src/lib.rs:L20 [new] | pi: second preview | 18:05".to_string(),
+        ];
+        let modal = Modal::annotations("Threads (2)", items, Vec::new(), 0);
+        let mut terminal = Terminal::new(TestBackend::new(90, 16)).expect("terminal");
+        terminal
+            .draw(|frame| modal.render(frame, &[], None))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+
+        let (sel_x, sel_y) = (0..16u16)
+            .find_map(|y| {
+                (0..90u16).find_map(|x| (buf.cell((x, y))?.symbol() == "▌").then_some((x, y)))
+            })
+            .expect("selected row accent bar");
+        let bar = buf.cell((sel_x, sel_y)).unwrap();
+        assert_eq!(bar.fg, t.ui.accent);
+        assert_eq!(bar.bg, t.ui.selection_bg);
+
+        let loc_cell = buf.cell((sel_x + 1, sel_y)).unwrap();
+        assert_eq!(loc_cell.symbol(), "s");
+        assert_eq!(loc_cell.fg, t.ui.text_primary);
+        assert_eq!(loc_cell.bg, t.ui.selection_bg);
+
+        let unsel_cell = buf.cell((sel_x + 1, sel_y + 1)).unwrap();
+        assert_eq!(unsel_cell.symbol(), "s");
+        assert_eq!(unsel_cell.fg, t.ui.text_secondary);
+        assert_eq!(unsel_cell.bg, t.ui.bg);
     }
 }

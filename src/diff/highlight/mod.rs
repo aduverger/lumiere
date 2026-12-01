@@ -84,6 +84,19 @@ pub struct FileHighlighter {
     line_highlights: HashMap<usize, Vec<(String, Option<usize>)>>,
 }
 
+fn resolve_span_fg(
+    text: &str,
+    highlight_idx: Option<usize>,
+    prev_fg: Option<Color>,
+    default_fg: Color,
+) -> Color {
+    match highlight_idx {
+        Some(idx) => highlight_color(idx),
+        None if text.bytes().all(|b| b == b' ' || b == b'\t') => prev_fg.unwrap_or(default_fg),
+        None => default_fg,
+    }
+}
+
 impl FileHighlighter {
     pub fn new(content: &str, filename: &str) -> Self {
         let Some(lang_config) = get_config_for_file(filename) else {
@@ -152,10 +165,12 @@ impl FileHighlighter {
         self.line_highlights
             .get(&line_number)
             .map(|spans| {
+                let mut prev_fg = None;
                 spans
                     .iter()
                     .map(|(text, highlight_idx)| {
-                        let fg = highlight_idx.map(highlight_color).unwrap_or(default_fg);
+                        let fg = resolve_span_fg(text, *highlight_idx, prev_fg, default_fg);
+                        prev_fg = Some(fg);
                         Span::styled(text.clone(), Style::default().fg(fg).bg(bg_color))
                     })
                     .collect()
@@ -173,11 +188,13 @@ pub fn highlight_line_spans<'a>(line: &str, filename: &str, bg: Option<Color>) -
     let highlighted = highlight_code(line, filename);
     let bg_color = bg.unwrap_or(Color::Reset);
     let default_fg = theme::get().syntax.default_text;
+    let mut prev_fg = None;
 
     highlighted
         .into_iter()
         .map(|(text, highlight_idx)| {
-            let fg = highlight_idx.map(highlight_color).unwrap_or(default_fg);
+            let fg = resolve_span_fg(&text, highlight_idx, prev_fg, default_fg);
+            prev_fg = Some(fg);
             Span::styled(text, Style::default().fg(fg).bg(bg_color))
         })
         .collect()
@@ -328,7 +345,7 @@ mod tests {
     #[test]
     fn test_highlight_code_lines_for_inline_fragments_and_fences() {
         let t = theme::get();
-        let bg = t.ui.code_bg;
+        let bg = t.ui.surface_code;
         let base = Style::default().bg(bg).bold();
 
         let py_lines = highlight_code_lines("def xxx", None, "src/app.py", base);
@@ -357,5 +374,19 @@ mod tests {
         );
         assert_eq!(unknown_lines[0][0].style.fg, Some(t.syntax.default_text));
         assert_eq!(unknown_lines[0][0].style.bg, Some(bg));
+    }
+
+    #[test]
+    fn test_whitespace_spans_inherit_previous_foreground() {
+        let t = theme::get();
+        let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
+        let line1 = hl.get_line_spans(1, None);
+        let def_idx = line1
+            .iter()
+            .position(|s| s.content == "def")
+            .expect("def token");
+        assert_eq!(line1[def_idx].style.fg, Some(t.syntax.keyword));
+        assert_eq!(line1[def_idx + 1].content, " ");
+        assert_eq!(line1[def_idx + 1].style.fg, Some(t.syntax.keyword));
     }
 }

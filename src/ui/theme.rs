@@ -16,6 +16,8 @@ pub enum ThemeMode {
 pub enum ThemePreset {
     DefaultDark,
     DefaultLight,
+    LumiereDark,
+    LumiereLight,
     CatppuccinMocha,
     CatppuccinLatte,
     Dracula,
@@ -36,6 +38,8 @@ impl FromStr for ThemePreset {
         match s.to_lowercase().replace('_', "-").as_str() {
             "default-dark" | "dark" => Ok(Self::DefaultDark),
             "default-light" | "light" => Ok(Self::DefaultLight),
+            "lumiere-dark" => Ok(Self::LumiereDark),
+            "lumiere-light" => Ok(Self::LumiereLight),
             "catppuccin-mocha" | "mocha" => Ok(Self::CatppuccinMocha),
             "catppuccin-latte" | "latte" => Ok(Self::CatppuccinLatte),
             "dracula" => Ok(Self::Dracula),
@@ -48,7 +52,7 @@ impl FromStr for ThemePreset {
             "flexoki-dark" => Ok(Self::FlexokiDark),
             "flexoki-light" => Ok(Self::FlexokiLight),
             _ => Err(format!(
-                "Unknown theme '{}'. Valid: default-dark, default-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light",
+                "Unknown theme '{}'. Valid: default-dark, default-light, lumiere-dark, lumiere-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light",
                 s
             )),
         }
@@ -101,34 +105,31 @@ pub struct DiffColors {
     pub deleted_gutter_fg: Color,
     pub context_bg: Color,
     pub empty_placeholder_fg: Color,
-    /// Word-level highlight for added text (darker green)
     pub added_word_bg: Color,
-    /// Word-level highlight for deleted text (darker red)
     pub deleted_word_bg: Color,
+    pub selection_tint: Color,
 }
 
 #[derive(Debug, Clone)]
 pub struct UiColors {
+    pub bg: Color,
+    pub surface_code: Color,
+    pub surface_inline_code: Color,
+    pub surface_raised: Color,
+    pub selection_bg: Color,
+    pub selection_inactive_bg: Color,
+    pub border: Color,
     pub border_focused: Color,
-    pub border_unfocused: Color,
     pub text_primary: Color,
     pub text_secondary: Color,
     pub text_muted: Color,
     pub line_number: Color,
-    pub bg: Color,
-    pub code_bg: Color,
-    pub footer_branch_bg: Color,
-    pub footer_branch_fg: Color,
-    pub status_added: Color,
-    pub status_modified: Color,
-    pub status_deleted: Color,
-    pub stats_added: Color,
-    pub stats_removed: Color,
-    pub selection_bg: Color,
-    pub selection_fg: Color,
-    pub highlight: Color,
-    pub viewed: Color,
-    pub watching: Color,
+    pub accent: Color,
+    pub accent_muted: Color,
+    pub inline_code_fg: Color,
+    pub added: Color,
+    pub modified: Color,
+    pub deleted: Color,
     pub search_match_bg: Color,
     pub search_match_fg: Color,
     pub search_current_bg: Color,
@@ -137,136 +138,262 @@ pub struct UiColors {
 
 #[derive(Debug, Clone)]
 pub struct Theme {
-    #[allow(dead_code)]
     pub mode: ThemeMode,
     pub syntax: SyntaxColors,
     pub diff: DiffColors,
     pub ui: UiColors,
 }
 
+struct Palette {
+    mode: ThemeMode,
+    bg: Color,
+    surface_code: Color,
+    surface_inline_code: Color,
+    surface_raised: Color,
+    border: Color,
+    border_focused: Color,
+    text_primary: Color,
+    text_secondary: Color,
+    text_muted: Color,
+    line_number: Color,
+    accent: Color,
+    accent_muted: Color,
+    inline_code_fg: Color,
+    added: Color,
+    modified: Color,
+    deleted: Color,
+    search_match_bg: Color,
+    search_match_fg: Color,
+    search_current_bg: Color,
+    search_current_fg: Color,
+}
+
+const LUMIERE_DARK_CANVAS: Color = rgb(0x111418);
+const LUMIERE_LIGHT_CANVAS: Color = rgb(0xF5F3ED);
+
+const fn rgb(hex: u32) -> Color {
+    Color::Rgb(
+        ((hex >> 16) & 0xFF) as u8,
+        ((hex >> 8) & 0xFF) as u8,
+        (hex & 0xFF) as u8,
+    )
+}
+
+const fn resolve_canvas(bg: Color, mode: ThemeMode) -> Color {
+    match bg {
+        Color::Reset => match mode {
+            ThemeMode::Dark => LUMIERE_DARK_CANVAS,
+            ThemeMode::Light => LUMIERE_LIGHT_CANVAS,
+        },
+        bg => bg,
+    }
+}
+
+const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
+    match (base, tint) {
+        (Color::Rgb(br, bg, bb), Color::Rgb(tr, tg, tb)) => {
+            let inv = 100 - alpha_pct;
+            Color::Rgb(
+                ((br as u16 * inv + tr as u16 * alpha_pct) / 100) as u8,
+                ((bg as u16 * inv + tg as u16 * alpha_pct) / 100) as u8,
+                ((bb as u16 * inv + tb as u16 * alpha_pct) / 100) as u8,
+            )
+        }
+        _ => tint,
+    }
+}
+
 impl Theme {
-    pub fn dark() -> Self {
+    pub fn canvas_color(&self) -> Color {
+        resolve_canvas(self.ui.bg, self.mode)
+    }
+
+    fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxColors) -> Self {
+        let canvas = resolve_canvas(p.bg, p.mode);
+        let selection_alpha = match p.mode {
+            ThemeMode::Dark => 13,
+            ThemeMode::Light => 14,
+        };
+        let ui = UiColors {
+            bg: p.bg,
+            surface_code: p.surface_code,
+            surface_inline_code: p.surface_inline_code,
+            surface_raised: p.surface_raised,
+            selection_bg: blend(canvas, p.accent, selection_alpha),
+            selection_inactive_bg: p.surface_raised,
+            border: p.border,
+            border_focused: p.border_focused,
+            text_primary: p.text_primary,
+            text_secondary: p.text_secondary,
+            text_muted: p.text_muted,
+            line_number: p.line_number,
+            accent: p.accent,
+            accent_muted: p.accent_muted,
+            inline_code_fg: p.inline_code_fg,
+            added: p.added,
+            modified: p.modified,
+            deleted: p.deleted,
+            search_match_bg: p.search_match_bg,
+            search_match_fg: p.search_match_fg,
+            search_current_bg: p.search_current_bg,
+            search_current_fg: p.search_current_fg,
+        };
         Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(106, 115, 125),
-                keyword: Color::Rgb(255, 123, 114),
-                string: Color::Rgb(165, 214, 255),
-                number: Color::Rgb(121, 192, 255),
-                function: Color::Rgb(210, 168, 255),
-                function_macro: Color::Rgb(86, 182, 194),
-                r#type: Color::Rgb(255, 203, 107),
-                variable_builtin: Color::Rgb(255, 123, 114),
-                variable_member: Color::Rgb(121, 192, 255),
-                module: Color::Rgb(230, 192, 123),
-                operator: Color::Rgb(255, 123, 114),
-                tag: Color::Rgb(126, 231, 135),
-                attribute: Color::Rgb(121, 192, 255),
-                label: Color::Rgb(255, 160, 122),
-                punctuation: Color::Rgb(200, 200, 200),
-                default_text: Color::Rgb(230, 230, 230),
-            },
-            diff: DiffColors {
-                added_bg: Color::Rgb(35, 50, 40),
-                added_gutter_bg: Color::Rgb(40, 80, 50),
-                added_gutter_fg: Color::Rgb(140, 200, 160),
-                deleted_bg: Color::Rgb(50, 35, 35),
-                deleted_gutter_bg: Color::Rgb(80, 40, 40),
-                deleted_gutter_fg: Color::Rgb(200, 140, 140),
-                context_bg: Color::Rgb(40, 40, 50),
-                empty_placeholder_fg: Color::Rgb(55, 60, 70),
-                added_word_bg: Color::Rgb(40, 85, 55),
-                deleted_word_bg: Color::Rgb(100, 50, 50),
-            },
-            ui: UiColors {
-                border_focused: Color::Cyan,
-                border_unfocused: Color::DarkGray,
-                text_primary: Color::Rgb(230, 230, 230),
-                text_secondary: Color::Rgb(200, 200, 200),
-                text_muted: Color::Rgb(140, 140, 160),
-                line_number: Color::DarkGray,
-                bg: Color::Reset,
-                code_bg: Color::Rgb(40, 40, 50),
-                footer_branch_bg: Color::Rgb(50, 50, 70),
-                footer_branch_fg: Color::Rgb(180, 180, 220),
-                status_added: Color::Green,
-                status_modified: Color::Yellow,
-                status_deleted: Color::Red,
-                stats_added: Color::Rgb(80, 200, 120),
-                stats_removed: Color::Rgb(240, 80, 80),
-                selection_bg: Color::Cyan,
-                selection_fg: Color::Black,
-                highlight: Color::Yellow,
-                viewed: Color::Green,
-                watching: Color::Yellow,
-                search_match_bg: Color::Rgb(100, 80, 20),
-                search_match_fg: Color::Rgb(255, 220, 120),
-                search_current_bg: Color::Rgb(255, 165, 0),
-                search_current_fg: Color::Black,
-            },
+            mode: p.mode,
+            syntax,
+            diff,
+            ui,
         }
     }
 
+    pub fn dark() -> Self {
+        Self::lumiere_dark_with_bg(Color::Reset)
+    }
+
+    pub fn lumiere_dark() -> Self {
+        Self::lumiere_dark_with_bg(LUMIERE_DARK_CANVAS)
+    }
+
+    fn lumiere_dark_with_bg(bg: Color) -> Self {
+        let carbon = LUMIERE_DARK_CANVAS;
+        let ivory = rgb(0xE9E5D8);
+        let amber = rgb(0xF0B849);
+        let code_bg = rgb(0x181C22);
+        let added = rgb(0x82B886);
+        let deleted = rgb(0xE0726E);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg,
+                surface_code: code_bg,
+                surface_inline_code: rgb(0x1D2229),
+                surface_raised: rgb(0x1F242B),
+                border: rgb(0x2A3038),
+                border_focused: blend(carbon, amber, 54),
+                text_primary: ivory,
+                text_secondary: rgb(0xCDC9BD),
+                text_muted: rgb(0x90969F),
+                line_number: rgb(0x686E78),
+                accent: amber,
+                accent_muted: rgb(0xB89040),
+                inline_code_fg: rgb(0xE5C178),
+                added,
+                modified: amber,
+                deleted,
+                search_match_bg: rgb(0x3D3118),
+                search_match_fg: ivory,
+                search_current_bg: amber,
+                search_current_fg: carbon,
+            },
+            DiffColors {
+                added_bg: rgb(0x17241B),
+                added_gutter_bg: rgb(0x1F3626),
+                added_gutter_fg: added,
+                deleted_bg: rgb(0x26181A),
+                deleted_gutter_bg: rgb(0x3D2124),
+                deleted_gutter_fg: deleted,
+                context_bg: code_bg,
+                empty_placeholder_fg: rgb(0x232830),
+                added_word_bg: rgb(0x24422C),
+                deleted_word_bg: rgb(0x4A2326),
+                selection_tint: rgb(0x8C6D32),
+            },
+            SyntaxColors {
+                comment: rgb(0x7D8590),
+                keyword: rgb(0xF27B74),
+                string: rgb(0x9ECBFF),
+                number: rgb(0x79C0FF),
+                function: rgb(0xCFA8FA),
+                function_macro: rgb(0x68C4C4),
+                r#type: rgb(0xE6BD6A),
+                variable_builtin: rgb(0xF27B74),
+                variable_member: rgb(0x94C6F5),
+                module: rgb(0xE5B973),
+                operator: rgb(0xF27B74),
+                tag: rgb(0x88D695),
+                attribute: rgb(0x8EC2F0),
+                label: rgb(0xF0A07E),
+                punctuation: rgb(0xC8C5BC),
+                default_text: ivory,
+            },
+        )
+    }
+
     pub fn light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(106, 115, 125),
-                keyword: Color::Rgb(207, 34, 46),
-                string: Color::Rgb(10, 48, 105),
-                number: Color::Rgb(5, 80, 174),
-                function: Color::Rgb(130, 80, 223),
-                function_macro: Color::Rgb(17, 99, 41),
-                r#type: Color::Rgb(149, 56, 0),
-                variable_builtin: Color::Rgb(207, 34, 46),
-                variable_member: Color::Rgb(5, 80, 174),
-                module: Color::Rgb(149, 56, 0),
-                operator: Color::Rgb(207, 34, 46),
-                tag: Color::Rgb(17, 99, 41),
-                attribute: Color::Rgb(5, 80, 174),
-                label: Color::Rgb(191, 87, 0),
-                punctuation: Color::Rgb(87, 96, 106),
-                default_text: Color::Rgb(36, 41, 47),
+        Self::lumiere_light_with_bg(Color::Reset)
+    }
+
+    pub fn lumiere_light() -> Self {
+        Self::lumiere_light_with_bg(LUMIERE_LIGHT_CANVAS)
+    }
+
+    fn lumiere_light_with_bg(bg: Color) -> Self {
+        let paper = LUMIERE_LIGHT_CANVAS;
+        let graphite = rgb(0x292D30);
+        let deep_amber = rgb(0xB67B15);
+        let amber_text = rgb(0x8E5E0C);
+        let code_bg = rgb(0xECE8DE);
+        let added = rgb(0x2E7239);
+        let modified = rgb(0x94610B);
+        let deleted = rgb(0xB83B37);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Light,
+                bg,
+                surface_code: code_bg,
+                surface_inline_code: rgb(0xE5E0D4),
+                surface_raised: rgb(0xE9E4D8),
+                border: rgb(0xD6D0C3),
+                border_focused: deep_amber,
+                text_primary: graphite,
+                text_secondary: rgb(0x54585B),
+                text_muted: rgb(0x707375),
+                line_number: rgb(0x929490),
+                accent: amber_text,
+                accent_muted: deep_amber,
+                inline_code_fg: rgb(0x85560A),
+                added,
+                modified,
+                deleted,
+                search_match_bg: rgb(0xF0DCA8),
+                search_match_fg: graphite,
+                search_current_bg: modified,
+                search_current_fg: paper,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(230, 255, 237),
-                added_gutter_bg: Color::Rgb(180, 240, 200),
-                added_gutter_fg: Color::Rgb(36, 100, 60),
-                deleted_bg: Color::Rgb(255, 245, 243),
-                deleted_gutter_bg: Color::Rgb(255, 210, 205),
-                deleted_gutter_fg: Color::Rgb(140, 60, 60),
-                context_bg: Color::Rgb(246, 248, 250),
-                empty_placeholder_fg: Color::Rgb(200, 205, 212),
-                added_word_bg: Color::Rgb(171, 242, 188),
-                deleted_word_bg: Color::Rgb(255, 184, 174),
+            DiffColors {
+                added_bg: rgb(0xE6F0E4),
+                added_gutter_bg: rgb(0xCBE0C7),
+                added_gutter_fg: rgb(0x265E2F),
+                deleted_bg: rgb(0xF7E5E3),
+                deleted_gutter_bg: rgb(0xEFCBC7),
+                deleted_gutter_fg: rgb(0x9B2C29),
+                context_bg: code_bg,
+                empty_placeholder_fg: rgb(0xDFDAD0),
+                added_word_bg: rgb(0xC5DEC0),
+                deleted_word_bg: rgb(0xEBC3BE),
+                selection_tint: rgb(0xC9A45C),
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(9, 105, 218),
-                border_unfocused: Color::Rgb(208, 215, 222),
-                text_primary: Color::Rgb(36, 41, 47),
-                text_secondary: Color::Rgb(87, 96, 106),
-                text_muted: Color::Rgb(140, 149, 159),
-                line_number: Color::Rgb(140, 149, 159),
-                bg: Color::Reset,
-                code_bg: Color::Rgb(235, 238, 242),
-                footer_branch_bg: Color::Rgb(221, 244, 255),
-                footer_branch_fg: Color::Rgb(9, 105, 218),
-                status_added: Color::Rgb(26, 127, 55),
-                status_modified: Color::Rgb(154, 103, 0),
-                status_deleted: Color::Rgb(207, 34, 46),
-                stats_added: Color::Rgb(26, 127, 55),
-                stats_removed: Color::Rgb(207, 34, 46),
-                selection_bg: Color::Rgb(9, 105, 218),
-                selection_fg: Color::White,
-                highlight: Color::Rgb(154, 103, 0),
-                viewed: Color::Rgb(26, 127, 55),
-                watching: Color::Rgb(154, 103, 0),
-                search_match_bg: Color::Rgb(255, 235, 150),
-                search_match_fg: Color::Black,
-                search_current_bg: Color::Rgb(255, 140, 0),
-                search_current_fg: Color::Black,
+            SyntaxColors {
+                comment: rgb(0x6E7378),
+                keyword: rgb(0xC22E37),
+                string: rgb(0x1C4D8C),
+                number: rgb(0x0E57A6),
+                function: rgb(0x7546C7),
+                function_macro: rgb(0x1E6B47),
+                r#type: rgb(0x96550B),
+                variable_builtin: rgb(0xC22E37),
+                variable_member: rgb(0x0E57A6),
+                module: rgb(0x96550B),
+                operator: rgb(0xC22E37),
+                tag: rgb(0x1F6E3D),
+                attribute: rgb(0x0E57A6),
+                label: rgb(0xA84F0C),
+                punctuation: rgb(0x54585B),
+                default_text: graphite,
             },
-        }
+        )
     }
 
     pub fn from_mode(mode: ThemeMode) -> Self {
@@ -280,6 +407,8 @@ impl Theme {
         match preset {
             ThemePreset::DefaultDark => Self::dark(),
             ThemePreset::DefaultLight => Self::light(),
+            ThemePreset::LumiereDark => Self::lumiere_dark(),
+            ThemePreset::LumiereLight => Self::lumiere_light(),
             ThemePreset::CatppuccinMocha => Self::catppuccin_mocha(),
             ThemePreset::CatppuccinLatte => Self::catppuccin_latte(),
             ThemePreset::Dracula => Self::dracula(),
@@ -295,685 +424,784 @@ impl Theme {
     }
 
     pub fn catppuccin_mocha() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(108, 112, 134),          // overlay0
-                keyword: Color::Rgb(203, 166, 247),          // mauve
-                string: Color::Rgb(166, 227, 161),           // green
-                number: Color::Rgb(250, 179, 135),           // peach
-                function: Color::Rgb(137, 180, 250),         // blue
-                function_macro: Color::Rgb(148, 226, 213),   // teal
-                r#type: Color::Rgb(249, 226, 175),           // yellow
-                variable_builtin: Color::Rgb(243, 139, 168), // red
-                variable_member: Color::Rgb(116, 199, 236),  // sapphire
-                module: Color::Rgb(250, 179, 135),           // peach
-                operator: Color::Rgb(137, 220, 235),         // sky
-                tag: Color::Rgb(166, 227, 161),              // green
-                attribute: Color::Rgb(137, 180, 250),        // blue
-                label: Color::Rgb(245, 194, 231),            // pink
-                punctuation: Color::Rgb(166, 173, 200),      // subtext0
-                default_text: Color::Rgb(205, 214, 244),     // text
+        let mantle = rgb(0x181825);
+        let base = rgb(0x1E1E2E);
+        let surface0 = rgb(0x313244);
+        let surface1 = rgb(0x45475A);
+        let overlay0 = rgb(0x6C7086);
+        let subtext0 = rgb(0xA6ADC8);
+        let text = rgb(0xCDD6F4);
+        let blue = rgb(0x89B4FA);
+        let green = rgb(0xA6E3A1);
+        let yellow = rgb(0xF9E2AF);
+        let peach = rgb(0xFAB387);
+        let red = rgb(0xF38BA8);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg: mantle,
+                surface_code: base,
+                surface_inline_code: rgb(0x242437),
+                surface_raised: surface0,
+                border: surface1,
+                border_focused: blend(mantle, blue, 60),
+                text_primary: text,
+                text_secondary: subtext0,
+                text_muted: overlay0,
+                line_number: rgb(0x585B70),
+                accent: blue,
+                accent_muted: blend(mantle, blue, 68),
+                inline_code_fg: peach,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(mantle, yellow, 28),
+                search_match_fg: text,
+                search_current_bg: peach,
+                search_current_fg: base,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(30, 40, 35),
-                added_gutter_bg: Color::Rgb(40, 70, 50),
-                added_gutter_fg: Color::Rgb(166, 227, 161), // green
-                deleted_bg: Color::Rgb(45, 30, 35),
-                deleted_gutter_bg: Color::Rgb(70, 40, 50),
-                deleted_gutter_fg: Color::Rgb(243, 139, 168), // red
-                context_bg: Color::Rgb(30, 30, 46),           // base
-                empty_placeholder_fg: Color::Rgb(69, 71, 90), // surface1
-                added_word_bg: Color::Rgb(50, 90, 60),
-                deleted_word_bg: Color::Rgb(100, 50, 60),
+            DiffColors {
+                added_bg: rgb(0x1E2823),
+                added_gutter_bg: rgb(0x284632),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x2D1E23),
+                deleted_gutter_bg: rgb(0x462832),
+                deleted_gutter_fg: red,
+                context_bg: base,
+                empty_placeholder_fg: surface1,
+                added_word_bg: rgb(0x325A3C),
+                deleted_word_bg: rgb(0x64323C),
+                selection_tint: blue,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(137, 180, 250),   // blue
-                border_unfocused: Color::Rgb(69, 71, 90),    // surface1
-                text_primary: Color::Rgb(205, 214, 244),     // text
-                text_secondary: Color::Rgb(166, 173, 200),   // subtext0
-                text_muted: Color::Rgb(108, 112, 134),       // overlay0
-                line_number: Color::Rgb(88, 91, 112),        // overlay0
-                bg: Color::Rgb(24, 24, 37),                  // mantle
-                code_bg: Color::Rgb(49, 50, 68),             // surface0
-                footer_branch_bg: Color::Rgb(49, 50, 68),    // surface0
-                footer_branch_fg: Color::Rgb(137, 180, 250), // blue
-                status_added: Color::Rgb(166, 227, 161),     // green
-                status_modified: Color::Rgb(249, 226, 175),  // yellow
-                status_deleted: Color::Rgb(243, 139, 168),   // red
-                stats_added: Color::Rgb(166, 227, 161),
-                stats_removed: Color::Rgb(243, 139, 168),
-                selection_bg: Color::Rgb(137, 180, 250),
-                selection_fg: Color::Rgb(30, 30, 46),
-                highlight: Color::Rgb(249, 226, 175),
-                viewed: Color::Rgb(166, 227, 161),
-                watching: Color::Rgb(249, 226, 175),
-                search_match_bg: Color::Rgb(249, 226, 175),
-                search_match_fg: Color::Rgb(30, 30, 46),
-                search_current_bg: Color::Rgb(250, 179, 135),
-                search_current_fg: Color::Rgb(30, 30, 46),
+            SyntaxColors {
+                comment: overlay0,
+                keyword: rgb(0xCBA6F7),
+                string: green,
+                number: peach,
+                function: blue,
+                function_macro: rgb(0x94E2D5),
+                r#type: yellow,
+                variable_builtin: red,
+                variable_member: rgb(0x74C7EC),
+                module: peach,
+                operator: rgb(0x89DCEB),
+                tag: green,
+                attribute: blue,
+                label: rgb(0xF5C2E7),
+                punctuation: subtext0,
+                default_text: text,
             },
-        }
+        )
     }
 
     pub fn catppuccin_latte() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(140, 143, 161),        // overlay0
-                keyword: Color::Rgb(136, 57, 239),         // mauve
-                string: Color::Rgb(64, 160, 43),           // green
-                number: Color::Rgb(254, 100, 11),          // peach
-                function: Color::Rgb(30, 102, 245),        // blue
-                function_macro: Color::Rgb(23, 146, 153),  // teal
-                r#type: Color::Rgb(223, 142, 29),          // yellow
-                variable_builtin: Color::Rgb(210, 15, 57), // red
-                variable_member: Color::Rgb(32, 159, 181), // sapphire
-                module: Color::Rgb(254, 100, 11),          // peach
-                operator: Color::Rgb(4, 165, 229),         // sky
-                tag: Color::Rgb(64, 160, 43),              // green
-                attribute: Color::Rgb(30, 102, 245),       // blue
-                label: Color::Rgb(234, 118, 203),          // pink
-                punctuation: Color::Rgb(92, 95, 119),      // subtext0
-                default_text: Color::Rgb(76, 79, 105),     // text
-            },
-            diff: DiffColors {
-                added_bg: Color::Rgb(230, 250, 235),
-                added_gutter_bg: Color::Rgb(190, 235, 200),
-                added_gutter_fg: Color::Rgb(64, 160, 43),
-                deleted_bg: Color::Rgb(255, 235, 235),
-                deleted_gutter_bg: Color::Rgb(250, 200, 200),
-                deleted_gutter_fg: Color::Rgb(210, 15, 57),
-                context_bg: Color::Rgb(239, 241, 245), // base
-                empty_placeholder_fg: Color::Rgb(188, 192, 204), // surface1
-                added_word_bg: Color::Rgb(160, 230, 180),
-                deleted_word_bg: Color::Rgb(255, 180, 180),
-            },
-            ui: UiColors {
-                border_focused: Color::Rgb(30, 102, 245),
-                border_unfocused: Color::Rgb(188, 192, 204),
-                text_primary: Color::Rgb(76, 79, 105),
-                text_secondary: Color::Rgb(92, 95, 119),
-                text_muted: Color::Rgb(140, 143, 161),
-                line_number: Color::Rgb(140, 143, 161),
-                bg: Color::Rgb(230, 233, 239),
-                code_bg: Color::Rgb(204, 208, 218),
-                footer_branch_bg: Color::Rgb(204, 208, 218),
-                footer_branch_fg: Color::Rgb(30, 102, 245),
-                status_added: Color::Rgb(64, 160, 43),
-                status_modified: Color::Rgb(223, 142, 29),
-                status_deleted: Color::Rgb(210, 15, 57),
-                stats_added: Color::Rgb(64, 160, 43),
-                stats_removed: Color::Rgb(210, 15, 57),
-                selection_bg: Color::Rgb(30, 102, 245),
-                selection_fg: Color::White,
-                highlight: Color::Rgb(223, 142, 29),
-                viewed: Color::Rgb(64, 160, 43),
-                watching: Color::Rgb(223, 142, 29),
-                search_match_bg: Color::Rgb(223, 142, 29),
-                search_match_fg: Color::White,
-                search_current_bg: Color::Rgb(254, 100, 11),
+        let mantle = rgb(0xE6E9EF);
+        let base = rgb(0xEFF1F5);
+        let surface0 = rgb(0xCCD0DA);
+        let surface1 = rgb(0xBCC0CC);
+        let overlay0 = rgb(0x8C8FA1);
+        let subtext0 = rgb(0x5C5F77);
+        let text = rgb(0x4C4F69);
+        let blue = rgb(0x1E66F5);
+        let green = rgb(0x40A02B);
+        let yellow = rgb(0xDF8E1D);
+        let peach = rgb(0xFE640B);
+        let red = rgb(0xD20F39);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Light,
+                bg: base,
+                surface_code: mantle,
+                surface_inline_code: rgb(0xDCE0E8),
+                surface_raised: surface0,
+                border: surface1,
+                border_focused: blue,
+                text_primary: text,
+                text_secondary: subtext0,
+                text_muted: overlay0,
+                line_number: overlay0,
+                accent: blue,
+                accent_muted: blend(base, blue, 65),
+                inline_code_fg: peach,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(base, yellow, 35),
+                search_match_fg: text,
+                search_current_bg: peach,
                 search_current_fg: Color::White,
             },
-        }
+            DiffColors {
+                added_bg: rgb(0xE6FAEB),
+                added_gutter_bg: rgb(0xBEEBC8),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0xFFEBEB),
+                deleted_gutter_bg: rgb(0xFAC8C8),
+                deleted_gutter_fg: red,
+                context_bg: mantle,
+                empty_placeholder_fg: surface1,
+                added_word_bg: rgb(0xA0E6B4),
+                deleted_word_bg: rgb(0xFFB4B4),
+                selection_tint: blue,
+            },
+            SyntaxColors {
+                comment: overlay0,
+                keyword: rgb(0x8839EF),
+                string: green,
+                number: peach,
+                function: blue,
+                function_macro: rgb(0x179299),
+                r#type: yellow,
+                variable_builtin: red,
+                variable_member: rgb(0x209FB5),
+                module: peach,
+                operator: rgb(0x04A5E5),
+                tag: green,
+                attribute: blue,
+                label: rgb(0xEA76CB),
+                punctuation: subtext0,
+                default_text: text,
+            },
+        )
     }
 
     pub fn dracula() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(98, 114, 164),           // comment
-                keyword: Color::Rgb(255, 121, 198),          // pink
-                string: Color::Rgb(241, 250, 140),           // yellow
-                number: Color::Rgb(189, 147, 249),           // purple
-                function: Color::Rgb(80, 250, 123),          // green
-                function_macro: Color::Rgb(139, 233, 253),   // cyan
-                r#type: Color::Rgb(139, 233, 253),           // cyan
-                variable_builtin: Color::Rgb(255, 184, 108), // orange
-                variable_member: Color::Rgb(248, 248, 242),  // foreground
-                module: Color::Rgb(255, 184, 108),           // orange
-                operator: Color::Rgb(255, 121, 198),         // pink
-                tag: Color::Rgb(255, 121, 198),              // pink
-                attribute: Color::Rgb(80, 250, 123),         // green
-                label: Color::Rgb(255, 184, 108),            // orange
-                punctuation: Color::Rgb(248, 248, 242),      // foreground
-                default_text: Color::Rgb(248, 248, 242),     // foreground
+        let bg = rgb(0x21222C);
+        let base = rgb(0x282A36);
+        let current = rgb(0x44475A);
+        let comment = rgb(0x6272A4);
+        let fg = rgb(0xF8F8F2);
+        let purple = rgb(0xBD93F9);
+        let green = rgb(0x50FA7B);
+        let orange = rgb(0xFFB86C);
+        let yellow = rgb(0xF1FA8C);
+        let red = rgb(0xFF5555);
+        let pink = rgb(0xFF79C6);
+        let cyan = rgb(0x8BE9FD);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg,
+                surface_code: base,
+                surface_inline_code: rgb(0x2E303E),
+                surface_raised: current,
+                border: current,
+                border_focused: blend(bg, purple, 60),
+                text_primary: fg,
+                text_secondary: rgb(0xD6D6CE),
+                text_muted: comment,
+                line_number: comment,
+                accent: purple,
+                accent_muted: blend(bg, purple, 70),
+                inline_code_fg: orange,
+                added: green,
+                modified: orange,
+                deleted: red,
+                search_match_bg: blend(bg, yellow, 25),
+                search_match_fg: fg,
+                search_current_bg: orange,
+                search_current_fg: base,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(35, 50, 40),
-                added_gutter_bg: Color::Rgb(40, 80, 50),
-                added_gutter_fg: Color::Rgb(80, 250, 123),
-                deleted_bg: Color::Rgb(50, 35, 40),
-                deleted_gutter_bg: Color::Rgb(80, 40, 50),
-                deleted_gutter_fg: Color::Rgb(255, 85, 85),
-                context_bg: Color::Rgb(40, 42, 54), // background
-                empty_placeholder_fg: Color::Rgb(68, 71, 90), // current line
-                added_word_bg: Color::Rgb(50, 100, 60),
-                deleted_word_bg: Color::Rgb(100, 50, 60),
+            DiffColors {
+                added_bg: rgb(0x233228),
+                added_gutter_bg: rgb(0x285032),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x322328),
+                deleted_gutter_bg: rgb(0x502832),
+                deleted_gutter_fg: red,
+                context_bg: base,
+                empty_placeholder_fg: current,
+                added_word_bg: rgb(0x32643C),
+                deleted_word_bg: rgb(0x64323C),
+                selection_tint: purple,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(189, 147, 249), // purple
-                border_unfocused: Color::Rgb(68, 71, 90),
-                text_primary: Color::Rgb(248, 248, 242),
-                text_secondary: Color::Rgb(189, 147, 249),
-                text_muted: Color::Rgb(98, 114, 164),
-                line_number: Color::Rgb(98, 114, 164),
-                bg: Color::Rgb(33, 34, 44),
-                code_bg: Color::Rgb(52, 55, 70),
-                footer_branch_bg: Color::Rgb(68, 71, 90),
-                footer_branch_fg: Color::Rgb(189, 147, 249),
-                status_added: Color::Rgb(80, 250, 123),
-                status_modified: Color::Rgb(255, 184, 108),
-                status_deleted: Color::Rgb(255, 85, 85),
-                stats_added: Color::Rgb(80, 250, 123),
-                stats_removed: Color::Rgb(255, 85, 85),
-                selection_bg: Color::Rgb(189, 147, 249),
-                selection_fg: Color::Rgb(40, 42, 54),
-                highlight: Color::Rgb(241, 250, 140),
-                viewed: Color::Rgb(80, 250, 123),
-                watching: Color::Rgb(255, 184, 108),
-                search_match_bg: Color::Rgb(241, 250, 140),
-                search_match_fg: Color::Rgb(40, 42, 54),
-                search_current_bg: Color::Rgb(255, 184, 108),
-                search_current_fg: Color::Rgb(40, 42, 54),
+            SyntaxColors {
+                comment,
+                keyword: pink,
+                string: yellow,
+                number: purple,
+                function: green,
+                function_macro: cyan,
+                r#type: cyan,
+                variable_builtin: orange,
+                variable_member: fg,
+                module: orange,
+                operator: pink,
+                tag: pink,
+                attribute: green,
+                label: orange,
+                punctuation: fg,
+                default_text: fg,
             },
-        }
+        )
     }
 
     pub fn nord() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(76, 86, 106),           // nord3
-                keyword: Color::Rgb(129, 161, 193),         // nord9
-                string: Color::Rgb(163, 190, 140),          // nord14
-                number: Color::Rgb(180, 142, 173),          // nord15
-                function: Color::Rgb(136, 192, 208),        // nord8
-                function_macro: Color::Rgb(143, 188, 187),  // nord7
-                r#type: Color::Rgb(235, 203, 139),          // nord13
-                variable_builtin: Color::Rgb(191, 97, 106), // nord11
-                variable_member: Color::Rgb(216, 222, 233), // nord4
-                module: Color::Rgb(208, 135, 112),          // nord12
-                operator: Color::Rgb(129, 161, 193),        // nord9
-                tag: Color::Rgb(129, 161, 193),             // nord9
-                attribute: Color::Rgb(136, 192, 208),       // nord8
-                label: Color::Rgb(208, 135, 112),           // nord12
-                punctuation: Color::Rgb(216, 222, 233),     // nord4
-                default_text: Color::Rgb(236, 239, 244),    // nord6
+        let nord0 = rgb(0x2E3440);
+        let nord1 = rgb(0x3B4252);
+        let nord2 = rgb(0x434C5E);
+        let nord3 = rgb(0x4C566A);
+        let nord4 = rgb(0xD8DEE9);
+        let nord6 = rgb(0xECEFF4);
+        let nord8 = rgb(0x88C0D0);
+        let nord11 = rgb(0xBF616A);
+        let nord12 = rgb(0xD08770);
+        let nord13 = rgb(0xEBCB8B);
+        let nord14 = rgb(0xA3BE8C);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg: nord0,
+                surface_code: rgb(0x343B49),
+                surface_inline_code: nord1,
+                surface_raised: nord2,
+                border: nord2,
+                border_focused: blend(nord0, nord8, 60),
+                text_primary: nord6,
+                text_secondary: nord4,
+                text_muted: rgb(0x7B88A1),
+                line_number: nord3,
+                accent: nord8,
+                accent_muted: blend(nord0, nord8, 70),
+                inline_code_fg: nord12,
+                added: nord14,
+                modified: nord13,
+                deleted: nord11,
+                search_match_bg: blend(nord0, nord13, 28),
+                search_match_fg: nord6,
+                search_current_bg: nord12,
+                search_current_fg: nord0,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(40, 55, 50),
-                added_gutter_bg: Color::Rgb(50, 75, 60),
-                added_gutter_fg: Color::Rgb(163, 190, 140), // nord14
-                deleted_bg: Color::Rgb(55, 45, 50),
-                deleted_gutter_bg: Color::Rgb(75, 55, 60),
-                deleted_gutter_fg: Color::Rgb(191, 97, 106), // nord11
-                context_bg: Color::Rgb(46, 52, 64),          // nord0
-                empty_placeholder_fg: Color::Rgb(59, 66, 82), // nord1
-                added_word_bg: Color::Rgb(60, 100, 75),
-                deleted_word_bg: Color::Rgb(110, 65, 70),
+            DiffColors {
+                added_bg: rgb(0x283732),
+                added_gutter_bg: rgb(0x324B3C),
+                added_gutter_fg: nord14,
+                deleted_bg: rgb(0x372D32),
+                deleted_gutter_bg: rgb(0x4B373C),
+                deleted_gutter_fg: nord11,
+                context_bg: nord1,
+                empty_placeholder_fg: nord1,
+                added_word_bg: rgb(0x3C644B),
+                deleted_word_bg: rgb(0x6E4146),
+                selection_tint: nord8,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(136, 192, 208), // nord8
-                border_unfocused: Color::Rgb(59, 66, 82),  // nord1
-                text_primary: Color::Rgb(236, 239, 244),   // nord6
-                text_secondary: Color::Rgb(216, 222, 233), // nord4
-                text_muted: Color::Rgb(76, 86, 106),       // nord3
-                line_number: Color::Rgb(76, 86, 106),
-                bg: Color::Rgb(59, 66, 82),               // nord1
-                code_bg: Color::Rgb(46, 52, 64),          // nord0
-                footer_branch_bg: Color::Rgb(67, 76, 94), // nord2
-                footer_branch_fg: Color::Rgb(136, 192, 208),
-                status_added: Color::Rgb(163, 190, 140),
-                status_modified: Color::Rgb(235, 203, 139),
-                status_deleted: Color::Rgb(191, 97, 106),
-                stats_added: Color::Rgb(163, 190, 140),
-                stats_removed: Color::Rgb(191, 97, 106),
-                selection_bg: Color::Rgb(136, 192, 208),
-                selection_fg: Color::Rgb(46, 52, 64),
-                highlight: Color::Rgb(235, 203, 139),
-                viewed: Color::Rgb(163, 190, 140),
-                watching: Color::Rgb(235, 203, 139),
-                search_match_bg: Color::Rgb(235, 203, 139),
-                search_match_fg: Color::Rgb(46, 52, 64),
-                search_current_bg: Color::Rgb(208, 135, 112),
-                search_current_fg: Color::Rgb(46, 52, 64),
+            SyntaxColors {
+                comment: nord3,
+                keyword: rgb(0x81A1C1),
+                string: nord14,
+                number: rgb(0xB48EAD),
+                function: nord8,
+                function_macro: rgb(0x8FBCBB),
+                r#type: nord13,
+                variable_builtin: nord11,
+                variable_member: nord4,
+                module: nord12,
+                operator: rgb(0x81A1C1),
+                tag: rgb(0x81A1C1),
+                attribute: nord8,
+                label: nord12,
+                punctuation: nord4,
+                default_text: nord6,
             },
-        }
+        )
     }
 
     pub fn gruvbox_dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(146, 131, 116),         // gray
-                keyword: Color::Rgb(251, 73, 52),           // red
-                string: Color::Rgb(184, 187, 38),           // green
-                number: Color::Rgb(211, 134, 155),          // purple
-                function: Color::Rgb(184, 187, 38),         // green
-                function_macro: Color::Rgb(142, 192, 124),  // aqua
-                r#type: Color::Rgb(250, 189, 47),           // yellow
-                variable_builtin: Color::Rgb(254, 128, 25), // orange
-                variable_member: Color::Rgb(235, 219, 178), // fg
-                module: Color::Rgb(254, 128, 25),           // orange
-                operator: Color::Rgb(251, 73, 52),          // red
-                tag: Color::Rgb(142, 192, 124),             // aqua
-                attribute: Color::Rgb(131, 165, 152),       // blue
-                label: Color::Rgb(254, 128, 25),            // orange
-                punctuation: Color::Rgb(235, 219, 178),     // fg
-                default_text: Color::Rgb(235, 219, 178),    // fg
+        let bg = rgb(0x282828);
+        let bg1 = rgb(0x3C3836);
+        let bg2 = rgb(0x504945);
+        let gray = rgb(0x928374);
+        let fg = rgb(0xEBDBB2);
+        let fg2 = rgb(0xD5C4A1);
+        let yellow = rgb(0xFABD2F);
+        let orange = rgb(0xFE8019);
+        let green = rgb(0xB8BB26);
+        let red = rgb(0xFB4934);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg,
+                surface_code: rgb(0x32302F),
+                surface_inline_code: bg1,
+                surface_raised: bg1,
+                border: bg2,
+                border_focused: blend(bg, yellow, 60),
+                text_primary: fg,
+                text_secondary: fg2,
+                text_muted: gray,
+                line_number: rgb(0x7C6F64),
+                accent: yellow,
+                accent_muted: blend(bg, yellow, 70),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(bg, yellow, 28),
+                search_match_fg: fg,
+                search_current_bg: orange,
+                search_current_fg: bg,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(40, 50, 35),
-                added_gutter_bg: Color::Rgb(60, 80, 50),
-                added_gutter_fg: Color::Rgb(184, 187, 38),
-                deleted_bg: Color::Rgb(55, 35, 35),
-                deleted_gutter_bg: Color::Rgb(85, 50, 50),
-                deleted_gutter_fg: Color::Rgb(251, 73, 52),
-                context_bg: Color::Rgb(40, 40, 40),           // bg
-                empty_placeholder_fg: Color::Rgb(60, 56, 54), // bg1
-                added_word_bg: Color::Rgb(70, 100, 55),
-                deleted_word_bg: Color::Rgb(115, 55, 50),
+            DiffColors {
+                added_bg: rgb(0x283223),
+                added_gutter_bg: rgb(0x3C5032),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x372323),
+                deleted_gutter_bg: rgb(0x553232),
+                deleted_gutter_fg: red,
+                context_bg: rgb(0x32302F),
+                empty_placeholder_fg: bg1,
+                added_word_bg: rgb(0x466437),
+                deleted_word_bg: rgb(0x733732),
+                selection_tint: yellow,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(250, 189, 47), // yellow
-                border_unfocused: Color::Rgb(80, 73, 69), // bg2
-                text_primary: Color::Rgb(235, 219, 178),
-                text_secondary: Color::Rgb(213, 196, 161),
-                text_muted: Color::Rgb(146, 131, 116),
-                line_number: Color::Rgb(124, 111, 100),
-                bg: Color::Rgb(50, 48, 47),
-                code_bg: Color::Rgb(40, 40, 40),
-                footer_branch_bg: Color::Rgb(80, 73, 69),
-                footer_branch_fg: Color::Rgb(250, 189, 47),
-                status_added: Color::Rgb(184, 187, 38),
-                status_modified: Color::Rgb(250, 189, 47),
-                status_deleted: Color::Rgb(251, 73, 52),
-                stats_added: Color::Rgb(184, 187, 38),
-                stats_removed: Color::Rgb(251, 73, 52),
-                selection_bg: Color::Rgb(250, 189, 47),
-                selection_fg: Color::Rgb(40, 40, 40),
-                highlight: Color::Rgb(250, 189, 47),
-                viewed: Color::Rgb(184, 187, 38),
-                watching: Color::Rgb(250, 189, 47),
-                search_match_bg: Color::Rgb(250, 189, 47),
-                search_match_fg: Color::Rgb(40, 40, 40),
-                search_current_bg: Color::Rgb(254, 128, 25),
-                search_current_fg: Color::Rgb(40, 40, 40),
+            SyntaxColors {
+                comment: gray,
+                keyword: red,
+                string: green,
+                number: rgb(0xD3869B),
+                function: green,
+                function_macro: rgb(0x8EC07C),
+                r#type: yellow,
+                variable_builtin: orange,
+                variable_member: fg,
+                module: orange,
+                operator: red,
+                tag: rgb(0x8EC07C),
+                attribute: rgb(0x83A598),
+                label: orange,
+                punctuation: fg,
+                default_text: fg,
             },
-        }
+        )
     }
 
     pub fn gruvbox_light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(146, 131, 116),
-                keyword: Color::Rgb(204, 36, 29),          // red
-                string: Color::Rgb(152, 151, 26),          // green
-                number: Color::Rgb(177, 98, 134),          // purple
-                function: Color::Rgb(152, 151, 26),        // green
-                function_macro: Color::Rgb(104, 157, 106), // aqua
-                r#type: Color::Rgb(215, 153, 33),          // yellow
-                variable_builtin: Color::Rgb(214, 93, 14), // orange
-                variable_member: Color::Rgb(60, 56, 54),   // fg
-                module: Color::Rgb(214, 93, 14),           // orange
-                operator: Color::Rgb(204, 36, 29),         // red
-                tag: Color::Rgb(104, 157, 106),            // aqua
-                attribute: Color::Rgb(69, 133, 136),       // blue
-                label: Color::Rgb(214, 93, 14),            // orange
-                punctuation: Color::Rgb(60, 56, 54),       // fg
-                default_text: Color::Rgb(60, 56, 54),      // fg
-            },
-            diff: DiffColors {
-                added_bg: Color::Rgb(235, 250, 230),
-                added_gutter_bg: Color::Rgb(200, 230, 190),
-                added_gutter_fg: Color::Rgb(152, 151, 26),
-                deleted_bg: Color::Rgb(255, 240, 235),
-                deleted_gutter_bg: Color::Rgb(250, 210, 200),
-                deleted_gutter_fg: Color::Rgb(204, 36, 29),
-                context_bg: Color::Rgb(251, 241, 199), // bg
-                empty_placeholder_fg: Color::Rgb(213, 196, 161), // bg2
-                added_word_bg: Color::Rgb(180, 235, 165),
-                deleted_word_bg: Color::Rgb(255, 195, 180),
-            },
-            ui: UiColors {
-                border_focused: Color::Rgb(69, 133, 136), // blue
-                border_unfocused: Color::Rgb(213, 196, 161),
-                text_primary: Color::Rgb(60, 56, 54),
-                text_secondary: Color::Rgb(80, 73, 69),
-                text_muted: Color::Rgb(146, 131, 116),
-                line_number: Color::Rgb(146, 131, 116),
-                bg: Color::Rgb(235, 219, 178),
-                code_bg: Color::Rgb(251, 241, 199),
-                footer_branch_bg: Color::Rgb(213, 196, 161),
-                footer_branch_fg: Color::Rgb(69, 133, 136),
-                status_added: Color::Rgb(152, 151, 26),
-                status_modified: Color::Rgb(215, 153, 33),
-                status_deleted: Color::Rgb(204, 36, 29),
-                stats_added: Color::Rgb(152, 151, 26),
-                stats_removed: Color::Rgb(204, 36, 29),
-                selection_bg: Color::Rgb(69, 133, 136),
-                selection_fg: Color::White,
-                highlight: Color::Rgb(215, 153, 33),
-                viewed: Color::Rgb(152, 151, 26),
-                watching: Color::Rgb(215, 153, 33),
-                search_match_bg: Color::Rgb(215, 153, 33),
-                search_match_fg: Color::White,
-                search_current_bg: Color::Rgb(214, 93, 14),
+        let bg = rgb(0xFBF1C7);
+        let bg1 = rgb(0xEBDBB2);
+        let bg2 = rgb(0xD5C4A1);
+        let gray = rgb(0x928374);
+        let fg = rgb(0x3C3836);
+        let fg2 = rgb(0x504945);
+        let yellow = rgb(0xB57614);
+        let orange = rgb(0xAF3A03);
+        let green = rgb(0x79740E);
+        let red = rgb(0xCC241D);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Light,
+                bg,
+                surface_code: rgb(0xF2E5BC),
+                surface_inline_code: bg1,
+                surface_raised: bg1,
+                border: bg2,
+                border_focused: yellow,
+                text_primary: fg,
+                text_secondary: fg2,
+                text_muted: gray,
+                line_number: gray,
+                accent: yellow,
+                accent_muted: blend(bg, yellow, 65),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(bg, yellow, 35),
+                search_match_fg: fg,
+                search_current_bg: orange,
                 search_current_fg: Color::White,
             },
-        }
+            DiffColors {
+                added_bg: rgb(0xEBFAE6),
+                added_gutter_bg: rgb(0xC8E6BE),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0xFFF0EB),
+                deleted_gutter_bg: rgb(0xFAD2C8),
+                deleted_gutter_fg: red,
+                context_bg: rgb(0xF2E5BC),
+                empty_placeholder_fg: bg2,
+                added_word_bg: rgb(0xB4EBA5),
+                deleted_word_bg: rgb(0xFFC3B4),
+                selection_tint: yellow,
+            },
+            SyntaxColors {
+                comment: gray,
+                keyword: red,
+                string: green,
+                number: rgb(0xB16286),
+                function: green,
+                function_macro: rgb(0x689D6A),
+                r#type: yellow,
+                variable_builtin: orange,
+                variable_member: fg,
+                module: orange,
+                operator: red,
+                tag: rgb(0x689D6A),
+                attribute: rgb(0x458588),
+                label: orange,
+                punctuation: fg,
+                default_text: fg,
+            },
+        )
     }
 
     pub fn one_dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(92, 99, 112),            // comment grey
-                keyword: Color::Rgb(198, 120, 221),          // purple
-                string: Color::Rgb(152, 195, 121),           // green
-                number: Color::Rgb(209, 154, 102),           // orange
-                function: Color::Rgb(97, 175, 239),          // blue
-                function_macro: Color::Rgb(86, 182, 194),    // cyan
-                r#type: Color::Rgb(229, 192, 123),           // yellow
-                variable_builtin: Color::Rgb(224, 108, 117), // red
-                variable_member: Color::Rgb(171, 178, 191),  // fg
-                module: Color::Rgb(209, 154, 102),           // orange
-                operator: Color::Rgb(198, 120, 221),         // purple
-                tag: Color::Rgb(224, 108, 117),              // red
-                attribute: Color::Rgb(209, 154, 102),        // orange
-                label: Color::Rgb(209, 154, 102),            // orange
-                punctuation: Color::Rgb(171, 178, 191),      // fg
-                default_text: Color::Rgb(171, 178, 191),     // fg
+        let bg = rgb(0x21252B);
+        let base = rgb(0x282C34);
+        let gutter = rgb(0x3E4451);
+        let comment = rgb(0x5C6370);
+        let fg = rgb(0xABB2BF);
+        let blue = rgb(0x61AFEF);
+        let green = rgb(0x98C379);
+        let yellow = rgb(0xE5C07B);
+        let orange = rgb(0xD19A66);
+        let red = rgb(0xE06C75);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg,
+                surface_code: base,
+                surface_inline_code: rgb(0x2E333D),
+                surface_raised: gutter,
+                border: gutter,
+                border_focused: blend(bg, blue, 60),
+                text_primary: fg,
+                text_secondary: rgb(0x989FAC),
+                text_muted: comment,
+                line_number: rgb(0x4C5263),
+                accent: blue,
+                accent_muted: blend(bg, blue, 70),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(bg, yellow, 28),
+                search_match_fg: fg,
+                search_current_bg: orange,
+                search_current_fg: base,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(35, 50, 40),
-                added_gutter_bg: Color::Rgb(50, 80, 55),
-                added_gutter_fg: Color::Rgb(152, 195, 121),
-                deleted_bg: Color::Rgb(50, 35, 38),
-                deleted_gutter_bg: Color::Rgb(80, 50, 55),
-                deleted_gutter_fg: Color::Rgb(224, 108, 117),
-                context_bg: Color::Rgb(40, 44, 52),           // bg
-                empty_placeholder_fg: Color::Rgb(62, 68, 81), // gutter
-                added_word_bg: Color::Rgb(55, 100, 65),
-                deleted_word_bg: Color::Rgb(110, 55, 60),
+            DiffColors {
+                added_bg: rgb(0x233228),
+                added_gutter_bg: rgb(0x325037),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x322326),
+                deleted_gutter_bg: rgb(0x503237),
+                deleted_gutter_fg: red,
+                context_bg: base,
+                empty_placeholder_fg: gutter,
+                added_word_bg: rgb(0x376441),
+                deleted_word_bg: rgb(0x6E373C),
+                selection_tint: blue,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(97, 175, 239), // blue
-                border_unfocused: Color::Rgb(62, 68, 81),
-                text_primary: Color::Rgb(171, 178, 191),
-                text_secondary: Color::Rgb(152, 159, 172),
-                text_muted: Color::Rgb(92, 99, 112),
-                line_number: Color::Rgb(76, 82, 99),
-                bg: Color::Rgb(33, 37, 43),
-                code_bg: Color::Rgb(48, 53, 64),
-                footer_branch_bg: Color::Rgb(62, 68, 81),
-                footer_branch_fg: Color::Rgb(97, 175, 239),
-                status_added: Color::Rgb(152, 195, 121),
-                status_modified: Color::Rgb(229, 192, 123),
-                status_deleted: Color::Rgb(224, 108, 117),
-                stats_added: Color::Rgb(152, 195, 121),
-                stats_removed: Color::Rgb(224, 108, 117),
-                selection_bg: Color::Rgb(97, 175, 239),
-                selection_fg: Color::Rgb(40, 44, 52),
-                highlight: Color::Rgb(229, 192, 123),
-                viewed: Color::Rgb(152, 195, 121),
-                watching: Color::Rgb(229, 192, 123),
-                search_match_bg: Color::Rgb(229, 192, 123),
-                search_match_fg: Color::Rgb(40, 44, 52),
-                search_current_bg: Color::Rgb(209, 154, 102),
-                search_current_fg: Color::Rgb(40, 44, 52),
+            SyntaxColors {
+                comment,
+                keyword: rgb(0xC678DD),
+                string: green,
+                number: orange,
+                function: blue,
+                function_macro: rgb(0x56B6C2),
+                r#type: yellow,
+                variable_builtin: red,
+                variable_member: fg,
+                module: orange,
+                operator: rgb(0xC678DD),
+                tag: red,
+                attribute: orange,
+                label: orange,
+                punctuation: fg,
+                default_text: fg,
             },
-        }
+        )
     }
 
     pub fn solarized_dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(88, 110, 117),          // base01
-                keyword: Color::Rgb(133, 153, 0),           // green
-                string: Color::Rgb(42, 161, 152),           // cyan
-                number: Color::Rgb(108, 113, 196),          // violet
-                function: Color::Rgb(38, 139, 210),         // blue
-                function_macro: Color::Rgb(211, 54, 130),   // magenta
-                r#type: Color::Rgb(181, 137, 0),            // yellow
-                variable_builtin: Color::Rgb(203, 75, 22),  // orange
-                variable_member: Color::Rgb(147, 161, 161), // base1
-                module: Color::Rgb(203, 75, 22),            // orange
-                operator: Color::Rgb(133, 153, 0),          // green
-                tag: Color::Rgb(38, 139, 210),              // blue
-                attribute: Color::Rgb(42, 161, 152),        // cyan
-                label: Color::Rgb(203, 75, 22),             // orange
-                punctuation: Color::Rgb(131, 148, 150),     // base0
-                default_text: Color::Rgb(131, 148, 150),    // base0
+        let base03 = rgb(0x002B36);
+        let base02 = rgb(0x073642);
+        let base01 = rgb(0x586E75);
+        let base0 = rgb(0x839496);
+        let base1 = rgb(0x93A1A1);
+        let yellow = rgb(0xB58900);
+        let orange = rgb(0xCB4B16);
+        let red = rgb(0xDC322F);
+        let blue = rgb(0x268BD2);
+        let green = rgb(0x859900);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg: base03,
+                surface_code: base02,
+                surface_inline_code: rgb(0x0B414F),
+                surface_raised: base02,
+                border: rgb(0x194B57),
+                border_focused: blend(base03, blue, 60),
+                text_primary: base1,
+                text_secondary: base0,
+                text_muted: base01,
+                line_number: base01,
+                accent: blue,
+                accent_muted: blend(base03, blue, 70),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(base03, yellow, 30),
+                search_match_fg: base1,
+                search_current_bg: orange,
+                search_current_fg: base03,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(0, 50, 50),
-                added_gutter_bg: Color::Rgb(0, 70, 60),
-                added_gutter_fg: Color::Rgb(133, 153, 0),
-                deleted_bg: Color::Rgb(50, 30, 30),
-                deleted_gutter_bg: Color::Rgb(70, 40, 40),
-                deleted_gutter_fg: Color::Rgb(220, 50, 47),
-                context_bg: Color::Rgb(0, 43, 54), // base03
-                empty_placeholder_fg: Color::Rgb(7, 54, 66), // base02
-                added_word_bg: Color::Rgb(20, 85, 75),
-                deleted_word_bg: Color::Rgb(100, 50, 45),
+            DiffColors {
+                added_bg: rgb(0x003232),
+                added_gutter_bg: rgb(0x00463C),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x321E1E),
+                deleted_gutter_bg: rgb(0x462828),
+                deleted_gutter_fg: red,
+                context_bg: base02,
+                empty_placeholder_fg: base02,
+                added_word_bg: rgb(0x14554B),
+                deleted_word_bg: rgb(0x64322D),
+                selection_tint: blue,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(38, 139, 210), // blue
-                border_unfocused: Color::Rgb(88, 110, 117),
-                text_primary: Color::Rgb(131, 148, 150), // base0
-                text_secondary: Color::Rgb(147, 161, 161), // base1
-                text_muted: Color::Rgb(88, 110, 117),    // base01
-                line_number: Color::Rgb(88, 110, 117),
-                bg: Color::Rgb(7, 54, 66),      // base02
-                code_bg: Color::Rgb(0, 43, 54), // base03
-                footer_branch_bg: Color::Rgb(88, 110, 117),
-                footer_branch_fg: Color::Rgb(38, 139, 210),
-                status_added: Color::Rgb(133, 153, 0),
-                status_modified: Color::Rgb(181, 137, 0),
-                status_deleted: Color::Rgb(220, 50, 47),
-                stats_added: Color::Rgb(133, 153, 0),
-                stats_removed: Color::Rgb(220, 50, 47),
-                selection_bg: Color::Rgb(38, 139, 210),
-                selection_fg: Color::Rgb(0, 43, 54),
-                highlight: Color::Rgb(181, 137, 0),
-                viewed: Color::Rgb(133, 153, 0),
-                watching: Color::Rgb(181, 137, 0),
-                search_match_bg: Color::Rgb(181, 137, 0),
-                search_match_fg: Color::Rgb(0, 43, 54),
-                search_current_bg: Color::Rgb(203, 75, 22),
-                search_current_fg: Color::Rgb(0, 43, 54),
+            SyntaxColors {
+                comment: base01,
+                keyword: green,
+                string: rgb(0x2AA198),
+                number: rgb(0x6C71C4),
+                function: blue,
+                function_macro: rgb(0xD33682),
+                r#type: yellow,
+                variable_builtin: orange,
+                variable_member: base1,
+                module: orange,
+                operator: green,
+                tag: blue,
+                attribute: rgb(0x2AA198),
+                label: orange,
+                punctuation: base0,
+                default_text: base0,
             },
-        }
+        )
     }
 
     pub fn solarized_light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(147, 161, 161),        // base1
-                keyword: Color::Rgb(133, 153, 0),          // green
-                string: Color::Rgb(42, 161, 152),          // cyan
-                number: Color::Rgb(108, 113, 196),         // violet
-                function: Color::Rgb(38, 139, 210),        // blue
-                function_macro: Color::Rgb(211, 54, 130),  // magenta
-                r#type: Color::Rgb(181, 137, 0),           // yellow
-                variable_builtin: Color::Rgb(203, 75, 22), // orange
-                variable_member: Color::Rgb(88, 110, 117), // base01
-                module: Color::Rgb(203, 75, 22),           // orange
-                operator: Color::Rgb(133, 153, 0),         // green
-                tag: Color::Rgb(38, 139, 210),             // blue
-                attribute: Color::Rgb(42, 161, 152),       // cyan
-                label: Color::Rgb(203, 75, 22),            // orange
-                punctuation: Color::Rgb(101, 123, 131),    // base00
-                default_text: Color::Rgb(101, 123, 131),   // base00
-            },
-            diff: DiffColors {
-                added_bg: Color::Rgb(230, 250, 235),
-                added_gutter_bg: Color::Rgb(200, 235, 210),
-                added_gutter_fg: Color::Rgb(133, 153, 0),
-                deleted_bg: Color::Rgb(255, 240, 238),
-                deleted_gutter_bg: Color::Rgb(250, 210, 205),
-                deleted_gutter_fg: Color::Rgb(220, 50, 47),
-                context_bg: Color::Rgb(253, 246, 227), // base3
-                empty_placeholder_fg: Color::Rgb(238, 232, 213), // base2
-                added_word_bg: Color::Rgb(175, 235, 190),
-                deleted_word_bg: Color::Rgb(255, 190, 185),
-            },
-            ui: UiColors {
-                border_focused: Color::Rgb(38, 139, 210),
-                border_unfocused: Color::Rgb(147, 161, 161),
-                text_primary: Color::Rgb(101, 123, 131), // base00
-                text_secondary: Color::Rgb(88, 110, 117), // base01
-                text_muted: Color::Rgb(147, 161, 161),   // base1
-                line_number: Color::Rgb(147, 161, 161),
-                bg: Color::Rgb(238, 232, 213),      // base2
-                code_bg: Color::Rgb(253, 246, 227), // base3
-                footer_branch_bg: Color::Rgb(147, 161, 161),
-                footer_branch_fg: Color::Rgb(38, 139, 210),
-                status_added: Color::Rgb(133, 153, 0),
-                status_modified: Color::Rgb(181, 137, 0),
-                status_deleted: Color::Rgb(220, 50, 47),
-                stats_added: Color::Rgb(133, 153, 0),
-                stats_removed: Color::Rgb(220, 50, 47),
-                selection_bg: Color::Rgb(38, 139, 210),
-                selection_fg: Color::White,
-                highlight: Color::Rgb(181, 137, 0),
-                viewed: Color::Rgb(133, 153, 0),
-                watching: Color::Rgb(181, 137, 0),
-                search_match_bg: Color::Rgb(181, 137, 0),
-                search_match_fg: Color::White,
-                search_current_bg: Color::Rgb(203, 75, 22),
+        let base3 = rgb(0xFDF6E3);
+        let base2 = rgb(0xEEE8D5);
+        let base1 = rgb(0x93A1A1);
+        let base00 = rgb(0x657B83);
+        let base01 = rgb(0x586E75);
+        let yellow = rgb(0xB58900);
+        let orange = rgb(0xCB4B16);
+        let red = rgb(0xDC322F);
+        let blue = rgb(0x268BD2);
+        let green = rgb(0x859900);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Light,
+                bg: base3,
+                surface_code: base2,
+                surface_inline_code: rgb(0xE6DFCB),
+                surface_raised: base2,
+                border: rgb(0xD3CCB8),
+                border_focused: blue,
+                text_primary: base01,
+                text_secondary: base00,
+                text_muted: base1,
+                line_number: base1,
+                accent: blue,
+                accent_muted: blend(base3, blue, 65),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: blend(base3, yellow, 35),
+                search_match_fg: base01,
+                search_current_bg: orange,
                 search_current_fg: Color::White,
             },
-        }
+            DiffColors {
+                added_bg: rgb(0xE6FAEB),
+                added_gutter_bg: rgb(0xC8EBD2),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0xFFF0EE),
+                deleted_gutter_bg: rgb(0xFAD2CD),
+                deleted_gutter_fg: red,
+                context_bg: base2,
+                empty_placeholder_fg: base2,
+                added_word_bg: rgb(0xAFEBBE),
+                deleted_word_bg: rgb(0xFFBEB9),
+                selection_tint: blue,
+            },
+            SyntaxColors {
+                comment: base1,
+                keyword: green,
+                string: rgb(0x2AA198),
+                number: rgb(0x6C71C4),
+                function: blue,
+                function_macro: rgb(0xD33682),
+                r#type: yellow,
+                variable_builtin: orange,
+                variable_member: base01,
+                module: orange,
+                operator: green,
+                tag: blue,
+                attribute: rgb(0x2AA198),
+                label: orange,
+                punctuation: base00,
+                default_text: base00,
+            },
+        )
     }
 
     pub fn flexoki_dark() -> Self {
-        Self {
-            mode: ThemeMode::Dark,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(87, 86, 83),           // tx-3
-                keyword: Color::Rgb(135, 154, 57),         // green-400
-                string: Color::Rgb(58, 169, 159),          // cyan-400
-                number: Color::Rgb(139, 126, 200),         // purple-400
-                function: Color::Rgb(218, 112, 44),        // orange-400
-                function_macro: Color::Rgb(206, 93, 151),  // magenta-400
-                r#type: Color::Rgb(208, 162, 21),          // yellow-400
-                variable_builtin: Color::Rgb(209, 77, 65), // red-400
-                variable_member: Color::Rgb(67, 133, 190), // blue-400
-                module: Color::Rgb(218, 112, 44),          // orange-400
-                operator: Color::Rgb(206, 205, 195),       // tx-2
-                tag: Color::Rgb(135, 154, 57),             // green-400
-                attribute: Color::Rgb(67, 133, 190),       // blue-400
-                label: Color::Rgb(206, 93, 151),           // magenta-400
-                punctuation: Color::Rgb(206, 205, 195),    // tx-2
-                default_text: Color::Rgb(206, 205, 195),   // tx
+        let bg = rgb(0x100F0F);
+        let bg2 = rgb(0x1C1B1A);
+        let ui = rgb(0x282726);
+        let ui2 = rgb(0x343331);
+        let tx = rgb(0xCECDC3);
+        let tx2 = rgb(0xB7B5AC);
+        let tx3 = rgb(0x575653);
+        let cyan = rgb(0x3AA99F);
+        let green = rgb(0x879A39);
+        let yellow = rgb(0xD0A215);
+        let orange = rgb(0xDA702C);
+        let red = rgb(0xD14D41);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Dark,
+                bg,
+                surface_code: bg2,
+                surface_inline_code: rgb(0x222120),
+                surface_raised: ui2,
+                border: ui,
+                border_focused: blend(bg, cyan, 60),
+                text_primary: tx,
+                text_secondary: tx2,
+                text_muted: rgb(0x878580),
+                line_number: tx3,
+                accent: cyan,
+                accent_muted: blend(bg, cyan, 70),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: rgb(0x503D02),
+                search_match_fg: rgb(0xFAEEC6),
+                search_current_bg: orange,
+                search_current_fg: bg,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(26, 30, 12),             // green-950
-                added_gutter_bg: Color::Rgb(49, 61, 7),       // green-850
-                added_gutter_fg: Color::Rgb(135, 154, 57),    // green-400
-                deleted_bg: Color::Rgb(38, 19, 18),           // red-950
-                deleted_gutter_bg: Color::Rgb(85, 27, 24),    // red-850
-                deleted_gutter_fg: Color::Rgb(209, 77, 65),   // red-400
-                context_bg: Color::Rgb(16, 15, 15),           // bg
-                empty_placeholder_fg: Color::Rgb(40, 39, 38), // ui
-                added_word_bg: Color::Rgb(61, 76, 7),         // green-800
-                deleted_word_bg: Color::Rgb(108, 32, 28),     // red-800
+            DiffColors {
+                added_bg: rgb(0x1A1E0C),
+                added_gutter_bg: rgb(0x313D07),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0x261312),
+                deleted_gutter_bg: rgb(0x551B18),
+                deleted_gutter_fg: red,
+                context_bg: bg2,
+                empty_placeholder_fg: ui,
+                added_word_bg: rgb(0x3D4C07),
+                deleted_word_bg: rgb(0x6C201C),
+                selection_tint: cyan,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(58, 169, 159),  // cyan-400
-                border_unfocused: Color::Rgb(40, 39, 38),  // ui
-                text_primary: Color::Rgb(206, 205, 195),   // tx
-                text_secondary: Color::Rgb(183, 181, 172), // tx-2
-                text_muted: Color::Rgb(87, 86, 83),        // tx-3
-                line_number: Color::Rgb(87, 86, 83),       // tx-3
-                bg: Color::Rgb(28, 27, 26),                // bg-2
-                code_bg: Color::Rgb(16, 15, 15),           // bg
-                footer_branch_bg: Color::Rgb(52, 51, 49),  // ui-2
-                footer_branch_fg: Color::Rgb(58, 169, 159),
-                status_added: Color::Rgb(135, 154, 57),
-                status_modified: Color::Rgb(208, 162, 21),
-                status_deleted: Color::Rgb(209, 77, 65),
-                stats_added: Color::Rgb(135, 154, 57),
-                stats_removed: Color::Rgb(209, 77, 65),
-                selection_bg: Color::Rgb(58, 169, 159),
-                selection_fg: Color::Rgb(16, 15, 15),
-                highlight: Color::Rgb(208, 162, 21),
-                viewed: Color::Rgb(135, 154, 57),
-                watching: Color::Rgb(208, 162, 21),
-                search_match_bg: Color::Rgb(80, 61, 2),
-                search_match_fg: Color::Rgb(250, 238, 198),
-                search_current_bg: Color::Rgb(218, 112, 44),
-                search_current_fg: Color::Rgb(16, 15, 15),
+            SyntaxColors {
+                comment: tx3,
+                keyword: green,
+                string: cyan,
+                number: rgb(0x8B7EC8),
+                function: orange,
+                function_macro: rgb(0xCE5D97),
+                r#type: yellow,
+                variable_builtin: red,
+                variable_member: rgb(0x4385BE),
+                module: orange,
+                operator: tx,
+                tag: green,
+                attribute: rgb(0x4385BE),
+                label: rgb(0xCE5D97),
+                punctuation: tx,
+                default_text: tx,
             },
-        }
+        )
     }
 
     pub fn flexoki_light() -> Self {
-        Self {
-            mode: ThemeMode::Light,
-            syntax: SyntaxColors {
-                comment: Color::Rgb(183, 181, 172),        // tx-3
-                keyword: Color::Rgb(102, 128, 11),         // green-600
-                string: Color::Rgb(36, 131, 123),          // cyan-600
-                number: Color::Rgb(94, 64, 157),           // purple-600
-                function: Color::Rgb(188, 82, 21),         // orange-600
-                function_macro: Color::Rgb(160, 47, 111),  // magenta-600
-                r#type: Color::Rgb(173, 131, 1),           // yellow-600
-                variable_builtin: Color::Rgb(175, 48, 41), // red-600
-                variable_member: Color::Rgb(32, 94, 166),  // blue-600
-                module: Color::Rgb(188, 82, 21),           // orange-600
-                operator: Color::Rgb(111, 110, 105),       // tx-2
-                tag: Color::Rgb(102, 128, 11),             // green-600
-                attribute: Color::Rgb(32, 94, 166),        // blue-600
-                label: Color::Rgb(160, 47, 111),           // magenta-600
-                punctuation: Color::Rgb(111, 110, 105),    // tx-2
-                default_text: Color::Rgb(16, 15, 15),      // tx
+        let bg = rgb(0xFFFCF0);
+        let bg2 = rgb(0xF2F0E5);
+        let ui = rgb(0xE6E4D9);
+        let ui2 = rgb(0xDAD8CE);
+        let tx = rgb(0x100F0F);
+        let tx2 = rgb(0x6F6E69);
+        let tx3 = rgb(0x9F9D96);
+        let cyan = rgb(0x24837B);
+        let green = rgb(0x66800B);
+        let yellow = rgb(0xAD8301);
+        let orange = rgb(0xBC5215);
+        let red = rgb(0xAF3029);
+
+        Self::from_palette(
+            Palette {
+                mode: ThemeMode::Light,
+                bg,
+                surface_code: bg2,
+                surface_inline_code: ui,
+                surface_raised: ui2,
+                border: ui,
+                border_focused: cyan,
+                text_primary: tx,
+                text_secondary: tx2,
+                text_muted: tx3,
+                line_number: tx3,
+                accent: cyan,
+                accent_muted: blend(bg, cyan, 65),
+                inline_code_fg: orange,
+                added: green,
+                modified: yellow,
+                deleted: red,
+                search_match_bg: rgb(0xF6E2A0),
+                search_match_fg: tx,
+                search_current_bg: rgb(0xEC8B49),
+                search_current_fg: tx,
             },
-            diff: DiffColors {
-                added_bg: Color::Rgb(237, 238, 207),             // green-50
-                added_gutter_bg: Color::Rgb(205, 213, 151),      // green-150
-                added_gutter_fg: Color::Rgb(102, 128, 11),       // green-600
-                deleted_bg: Color::Rgb(255, 225, 213),           // red-50
-                deleted_gutter_bg: Color::Rgb(253, 178, 162),    // red-150
-                deleted_gutter_fg: Color::Rgb(175, 48, 41),      // red-600
-                context_bg: Color::Rgb(255, 252, 240),           // bg
-                empty_placeholder_fg: Color::Rgb(230, 228, 217), // ui
-                added_word_bg: Color::Rgb(190, 201, 126),        // green-200
-                deleted_word_bg: Color::Rgb(248, 154, 138),      // red-200
+            DiffColors {
+                added_bg: rgb(0xEDEECF),
+                added_gutter_bg: rgb(0xCDD597),
+                added_gutter_fg: green,
+                deleted_bg: rgb(0xFFE1D5),
+                deleted_gutter_bg: rgb(0xFDB2A2),
+                deleted_gutter_fg: red,
+                context_bg: bg2,
+                empty_placeholder_fg: ui,
+                added_word_bg: rgb(0xBEC97E),
+                deleted_word_bg: rgb(0xF89A8A),
+                selection_tint: cyan,
             },
-            ui: UiColors {
-                border_focused: Color::Rgb(36, 131, 123),    // cyan-600
-                border_unfocused: Color::Rgb(230, 228, 217), // ui
-                text_primary: Color::Rgb(16, 15, 15),        // tx
-                text_secondary: Color::Rgb(111, 110, 105),   // tx-2
-                text_muted: Color::Rgb(183, 181, 172),       // tx-3
-                line_number: Color::Rgb(183, 181, 172),      // tx-3
-                bg: Color::Rgb(242, 240, 229),               // bg-2
-                code_bg: Color::Rgb(255, 252, 240),          // bg
-                footer_branch_bg: Color::Rgb(218, 216, 206), // ui-2
-                footer_branch_fg: Color::Rgb(36, 131, 123),
-                status_added: Color::Rgb(102, 128, 11),
-                status_modified: Color::Rgb(173, 131, 1),
-                status_deleted: Color::Rgb(175, 48, 41),
-                stats_added: Color::Rgb(102, 128, 11),
-                stats_removed: Color::Rgb(175, 48, 41),
-                selection_bg: Color::Rgb(36, 131, 123),
-                selection_fg: Color::White,
-                highlight: Color::Rgb(173, 131, 1),
-                viewed: Color::Rgb(102, 128, 11),
-                watching: Color::Rgb(173, 131, 1),
-                search_match_bg: Color::Rgb(246, 226, 160),
-                search_match_fg: Color::Rgb(16, 15, 15),
-                search_current_bg: Color::Rgb(236, 139, 73),
-                search_current_fg: Color::Rgb(16, 15, 15),
+            SyntaxColors {
+                comment: tx3,
+                keyword: green,
+                string: cyan,
+                number: rgb(0x5E409D),
+                function: orange,
+                function_macro: rgb(0xA02F6F),
+                r#type: yellow,
+                variable_builtin: red,
+                variable_member: rgb(0x205EA6),
+                module: orange,
+                operator: tx2,
+                tag: green,
+                attribute: rgb(0x205EA6),
+                label: rgb(0xA02F6F),
+                punctuation: tx2,
+                default_text: tx,
             },
-        }
+        )
     }
 }
 
@@ -999,4 +1227,80 @@ pub fn init(config_theme: Option<&str>) {
 
 pub fn get() -> &'static Theme {
     THEME.get_or_init(|| Theme::from_mode(ThemeMode::detect()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_presets_parse_and_satisfy_rgb_and_brand_invariants() {
+        let cases = [
+            ("default-dark", ThemePreset::DefaultDark, false),
+            ("dark", ThemePreset::DefaultDark, false),
+            ("default-light", ThemePreset::DefaultLight, false),
+            ("light", ThemePreset::DefaultLight, false),
+            ("lumiere-dark", ThemePreset::LumiereDark, true),
+            ("lumiere-light", ThemePreset::LumiereLight, true),
+            ("catppuccin-mocha", ThemePreset::CatppuccinMocha, true),
+            ("catppuccin-latte", ThemePreset::CatppuccinLatte, true),
+            ("dracula", ThemePreset::Dracula, true),
+            ("nord", ThemePreset::Nord, true),
+            ("gruvbox-dark", ThemePreset::GruvboxDark, true),
+            ("gruvbox-light", ThemePreset::GruvboxLight, true),
+            ("one-dark", ThemePreset::OneDark, true),
+            ("solarized-dark", ThemePreset::SolarizedDark, true),
+            ("solarized-light", ThemePreset::SolarizedLight, true),
+            ("flexoki-dark", ThemePreset::FlexokiDark, true),
+            ("flexoki-light", ThemePreset::FlexokiLight, true),
+        ];
+        for (name, expected, explicit_bg) in cases {
+            assert_eq!(name.parse::<ThemePreset>(), Ok(expected), "preset {name}");
+            let theme = Theme::from_preset(expected);
+            if explicit_bg {
+                assert!(
+                    matches!(theme.ui.bg, Color::Rgb(_, _, _)),
+                    "preset {name} should use explicit RGB bg"
+                );
+            } else {
+                assert_eq!(
+                    theme.ui.bg,
+                    Color::Reset,
+                    "default preset {name} should inherit terminal bg"
+                );
+            }
+            for color in [
+                theme.canvas_color(),
+                theme.ui.surface_code,
+                theme.ui.surface_inline_code,
+                theme.ui.selection_bg,
+                theme.ui.border,
+                theme.ui.border_focused,
+                theme.ui.accent,
+                theme.diff.selection_tint,
+            ] {
+                assert!(
+                    matches!(color, Color::Rgb(_, _, _)),
+                    "preset {name} leaked non-RGB color {color:?}"
+                );
+            }
+            let canvas = theme.canvas_color();
+            assert_ne!(theme.ui.surface_code, canvas, "preset {name}");
+            assert_ne!(theme.ui.surface_inline_code, canvas, "preset {name}");
+            assert_ne!(theme.ui.selection_bg, canvas, "preset {name}");
+        }
+        assert!("nonexistent-theme".parse::<ThemePreset>().is_err());
+
+        let dark = Theme::lumiere_dark();
+        assert_eq!(dark.ui.bg, rgb(0x111418));
+        assert_eq!(dark.ui.text_primary, rgb(0xE9E5D8));
+        assert_eq!(dark.ui.accent, rgb(0xF0B849));
+        assert_ne!(dark.ui.surface_code, dark.ui.surface_inline_code);
+
+        let light = Theme::lumiere_light();
+        assert_eq!(light.ui.bg, rgb(0xF5F3ED));
+        assert_eq!(light.ui.text_primary, rgb(0x292D30));
+        assert_eq!(light.ui.border_focused, rgb(0xB67B15));
+        assert_ne!(light.ui.surface_code, light.ui.surface_inline_code);
+    }
 }

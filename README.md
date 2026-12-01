@@ -31,9 +31,9 @@ Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewi
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="assets/screenshots/hunks-only.png" alt="Hunks-only side-by-side diff folding unchanged lines" />
+      <img src="assets/screenshots/hunks-only.png" alt="Hunks-only side-by-side diff folding unchanged lines with file tree hidden" />
       <br />
-      <sub>Hunks-only view by default — press <code>z</code> to unfold the full file.</sub>
+      <sub>Hunks-only view by default — press <code>Tab</code> to toggle the file tree and <code>z</code> to unfold the full file.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/thread.png" alt="Inline review thread with live agent reply" />
@@ -182,11 +182,20 @@ Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` o
 | `I` | Open the threads list (`x` resolves, `r` toggles resolved threads) |
 | `A` | Pick which coding agent to attach to (or `none`) |
 
-<p align="center">
-  <img src="assets/screenshots/agents.png" width="760" alt="Agents picker modal showing running coding agents and live status" />
-  <br />
-  <sub>Press <code>A</code> to attach to any coding agent running in the repository or workspace.</sub>
-</p>
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/thread-modal.png" alt="Focused Thread View modal with anchored code, Markdown formatting, and reply box" />
+      <br />
+      <sub>Press <code>Enter</code> on a thread to open the focused Thread View modal with anchored code and full Markdown.</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="assets/screenshots/agents.png" alt="Agents picker modal showing running coding agents and live status" />
+      <br />
+      <sub>Press <code>A</code> to attach to any coding agent running in the repository or workspace.</sub>
+    </td>
+  </tr>
+</table>
 
 - **Agent discovery:** Lumiere discovers coding agents running in [Rex](https://rex.dev) panes reporting [Program Status](https://www.superlogical.com/rex/docs/build/program-status) (such as pi, Claude Code, Codex 0.163+, and Antigravity). It auto-attaches to the most recently active agent whose working directory matches the reviewed repo or workspace; `--agent-target TARGET` pins one explicitly.
 - **Safety when the agent is waiting for input:** If the agent is waiting on a confirmation prompt, Lumiere holds comments in the queue instead of submitting into its prompt. Answer the agent, then press `s`.
@@ -276,7 +285,7 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` (or `--config PATH` passed
 
 Theme precedence: `--theme` → config file → `LUMIERE_THEME` → terminal background auto-detection.
 
-Supported themes: `dark`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `one-dark`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
+Supported themes: `dark`, `light`, `lumiere-dark`, `lumiere-light`, `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `one-dark`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
 
 ### Relation to Lumen
 

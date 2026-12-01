@@ -126,10 +126,11 @@ pub fn render_comment_rows(
     t: &theme::Theme,
 ) -> Vec<Vec<Span<'static>>> {
     let width = width.max(1);
-    let (name_color, body_color) = match comment.author {
-        Author::Human => (t.ui.highlight, t.ui.text_secondary),
-        Author::Agent => (t.ui.status_added, t.ui.text_primary),
+    let name_color = match comment.author {
+        Author::Human => t.ui.accent,
+        Author::Agent => t.ui.added,
     };
+    let body_color = t.ui.text_primary;
     let muted = Style::default().fg(t.ui.text_muted);
     let time_suffix = format!(" · {}", comment.format_time());
     let queued_suffix = if comment.queued { " · queued" } else { "" };
@@ -142,7 +143,7 @@ pub fn render_comment_rows(
     if comment.queued {
         header.push(Span::styled(
             queued_suffix,
-            Style::default().fg(t.ui.status_modified),
+            Style::default().fg(t.ui.modified),
         ));
     }
 
@@ -167,7 +168,7 @@ pub fn render_code_snippet(
 ) -> Vec<Vec<Span<'static>>> {
     let normalized = code.replace("\r\n", "\n");
     let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
-    let code_style = Style::default().bg(t.ui.code_bg);
+    let code_style = Style::default().bg(t.ui.surface_code);
     let highlighted_lines = highlight_code_lines(trimmed, None, filename, code_style);
     let mut rows = Vec::new();
     for line_spans in highlighted_lines {
@@ -244,7 +245,7 @@ impl<'a> MarkdownRenderer<'a> {
 
     fn take_prefixes(&mut self) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let muted = self.muted_style();
-        let marker_style = Style::default().fg(self.theme.ui.status_added);
+        let marker_style = Style::default().fg(self.theme.ui.accent_muted);
         let mut first = Vec::new();
         let mut cont = Vec::new();
         for container in &mut self.containers {
@@ -365,8 +366,8 @@ impl<'a> MarkdownRenderer<'a> {
                 }
                 let active = self.current_style();
                 let code_style = Style::default()
-                    .fg(self.theme.syntax.module)
-                    .bg(self.theme.ui.code_bg)
+                    .fg(self.theme.ui.inline_code_fg)
+                    .bg(self.theme.ui.surface_inline_code)
                     .add_modifier(active.add_modifier);
                 self.inline_spans.push(Span::styled(normalized, code_style));
                 self.last_content_end = Some(range.end);
@@ -382,7 +383,7 @@ impl<'a> MarkdownRenderer<'a> {
                 let mut row = prefix;
                 row.push(Span::styled(
                     "─".repeat(rule_width),
-                    Style::default().fg(self.theme.ui.border_unfocused),
+                    Style::default().fg(self.theme.ui.border),
                 ));
                 self.rows.push(row);
                 self.last_content_end = Some(range.end);
@@ -410,11 +411,11 @@ impl<'a> MarkdownRenderer<'a> {
                 self.start_block(start);
                 let style = match level {
                     HeadingLevel::H1 => Style::default()
-                        .fg(self.theme.ui.status_added)
+                        .fg(self.theme.ui.accent)
                         .bold()
                         .underlined(),
-                    HeadingLevel::H2 => Style::default().fg(self.theme.ui.status_added).bold(),
-                    _ => Style::default().fg(self.theme.ui.highlight).bold(),
+                    HeadingLevel::H2 => Style::default().fg(self.theme.ui.accent).bold(),
+                    _ => Style::default().fg(self.theme.ui.text_primary).bold(),
                 };
                 self.style_stack.push(style);
             }
@@ -483,11 +484,8 @@ impl<'a> MarkdownRenderer<'a> {
                     url: dest_url.into_string(),
                     label: String::new(),
                 });
-                self.style_stack.push(
-                    Style::default()
-                        .fg(self.theme.ui.border_focused)
-                        .underlined(),
-                );
+                self.style_stack
+                    .push(Style::default().fg(self.theme.ui.accent).underlined());
             }
             _ => {}
         }
@@ -535,7 +533,7 @@ impl<'a> MarkdownRenderer<'a> {
     fn emit_code_block(&mut self, buf: CodeBlockBuffer) {
         let normalized = buf.content.replace("\r\n", "\n");
         let code = normalized.strip_suffix('\n').unwrap_or(&normalized);
-        let code_style = Style::default().bg(self.theme.ui.code_bg);
+        let code_style = Style::default().bg(self.theme.ui.surface_code);
         let highlighted_lines =
             highlight_code_lines(code, buf.language.as_deref(), self.filename, code_style);
 
@@ -543,7 +541,7 @@ impl<'a> MarkdownRenderer<'a> {
             let (mut row, _) = self.take_prefixes();
             row.push(Span::styled(
                 "▎ ",
-                Style::default().fg(self.theme.ui.border_unfocused),
+                Style::default().fg(self.theme.ui.border),
             ));
             row.push(Span::styled(
                 language.to_string(),
@@ -778,8 +776,8 @@ fn wrap_code_line(
     t: &theme::Theme,
 ) -> Vec<Vec<Span<'static>>> {
     let width = width.max(1);
-    let code_bg = t.ui.code_bg;
-    let bar = Span::styled("▎ ", Style::default().fg(t.ui.border_unfocused));
+    let code_bg = t.ui.surface_code;
+    let bar = Span::styled("▎ ", Style::default().fg(t.ui.border));
     let prefix_cap = width.saturating_sub(1);
 
     let make_prefix = |outer: &[Span<'static>]| {
@@ -1021,15 +1019,15 @@ mod tests {
             .iter()
             .find(|s| s.content == "def xxx")
             .expect("def xxx");
-        assert_eq!(code_span.style.fg, Some(t.syntax.module));
-        assert_eq!(code_span.style.bg, Some(t.ui.code_bg));
+        assert_eq!(code_span.style.fg, Some(t.ui.inline_code_fg));
+        assert_eq!(code_span.style.bg, Some(t.ui.surface_inline_code));
 
         let bold_code = rows[0]
             .iter()
             .find(|s| s.content == "return 1")
             .expect("return 1");
-        assert_eq!(bold_code.style.fg, Some(t.syntax.module));
-        assert_eq!(bold_code.style.bg, Some(t.ui.code_bg));
+        assert_eq!(bold_code.style.fg, Some(t.ui.inline_code_fg));
+        assert_eq!(bold_code.style.bg, Some(t.ui.surface_inline_code));
         assert!(bold_code.style.add_modifier.contains(Modifier::BOLD));
     }
 
@@ -1048,7 +1046,9 @@ mod tests {
         assert!(def_row
             .iter()
             .any(|s| s.content == "def" && s.style.fg == Some(t.syntax.keyword)));
-        assert!(def_row.iter().any(|s| s.style.bg == Some(t.ui.code_bg)));
+        assert!(def_row
+            .iter()
+            .any(|s| s.style.bg == Some(t.ui.surface_code)));
 
         let lang_row = rows
             .iter()
@@ -1076,19 +1076,19 @@ mod tests {
 
         let text = rows_text(&rows);
         assert_eq!(text[0], "Title");
-        assert_eq!(rows[0][0].style.fg, Some(t.ui.status_added));
+        assert_eq!(rows[0][0].style.fg, Some(t.ui.accent));
         assert!(rows[0][0].style.add_modifier.contains(Modifier::BOLD));
         assert!(rows[0][0].style.add_modifier.contains(Modifier::UNDERLINED));
 
         let plan_idx = text.iter().position(|line| line == "Plan").expect("h2");
-        assert_eq!(rows[plan_idx][0].style.fg, Some(t.ui.status_added));
+        assert_eq!(rows[plan_idx][0].style.fg, Some(t.ui.accent));
         assert!(rows[plan_idx][0]
             .style
             .add_modifier
             .contains(Modifier::BOLD));
 
         let details_idx = text.iter().position(|line| line == "Details").expect("h3");
-        assert_eq!(rows[details_idx][0].style.fg, Some(t.ui.highlight));
+        assert_eq!(rows[details_idx][0].style.fg, Some(t.ui.text_primary));
         assert!(rows[details_idx][0]
             .style
             .add_modifier
@@ -1098,7 +1098,7 @@ mod tests {
             .iter()
             .find(|r| row_text(r).starts_with("• first bullet"))
             .expect("first bullet");
-        assert_eq!(first_bullet[0].style.fg, Some(t.ui.status_added));
+        assert_eq!(first_bullet[0].style.fg, Some(t.ui.accent_muted));
         assert!(text.iter().any(|line| line.starts_with("  wraps cleanly")));
         assert!(text.iter().any(|line| line.starts_with("  ◦ nested")));
         assert!(text.iter().any(|line| line.starts_with("    ▸ deep")));

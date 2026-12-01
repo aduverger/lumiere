@@ -7,8 +7,7 @@ use crate::ui::coordinates::{Selection, SelectionMode};
 use crate::ui::markdown::expand_tabs_in_spans;
 use crate::ui::theme;
 
-const SELECTION_TINT: Color = Color::Rgb(80, 120, 180);
-const SELECTION_ALPHA: f32 = 0.4;
+const SELECTION_ALPHA: f32 = 0.32;
 
 pub struct DiffLineStyle {
     pub old_bg: Option<Color>,
@@ -284,17 +283,21 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
 
 #[inline]
 pub fn blend_with_selection(base: Color) -> Color {
-    match base {
-        Color::Rgb(br, bg, bb) => {
-            let Color::Rgb(sr, sg, sb) = SELECTION_TINT else {
-                return base;
-            };
+    let t = theme::get();
+    let base = if base == Color::Reset {
+        t.canvas_color()
+    } else {
+        base
+    };
+    let tint = t.diff.selection_tint;
+    match (base, tint) {
+        (Color::Rgb(br, bg, bb), Color::Rgb(sr, sg, sb)) => {
             let r = ((br as f32) * (1.0 - SELECTION_ALPHA) + (sr as f32) * SELECTION_ALPHA) as u8;
             let g = ((bg as f32) * (1.0 - SELECTION_ALPHA) + (sg as f32) * SELECTION_ALPHA) as u8;
             let b = ((bb as f32) * (1.0 - SELECTION_ALPHA) + (sb as f32) * SELECTION_ALPHA) as u8;
             Color::Rgb(r, g, b)
         }
-        _ => SELECTION_TINT,
+        _ => tint,
     }
 }
 

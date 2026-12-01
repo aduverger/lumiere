@@ -181,7 +181,8 @@ pub fn render_global_search(frame: &mut Frame, area: Rect, title: &str, state: &
         .title_style(Style::default().fg(t.ui.text_secondary))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.ui.border_focused));
+        .border_style(Style::default().fg(t.ui.border_focused))
+        .style(Style::default().bg(t.ui.bg));
     let results_inner = results_block.inner(cols[0]);
     frame.render_widget(results_block, cols[0]);
 
@@ -195,18 +196,15 @@ pub fn render_global_search(frame: &mut Frame, area: Rect, title: &str, state: &
         .split(results_inner);
 
     let prompt_line = Line::from(vec![
-        Span::styled("❯ ", Style::default().fg(t.ui.border_focused).bold()),
+        Span::styled("❯ ", Style::default().fg(t.ui.accent).bold()),
         Span::styled(&state.query, Style::default().fg(t.ui.text_primary)),
-        Span::styled("█", Style::default().fg(t.ui.border_focused)),
+        Span::styled("█", Style::default().fg(t.ui.accent)),
     ]);
     frame.render_widget(Paragraph::new(prompt_line), left_rows[0]);
 
     let sep = "─".repeat(left_rows[1].width as usize);
     frame.render_widget(
-        Paragraph::new(Span::styled(
-            sep,
-            Style::default().fg(t.ui.border_unfocused),
-        )),
+        Paragraph::new(Span::styled(sep, Style::default().fg(t.ui.border))),
         left_rows[1],
     );
 
@@ -246,7 +244,7 @@ pub fn render_global_search(frame: &mut Frame, area: Rect, title: &str, state: &
         .title_style(Style::default().fg(t.ui.text_secondary))
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(t.ui.border_unfocused))
+        .border_style(Style::default().fg(t.ui.border))
         .style(Style::default().bg(t.ui.bg));
     let preview_inner = preview_block.inner(cols[1]);
     frame.render_widget(preview_block, cols[1]);
@@ -263,9 +261,9 @@ fn build_result_row(
     scroll_x: usize,
 ) -> ListItem<'static> {
     let (sym_char, sym_color) = match entry.change {
-        LineChange::Added => ('+', t.ui.stats_added),
-        LineChange::Removed => ('-', t.ui.stats_removed),
-        LineChange::Modified => ('~', t.ui.status_modified),
+        LineChange::Added => ('+', t.ui.added),
+        LineChange::Removed => ('-', t.ui.deleted),
+        LineChange::Modified => ('~', t.ui.modified),
         LineChange::Equal => (' ', t.ui.text_muted),
     };
 
@@ -277,23 +275,16 @@ fn build_result_row(
         s
     };
 
-    let body_color = if is_selected {
-        t.ui.selection_fg
-    } else {
-        t.ui.text_primary
-    };
+    let body_color = t.ui.text_primary;
     let meta_color = if is_selected {
-        t.ui.selection_fg
+        t.ui.text_secondary
     } else {
         t.ui.text_muted
     };
 
     let mut spans: Vec<Span<'static>> = Vec::with_capacity(16);
     spans.push(if is_selected {
-        Span::styled(
-            "❯ ",
-            apply_bg(Style::default().fg(t.ui.border_focused).bold()),
-        )
+        Span::styled("❯ ", apply_bg(Style::default().fg(t.ui.accent).bold()))
     } else {
         Span::styled("  ", apply_bg(Style::default()))
     });
@@ -325,7 +316,7 @@ fn build_result_row(
             continue;
         }
         let fg = if is_match {
-            t.ui.search_match_fg
+            t.ui.accent
         } else if i < prefix_len {
             meta_color
         } else {
@@ -553,17 +544,16 @@ struct PreviewRowInput<'a> {
 
 fn make_preview_row(input: &PreviewRowInput<'_>, t: &Theme) -> Line<'static> {
     let (row_bg, gutter_bg) = if input.is_cursor {
-        let fallback = cursor_row_fallback_bg(t);
         (
-            brighten_bg(input.row_bg, 18).unwrap_or(fallback),
-            brighten_bg(input.gutter_bg, 18).unwrap_or(fallback),
+            cursor_row_bg(input.row_bg, t),
+            cursor_row_bg(input.gutter_bg, t),
         )
     } else {
         (input.row_bg, input.gutter_bg)
     };
 
     let accent = if input.is_cursor {
-        Span::styled("▌", Style::default().fg(t.ui.border_focused).bg(gutter_bg))
+        Span::styled("▌", Style::default().fg(t.ui.accent).bg(gutter_bg))
     } else {
         Span::styled(" ", Style::default().bg(gutter_bg))
     };
@@ -636,20 +626,21 @@ fn make_preview_row(input: &PreviewRowInput<'_>, t: &Theme) -> Line<'static> {
     Line::from(row)
 }
 
-fn brighten_bg(c: Color, amount: u8) -> Option<Color> {
-    match c {
-        Color::Rgb(r, g, b) => Some(Color::Rgb(
-            r.saturating_add(amount),
-            g.saturating_add(amount),
-            b.saturating_add(amount),
-        )),
-        _ => None,
+fn cursor_row_bg(base: Color, t: &Theme) -> Color {
+    if base == t.ui.bg {
+        return t.ui.selection_bg;
     }
-}
-
-fn cursor_row_fallback_bg(t: &Theme) -> Color {
-    match t.mode {
-        ThemeMode::Dark => Color::Rgb(55, 58, 68),
-        ThemeMode::Light => Color::Rgb(225, 228, 232),
+    match (base, t.mode) {
+        (Color::Rgb(r, g, b), ThemeMode::Dark) => Color::Rgb(
+            r.saturating_add(14),
+            g.saturating_add(14),
+            b.saturating_add(14),
+        ),
+        (Color::Rgb(r, g, b), ThemeMode::Light) => Color::Rgb(
+            r.saturating_sub(14),
+            g.saturating_sub(14),
+            b.saturating_sub(14),
+        ),
+        _ => t.ui.selection_bg,
     }
 }

@@ -49,6 +49,7 @@ pub struct DiffRenderOutput {
 }
 
 pub fn render_empty_state(frame: &mut Frame, watching: bool, repository_name: Option<&str>) {
+    let t = theme::get();
     let watch_hint = if watching {
         " (watching for changes...)"
     } else {
@@ -59,7 +60,14 @@ pub fn render_empty_state(frame: &mut Frame, watching: bool, repository_name: Op
         None => " Git Review ".to_string(),
     };
     let msg = Paragraph::new(format!("No changes detected.{watch_hint}"))
-        .block(Block::default().title(title).borders(Borders::ALL));
+        .style(Style::default().fg(t.ui.text_secondary).bg(t.ui.bg))
+        .block(
+            Block::default()
+                .title(Line::styled(title, Style::default().fg(t.ui.accent)))
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.ui.border))
+                .style(Style::default().bg(t.ui.bg)),
+        );
     frame.render_widget(msg, frame.area());
 }
 
@@ -119,8 +127,8 @@ pub fn render_selection_tooltip(
     let tip_x = (panel_x + cx).min(panel_x + panel_w.saturating_sub(tip_w + 1));
     let tip_area = Rect::new(tip_x, screen_y, tip_w.min(panel_w), 1);
 
-    let bg = t.ui.footer_branch_bg;
-    let key_style = Style::default().fg(t.ui.text_primary).bg(bg).bold();
+    let bg = t.ui.surface_raised;
+    let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
     let desc_style = Style::default().fg(t.ui.text_muted).bg(bg);
     let tip_line = Line::from(vec![
         Span::styled(" i", key_style),
@@ -187,11 +195,11 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         content_area
     };
 
-    let border_style = Style::default().fg(t.ui.border_unfocused);
+    let border_style = Style::default().fg(t.ui.border);
     let title_style = if state.focused_panel == FocusedPanel::DiffView {
-        Style::default().fg(t.ui.border_focused)
+        Style::default().fg(t.ui.accent)
     } else {
-        Style::default().fg(t.ui.border_unfocused)
+        Style::default().fg(t.ui.text_muted)
     };
 
     let empty_viewed_hunks = HashSet::new();
@@ -206,12 +214,14 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
             Style::default().fg(t.ui.text_muted),
         )]);
         let para = Paragraph::new(vec![message])
+            .style(Style::default().bg(t.ui.bg))
             .alignment(Alignment::Center)
             .block(
                 Block::default()
                     .title(Line::styled(format!(" {} ", diff.filename), title_style))
                     .borders(Borders::ALL)
-                    .border_style(border_style),
+                    .border_style(border_style)
+                    .style(Style::default().bg(t.ui.bg)),
             );
         frame.render_widget(para, main_area);
         DiffRenderOutput::default()
@@ -251,7 +261,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     };
 
     if state.show_sidebar {
-        draw_sidebar_junctions(frame, main_area, t.ui.border_unfocused);
+        draw_sidebar_junctions(frame, main_area, t.ui.border);
     }
 
     let line_stats = if diff.is_binary {
@@ -410,7 +420,7 @@ fn render_single_panel(
     }
 
     let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-    let annotation_indicator_style = Style::default().fg(t.ui.highlight);
+    let annotation_indicator_style = Style::default().fg(t.ui.accent);
     let row_target_width = (main_area.width as usize).saturating_sub(2) + h_scroll as usize;
 
     for (i, diff_line) in side_by_side
@@ -558,8 +568,8 @@ fn render_panel_row(
     t: &theme::Theme,
 ) {
     let bg = t.ui.bg;
-    let focus_style = Style::default().fg(t.ui.border_focused);
-    let annotation_style = Style::default().fg(t.ui.highlight);
+    let focus_style = Style::default().fg(t.ui.accent);
+    let annotation_style = Style::default().fg(t.ui.accent_muted);
 
     let mut prefix_spans: Vec<Span<'static>> = Vec::new();
     if params.show_indicator {
@@ -1040,10 +1050,10 @@ fn render_side_by_side(
             let content_start = old_a.y + 1;
             let buf = frame.buffer_mut();
 
-            let markers = border_marker_rows.iter().map(|&row| (row, t.ui.highlight));
-            let focus_bar = border_focus_rows
+            let markers = border_marker_rows
                 .iter()
-                .map(|&row| (row, t.ui.border_focused));
+                .map(|&row| (row, t.ui.accent_muted));
+            let focus_bar = border_focus_rows.iter().map(|&row| (row, t.ui.accent));
             for (para_row, color) in markers.chain(focus_bar) {
                 let screen_row = content_start.saturating_add(para_row as u16);
                 if screen_row < old_a.y + old_a.height - 1 {
@@ -1088,7 +1098,7 @@ fn render_side_by_side(
                                 if let Some(cell) =
                                     buf.cell_mut(Position::new(border_x, screen_row))
                                 {
-                                    cell.set_fg(t.ui.highlight);
+                                    cell.set_fg(t.ui.accent);
                                     cell.set_char('▎');
                                 }
                             }
@@ -1323,7 +1333,7 @@ mod tests {
         assert_eq!(buf.cell((7, 1)).unwrap().bg, t.ui.bg);
         let thread_bar = buf.cell((1, 2)).unwrap();
         assert_eq!(thread_bar.symbol(), "▍");
-        assert_eq!(thread_bar.fg, t.ui.highlight);
+        assert_eq!(thread_bar.fg, t.ui.accent);
 
         let mut deleted = AppState::new(
             vec![FileDiff::from_contents(

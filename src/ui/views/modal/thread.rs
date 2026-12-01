@@ -183,7 +183,7 @@ impl ThreadViewState {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(1), Constraint::Length(editor_h)])
                 .split(inner);
-            ed.render_inline(frame, chunks[1], t.ui.highlight, t.ui.bg, false);
+            ed.render_inline(frame, chunks[1], t.ui.border_focused, t.ui.bg, false);
             self.last_editor_rect.set(Some(chunks[1]));
             self.last_reply_box_rect.set(None);
             (chunks[0], None)
@@ -239,7 +239,7 @@ impl ThreadViewState {
             }
             lines.push(pad_row(vec![Span::styled(
                 "─".repeat(text_width),
-                Style::default().fg(t.ui.border_unfocused),
+                Style::default().fg(t.ui.border),
             )]));
             lines.push(Line::from(""));
         }
@@ -253,7 +253,7 @@ impl ThreadViewState {
             if idx > 0 {
                 lines.push(pad_row(vec![Span::styled(
                     "─".repeat(text_width),
-                    Style::default().fg(t.ui.border_unfocused),
+                    Style::default().fg(t.ui.border),
                 )]));
             }
             for row in render_comment_rows(comment, &thread.filename, text_width, self.tab_width, t)
@@ -292,13 +292,15 @@ impl ThreadViewState {
                 .begin_symbol(None)
                 .end_symbol(None)
                 .track_symbol(Some("│"))
-                .thumb_symbol("█");
+                .track_style(Style::default().fg(t.ui.border))
+                .thumb_symbol("█")
+                .thumb_style(Style::default().fg(t.ui.text_muted));
             let mut scrollbar_state = ScrollbarState::new(max_scroll).position(effective_scroll);
             frame.render_stateful_widget(scrollbar, comments_area, &mut scrollbar_state);
         }
 
         if let Some(footer_area) = footer_area {
-            let sep = Span::styled("│  ", Style::default().fg(t.ui.border_unfocused));
+            let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
             let muted = Style::default().fg(t.ui.text_muted);
             let footer_text = Line::from(vec![
                 Span::styled("j/k", muted),
@@ -351,13 +353,13 @@ fn build_title_line(thread: &Thread, max_width: usize, t: &theme::Theme) -> Line
 
     let mut badges: Vec<(&'static str, Color)> = Vec::new();
     if thread.outdated {
-        badges.push(("outdated", t.ui.status_modified));
+        badges.push(("outdated", t.ui.modified));
     }
     if thread.resolved {
-        badges.push(("resolved", t.ui.viewed));
+        badges.push(("resolved", t.ui.added));
     }
     if thread.awaiting_agent() {
-        badges.push(("awaiting agent", t.ui.status_modified));
+        badges.push(("awaiting agent", t.ui.modified));
     }
 
     let badge_width: usize = badges
@@ -399,7 +401,7 @@ fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
     }
 
     let t = theme::get();
-    let border_style = Style::default().fg(t.ui.border_unfocused);
+    let border_style = Style::default().fg(t.ui.border);
     let row_bg = Style::default().bg(t.ui.bg);
     let border_width = area.width.saturating_sub(6) as usize;
     let inner_width = area.width.saturating_sub(7) as usize;
