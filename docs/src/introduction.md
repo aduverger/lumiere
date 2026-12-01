@@ -26,16 +26,16 @@
 
 <div class="screenshot-grid">
   <figure class="screenshot-card">
-    <img src="assets/screenshots/diff.png" alt="Side-by-side diff view in full-file mode" />
-    <figcaption>Side-by-side diff with Tree-sitter syntax highlighting and word-level emphasis.</figcaption>
+    <img src="assets/screenshots/hunks-only.png" alt="Hunks-only view folding unchanged code with the file tree hidden" />
+    <figcaption>Hunks-only view by default — press <kbd>Tab</kbd> to hide the file tree and <kbd>z</kbd> to unfold the full file.</figcaption>
   </figure>
   <figure class="screenshot-card">
-    <img src="assets/screenshots/hunks-only.png" alt="Hunks-only view folding unchanged code" />
-    <figcaption>Hunks-only view by default — press <kbd>z</kbd> to unfold or refold unchanged lines.</figcaption>
+    <img src="assets/screenshots/diff.png" alt="Side-by-side diff view in full-file mode with file tree sidebar" />
+    <figcaption>Full-file side-by-side diff with file tree sidebar, Tree-sitter highlighting, and word-level emphasis.</figcaption>
   </figure>
   <figure class="screenshot-card">
-    <img src="assets/screenshots/thread.png" alt="Inline review thread with agent reply" />
-    <figcaption>Threaded discussions anchored to lines, hunks, or files with live Markdown rendering.</figcaption>
+    <img src="assets/screenshots/thread-modal.png" alt="Focused Thread View modal with anchored code and Markdown agent reply" />
+    <figcaption>Press <kbd>Enter</kbd> on any thread for a focused view with anchored code, Markdown, and live agent replies.</figcaption>
   </figure>
   <figure class="screenshot-card">
     <img src="assets/screenshots/agents.png" alt="Agent picker listing coding agents running in Rex" />

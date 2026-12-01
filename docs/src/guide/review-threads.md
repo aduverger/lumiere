@@ -41,6 +41,17 @@ Inline thread boxes stay compact so they never overwhelm the diff:
   - Opens pinned to the latest reply with an unfocused reply box docked at the bottom; scroll with <kbd>j</kbd>/<kbd>k</kbd>, arrows, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>/<kbd>G</kbd>, or the mouse wheel.
   - Press <kbd>i</kbd>, <kbd>Enter</kbd>, or click the reply box inside the modal to focus the reply editor while keeping the conversation readable above.
 
+<div class="screenshot-grid">
+  <figure class="screenshot-card">
+    <img src="../assets/screenshots/thread.png" alt="Inline review thread with live Markdown agent reply" />
+    <figcaption>Inline thread anchored to a hunk with live Markdown rendering.</figcaption>
+  </figure>
+  <figure class="screenshot-card">
+    <img src="../assets/screenshots/thread-modal.png" alt="Focused Thread View modal with anchored code and reply box" />
+    <figcaption>Focused Thread View modal (<kbd>Enter</kbd>) showing anchored code, full history, and reply box.</figcaption>
+  </figure>
+</div>
+
 ## Resolving and browsing threads
 
 - Press <kbd>x</kbd> on a thread (in the diff view, the thread modal, or the threads list) to **resolve** or **reopen** it. Resolved threads collapse to a single muted line (`✓ resolved · author: ...`). Replying to a resolved thread automatically reopens it.
