@@ -23,14 +23,14 @@ lumiere diff origin/main...- --watch
 - Press <kbd>R</kbd> to open the **Repositories** picker. It marks the current repository, shows thread counts for every opened repository, and flags unavailable repositories.
 - The footer prefixes the current branch or reference with the repository name (`api · origin/main...-`).
 - Switching repositories preserves each repository's open threads, viewed files, viewed hunks, collapsed directories, and scroll position.
-- Watch mode (<kbd>w</kbd>) follows the repository currently on screen; returning to a parked repository while watch mode is enabled triggers a fresh reload so edits made while off-screen are picked up.
+- Watch mode (<kbd>w</kbd>) follows the repository currently on screen; returning to a parked repository while watch mode is enabled — or after its checked-out branch changed — triggers a fresh reload and switches to the new branch's review.
 
 ## Threads and agents across a workspace
 
-- **Per-repository storage:** Each repository keeps its own `threads.json` under Lumiere's state directory.
+- **Shared per-repository storage:** Each repository reads and writes its own per-target review under Lumiere's state directory. Opening a single repository directly later with `lumiere diff` sees the exact same threads and viewed marks from the workspace session.
 - **Combined sending:** Pressing <kbd>s</kbd> sends (or exports) queued comments across **every** repository opened in the session, grouped under `# Repository: <name> (<absolute-path>)` headings.
 - **Agent discovery:** Lumiere searches Rex for agents working in the workspace folder or any discovered repository root (or subdirectories thereof).
-- **Agent CLI:** `lumiere thread list`, `show`, and `reply` work seamlessly from the workspace folder (`--repo ~/code/my-project`) — locating threads by ID across all child repositories and showing each repository's name in listings.
+- **Agent & review CLI:** `lumiere thread {list, show, reply}` and `lumiere review {list, clear}` work seamlessly from the workspace folder (`--repo ~/code/my-project`) — listing active-branch threads and stored reviews across all child repositories.
 
 ## Workspace limitations
 

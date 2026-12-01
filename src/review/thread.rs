@@ -87,6 +87,10 @@ pub struct Thread {
     pub filename: String,
     pub target: AnnotationTarget,
     pub anchor_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_before: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_after: Option<String>,
     #[serde(default)]
     pub resolved: bool,
     #[serde(default)]
@@ -96,6 +100,7 @@ pub struct Thread {
 }
 
 pub const EARLIER_COMMENTS_LABEL: &str = "earlier comments:";
+const ANCHOR_CONTEXT_LINES: usize = 2;
 
 impl Thread {
     pub fn new(
@@ -104,11 +109,24 @@ impl Thread {
         anchor_text: Option<String>,
         first_comment: Comment,
     ) -> Self {
+        Self::with_context(filename, target, anchor_text, None, None, first_comment)
+    }
+
+    pub fn with_context(
+        filename: String,
+        target: AnnotationTarget,
+        anchor_text: Option<String>,
+        context_before: Option<String>,
+        context_after: Option<String>,
+        first_comment: Comment,
+    ) -> Self {
         Self {
             id: new_id(),
             filename,
             target,
             anchor_text,
+            context_before,
+            context_after,
             resolved: false,
             outdated: false,
             created_at: first_comment.created_at,
@@ -308,14 +326,51 @@ impl Thread {
             return;
         }
 
-        let mut candidates = (1..=file_lines.len()).filter(|first_line| anchored_at(*first_line));
-        match (candidates.next(), candidates.next()) {
-            (Some(first_line), None) => {
-                *start_line = first_line;
-                *end_line = first_line + anchor_lines.len() - 1;
-                self.outdated = false;
-            }
-            _ => self.outdated = true,
+        let candidates: Vec<usize> = (1..=file_lines.len())
+            .filter(|first_line| anchored_at(*first_line))
+            .collect();
+        let relocated = if candidates.len() == 1 {
+            Some(candidates[0])
+        } else if candidates.len() > 1
+            && (self.context_before.is_some() || self.context_after.is_some())
+        {
+            let before_lines: Option<Vec<&str>> = self
+                .context_before
+                .as_deref()
+                .map(|ctx| ctx.split('\n').collect());
+            let after_lines: Option<Vec<&str>> = self
+                .context_after
+                .as_deref()
+                .map(|ctx| ctx.split('\n').collect());
+            let matches_context = |first_line: usize| {
+                let before_ok = before_lines.as_ref().is_none_or(|expected| {
+                    let start = first_line - 1;
+                    start >= expected.len()
+                        && file_lines.get(start - expected.len()..start)
+                            == Some(expected.as_slice())
+                });
+                let after_ok = after_lines.as_ref().is_none_or(|expected| {
+                    let after_start = first_line - 1 + anchor_lines.len();
+                    file_lines.get(after_start..after_start + expected.len())
+                        == Some(expected.as_slice())
+                });
+                before_ok && after_ok
+            };
+            let narrowed: Vec<usize> = candidates
+                .into_iter()
+                .filter(|&line| matches_context(line))
+                .collect();
+            (narrowed.len() == 1).then_some(narrowed[0])
+        } else {
+            None
+        };
+
+        if let Some(first_line) = relocated {
+            *start_line = first_line;
+            *end_line = first_line + anchor_lines.len() - 1;
+            self.outdated = false;
+        } else {
+            self.outdated = true;
         }
     }
 }
@@ -343,6 +398,41 @@ pub fn anchor_text_for(
     let file_lines: Vec<&str> = side_content(diff, *panel).lines().collect();
     let anchored_lines = file_lines.get(start_line.checked_sub(1)?..*end_line)?;
     Some(anchored_lines.join("\n"))
+}
+
+pub fn anchor_context_for(
+    file_diffs: &[FileDiff],
+    filename: &str,
+    target: &AnnotationTarget,
+) -> (Option<String>, Option<String>) {
+    let AnnotationTarget::LineRange {
+        panel,
+        start_line,
+        end_line,
+    } = target
+    else {
+        return (None, None);
+    };
+    let Some(diff) = file_diffs.iter().find(|diff| diff.filename == filename) else {
+        return (None, None);
+    };
+    let file_lines: Vec<&str> = side_content(diff, *panel).lines().collect();
+    let Some(start_idx) = start_line.checked_sub(1) else {
+        return (None, None);
+    };
+    let before = if start_idx > 0 && start_idx <= file_lines.len() {
+        let from = start_idx.saturating_sub(ANCHOR_CONTEXT_LINES);
+        Some(file_lines[from..start_idx].join("\n"))
+    } else {
+        None
+    };
+    let after = if *end_line < file_lines.len() {
+        let to = (*end_line + ANCHOR_CONTEXT_LINES).min(file_lines.len());
+        Some(file_lines[*end_line..to].join("\n"))
+    } else {
+        None
+    };
+    (before, after)
 }
 
 fn is_old_side(panel: DiffPanelFocus) -> bool {
@@ -488,5 +578,40 @@ mod tests {
 
         thread.resolved = true;
         assert!(!thread.awaiting_agent());
+    }
+
+    #[test]
+    fn test_duplicate_line_anchor_relocates_using_surrounding_context() {
+        let initial = "\
+fn alpha() -> Option<i32> {
+    return None;
+}
+fn beta() -> Option<i32> {
+    return None;
+}
+";
+        let diffs = vec![file_diff("a.rs", initial)];
+        let target = AnnotationTarget::LineRange {
+            panel: DiffPanelFocus::New,
+            start_line: 5,
+            end_line: 5,
+        };
+        let anchor_text = anchor_text_for(&diffs, "a.rs", &target);
+        let (context_before, context_after) = anchor_context_for(&diffs, "a.rs", &target);
+        let mut thread = Thread::with_context(
+            "a.rs".to_string(),
+            target,
+            anchor_text,
+            context_before,
+            context_after,
+            Comment::human("handle beta".to_string(), false),
+        );
+
+        let shifted = format!("// header 1\n// header 2\n{initial}");
+        refresh_anchors(
+            std::slice::from_mut(&mut thread),
+            &[file_diff("a.rs", &shifted)],
+        );
+        assert_eq!(lines_and_outdated(&thread), (7, 7, false));
     }
 }

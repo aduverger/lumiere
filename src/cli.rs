@@ -112,6 +112,39 @@ pub enum Commands {
         #[command(subcommand)]
         action: ThreadAction,
     },
+    /// Inspect and manage persisted review sessions
+    Review {
+        #[command(subcommand)]
+        action: ReviewAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ReviewAction {
+    /// List persisted reviews for this repository or workspace
+    List {
+        /// Repository, or folder of repositories (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Clear persisted review state (threads and viewed marks)
+    Clear {
+        /// Repository, or folder of repositories (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+
+        /// Review target to clear (e.g. branch name, `branch:<name>`, `pr:owner/repo#1`, or commit SHA)
+        #[arg(long, value_name = "TARGET", conflicts_with = "all")]
+        target: Option<String>,
+
+        /// Clear all persisted reviews in the repository or workspace
+        #[arg(long)]
+        all: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -129,6 +162,10 @@ pub enum ThreadAction {
         /// Only threads whose last comment is the reviewer's and that are not resolved
         #[arg(long)]
         awaiting: bool,
+
+        /// Include threads from all stored reviews (not just the current branch)
+        #[arg(long)]
+        all: bool,
     },
     /// Show one review thread with its code and comments
     Show {
@@ -249,5 +286,47 @@ mod tests {
         use clap::CommandFactory;
         assert_eq!(Cli::command().get_version(), Some(VERSION));
         assert!(!VERSION.is_empty());
+    }
+
+    #[test]
+    fn test_review_and_thread_all_subcommands_parse() {
+        let list = Cli::try_parse_from(["lumiere", "review", "list", "--json"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Commands::Review {
+                action: ReviewAction::List { json: true, .. }
+            }
+        ));
+
+        let clear =
+            Cli::try_parse_from(["lumiere", "review", "clear", "--target", "feat/auth"]).unwrap();
+        assert!(matches!(
+            clear.command,
+            Commands::Review {
+                action: ReviewAction::Clear {
+                    target: Some(ref t),
+                    all: false,
+                    ..
+                }
+            } if t == "feat/auth"
+        ));
+
+        assert!(Cli::try_parse_from([
+            "lumiere",
+            "review",
+            "clear",
+            "--target",
+            "feat/auth",
+            "--all"
+        ])
+        .is_err());
+
+        let thread_all = Cli::try_parse_from(["lumiere", "thread", "list", "--all"]).unwrap();
+        assert!(matches!(
+            thread_all.command,
+            Commands::Thread {
+                action: ThreadAction::List { all: true, .. }
+            }
+        ));
     }
 }

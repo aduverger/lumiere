@@ -27,6 +27,7 @@ By default, Lumiere opens in **hunks-only** mode: each changed hunk is displayed
   - Press <kbd>m</kbd> in the diff view to mark the focused hunk as viewed (dimming its diff tint while keeping its gutter colored) and automatically advance to the next hunk.
   - Press <kbd>Space</kbd> in the diff view to mark the current file viewed (`✓`) and jump directly to the next unviewed file.
   - In the sidebar, <kbd>Space</kbd> toggles viewed status on a file or recursively on an entire directory; <kbd>Enter</kbd> opens a file or collapses/expands a directory.
+  - Viewed files and hunks persist per branch/target across restarts. Editing a viewed file automatically unmarks its file checkbox so it regains attention, while untouched hunks in the same file stay dimmed even if lines shift. Run `lumiere review clear` to reset viewed marks and threads for the current branch.
 
 ## Sticky scope context
 

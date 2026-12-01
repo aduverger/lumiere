@@ -25,7 +25,8 @@ lumiere diff origin/main...- --watch
 ```
 
 - Changes are gathered over a 500 ms debounce window so rapid saves or formatter passes collapse into a single reload.
-- Files that change on disk are automatically unmarked as viewed so you never miss new edits by an agent or formatter.
+- Files that change on disk are automatically unmarked as viewed so you never miss new edits by an agent or formatter, while untouched hunks in the same file remain dimmed based on their content fingerprints.
+- Switching branches while watch mode is active reloads the diff and switches cleanly to the new branch's persisted review without modifying the previous branch's threads or viewed state.
 - On **Linux**, watch mode skips gitignored directories (such as `node_modules/`, `.venv/`, and `target/`) to keep startup fast and avoid hitting watch limits.
 - Watch mode is unavailable in GitHub PR mode (`--pr` / `--detect-pr`).
 
@@ -41,7 +42,7 @@ lumiere diff main...feature --stacked
 - A compact header bar displays the VCS (`git` or `jj`), commit index (`1/6`), commit ID (plus short `change_id` in Jujutsu), and commit summary.
 - Press <kbd>Ctrl+L</kbd> / <kbd>Ctrl+H</kbd> (or click `‹` / `›` in the header) to step forward and backward through commits.
 - Empty commits are automatically filtered out.
-- Viewed-file checkboxes are remembered independently per commit SHA while switching back and forth.
+- Viewed-file and viewed-hunk marks are persisted independently per commit SHA inside the branch's review and survive restarts.
 
 ## GitHub pull requests (`--pr` / `--detect-pr`)
 
@@ -62,7 +63,7 @@ lumiere diff --detect-pr
 
 - Base and head file contents are fetched in parallel.
 - Fork PRs (including PRs whose fork repository has since been deleted) are supported cleanly.
-- File viewed status (`Space`) syncs bidirectionally with GitHub's "Viewed" checkboxes.
+- File viewed status (`Space`) syncs bidirectionally with GitHub's "Viewed" checkboxes, while local threads and viewed hunks persist under the PR's dedicated review (`pr:<owner>/<repo>#<number>`).
 - Press <kbd>o</kbd> to open the current file directly on GitHub in your browser.
 
 ## Filtering and focusing files

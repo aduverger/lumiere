@@ -1519,13 +1519,10 @@ impl<'a> App<'a> {
             match selected {
                 SidebarItem::File { file_index, .. } => {
                     let filename = self.state.file_diffs[file_index].filename.clone();
-                    let was_viewed = self.state.viewed_files.contains(&file_index);
-                    if was_viewed {
-                        self.state.viewed_files.remove(&file_index);
-                    } else {
-                        self.state.viewed_files.insert(file_index);
-                    }
-                    self.sync_pr_file_viewed(&filename, !was_viewed);
+                    let now_viewed = !self.state.viewed_files.contains(&file_index);
+                    self.state
+                        .set_files_viewed(&[file_index], now_viewed, Some(self.backend));
+                    self.sync_pr_file_viewed(&filename, now_viewed);
                 }
                 SidebarItem::Directory { path, .. } => {
                     let child_indices: Vec<usize> = self
@@ -1544,25 +1541,22 @@ impl<'a> App<'a> {
                     let all_viewed = child_indices
                         .iter()
                         .all(|i| self.state.viewed_files.contains(i));
+                    let now_viewed = !all_viewed;
+                    self.state
+                        .set_files_viewed(&child_indices, now_viewed, Some(self.backend));
                     for &idx in &child_indices {
-                        if all_viewed {
-                            self.state.viewed_files.remove(&idx);
-                        } else {
-                            self.state.viewed_files.insert(idx);
-                        }
                         let filename = self.state.file_diffs[idx].filename.clone();
-                        self.sync_pr_file_viewed(&filename, !all_viewed);
+                        self.sync_pr_file_viewed(&filename, now_viewed);
                     }
                 }
             }
         } else {
             let current_file = self.state.current_file;
             let filename = self.state.file_diffs[current_file].filename.clone();
-            let was_viewed = self.state.viewed_files.contains(&current_file);
-            if was_viewed {
-                self.state.viewed_files.remove(&current_file);
-            } else {
-                self.state.viewed_files.insert(current_file);
+            let now_viewed = !self.state.viewed_files.contains(&current_file);
+            self.state
+                .set_files_viewed(&[current_file], now_viewed, Some(self.backend));
+            if now_viewed {
                 let next_unviewed = ((self.state.sidebar_selected + 1)
                     ..self.state.sidebar_visible_len())
                     .chain(0..self.state.sidebar_selected)
@@ -1583,7 +1577,7 @@ impl<'a> App<'a> {
                     ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
                 }
             }
-            self.sync_pr_file_viewed(&filename, !was_viewed);
+            self.sync_pr_file_viewed(&filename, now_viewed);
         }
     }
 
@@ -1636,25 +1630,14 @@ impl<'a> App<'a> {
         let Some(hunk_idx) = self.state.focused_hunk.filter(|&i| i < hunks.len()) else {
             return;
         };
-        let filename = self.state.file_diffs[self.state.current_file]
-            .filename
-            .clone();
-        let entry = self.state.viewed_hunks.entry(filename).or_default();
-        let was_viewed = entry.contains(&hunk_idx);
-        if was_viewed {
-            entry.remove(&hunk_idx);
-        } else {
-            entry.insert(hunk_idx);
-            if hunk_idx + 1 < hunks.len() {
-                let next = hunk_idx + 1;
-                self.state.focused_hunk = Some(next);
-                self.state.scroll = adjust_scroll_for_hunk(
-                    hunks[next],
-                    self.state.scroll,
-                    visible_height,
-                    max_scroll,
-                );
-            }
+        let now_viewed =
+            self.state
+                .toggle_hunk_viewed(self.state.current_file, hunk_idx, Some(self.backend));
+        if now_viewed && hunk_idx + 1 < hunks.len() {
+            let next = hunk_idx + 1;
+            self.state.focused_hunk = Some(next);
+            self.state.scroll =
+                adjust_scroll_for_hunk(hunks[next], self.state.scroll, visible_height, max_scroll);
         }
     }
 

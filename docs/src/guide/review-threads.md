@@ -50,11 +50,13 @@ Inline thread boxes stay compact so they never overwhelm the diff:
 
 ## Persistence and outdated tracking
 
-Threads are persisted outside your Git working tree in `~/.local/state/lumiere/<repo-hash>/threads.json` (respecting `XDG_STATE_HOME` on Linux and `~/Library/Application Support/lumiere/` on macOS):
+Threads and viewed file/hunk marks are persisted together in a single per-target review file outside your working tree at `~/.local/state/lumiere/<repo-hash>/reviews/<target-hash>.json` (respecting `XDG_STATE_HOME` on Linux and `~/Library/Application Support/lumiere/` on macOS):
 
-- Threads are shared across all diff ranges reviewed in the same repository and survive restarts.
-- External replies written by `lumiere thread reply` are picked up automatically by the running TUI without manual refresh.
-- Whenever the diff reloads, Lumiere re-anchors every line-range thread:
+- **Scoped per review target:** Reviews are isolated by target (`branch:<name>`, `pr:<owner>/<repo>#<number>`, `commit:<sha>`, or `detached`). Switching branches keeps each branch's threads and viewed marks cleanly separated, and reviewing `main..feat/auth` from `main` shares the same review as checking out `feat/auth`.
+- **Shared across worktrees:** Repository identity is derived from the shared VCS common directory (`git --git-common-dir` / `.jj/repo`), so linked `git worktree` checkouts share reviews seamlessly with the main checkout.
+- **Live updates:** External replies written by `lumiere thread reply` (as well as `lumiere review clear` or viewed updates from another window) are picked up automatically by the running TUI without manual refresh.
+- **Inspect or reset:** Run `lumiere review list` to see stored reviews and `lumiere review clear` to wipe the current branch's review (or `--target` / `--all`).
+- **Anchor re-matching:** Whenever the diff reloads, Lumiere re-anchors every line-range thread:
   - If the exact anchored snippet still matches the same line range, nothing changes.
-  - If lines shifted up or down, Lumiere relocates the thread if the snippet matches at **exactly one** location on the same panel side.
-  - If the snippet was edited, deleted, or matches ambiguously, the thread is marked `outdated` while preserving its conversation history.
+  - If lines shifted up or down, Lumiere relocates the thread when the snippet matches uniquely — using up to 2 lines of surrounding context to disambiguate duplicate lines such as `return None;` or `}`.
+  - If the snippet was edited, deleted, or still matches ambiguously, the thread is marked `outdated` while preserving its conversation history.

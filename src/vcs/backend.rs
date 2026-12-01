@@ -173,4 +173,21 @@ pub trait VcsBackend {
     /// Root directory of the working tree. File paths returned by this backend
     /// are relative to it.
     fn working_tree_root(&self) -> &Path;
+
+    /// Shared repository directory across linked worktrees/workspaces (e.g. Git's
+    /// `--git-common-dir` or Jujutsu's `.jj/repo`), used to identify the logical repository.
+    fn repository_common_dir(&self) -> &Path {
+        self.working_tree_root()
+    }
+
+    /// Resolve a user-supplied reference to a branch/bookmark name if it names one.
+    fn resolve_branch_name(&self, _reference: &str) -> Option<String> {
+        None
+    }
+
+    /// Stable identifier for the current working-copy commit (HEAD SHA for git,
+    /// change ID for jj), used as `last_seen_head` and detached-HEAD fallback.
+    fn working_copy_review_id(&self) -> Option<String> {
+        self.resolve_ref(self.working_copy_parent_ref()).ok()
+    }
 }

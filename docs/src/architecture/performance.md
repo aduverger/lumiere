@@ -64,7 +64,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) for 
 
 ### 2. Event-driven `dirty` redraws
 
-`App` tracks a `dirty: bool` flag and only calls `terminal.draw(...)` when input arrives, the terminal resizes, a watcher event fires, `threads.json` changes on disk, an `AgentResponse` updates visible state, or a status notice expires. While idle in `--watch` mode, Lumiere consumes **0.0% CPU**.
+`App` tracks a `dirty: bool` flag and only calls `terminal.draw(...)` when input arrives, the terminal resizes, a watcher event fires, the active review file changes on disk, an `AgentResponse` updates visible state, or a status notice expires. While idle in `--watch` mode, Lumiere consumes **0.0% CPU**.
 
 ### 3. Lazy per-language Tree-sitter compilation
 
@@ -76,7 +76,7 @@ Both `diff::highlight::config` and `diff::context` compile Tree-sitter `Highligh
 
 ### 5. Lazy per-file blob loading, background stats, and batched reads
 
-On Git repositories, startup reads only changed file paths and statuses (`A`/`M`/`D`) from tree deltas / `libgit2` status, then loads blob contents on demand as files are opened (or on `Ctrl+F` global search and for files with persisted threads). Repo-wide `+added -removed` totals are computed asynchronously on a background thread using `libgit2`'s C `Diff::stats()` (guarded by a generation counter against stale reloads). When all files must be loaded together, `VcsBackend::get_files_content_at_ref` resolves the revision tree once per batch.
+On Git repositories, startup reads only changed file paths and statuses (`A`/`M`/`D`) from tree deltas / `libgit2` status, then loads blob contents on demand as files are opened (or on `Ctrl+F` global search and in one batch for files with persisted threads or viewed marks). Repo-wide `+added -removed` totals are computed asynchronously on a background thread using `libgit2`'s C `Diff::stats()` (guarded by a generation counter against stale reloads). When multiple files must be loaded together, `VcsBackend::get_files_content_at_ref` resolves the revision tree once per batch.
 
 ### 6. Large-file threshold (>1 MB) and zero-alloc hot paths
 

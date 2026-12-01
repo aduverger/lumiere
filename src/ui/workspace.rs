@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use crate::diff::{load_lazy_file_diffs, DiffOptions};
-use crate::review::Workspace;
+use crate::review::{resolve_review_target, Workspace};
 use crate::ui::state::AppState;
 use crate::vcs::VcsBackend;
 
@@ -125,8 +125,12 @@ impl<'a> WorkspaceSession<'a> {
 
         let (backend, mut next_state) = match self.parked_states[index].take() {
             Some(mut parked_state) => {
-                parked_state.needs_reload = state.watching;
                 let backend = self.workspace.backend(index)?;
+                let next_target = resolve_review_target(Some(options), None, backend);
+                let target_changed = parked_state
+                    .review_target()
+                    .is_some_and(|current| current != &next_target);
+                parked_state.needs_reload = state.watching || target_changed;
                 parked_state.refresh_branch(backend);
                 (backend, parked_state)
             }
@@ -135,7 +139,8 @@ impl<'a> WorkspaceSession<'a> {
                 let (file_diffs, diff_source) = load_lazy_file_diffs(options, backend);
                 let mut review_state =
                     AppState::for_repo_lazy(options, file_diffs, diff_source, backend, None);
-                review_state.attach_thread_store(backend);
+                let review_target = resolve_review_target(Some(options), None, backend);
+                review_state.attach_review_store(review_target, backend);
                 (backend, review_state)
             }
         };
@@ -326,5 +331,74 @@ mod tests {
              **app.ts** line 1 (RIGHT)\n\n\
              missing test"
         );
+    }
+
+    #[test]
+    fn test_workspace_persists_review_state_per_repository_and_shares_with_single_repo() {
+        let root = TempDir::new().unwrap();
+        let api_dir = create_repository(root.path(), "api");
+        create_repository(root.path(), "web");
+        let options = options_for(None);
+        let workspace = Workspace::discover(root.path(), None).expect("workspace");
+
+        {
+            let backend = workspace.backend(0).expect("api backend");
+            let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+            let mut state =
+                AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
+            state.attach_review_store(
+                resolve_review_target(Some(&options), None, backend),
+                backend,
+            );
+            let mut session = WorkspaceSession::new(&workspace, 0);
+
+            state.set_files_viewed(&[0], true, Some(backend));
+            annotate(&mut state, "api.txt", "workspace note");
+            assert!(state.viewed_files.contains(&0));
+
+            let web_backend = session.switch_to(1, &options, &mut state).expect("switch");
+            assert!(state.viewed_files.is_empty());
+            assert!(state.threads.is_empty());
+            state.set_files_viewed(&[0], true, Some(web_backend));
+            assert!(state.viewed_files.contains(&0));
+        }
+
+        // Opening `api/` standalone later sees the exact same review created in workspace mode.
+        let standalone_api = crate::vcs::GitBackend::new(&api_dir).expect("standalone api");
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &standalone_api);
+        let mut standalone =
+            AppState::for_repo_lazy(&options, file_diffs, diff_source, &standalone_api, None);
+        standalone.attach_review_store(
+            resolve_review_target(Some(&options), None, &standalone_api),
+            &standalone_api,
+        );
+        assert!(standalone.viewed_files.contains(&0));
+        assert_eq!(standalone.threads.len(), 1);
+        assert_eq!(standalone.threads[0].comments[0].body, "workspace note");
+
+        // Reopening workspace also restores `web/`.
+        let api_backend = workspace.backend(0).expect("api backend");
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, api_backend);
+        let mut reopened =
+            AppState::for_repo_lazy(&options, file_diffs, diff_source, api_backend, None);
+        reopened.attach_review_store(
+            resolve_review_target(Some(&options), None, api_backend),
+            api_backend,
+        );
+        let mut session = WorkspaceSession::new(&workspace, 0);
+        session
+            .switch_to(1, &options, &mut reopened)
+            .expect("switch to web");
+        assert!(reopened.viewed_files.contains(&0));
+        assert!(reopened.threads.is_empty());
+
+        // Switching the parked `api` repository to another branch marks it for reload on return
+        // so `poll_background_updates` reloads diffs and switches `review_store` to the new branch.
+        git(&api_dir, &["checkout", "-b", "feat/other"]);
+        session
+            .switch_to(0, &options, &mut reopened)
+            .expect("switch back to api");
+        assert!(reopened.needs_reload);
+        assert_eq!(reopened.current_branch, "feat/other");
     }
 }

@@ -11,7 +11,7 @@ use std::io::Read;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, ThreadAction, ViewMode};
+use crate::cli::{Cli, Commands, ReviewAction, ThreadAction, ViewMode};
 use crate::config::LumiereConfig;
 use crate::diff::DiffOptions;
 use crate::error::LumiereError;
@@ -63,21 +63,27 @@ pub fn run() -> Result<(), LumiereError> {
             }
         }
         Commands::Thread { action } => {
-            let repositories_at = |repo: Option<std::path::PathBuf>| {
-                thread_cli::repositories_at(repo.as_deref().unwrap_or(&cwd), vcs_override)
-                    .map_err(LumiereError::CommandError)
-            };
             let output = match action {
                 ThreadAction::List {
                     repo,
                     json,
                     awaiting,
-                } => thread_cli::list(&repositories_at(repo)?, awaiting, json),
+                    all,
+                } => thread_cli::list(
+                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
+                    awaiting,
+                    all,
+                    json,
+                ),
                 ThreadAction::Show {
                     thread_id,
                     repo,
                     json,
-                } => thread_cli::show(&repositories_at(repo)?, &thread_id, json),
+                } => thread_cli::show(
+                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
+                    &thread_id,
+                    json,
+                ),
                 ThreadAction::Reply {
                     thread_id,
                     body,
@@ -85,7 +91,7 @@ pub fn run() -> Result<(), LumiereError> {
                     author,
                     ..
                 } => {
-                    let repositories = repositories_at(repo)?;
+                    let repositories = repositories_at(&cwd, repo.as_deref(), vcs_override)?;
                     let body = match body {
                         Some(body) => body,
                         None => {
@@ -99,7 +105,30 @@ pub fn run() -> Result<(), LumiereError> {
             };
             println!("{}", output.map_err(LumiereError::CommandError)?);
         }
+        Commands::Review { action } => {
+            let output = match action {
+                ReviewAction::List { repo, json } => thread_cli::list_reviews(
+                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
+                    json,
+                ),
+                ReviewAction::Clear { repo, target, all } => thread_cli::clear_reviews(
+                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
+                    target.as_deref(),
+                    all,
+                ),
+            };
+            println!("{}", output.map_err(LumiereError::CommandError)?);
+        }
     }
 
     Ok(())
+}
+
+fn repositories_at(
+    cwd: &std::path::Path,
+    repo: Option<&std::path::Path>,
+    vcs_override: Option<VcsBackendType>,
+) -> Result<Vec<thread_cli::ReviewRepository>, LumiereError> {
+    thread_cli::repositories_at(repo.unwrap_or(cwd), vcs_override)
+        .map_err(LumiereError::CommandError)
 }

@@ -10,15 +10,18 @@ const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 pub struct GitBackend {
     repo: Repository,
     working_tree_root: PathBuf,
+    common_dir: PathBuf,
 }
 
 impl GitBackend {
     pub fn new(path: &Path) -> Result<Self, VcsError> {
         let repo = Repository::discover(path).map_err(|_| VcsError::NotARepository)?;
         let working_tree_root = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
+        let common_dir = repo.commondir().to_path_buf();
         Ok(Self {
             repo,
             working_tree_root,
+            common_dir,
         })
     }
 
@@ -341,6 +344,22 @@ impl VcsBackend for GitBackend {
 
     fn working_tree_root(&self) -> &Path {
         &self.working_tree_root
+    }
+
+    fn repository_common_dir(&self) -> &Path {
+        &self.common_dir
+    }
+
+    fn resolve_branch_name(&self, reference: &str) -> Option<String> {
+        let reference = reference.trim();
+        Self::validate_ref_format(reference).ok()?;
+        let (_, resolved) = self.repo.revparse_ext(reference).ok()?;
+        let resolved = resolved?;
+        if resolved.is_branch() || resolved.is_remote() {
+            resolved.shorthand().ok().map(String::from)
+        } else {
+            None
+        }
     }
 }
 

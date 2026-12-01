@@ -4,7 +4,7 @@ pub mod github;
 pub mod highlight;
 pub mod watcher;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
@@ -15,8 +15,9 @@ use crate::vcs::{compute_git_diff_stats, CommitReference, VcsBackend};
 
 pub use crate::vcs::FileStatus;
 pub use algo::{
-    compute_line_stats, compute_side_by_side, count_added_removed, find_hunk_starts,
-    hide_unchanged_rows, hunk_comment_lines, hunk_lines_on, HUNK_CONTEXT_ROWS,
+    compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, count_added_removed,
+    find_hunk_starts, hide_unchanged_rows, hunk_comment_lines, hunk_lines_on, match_viewed_hunks,
+    HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
 pub use github::PrInfo;
@@ -491,21 +492,23 @@ pub fn load_file_content(
     true
 }
 
-pub fn load_all_file_contents(
+pub fn load_selected_file_contents(
     diffs: &mut [FileDiff],
+    indices: &[usize],
     source: &DiffSource,
     backend: &dyn VcsBackend,
-) {
+) -> bool {
     let DiffSource::Vcs { old_ref, new_ref } = source else {
-        return;
+        return false;
     };
-    let unloaded_indices: Vec<usize> = diffs
+    let mut seen = HashSet::new();
+    let unloaded_indices: Vec<usize> = indices
         .iter()
-        .enumerate()
-        .filter_map(|(i, diff)| (!diff.loaded).then_some(i))
+        .copied()
+        .filter(|&i| i < diffs.len() && !diffs[i].loaded && seen.insert(i))
         .collect();
     if unloaded_indices.is_empty() {
-        return;
+        return false;
     }
     let paths: Vec<&Path> = unloaded_indices
         .iter()
@@ -541,6 +544,16 @@ pub fn load_all_file_contents(
     {
         diffs[idx].apply_contents(old_content, new_content);
     }
+    true
+}
+
+pub fn load_all_file_contents(
+    diffs: &mut [FileDiff],
+    source: &DiffSource,
+    backend: &dyn VcsBackend,
+) {
+    let all_indices: Vec<usize> = (0..diffs.len()).collect();
+    load_selected_file_contents(diffs, &all_indices, source, backend);
 }
 
 fn pending_diffs_for_refs(

@@ -39,8 +39,8 @@ When you send one or more comments, Lumiere delivers a structured prompt contain
 Agents interact with review threads using three CLI subcommands:
 
 ```bash
-# List threads that have been sent to the agent (--awaiting filters to ones waiting for a reply)
-lumiere thread list [--awaiting] [--json] [--repo PATH]
+# List threads sent to the agent for the active branch (--awaiting filters to ones waiting for a reply; --all includes every stored review)
+lumiere thread list [--awaiting] [--all] [--json] [--repo PATH]
 
 # Inspect full history and anchored code for one thread
 lumiere thread show <thread-id> [--json] [--repo PATH]

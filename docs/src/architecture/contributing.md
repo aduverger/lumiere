@@ -24,10 +24,10 @@ cargo build --release
 
 Lumiere's tests focus on durable user-visible behavior and real invariants rather than internal implementation details:
 
-- **Isolated temporary repositories:** VCS, diff loading, watcher, workspace, and thread-store tests use `tempfile::TempDir` and pass explicit paths instead of mutating global working directories.
+- **Isolated temporary repositories:** VCS, diff loading, watcher, workspace, and review-store tests use `tempfile::TempDir` and pass explicit paths instead of mutating global working directories.
 - **Headless TUI rendering with `ratatui::backend::TestBackend`:** Diff rendering (side-by-side, added/deleted single-panel, binary, hunks-only folding, inline thread overlays, stacked headers, narrow footers, and Thread View modals) is tested directly against rendered terminal cell buffers.
 - **Headless event-loop tests:** `App::handle_event` returns `LoopAction` and operates cleanly without a TTY, letting tests drive multi-step keystroke and mouse workflows (commenting, queueing, global search jumping into hidden lines, async `AgentWorker` picker updates, and scroll coalescing).
-- **Concurrency & UTF-8 regression coverage:** Multi-threaded `ThreadStore` lock/rename stress tests, Unicode char-boundary tests for search/selection/truncation, and `serde` GraphQL fixture tests protect subtle edge cases.
+- **Concurrency & UTF-8 regression coverage:** Multi-threaded `ReviewStore` lock/rename stress tests, Unicode char-boundary tests for search/selection/truncation, and `serde` GraphQL fixture tests protect subtle edge cases.
 - **Jujutsu integration tests:** Tests requiring the external `jj` binary automatically skip when `jj` is not installed in `PATH`.
 
 ## Previewing the documentation website
