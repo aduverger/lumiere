@@ -60,7 +60,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                         format!("{indent}{marker}"),
                         status_symbol,
                         None,
-                        format!(" {name}"),
+                        name.as_str(),
                         false,
                         has_children && all_children_viewed,
                     )
@@ -84,7 +84,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                         format!("{indent}{marker}"),
                         status.symbol(),
                         status_color,
-                        format!(" {name}"),
+                        name.as_str(),
                         *file_index == state.current_file,
                         viewed,
                     )
@@ -92,36 +92,43 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             };
 
             let is_selected = i == state.sidebar_selected;
-            let row_bg = if !is_selected {
-                bg
-            } else if is_focused {
+            let selected_bg = if is_focused {
                 t.ui.selection_bg
             } else {
                 t.ui.selection_inactive_bg
             };
             let base_style = if is_selected {
-                let style = Style::default().fg(t.ui.text_primary).bg(row_bg);
+                let style = Style::default().fg(t.ui.text_primary).bg(selected_bg);
                 if is_focused {
                     style.bold()
                 } else {
                     style
                 }
             } else if is_current_file {
-                Style::default().fg(t.ui.accent).bg(row_bg)
+                Style::default().fg(t.ui.accent)
             } else if is_viewed {
-                Style::default().fg(t.ui.added).bg(row_bg)
+                Style::default().fg(t.ui.added)
             } else {
-                Style::default().fg(t.ui.text_primary).bg(row_bg)
+                Style::default().fg(t.ui.text_primary)
             };
 
             let status_style = match status_color {
-                Some(color) => Style::default().fg(color).bg(row_bg),
+                Some(color) if is_selected => Style::default().fg(color).bg(selected_bg),
+                Some(color) => Style::default().fg(color),
                 None => base_style,
             };
 
+            let space_style = if is_selected {
+                Style::default().bg(selected_bg)
+            } else {
+                Style::default()
+            };
+            let prefix_style = if is_viewed { base_style } else { space_style };
+
             let mut spans = vec![
-                Span::styled(prefix, base_style),
+                Span::styled(prefix, prefix_style),
                 Span::styled(status_symbol, status_style),
+                Span::styled(" ", space_style),
                 Span::styled(name, base_style),
             ];
             if is_selected {
@@ -130,7 +137,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     area.width.saturating_sub(1) as usize + state.sidebar_h_scroll as usize;
                 let pad = target_w.saturating_sub(row_content_w);
                 if pad > 0 {
-                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                    spans.push(Span::styled(" ".repeat(pad), space_style));
                 }
             }
             Line::from(spans)
