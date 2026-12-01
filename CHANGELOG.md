@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.0](https://github.com/aduverger/lumiere/compare/v0.1.2...v0.2.0) - 2026-12-01
+
+### Added
+
+- *(ui)* [**breaking**] open thread modal with Enter, polish thread markdown, and speed up TUI bench CI ([#94](https://github.com/aduverger/lumiere/pull/94))
+- *(review)* unify threads and viewed state into per-target reviews ([#92](https://github.com/aduverger/lumiere/pull/92))
+
 ## [0.1.2](https://github.com/aduverger/lumiere/compare/v0.1.1...v0.1.2) - 2026-11-30
 
 ### Added
