@@ -92,19 +92,20 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             };
 
             let is_selected = i == state.sidebar_selected;
-            let row_bg = if is_selected {
-                if is_focused {
-                    t.ui.selection_bg
-                } else {
-                    t.ui.selection_inactive_bg
-                }
-            } else {
+            let row_bg = if !is_selected {
                 bg
+            } else if is_focused {
+                t.ui.selection_bg
+            } else {
+                t.ui.selection_inactive_bg
             };
-            let base_style = if is_selected && is_focused {
-                Style::default().fg(t.ui.text_primary).bg(row_bg).bold()
-            } else if is_selected {
-                Style::default().fg(t.ui.text_primary).bg(row_bg)
+            let base_style = if is_selected {
+                let style = Style::default().fg(t.ui.text_primary).bg(row_bg);
+                if is_focused {
+                    style.bold()
+                } else {
+                    style
+                }
             } else if is_current_file {
                 Style::default().fg(t.ui.accent).bg(row_bg)
             } else if is_viewed {
@@ -113,25 +114,24 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 Style::default().fg(t.ui.text_primary).bg(row_bg)
             };
 
-            let status_style = if let Some(color) = status_color {
-                Style::default().fg(color).bg(row_bg)
-            } else {
-                base_style
+            let status_style = match status_color {
+                Some(color) => Style::default().fg(color).bg(row_bg),
+                None => base_style,
             };
-
-            let row_content_w = Span::raw(&prefix).width()
-                + Span::raw(status_symbol).width()
-                + Span::raw(&name).width();
-            let inner_w = area.width.saturating_sub(1) as usize;
-            let pad = inner_w.saturating_sub(row_content_w);
 
             let mut spans = vec![
                 Span::styled(prefix, base_style),
                 Span::styled(status_symbol, status_style),
                 Span::styled(name, base_style),
             ];
-            if is_selected && pad > 0 {
-                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+            if is_selected {
+                let row_content_w: usize = spans.iter().map(Span::width).sum();
+                let target_w =
+                    area.width.saturating_sub(1) as usize + state.sidebar_h_scroll as usize;
+                let pad = target_w.saturating_sub(row_content_w);
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+                }
             }
             Line::from(spans)
         })
