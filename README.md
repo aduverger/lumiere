@@ -276,7 +276,7 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` (or `--config PATH` passed
 
 Theme precedence: `--theme` → config file → `LUMIERE_THEME` → terminal background auto-detection.
 
-Supported themes: `dark`, `light`, `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `one-dark`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
+Supported themes: `lumiere-dark` (`dark`), `lumiere-light` (`light`), `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `one-dark`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
 
 ### Relation to Lumen
 

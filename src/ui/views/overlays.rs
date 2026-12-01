@@ -180,7 +180,7 @@ fn thread_rows(
         ))];
     }
 
-    let border = Style::default().fg(t.ui.highlight);
+    let border = Style::default().fg(t.ui.border_focused);
     let inner_width = width.saturating_sub(2);
     let text_width = inner_width.saturating_sub(1);
     let mut rows = Vec::new();
@@ -204,7 +204,7 @@ fn thread_rows(
     let trailing_dashes = inner_width.saturating_sub(leading_dashes + Span::raw(&badge).width());
     rows.push(Line::from(vec![
         Span::styled(format!("┌{}", "─".repeat(leading_dashes)), border),
-        Span::styled(badge, Style::default().fg(t.ui.status_modified)),
+        Span::styled(badge, Style::default().fg(t.ui.modified)),
         Span::styled(format!("{}┐", "─".repeat(trailing_dashes)), border),
     ]));
 
@@ -376,7 +376,7 @@ pub fn render_overlay_slot(
                 .iter()
                 .take(available)
                 .map(|row| {
-                    let mut spans = vec![Span::styled(gutter, Style::default().fg(t.ui.highlight))];
+                    let mut spans = vec![Span::styled(gutter, Style::default().fg(t.ui.accent))];
                     spans.extend(row.spans.iter().cloned());
                     Line::from(spans)
                 })
@@ -391,7 +391,7 @@ pub fn render_overlay_slot(
             });
         }
         OverlaySlot::Editor(editor) => {
-            editor.render_inline(frame, area, t.ui.highlight, t.ui.bg, has_gutter);
+            editor.render_inline(frame, area, t.ui.border_focused, t.ui.bg, has_gutter);
             *editor_rect = Some(area);
         }
     }

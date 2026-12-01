@@ -92,7 +92,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             SearchMode::Inactive => "",
         };
         let mut spans = vec![
-            Span::styled(prefix, Style::default().fg(t.ui.highlight).bg(bg)),
+            Span::styled(prefix, Style::default().fg(t.ui.accent).bg(bg)),
             Span::styled(
                 &data.search_state.query,
                 Style::default().fg(t.ui.text_primary).bg(bg),
@@ -132,12 +132,12 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(
                 format!("+{}", data.line_stats_added),
-                Style::default().fg(t.ui.stats_added).bg(bg),
+                Style::default().fg(t.ui.added).bg(bg),
             ),
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(
                 format!("-{}", data.line_stats_removed),
-                Style::default().fg(t.ui.stats_removed).bg(bg),
+                Style::default().fg(t.ui.deleted).bg(bg),
             ),
         ]
     };
@@ -163,22 +163,22 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Span::styled(
                 base_label,
                 Style::default()
-                    .fg(t.ui.footer_branch_fg)
-                    .bg(t.ui.footer_branch_bg),
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
             ),
             Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
             Span::styled(
                 head_label,
                 Style::default()
-                    .fg(t.ui.footer_branch_fg)
-                    .bg(t.ui.footer_branch_bg),
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
             ),
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(
                 truncated_filename,
                 Style::default().fg(t.ui.text_secondary).bg(bg),
             ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.viewed).bg(bg)),
+            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
         ];
         spans.extend(stats_spans);
         spans
@@ -188,20 +188,20 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Span::styled(
                 format!(" {} ", data.commit_ref),
                 Style::default()
-                    .fg(t.ui.footer_branch_fg)
-                    .bg(t.ui.footer_branch_bg),
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
             ),
             Span::styled(" ", Style::default().bg(bg)),
             Span::styled(
                 truncated_filename,
                 Style::default().fg(t.ui.text_secondary).bg(bg),
             ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.viewed).bg(bg)),
+            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
         ];
         spans.extend(stats_spans);
         spans.push(Span::styled(
             watch_indicator,
-            Style::default().fg(t.ui.watching).bg(bg),
+            Style::default().fg(t.ui.modified).bg(bg),
         ));
         spans.push(Span::styled(
             format!(" · {}", data.review.agent),
@@ -210,7 +210,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         if data.review.queued_comments > 0 {
             spans.push(Span::styled(
                 format!(" · {} queued", data.review.queued_comments),
-                Style::default().fg(t.ui.status_modified).bg(bg),
+                Style::default().fg(t.ui.modified).bg(bg),
             ));
         }
         spans
@@ -232,7 +232,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             format!("[0/0] /{} ", data.search_state.query)
         };
         vec![
-            Span::styled(search_info, Style::default().fg(t.ui.highlight).bg(bg)),
+            Span::styled(search_info, Style::default().fg(t.ui.accent).bg(bg)),
             Span::styled(
                 " n/N navigate ",
                 Style::default().fg(t.ui.text_muted).bg(bg),
@@ -241,7 +241,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     } else if let Some(notice) = data.review.notice {
         vec![Span::styled(
             format!("{notice} "),
-            Style::default().fg(t.ui.highlight).bg(bg),
+            Style::default().fg(t.ui.accent).bg(bg),
         )]
     } else {
         let noun = if data.hunk_count == 1 {

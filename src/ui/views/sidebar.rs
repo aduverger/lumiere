@@ -76,9 +76,9 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                     let viewed = state.viewed_files.contains(file_index);
                     let marker = if viewed { "✓ " } else { "  " };
                     let status_color = match status {
-                        FileStatus::Modified => Some(t.ui.status_modified),
-                        FileStatus::Added => Some(t.ui.status_added),
-                        FileStatus::Deleted => Some(t.ui.status_deleted),
+                        FileStatus::Modified => Some(t.ui.modified),
+                        FileStatus::Added => Some(t.ui.added),
+                        FileStatus::Deleted => Some(t.ui.deleted),
                     };
                     (
                         format!("{indent}{marker}"),
@@ -92,42 +92,57 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             };
 
             let is_selected = i == state.sidebar_selected;
-            let base_style = if is_selected {
-                Style::default().fg(t.ui.selection_fg).bg(if is_focused {
+            let row_bg = if is_selected {
+                if is_focused {
                     t.ui.selection_bg
                 } else {
-                    t.ui.border_unfocused
-                })
+                    t.ui.selection_inactive_bg
+                }
+            } else {
+                bg
+            };
+            let base_style = if is_selected && is_focused {
+                Style::default().fg(t.ui.text_primary).bg(row_bg).bold()
+            } else if is_selected {
+                Style::default().fg(t.ui.text_primary).bg(row_bg)
             } else if is_current_file {
-                Style::default().fg(t.ui.highlight)
+                Style::default().fg(t.ui.accent).bg(row_bg)
             } else if is_viewed {
-                Style::default().fg(t.ui.viewed)
+                Style::default().fg(t.ui.added).bg(row_bg)
             } else {
-                Style::default()
+                Style::default().fg(t.ui.text_primary).bg(row_bg)
             };
 
-            let status_style = if is_selected {
-                base_style
-            } else if let Some(color) = status_color {
-                Style::default().fg(color)
+            let status_style = if let Some(color) = status_color {
+                Style::default().fg(color).bg(row_bg)
             } else {
                 base_style
             };
 
-            Line::from(vec![
+            let row_content_w = Span::raw(&prefix).width()
+                + Span::raw(status_symbol).width()
+                + Span::raw(&name).width();
+            let inner_w = area.width.saturating_sub(1) as usize;
+            let pad = inner_w.saturating_sub(row_content_w);
+
+            let mut spans = vec![
                 Span::styled(prefix, base_style),
                 Span::styled(status_symbol, status_style),
                 Span::styled(name, base_style),
-            ])
+            ];
+            if is_selected && pad > 0 {
+                spans.push(Span::styled(" ".repeat(pad), Style::default().bg(row_bg)));
+            }
+            Line::from(spans)
         })
         .collect();
 
     let title_style = if is_focused {
-        Style::default().fg(t.ui.border_focused)
+        Style::default().fg(t.ui.accent)
     } else {
-        Style::default().fg(t.ui.border_unfocused)
+        Style::default().fg(t.ui.text_muted)
     };
-    let border_style = Style::default().fg(t.ui.border_unfocused);
+    let border_style = Style::default().fg(t.ui.border);
     let muted_style = Style::default().fg(t.ui.text_muted);
 
     let mut title_spans = vec![
@@ -137,12 +152,12 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     if state.stats_ready {
         title_spans.push(Span::styled(
             format!("+{}", state.total_added),
-            Style::default().fg(t.ui.stats_added),
+            Style::default().fg(t.ui.added),
         ));
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
             format!("-{}", state.total_removed),
-            Style::default().fg(t.ui.stats_removed),
+            Style::default().fg(t.ui.deleted),
         ));
         title_spans.push(Span::raw(" "));
     }

@@ -328,7 +328,7 @@ mod tests {
     #[test]
     fn test_highlight_code_lines_for_inline_fragments_and_fences() {
         let t = theme::get();
-        let bg = t.ui.code_bg;
+        let bg = t.ui.surface_code;
         let base = Style::default().bg(bg).bold();
 
         let py_lines = highlight_code_lines("def xxx", None, "src/app.py", base);

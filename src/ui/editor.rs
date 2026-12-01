@@ -219,7 +219,7 @@ impl<'a> AnnotationEditor<'a> {
         );
 
         let key_style = Style::default().fg(t.ui.text_secondary);
-        let label_style = Style::default().fg(t.ui.border_unfocused);
+        let label_style = Style::default().fg(t.ui.text_muted);
         let hint = Line::from(vec![
             Span::styled("Enter", key_style),
             Span::styled(" send", label_style),

@@ -34,7 +34,7 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 
 | Family | Theme name(s) | Mode |
 |---|---|---|
-| Default | `dark`, `light` | Dark / Light |
+| Lumiere (default) | `lumiere-dark` (aliases `default-dark`, `dark`), `lumiere-light` (aliases `default-light`, `light`) | Dark / Light |
 | Catppuccin | `catppuccin-mocha` (alias `catppuccin`), `catppuccin-latte` | Dark / Light |
 | Dracula | `dracula` | Dark |
 | Nord | `nord` | Dark |

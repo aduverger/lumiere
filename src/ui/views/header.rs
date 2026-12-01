@@ -52,14 +52,14 @@ pub fn render_stacked_header(
         .saturating_sub(60 + Span::raw(&vcs_indicator).width() + Span::raw(&id_label).width());
     let truncated_msg = truncate_with_ellipsis(commit_msg, available_for_msg);
 
-    let badge_style = Style::default().bg(t.ui.footer_branch_bg);
+    let badge_style = Style::default().bg(t.ui.surface_raised);
     let spacer_style = Style::default().bg(bg);
     let center_spans = vec![
         Span::styled(vcs_indicator, badge_style.fg(t.ui.text_muted)),
         Span::styled(" ", spacer_style),
-        Span::styled(nav_indicator, badge_style.fg(t.ui.highlight)),
+        Span::styled(nav_indicator, badge_style.fg(t.ui.accent)),
         Span::styled(" ", spacer_style),
-        Span::styled(id_label, badge_style.fg(t.ui.footer_branch_fg)),
+        Span::styled(id_label, badge_style.fg(t.ui.text_primary)),
         Span::styled("  ", spacer_style),
         Span::styled(
             truncated_msg,
