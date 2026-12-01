@@ -262,15 +262,22 @@ class Session:
     def read(self, timeout):
         readable, _, _ = select.select([self.terminal], [], [], timeout)
         if not readable:
-            return
+            return False
         try:
             data = os.read(self.terminal, 1 << 16)
         except OSError:
-            return
+            return False
+        if not data:
+            return False
         self.bytes_read += len(data)
         answers = self.screen.feed(self.decoder.decode(data))
         if answers:
             os.write(self.terminal, answers)
+        return True
+
+    def drain(self, quiet=0.01):
+        while self.read(quiet):
+            pass
 
     def resize(self, rows, columns):
         self.screen = Screen(rows, columns)
@@ -402,6 +409,7 @@ def measure_once(tool, repositories, state_folder):
         try:
             run.seconds_until(shows("after_scroll"))
             run.idle(SETTLING_TIME)
+            run.drain()
             latencies = []
             previous = run.screen.text()
             bytes_before = run.bytes_read
@@ -409,6 +417,7 @@ def measure_once(tool, repositories, state_folder):
                 pressed = run.press(keys["page_down"])
                 elapsed = run.seconds_until(lambda scr, prev=previous: scr != prev, pressed) * 1000
                 latencies.append(elapsed)
+                run.drain()
                 previous = run.screen.text()
             run.idle(0.1)
             ordered = sorted(latencies)
