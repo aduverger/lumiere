@@ -32,7 +32,7 @@ fn configure_textarea_theme(textarea: &mut TextArea<'_>) {
     let t = theme::get();
     textarea.set_style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg));
     textarea.set_cursor_line_style(Style::default());
-    textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
+    textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.canvas_color()));
     textarea.set_selection_style(Style::default().bg(t.ui.selection_bg));
 }
 

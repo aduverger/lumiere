@@ -16,6 +16,8 @@ pub enum ThemeMode {
 pub enum ThemePreset {
     DefaultDark,
     DefaultLight,
+    LumiereDark,
+    LumiereLight,
     CatppuccinMocha,
     CatppuccinLatte,
     Dracula,
@@ -34,8 +36,10 @@ impl FromStr for ThemePreset {
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_lowercase().replace('_', "-").as_str() {
-            "lumiere-dark" | "default-dark" | "dark" => Ok(Self::DefaultDark),
-            "lumiere-light" | "default-light" | "light" => Ok(Self::DefaultLight),
+            "default-dark" | "dark" => Ok(Self::DefaultDark),
+            "default-light" | "light" => Ok(Self::DefaultLight),
+            "lumiere-dark" => Ok(Self::LumiereDark),
+            "lumiere-light" => Ok(Self::LumiereLight),
             "catppuccin-mocha" | "mocha" => Ok(Self::CatppuccinMocha),
             "catppuccin-latte" | "latte" => Ok(Self::CatppuccinLatte),
             "dracula" => Ok(Self::Dracula),
@@ -48,7 +52,7 @@ impl FromStr for ThemePreset {
             "flexoki-dark" => Ok(Self::FlexokiDark),
             "flexoki-light" => Ok(Self::FlexokiLight),
             _ => Err(format!(
-                "Unknown theme '{}'. Valid: lumiere-dark, lumiere-light, default-dark, default-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light",
+                "Unknown theme '{}'. Valid: default-dark, default-light, lumiere-dark, lumiere-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light",
                 s
             )),
         }
@@ -187,7 +191,24 @@ const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
 }
 
 impl Theme {
+    pub fn canvas_color(&self) -> Color {
+        match self.ui.bg {
+            Color::Reset => match self.mode {
+                ThemeMode::Dark => rgb(0x111418),
+                ThemeMode::Light => rgb(0xF5F3ED),
+            },
+            bg => bg,
+        }
+    }
+
     fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxColors) -> Self {
+        let canvas = match p.bg {
+            Color::Reset => match p.mode {
+                ThemeMode::Dark => rgb(0x111418),
+                ThemeMode::Light => rgb(0xF5F3ED),
+            },
+            bg => bg,
+        };
         let selection_alpha = match p.mode {
             ThemeMode::Dark => 13,
             ThemeMode::Light => 14,
@@ -197,7 +218,7 @@ impl Theme {
             surface_code: p.surface_code,
             surface_inline_code: p.surface_inline_code,
             surface_raised: p.surface_raised,
-            selection_bg: blend(p.bg, p.accent, selection_alpha),
+            selection_bg: blend(canvas, p.accent, selection_alpha),
             selection_inactive_bg: p.surface_raised,
             border: p.border,
             border_focused: p.border_focused,
@@ -225,6 +246,14 @@ impl Theme {
     }
 
     pub fn dark() -> Self {
+        Self::lumiere_dark_with_bg(Color::Reset)
+    }
+
+    pub fn lumiere_dark() -> Self {
+        Self::lumiere_dark_with_bg(rgb(0x111418))
+    }
+
+    fn lumiere_dark_with_bg(bg: Color) -> Self {
         let carbon = rgb(0x111418);
         let ivory = rgb(0xE9E5D8);
         let amber = rgb(0xF0B849);
@@ -235,7 +264,7 @@ impl Theme {
         Self::from_palette(
             Palette {
                 mode: ThemeMode::Dark,
-                bg: carbon,
+                bg,
                 surface_code: code_bg,
                 surface_inline_code: rgb(0x1D2229),
                 surface_raised: rgb(0x1F242B),
@@ -291,6 +320,14 @@ impl Theme {
     }
 
     pub fn light() -> Self {
+        Self::lumiere_light_with_bg(Color::Reset)
+    }
+
+    pub fn lumiere_light() -> Self {
+        Self::lumiere_light_with_bg(rgb(0xF5F3ED))
+    }
+
+    fn lumiere_light_with_bg(bg: Color) -> Self {
         let paper = rgb(0xF5F3ED);
         let graphite = rgb(0x292D30);
         let deep_amber = rgb(0xB67B15);
@@ -303,7 +340,7 @@ impl Theme {
         Self::from_palette(
             Palette {
                 mode: ThemeMode::Light,
-                bg: paper,
+                bg,
                 surface_code: code_bg,
                 surface_inline_code: rgb(0xE5E0D4),
                 surface_raised: rgb(0xE9E4D8),
@@ -369,6 +406,8 @@ impl Theme {
         match preset {
             ThemePreset::DefaultDark => Self::dark(),
             ThemePreset::DefaultLight => Self::light(),
+            ThemePreset::LumiereDark => Self::lumiere_dark(),
+            ThemePreset::LumiereLight => Self::lumiere_light(),
             ThemePreset::CatppuccinMocha => Self::catppuccin_mocha(),
             ThemePreset::CatppuccinLatte => Self::catppuccin_latte(),
             ThemePreset::Dracula => Self::dracula(),
@@ -1196,29 +1235,41 @@ mod tests {
     #[test]
     fn test_presets_parse_and_satisfy_rgb_and_brand_invariants() {
         let cases = [
-            ("lumiere-dark", ThemePreset::DefaultDark),
-            ("default-dark", ThemePreset::DefaultDark),
-            ("dark", ThemePreset::DefaultDark),
-            ("lumiere-light", ThemePreset::DefaultLight),
-            ("default-light", ThemePreset::DefaultLight),
-            ("light", ThemePreset::DefaultLight),
-            ("catppuccin-mocha", ThemePreset::CatppuccinMocha),
-            ("catppuccin-latte", ThemePreset::CatppuccinLatte),
-            ("dracula", ThemePreset::Dracula),
-            ("nord", ThemePreset::Nord),
-            ("gruvbox-dark", ThemePreset::GruvboxDark),
-            ("gruvbox-light", ThemePreset::GruvboxLight),
-            ("one-dark", ThemePreset::OneDark),
-            ("solarized-dark", ThemePreset::SolarizedDark),
-            ("solarized-light", ThemePreset::SolarizedLight),
-            ("flexoki-dark", ThemePreset::FlexokiDark),
-            ("flexoki-light", ThemePreset::FlexokiLight),
+            ("default-dark", ThemePreset::DefaultDark, false),
+            ("dark", ThemePreset::DefaultDark, false),
+            ("default-light", ThemePreset::DefaultLight, false),
+            ("light", ThemePreset::DefaultLight, false),
+            ("lumiere-dark", ThemePreset::LumiereDark, true),
+            ("lumiere-light", ThemePreset::LumiereLight, true),
+            ("catppuccin-mocha", ThemePreset::CatppuccinMocha, true),
+            ("catppuccin-latte", ThemePreset::CatppuccinLatte, true),
+            ("dracula", ThemePreset::Dracula, true),
+            ("nord", ThemePreset::Nord, true),
+            ("gruvbox-dark", ThemePreset::GruvboxDark, true),
+            ("gruvbox-light", ThemePreset::GruvboxLight, true),
+            ("one-dark", ThemePreset::OneDark, true),
+            ("solarized-dark", ThemePreset::SolarizedDark, true),
+            ("solarized-light", ThemePreset::SolarizedLight, true),
+            ("flexoki-dark", ThemePreset::FlexokiDark, true),
+            ("flexoki-light", ThemePreset::FlexokiLight, true),
         ];
-        for (name, expected) in cases {
+        for (name, expected, explicit_bg) in cases {
             assert_eq!(name.parse::<ThemePreset>(), Ok(expected), "preset {name}");
             let theme = Theme::from_preset(expected);
+            if explicit_bg {
+                assert!(
+                    matches!(theme.ui.bg, Color::Rgb(_, _, _)),
+                    "preset {name} should use explicit RGB bg"
+                );
+            } else {
+                assert_eq!(
+                    theme.ui.bg,
+                    Color::Reset,
+                    "default preset {name} should inherit terminal bg"
+                );
+            }
             for color in [
-                theme.ui.bg,
+                theme.canvas_color(),
                 theme.ui.surface_code,
                 theme.ui.surface_inline_code,
                 theme.ui.selection_bg,
@@ -1232,19 +1283,20 @@ mod tests {
                     "preset {name} leaked non-RGB color {color:?}"
                 );
             }
-            assert_ne!(theme.ui.surface_code, theme.ui.bg, "preset {name}");
-            assert_ne!(theme.ui.surface_inline_code, theme.ui.bg, "preset {name}");
-            assert_ne!(theme.ui.selection_bg, theme.ui.bg, "preset {name}");
+            let canvas = theme.canvas_color();
+            assert_ne!(theme.ui.surface_code, canvas, "preset {name}");
+            assert_ne!(theme.ui.surface_inline_code, canvas, "preset {name}");
+            assert_ne!(theme.ui.selection_bg, canvas, "preset {name}");
         }
         assert!("nonexistent-theme".parse::<ThemePreset>().is_err());
 
-        let dark = Theme::dark();
+        let dark = Theme::lumiere_dark();
         assert_eq!(dark.ui.bg, rgb(0x111418));
         assert_eq!(dark.ui.text_primary, rgb(0xE9E5D8));
         assert_eq!(dark.ui.accent, rgb(0xF0B849));
         assert_ne!(dark.ui.surface_code, dark.ui.surface_inline_code);
 
-        let light = Theme::light();
+        let light = Theme::lumiere_light();
         assert_eq!(light.ui.bg, rgb(0xF5F3ED));
         assert_eq!(light.ui.text_primary, rgb(0x292D30));
         assert_eq!(light.ui.border_focused, rgb(0xB67B15));

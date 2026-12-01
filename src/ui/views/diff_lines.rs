@@ -283,7 +283,13 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
 
 #[inline]
 pub fn blend_with_selection(base: Color) -> Color {
-    let tint = theme::get().diff.selection_tint;
+    let t = theme::get();
+    let base = if base == Color::Reset {
+        t.canvas_color()
+    } else {
+        base
+    };
+    let tint = t.diff.selection_tint;
     match (base, tint) {
         (Color::Rgb(br, bg, bb), Color::Rgb(sr, sg, sb)) => {
             let r = ((br as f32) * (1.0 - SELECTION_ALPHA) + (sr as f32) * SELECTION_ALPHA) as u8;
