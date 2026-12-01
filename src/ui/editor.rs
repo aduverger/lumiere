@@ -28,13 +28,18 @@ pub struct AnnotationEditor<'a> {
     pub comment_id: Option<String>,
 }
 
+fn configure_textarea_theme(textarea: &mut TextArea<'_>) {
+    let t = theme::get();
+    textarea.set_style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg));
+    textarea.set_cursor_line_style(Style::default());
+    textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
+    textarea.set_selection_style(Style::default().bg(t.ui.selection_bg));
+}
+
 impl<'a> AnnotationEditor<'a> {
     pub fn new(filename: String, target: AnnotationTarget) -> Self {
         let mut textarea = TextArea::default();
-        let t = theme::get();
-
-        textarea.set_cursor_line_style(Style::default());
-        textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
+        configure_textarea_theme(&mut textarea);
 
         Self {
             textarea,
@@ -62,12 +67,7 @@ impl<'a> AnnotationEditor<'a> {
         let mut editor = Self::reply_to(thread);
         editor.comment_id = Some(comment.id.clone());
         editor.textarea = TextArea::new(comment.body.lines().map(String::from).collect());
-
-        let t = theme::get();
-        editor.textarea.set_cursor_line_style(Style::default());
-        editor
-            .textarea
-            .set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.ui.bg));
+        configure_textarea_theme(&mut editor.textarea);
 
         editor
             .textarea
@@ -313,5 +313,34 @@ mod tests {
             "continue"
         );
         assert_eq!(editor.content(), "a\n\n");
+    }
+
+    #[test]
+    fn test_render_inline_uses_theme_foreground_background_and_selection_colors() {
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let t = theme::get();
+        let mut editor = editor_with("abc");
+        editor.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+        editor.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::SHIFT));
+
+        let mut terminal = Terminal::new(TestBackend::new(40, 6)).unwrap();
+        terminal
+            .draw(|frame| {
+                editor.render_inline(frame, frame.area(), t.ui.border_focused, t.ui.bg, false);
+            })
+            .unwrap();
+        let buf = terminal.backend().buffer();
+
+        let cell_a = buf.cell((3, 1)).unwrap();
+        assert_eq!(cell_a.symbol(), "a");
+        assert_eq!(cell_a.fg, t.ui.text_primary);
+        assert_eq!(cell_a.bg, t.ui.bg);
+
+        let cell_c = buf.cell((5, 1)).unwrap();
+        assert_eq!(cell_c.symbol(), "c");
+        assert_eq!(cell_c.fg, t.ui.text_primary);
+        assert_eq!(cell_c.bg, t.ui.selection_bg);
     }
 }
