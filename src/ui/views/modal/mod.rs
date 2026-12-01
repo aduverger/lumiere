@@ -1229,12 +1229,18 @@ mod tests {
         let title_row: String = (0..90u16)
             .map(|x| buf.cell((x, modal_y)).unwrap().symbol())
             .collect();
-        let outdated_x = title_row.find("outdated").expect("outdated in title") as u16;
-        let resolved_x = title_row.find("resolved").expect("resolved in title") as u16;
+        let col_of = |needle: &str| {
+            let byte_offset = title_row.find(needle).expect("badge in title");
+            title_row[..byte_offset].chars().count() as u16
+        };
+        let outdated_x = col_of("outdated");
+        let resolved_x = col_of("resolved");
+        assert_eq!(buf.cell((outdated_x, modal_y)).unwrap().symbol(), "o");
         assert_eq!(
             buf.cell((outdated_x, modal_y)).unwrap().fg,
             t.ui.status_modified
         );
+        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().symbol(), "r");
         assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().fg, t.ui.viewed);
 
         let rows: Vec<String> = (0..20u16)
