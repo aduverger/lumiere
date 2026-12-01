@@ -125,8 +125,12 @@ impl<'a> WorkspaceSession<'a> {
 
         let (backend, mut next_state) = match self.parked_states[index].take() {
             Some(mut parked_state) => {
-                parked_state.needs_reload = state.watching;
                 let backend = self.workspace.backend(index)?;
+                let next_target = resolve_review_target(Some(options), None, backend);
+                let target_changed = parked_state
+                    .review_target()
+                    .is_some_and(|current| current != &next_target);
+                parked_state.needs_reload = state.watching || target_changed;
                 parked_state.refresh_branch(backend);
                 (backend, parked_state)
             }
@@ -387,5 +391,14 @@ mod tests {
             .expect("switch to web");
         assert!(reopened.viewed_files.contains(&0));
         assert!(reopened.threads.is_empty());
+
+        // Switching the parked `api` repository to another branch marks it for reload on return
+        // so `poll_background_updates` reloads diffs and switches `review_store` to the new branch.
+        git(&api_dir, &["checkout", "-b", "feat/other"]);
+        session
+            .switch_to(0, &options, &mut reopened)
+            .expect("switch back to api");
+        assert!(reopened.needs_reload);
+        assert_eq!(reopened.current_branch, "feat/other");
     }
 }

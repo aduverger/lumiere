@@ -406,7 +406,10 @@ impl<'a> App<'a> {
     }
 
     fn poll_background_updates(&mut self) {
-        if self.state.reload_review_if_changed() {
+        if self
+            .state
+            .reload_review_if_changed(Some(self.backend), self.pr_info.is_none())
+        {
             self.dirty = true;
         }
 

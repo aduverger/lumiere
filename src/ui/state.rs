@@ -554,7 +554,7 @@ impl AppState {
                 if let Some(backend) = backend {
                     self.ensure_loaded_for_threads(backend);
                 }
-                self.apply_viewed_state(&review.viewed, backend);
+                self.apply_viewed_state(&review.viewed, backend, true);
                 self.refresh_thread_anchors();
             }
             Err(error) => self.review_store_error = Some(error),
@@ -591,8 +591,15 @@ impl AppState {
         compute_hunk_fingerprints(&rows, &hunks)
     }
 
-    fn apply_viewed_state(&mut self, persisted: &ViewedState, backend: Option<&dyn VcsBackend>) {
-        self.viewed_files.clear();
+    fn apply_viewed_state(
+        &mut self,
+        persisted: &ViewedState,
+        backend: Option<&dyn VcsBackend>,
+        sync_viewed_files: bool,
+    ) {
+        if sync_viewed_files {
+            self.viewed_files.clear();
+        }
         self.viewed_hunks.clear();
         let commit_id = self.current_viewed_commit();
         let Some(entries) = persisted.entries(viewed_scope(commit_id.as_deref())) else {
@@ -605,7 +612,11 @@ impl AppState {
             .file_diffs
             .iter()
             .enumerate()
-            .filter_map(|(idx, diff)| entries.contains_key(&diff.filename).then_some(idx))
+            .filter_map(|(idx, diff)| {
+                let entry = entries.get(&diff.filename)?;
+                let relevant = (sync_viewed_files && entry.viewed) || !entry.hunks.is_empty();
+                relevant.then_some(idx)
+            })
             .collect();
         if candidate_indices.is_empty() {
             return;
@@ -618,7 +629,8 @@ impl AppState {
             let Some(entry) = entries.get(&diff.filename) else {
                 continue;
             };
-            if entry.viewed
+            if sync_viewed_files
+                && entry.viewed
                 && entry.fingerprint == diff_fingerprint(&diff.old_content, &diff.new_content)
             {
                 self.viewed_files.insert(idx);
@@ -1277,7 +1289,7 @@ impl AppState {
         };
 
         if let Some(persisted) = persisted_viewed {
-            self.apply_viewed_state(&persisted, backend);
+            self.apply_viewed_state(&persisted, backend, true);
         } else {
             let filenames: HashSet<&str> = self
                 .file_diffs
@@ -1354,7 +1366,11 @@ impl AppState {
         self.focused_hunk = (!hunks.is_empty()).then_some(0);
     }
 
-    pub fn reload_review_if_changed(&mut self) -> bool {
+    pub fn reload_review_if_changed(
+        &mut self,
+        backend: Option<&dyn VcsBackend>,
+        sync_viewed_files: bool,
+    ) -> bool {
         let Some(store) = &self.review_store else {
             return false;
         };
@@ -1366,6 +1382,7 @@ impl AppState {
             Ok(review) => {
                 self.threads = review.threads;
                 self.review_store_stamp = stamp;
+                self.apply_viewed_state(&review.viewed, backend, sync_viewed_files);
             }
             Err(error) => self.stop_saving_review(error),
         }
@@ -1838,7 +1855,7 @@ mod tests {
         };
 
         reply_as_agent("because");
-        assert!(state.reload_review_if_changed());
+        assert!(state.reload_review_if_changed(None, true));
         assert_eq!(bodies(&state), vec!["why?", "because"]);
 
         reply_as_agent("and also");
@@ -1848,6 +1865,42 @@ mod tests {
             bodies(&open_state()),
             vec!["why?", "because", "and also", "ok"]
         );
+
+        // External viewed update and `clear()` refresh viewed files/hunks when `sync_viewed_files` is true,
+        // while `sync_viewed_files = false` (PR mode) preserves in-memory `viewed_files`.
+        let mut peer = open_state();
+        peer.set_files_viewed(&[0], true, None);
+        assert!(peer.toggle_hunk_viewed(0, 0, None));
+
+        assert!(state.reload_review_if_changed(None, true));
+        assert!(state.viewed_files.contains(&0));
+        assert!(state
+            .viewed_hunks
+            .get("a.rs")
+            .is_some_and(|hunks| hunks.contains(&0)));
+
+        ReviewStore::for_repository(dir.path(), target.clone())
+            .unwrap()
+            .clear()
+            .unwrap();
+        assert!(state.reload_review_if_changed(None, true));
+        assert!(state.threads.is_empty());
+        assert!(state.viewed_files.is_empty());
+        assert!(state.viewed_hunks.is_empty());
+
+        // With `sync_viewed_files = false` (PR mode), external clear drops hunks but leaves GitHub-synced `viewed_files`.
+        let mut peer_pr = open_state();
+        peer_pr.set_files_viewed(&[0], true, None);
+        assert!(peer_pr.toggle_hunk_viewed(0, 0, None));
+        let mut pr_state = open_state();
+        pr_state.viewed_files.insert(0);
+        ReviewStore::for_repository(dir.path(), target)
+            .unwrap()
+            .clear()
+            .unwrap();
+        assert!(pr_state.reload_review_if_changed(None, false));
+        assert!(pr_state.viewed_files.contains(&0));
+        assert!(pr_state.viewed_hunks.is_empty());
     }
 
     #[test]
