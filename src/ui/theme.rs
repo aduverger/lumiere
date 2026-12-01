@@ -168,12 +168,25 @@ struct Palette {
     search_current_fg: Color,
 }
 
+const LUMIERE_DARK_CANVAS: Color = rgb(0x111418);
+const LUMIERE_LIGHT_CANVAS: Color = rgb(0xF5F3ED);
+
 const fn rgb(hex: u32) -> Color {
     Color::Rgb(
         ((hex >> 16) & 0xFF) as u8,
         ((hex >> 8) & 0xFF) as u8,
         (hex & 0xFF) as u8,
     )
+}
+
+const fn resolve_canvas(bg: Color, mode: ThemeMode) -> Color {
+    match bg {
+        Color::Reset => match mode {
+            ThemeMode::Dark => LUMIERE_DARK_CANVAS,
+            ThemeMode::Light => LUMIERE_LIGHT_CANVAS,
+        },
+        bg => bg,
+    }
 }
 
 const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
@@ -192,23 +205,11 @@ const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
 
 impl Theme {
     pub fn canvas_color(&self) -> Color {
-        match self.ui.bg {
-            Color::Reset => match self.mode {
-                ThemeMode::Dark => rgb(0x111418),
-                ThemeMode::Light => rgb(0xF5F3ED),
-            },
-            bg => bg,
-        }
+        resolve_canvas(self.ui.bg, self.mode)
     }
 
     fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxColors) -> Self {
-        let canvas = match p.bg {
-            Color::Reset => match p.mode {
-                ThemeMode::Dark => rgb(0x111418),
-                ThemeMode::Light => rgb(0xF5F3ED),
-            },
-            bg => bg,
-        };
+        let canvas = resolve_canvas(p.bg, p.mode);
         let selection_alpha = match p.mode {
             ThemeMode::Dark => 13,
             ThemeMode::Light => 14,
@@ -250,11 +251,11 @@ impl Theme {
     }
 
     pub fn lumiere_dark() -> Self {
-        Self::lumiere_dark_with_bg(rgb(0x111418))
+        Self::lumiere_dark_with_bg(LUMIERE_DARK_CANVAS)
     }
 
     fn lumiere_dark_with_bg(bg: Color) -> Self {
-        let carbon = rgb(0x111418);
+        let carbon = LUMIERE_DARK_CANVAS;
         let ivory = rgb(0xE9E5D8);
         let amber = rgb(0xF0B849);
         let code_bg = rgb(0x181C22);
@@ -324,11 +325,11 @@ impl Theme {
     }
 
     pub fn lumiere_light() -> Self {
-        Self::lumiere_light_with_bg(rgb(0xF5F3ED))
+        Self::lumiere_light_with_bg(LUMIERE_LIGHT_CANVAS)
     }
 
     fn lumiere_light_with_bg(bg: Color) -> Self {
-        let paper = rgb(0xF5F3ED);
+        let paper = LUMIERE_LIGHT_CANVAS;
         let graphite = rgb(0x292D30);
         let deep_amber = rgb(0xB67B15);
         let amber_text = rgb(0x8E5E0C);

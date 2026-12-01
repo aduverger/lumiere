@@ -91,14 +91,13 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 }
             };
 
-            let is_selected = i == state.sidebar_selected;
-            let selected_bg = if is_focused {
+            let selected_bg = (i == state.sidebar_selected).then_some(if is_focused {
                 t.ui.selection_bg
             } else {
                 t.ui.selection_inactive_bg
-            };
-            let base_style = if is_selected {
-                let style = Style::default().fg(t.ui.text_primary).bg(selected_bg);
+            });
+            let base_style = if let Some(sel_bg) = selected_bg {
+                let style = Style::default().fg(t.ui.text_primary).bg(sel_bg);
                 if is_focused {
                     style.bold()
                 } else {
@@ -112,17 +111,14 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 Style::default().fg(t.ui.text_primary)
             };
 
-            let status_style = match status_color {
-                Some(color) if is_selected => Style::default().fg(color).bg(selected_bg),
-                Some(color) => Style::default().fg(color),
-                None => base_style,
+            let status_style = match (status_color, selected_bg) {
+                (Some(color), Some(sel_bg)) => Style::default().fg(color).bg(sel_bg),
+                (Some(color), None) => Style::default().fg(color),
+                (None, _) => base_style,
             };
 
-            let space_style = if is_selected {
-                Style::default().bg(selected_bg)
-            } else {
-                Style::default()
-            };
+            let space_style =
+                selected_bg.map_or_else(Style::default, |sel_bg| Style::default().bg(sel_bg));
             let prefix_style = if is_viewed { base_style } else { space_style };
 
             let mut spans = vec![
@@ -131,7 +127,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
                 Span::styled(" ", space_style),
                 Span::styled(name, base_style),
             ];
-            if is_selected {
+            if selected_bg.is_some() {
                 let row_content_w: usize = spans.iter().map(Span::width).sum();
                 let target_w =
                     area.width.saturating_sub(1) as usize + state.sidebar_h_scroll as usize;

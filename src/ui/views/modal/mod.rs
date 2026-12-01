@@ -823,36 +823,36 @@ fn render_file_picker(
                 FileStatus::Deleted => t.ui.deleted,
             };
             let viewed_char = if item.viewed { "✓" } else { " " };
-            let spans = if is_selected {
-                let bg = t.ui.selection_bg;
-                let used = 5 + Span::raw(&item.name).width();
-                let pad = (chunks[2].width as usize).saturating_sub(used);
-                vec![
-                    Span::styled("▌", Style::default().fg(t.ui.accent).bg(bg)),
-                    Span::styled(
-                        format!("{viewed_char} "),
-                        Style::default().fg(t.ui.added).bg(bg),
-                    ),
-                    Span::styled(
-                        format!("{} ", item.status.symbol()),
-                        Style::default().fg(status_color).bg(bg),
-                    ),
-                    Span::styled(
-                        item.name.clone(),
-                        Style::default().fg(t.ui.text_primary).bg(bg).bold(),
-                    ),
-                    Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-                ]
+            let row_bg = is_selected.then_some(t.ui.selection_bg);
+            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+            let name_style = if is_selected {
+                with_bg(Style::default().fg(t.ui.text_primary).bold())
             } else {
-                vec![
-                    Span::styled(format!(" {viewed_char} "), Style::default().fg(t.ui.added)),
-                    Span::styled(
-                        format!("{} ", item.status.symbol()),
-                        Style::default().fg(status_color),
-                    ),
-                    Span::styled(item.name.clone(), Style::default().fg(t.ui.text_primary)),
-                ]
+                Style::default().fg(t.ui.text_primary)
             };
+            let mut spans = vec![
+                if is_selected {
+                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(
+                    format!("{viewed_char} "),
+                    with_bg(Style::default().fg(t.ui.added)),
+                ),
+                Span::styled(
+                    format!("{} ", item.status.symbol()),
+                    with_bg(Style::default().fg(status_color)),
+                ),
+                Span::styled(item.name.as_str(), name_style),
+            ];
+            if let Some(bg) = row_bg {
+                let pad =
+                    (chunks[2].width as usize).saturating_sub(5 + Span::raw(&item.name).width());
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                }
+            }
             ListItem::new(Line::from(spans))
         })
         .collect();
@@ -923,38 +923,33 @@ fn render_annotations(
                 + time_width;
             let padding = available_width.saturating_sub(used_width);
 
-            let spans = if is_selected {
-                let bg = t.ui.selection_bg;
-                vec![
-                    Span::styled("▌", Style::default().fg(t.ui.accent).bg(bg)),
-                    Span::styled(
-                        format!("{truncated_location} "),
-                        Style::default().fg(t.ui.text_primary).bg(bg).bold(),
-                    ),
-                    Span::styled(
-                        format!(" {truncated_preview}"),
-                        Style::default().fg(t.ui.text_secondary).bg(bg).italic(),
-                    ),
-                    Span::styled(" ".repeat(padding), Style::default().bg(bg)),
-                    Span::styled(
-                        format!(" {time} "),
-                        Style::default().fg(t.ui.text_muted).bg(bg),
-                    ),
-                ]
+            let row_bg = is_selected.then_some(t.ui.selection_bg);
+            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+            let (location_style, preview_style) = if is_selected {
+                (
+                    with_bg(Style::default().fg(t.ui.text_primary).bold()),
+                    with_bg(Style::default().fg(t.ui.text_secondary).italic()),
+                )
             } else {
-                vec![
-                    Span::styled(
-                        format!(" {truncated_location} "),
-                        Style::default().fg(t.ui.text_secondary),
-                    ),
-                    Span::styled(
-                        format!(" {truncated_preview}"),
-                        Style::default().fg(t.ui.text_muted).italic(),
-                    ),
-                    Span::raw(" ".repeat(padding)),
-                    Span::styled(format!(" {time} "), Style::default().fg(t.ui.text_muted)),
-                ]
+                (
+                    Style::default().fg(t.ui.text_secondary),
+                    Style::default().fg(t.ui.text_muted).italic(),
+                )
             };
+            let spans = vec![
+                if is_selected {
+                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(format!("{truncated_location} "), location_style),
+                Span::styled(format!(" {truncated_preview}"), preview_style),
+                Span::styled(" ".repeat(padding), with_bg(Style::default())),
+                Span::styled(
+                    format!(" {time} "),
+                    with_bg(Style::default().fg(t.ui.text_muted)),
+                ),
+            ];
             ListItem::new(Line::from(spans))
         })
         .collect();
