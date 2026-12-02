@@ -393,8 +393,10 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
         }
         let wanted_pane_id = normalize_pane_id(target_hint)?;
         for session in self.transport.sessions() {
-            if let Some(pane) = find_pane(&self.transport, &session, &wanted_pane_id) {
-                return to_target(&session, pane).map(|(_, _, target)| target);
+            if let Some((_, _, target)) = find_pane(&self.transport, &session, &wanted_pane_id)
+                .and_then(|pane| to_target(&session, pane))
+            {
+                return Some(target);
             }
         }
         None
@@ -597,18 +599,28 @@ mod tests {
         assert!(!link.is_attached());
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
 
-        // Named external session encodes `<session>\x1fterminal_<id>` and routes back to that session.
+        // Named external sessions skip non-agent panes with the same ID, encode
+        // `<session>\x1fterminal_<id>`, and route prompts back to the matching session.
         let named_transport = FakeTransport {
-            sessions: vec![ZellijSession::Named("work".to_string())],
-            panes: Mutex::new(HashMap::from([(
-                "work".to_string(),
-                vec![make_pane(7, "backend", "/work", "claude --resume")],
-            )])),
+            sessions: vec![
+                ZellijSession::Named("idle-shell".to_string()),
+                ZellijSession::Named("work".to_string()),
+            ],
+            panes: Mutex::new(HashMap::from([
+                (
+                    "idle-shell".to_string(),
+                    vec![make_pane(7, "main", "/work", "/bin/zsh")],
+                ),
+                (
+                    "work".to_string(),
+                    vec![make_pane(7, "backend", "/work", "claude --resume")],
+                ),
+            ])),
             sent: Mutex::new(Vec::new()),
         };
         let named_host = Arc::new(ZellijHost::with_transport(named_transport, None));
         let mut named_link = AgentLink::new(named_host.clone(), PathBuf::from("/work"));
-        named_link.attach(None, &[PathBuf::from("/work")]);
+        named_link.attach(Some("terminal_7"), &[PathBuf::from("/work")]);
         assert_eq!(
             named_link.known_candidates()[0].picker_label(),
             "claude-code · work / backend · /work"
