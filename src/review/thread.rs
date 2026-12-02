@@ -360,7 +360,7 @@ impl Thread {
                 .into_iter()
                 .filter(|&line| matches_context(line))
                 .collect();
-            (narrowed.len() == 1).then_some(narrowed[0])
+            (narrowed.len() == 1).then(|| narrowed[0])
         } else {
             None
         };
@@ -613,5 +613,21 @@ fn beta() -> Option<i32> {
             &[file_diff("a.rs", &shifted)],
         );
         assert_eq!(lines_and_outdated(&thread), (7, 7, false));
+
+        let context_rewritten = "\
+fn gamma() -> Option<i32> {
+    return None;
+    // gamma
+}
+fn delta() -> Option<i32> {
+    return None;
+    // delta
+}
+";
+        refresh_anchors(
+            std::slice::from_mut(&mut thread),
+            &[file_diff("a.rs", context_rewritten)],
+        );
+        assert_eq!(lines_and_outdated(&thread), (7, 7, true));
     }
 }
