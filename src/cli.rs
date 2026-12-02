@@ -311,6 +311,10 @@ mod tests {
             Some(AgentHostKind::HerdrCore)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "tmux"]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
             Some(AgentHostKind::None)
         );

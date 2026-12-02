@@ -3,7 +3,9 @@
 
 pub mod herdr;
 pub mod herdr_core;
+mod process;
 pub mod rex;
+pub mod tmux;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -153,6 +155,8 @@ pub enum AgentHostKind {
     #[value(alias = "hc")]
     #[serde(alias = "hc")]
     HerdrCore,
+    /// tmux multiplexer
+    Tmux,
     /// Disable live agent integration
     None,
 }
@@ -194,6 +198,7 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     match get_env("TERM_PROGRAM").as_deref() {
         Some("rex") => return Some(AgentHostKind::Rex),
         Some("herdr") => return Some(AgentHostKind::Herdr),
+        Some("tmux") => return Some(AgentHostKind::Tmux),
         _ => {}
     }
 
@@ -204,6 +209,9 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
         || is_set("HERDR_SESSION")
     {
         return Some(AgentHostKind::Herdr);
+    }
+    if is_set("TMUX") {
+        return Some(AgentHostKind::Tmux);
     }
     if is_set("REX_SESSION") || is_set("REX_BLOCK") {
         return Some(AgentHostKind::Rex);
@@ -223,6 +231,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
         AgentHostKind::Rex => Arc::new(rex::RexHost::new()),
         AgentHostKind::Herdr => Arc::new(herdr::HerdrHost::new()),
         AgentHostKind::HerdrCore => Arc::new(herdr_core::HerdrCoreHost::new()),
+        AgentHostKind::Tmux => Arc::new(tmux::TmuxHost::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -869,12 +878,42 @@ mod tests {
             Some(AgentHostKind::Herdr)
         );
 
+        assert_eq!(
+            detect(&[("TMUX", "/tmp/tmux-1000/default,12,0")]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[
+                ("REX_BLOCK", "b1"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[
+                ("REX_BLOCK", "b1"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "rex")
+            ]),
+            Some(AgentHostKind::Rex)
+        );
+        assert_eq!(
+            detect(&[
+                ("HC_TERMINAL_ID", "t1"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::HerdrCore)
+        );
+
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
         assert_eq!(
             resolve_host(Some(AgentHostKind::HerdrCore)).name(),
             "herdr-core"
         );
+        assert_eq!(resolve_host(Some(AgentHostKind::Tmux)).name(), "tmux");
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

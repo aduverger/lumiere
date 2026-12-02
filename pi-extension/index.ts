@@ -1,7 +1,7 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app) the review opens
+ * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux) the review opens
  * in a zoomed split pane beside pi and is told which pane or terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere thread`.
@@ -297,13 +297,78 @@ async function detectHerdrCore(pi: ExtensionAPI): Promise<DetectedMux | undefine
 	};
 }
 
+async function detectTmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const { TMUX: tmuxEnv, TMUX_PANE: paneId } = process.env;
+	if (!tmuxEnv || !paneId || !(await isOnPath(pi, "tmux"))) return undefined;
+	return {
+		name: "tmux",
+		target: paneId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+			);
+			const split = await execPi.exec("tmux", [
+				"split-window",
+				"-h",
+				"-l",
+				"70%",
+				"-t",
+				paneId,
+				"-c",
+				cwd,
+				"-P",
+				"-F",
+				"#{pane_id}",
+				"--",
+				"/bin/sh",
+				scriptPath,
+			]);
+			if (split.code !== 0) {
+				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
+			}
+			const newPaneId = split.stdout.trim();
+			if (!newPaneId.startsWith("%")) {
+				return { status: null, error: "tmux split-window did not return a pane ID" };
+			}
+
+			await execPi.exec("tmux", ["resize-pane", "-Z", "-t", newPaneId]);
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec("tmux", [
+					"display-message",
+					"-p",
+					"-t",
+					newPaneId,
+					"#{pane_id}",
+				]);
+				return check.code === 0 && check.stdout.trim() === newPaneId;
+			});
+		},
+	};
+}
+
+function muxDetectors(termProgram: string | undefined): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
+	switch (termProgram) {
+		case "rex":
+			return [detectRex, detectHerdr, detectTmux];
+		case "tmux":
+			return [detectTmux, detectHerdr, detectRex];
+		default:
+			return [detectHerdr, detectTmux, detectRex];
+	}
+}
+
 async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	if (process.env.HC_TERMINAL_ID && process.env.HERDR_ENV !== "1") {
 		return detectHerdrCore(pi);
 	}
-	const detectors =
-		process.env.TERM_PROGRAM === "rex" ? [detectRex, detectHerdr] : [detectHerdr, detectRex];
-	for (const detect of detectors) {
+	for (const detect of muxDetectors(process.env.TERM_PROGRAM)) {
 		const mux = await detect(pi);
 		if (mux) return mux;
 	}

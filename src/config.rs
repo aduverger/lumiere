@@ -96,6 +96,11 @@ mod tests {
             build_from(&settings_file).expect("hc alias").agent_host,
             Some(AgentHostKind::HerdrCore)
         );
+        std::fs::write(&settings_file, r#"{"agent_host": "tmux"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("tmux").agent_host,
+            Some(AgentHostKind::Tmux)
+        );
 
         std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
         assert!(matches!(
