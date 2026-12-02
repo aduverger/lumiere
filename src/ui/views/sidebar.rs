@@ -145,7 +145,11 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         Style::default().fg(t.ui.text_muted)
     };
-    let border_style = Style::default().fg(t.ui.border);
+    let border_style = Style::default().fg(if is_focused {
+        t.ui.border_focused
+    } else {
+        t.ui.border
+    });
     let muted_style = Style::default().fg(t.ui.text_muted);
 
     let mut title_spans = vec![
