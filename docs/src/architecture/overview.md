@@ -59,7 +59,7 @@ Owns all review-workflow state independent of any terminal UI:
 - `Thread`, `Comment`, `Author`, and `AnnotationTarget` model line-range and file-level conversations plus context-aware anchor re-matching.
 - `ReviewStore` reads and writes versioned per-target `Review` JSON files (`threads` + `viewed` state) safely across concurrent processes (`lumiere diff`, `lumiere thread reply`, and `lumiere review clear`) using advisory file locks and atomic temp-file rename.
 - `review::cli` implements `lumiere thread {list, show, reply}` and `lumiere review {list, clear}` directly on top of `ReviewStore` and `Workspace`.
-- `review::agent` defines the host-agnostic `AgentHost` trait (`AgentTarget`, `AgentStatus`, `AgentState`), `AgentHostKind` resolution, `AgentLink`, and non-blocking `AgentWorker`, with built-in adapters in `review::agent::rex` (`RexHost`), `review::agent::herdr` (`HerdrHost`), `review::agent::herdr_core` (`HerdrCoreHost`), and `review::agent::tmux` (`TmuxHost`).
+- `review::agent` defines the host-agnostic `AgentHost` trait (`AgentTarget`, `AgentStatus`, `AgentState`), `AgentHostKind` resolution, `AgentLink`, and non-blocking `AgentWorker`, with built-in adapters in `review::agent::rex` (`RexHost`), `review::agent::herdr` (`HerdrHost`), `review::agent::herdr_core` (`HerdrCoreHost`), `review::agent::tmux` (`TmuxHost`), and `review::agent::zellij` (`ZellijHost`).
 - `review::workspace` discovers sibling repositories under a workspace directory without importing any UI types.
 
 ### 4. `search` — In-file & global fuzzy search (`src/search/`)

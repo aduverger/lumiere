@@ -10,8 +10,9 @@ Lumiere turns code review into a live back-and-forth loop with coding agents run
 | **[Herdr Core (`hc`)](https://herdr.dev)** | `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` | Yes (OSC 7501) | Yes | Yes | Yes (via `herdr-app`) |
 | **[Herdr TUI](https://herdr.dev/tui/)** | `TERM_PROGRAM=herdr`, `HERDR_ENV=1`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_SESSION` | Yes (native + OSC 7501) | Yes | Yes | Yes |
 | **[tmux](https://github.com/tmux/tmux)** | `TERM_PROGRAM=tmux`, `TMUX` | No (omitted) | Yes (foreground process) | No | Yes |
+| **[Zellij](https://zellij.dev)** (0.44+) | `ZELLIJ`, `ZELLIJ_SESSION_NAME` | Yes on 0.46+ (OSC 7501); omitted otherwise | Yes (foreground command) | Yes on 0.46+ (OSC 7501) | Yes |
 
-When running outside a detected multiplexer, Lumiere skips discovery (`no agent`) so startup stays instant. Use `--agent-host <auto|rex|herdr|herdr-core|hc|tmux|none>` (or `"agent_host"` in `lumiere.config.json`) to override detection — for example, to target a running Rex, Herdr Core, Herdr TUI, or tmux session from an external terminal or to disambiguate nested multiplexers.
+When running outside a detected multiplexer, Lumiere skips discovery (`no agent`) so startup stays instant. Use `--agent-host <auto|rex|herdr|herdr-core|hc|tmux|zellij|none>` (or `"agent_host"` in `lumiere.config.json`) to override detection — for example, to target a running Rex, Herdr Core, Herdr TUI, tmux, or Zellij session from an external terminal or to disambiguate nested multiplexers.
 
 ## How live agent discovery works
 
@@ -27,6 +28,7 @@ When you open `lumiere diff`, Lumiere discovers running agents in the background
 - **Rex & Herdr Core (`hc`):** coding agents reporting [OSC 7501 Program Status](https://www.superlogical.com/rex/docs/build/program-status) — tested with `pi`, `claude-code`, `codex` (0.163+), and `antigravity`, and also matching `claude`, `agy`, `opencode`, `hermes`, `grok`, and `grok-build`. Works regardless of frontend (`herdr-app` desktop client, `hc attach` over SSH, etc.).
 - **Herdr TUI:** any coding agent recognized by Herdr's agent detection (`herdr agent list`, including `pi`, `claude`, `codex`, `agy`, `opencode`, `gemini`, `cursor`, `hermes`, `grok`, and others).
 - **tmux:** foreground processes matching `pi`, `claude` / `claude-code`, `codex`, `opencode`, `agy` / `antigravity`, `hermes`, `grok`, or `grok-build` (both native binaries and Node/Bun/Deno/Python-wrapped CLIs). Because tmux does not expose OSC 7501 agent states, the footer omits the status word (showing e.g. `· claude-code`) and does not enforce a `blocked` waiting-for-input guard, while still checking the live foreground process before sending so exited agents never receive input in your shell.
+- **Zellij (0.44+):** hybrid detection using native [OSC 7501 Program Status](https://www.superlogical.com/rex/docs/build/program-status) records (`program_status`, available in Zellij 0.46+) for live `idle`/`working`/`blocked` states and waiting-for-input guards, falling back to foreground `pane_command` inspection (`pi`, `claude`/`claude-code`, `codex`, `opencode`, `agy`/`antigravity`, `hermes`, `grok`, `grok-build`, including runtime-wrapped CLIs) when an agent does not emit OSC 7501 or on Zellij 0.44–0.45. Stale OSC 7501 records are ignored once the pane returns to an interactive shell.
 
 Press <kbd>A</kbd> at any time to open the **Agents** picker, switch to another running agent pane, or choose `none` to detach. You can also target an explicit pane ID or agent name at startup with `--agent-target <TARGET>` (or the `--agent-block` alias for Rex).
 
@@ -35,7 +37,7 @@ Press <kbd>A</kbd> at any time to open the **Agents** picker, switch to another 
 Before sending comments to a terminal pane, Lumiere checks that delivery is safe:
 
 - **Active-agent check:** If the attached agent exits back to your shell (or is no longer the foreground process), Lumiere detaches automatically and refuses to paste comments into your shell.
-- **Waiting-for-input guard:** On hosts that report agent state (`rex`, `herdr-core`, `herdr`), if the agent is paused on a permission or confirmation prompt (`blocked`), Lumiere keeps your comments queued and notifies `<agent> is waiting for you` instead of submitting into its prompt.
+- **Waiting-for-input guard:** On hosts that report agent state (`rex`, `herdr-core`, `herdr`, and `zellij` 0.46+ with OSC 7501 agents), if the agent is paused on a permission or confirmation prompt (`blocked`), Lumiere keeps your comments queued and notifies `<agent> is waiting for you` instead of submitting into its prompt.
 - **Safe multi-line pasting:** Multi-line comments are delivered via bracketed paste followed by Enter rather than triggering premature submission line by line.
 
 ## What the agent receives and how it replies
@@ -71,7 +73,7 @@ After symlinking `pi-extension/` into `~/.pi/agent/extensions/lumiere` and runni
 /lumiere diff HEAD~3..-     # passes any custom lumiere arguments
 ```
 
-- **Inside Rex, Herdr TUI, `herdr-app` (Herdr Core), or tmux:** `/lumiere` opens Lumiere in a zoomed split pane beside `pi`, passing `--agent-host` and `--agent-target` automatically so comments flow straight to that `pi` session while `pi` stays active behind the zoom. Unzoom the pane to view both side by side.
+- **Inside Rex, Herdr TUI, `herdr-app` (Herdr Core), tmux, or Zellij:** `/lumiere` opens Lumiere in a zoomed split pane beside `pi`, passing `--agent-host` and `--agent-target` automatically so comments flow straight to that `pi` session while `pi` stays active behind the zoom. Unzoom the pane to view both side by side.
 - **Elsewhere (including headless `hc attach` without `herdr-app`):** `/lumiere` temporarily suspends `pi`'s TUI while you review. Leave comments, then press <kbd>s</kbd> and <kbd>Enter</kbd> to exit and hand the formatted review directly to `pi` as a user message. Pressing <kbd>q</kbd> discards sending.
 
 Set `LUMIERE_BIN=/path/to/lumiere` if your `lumiere` binary is not on `PATH`.
