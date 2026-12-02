@@ -101,6 +101,11 @@ mod tests {
             build_from(&settings_file).expect("tmux").agent_host,
             Some(AgentHostKind::Tmux)
         );
+        std::fs::write(&settings_file, r#"{"agent_host": "zellij"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("zellij").agent_host,
+            Some(AgentHostKind::Zellij)
+        );
 
         std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
         assert!(matches!(

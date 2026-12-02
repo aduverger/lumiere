@@ -6,6 +6,7 @@ pub mod herdr_core;
 mod process;
 pub mod rex;
 pub mod tmux;
+pub mod zellij;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -157,6 +158,8 @@ pub enum AgentHostKind {
     HerdrCore,
     /// tmux multiplexer
     Tmux,
+    /// Zellij multiplexer
+    Zellij,
     /// Disable live agent integration
     None,
 }
@@ -195,14 +198,24 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
         return Some(AgentHostKind::HerdrCore);
     }
 
-    match get_env("TERM_PROGRAM").as_deref() {
-        Some("rex") => return Some(AgentHostKind::Rex),
+    let term_program = get_env("TERM_PROGRAM");
+    match term_program.as_deref() {
         Some("herdr") => return Some(AgentHostKind::Herdr),
         Some("tmux") => return Some(AgentHostKind::Tmux),
         _ => {}
     }
 
     let mut is_set = |key: &str| get_env(key).is_some_and(|value| !value.is_empty());
+    // Zellij preserves the outer terminal's TERM_PROGRAM (such as `rex`), so check
+    // ZELLIJ / ZELLIJ_SESSION_NAME ahead of `TERM_PROGRAM == "rex"`.
+    if is_set("ZELLIJ") || is_set("ZELLIJ_SESSION_NAME") {
+        return Some(AgentHostKind::Zellij);
+    }
+
+    if term_program.as_deref() == Some("rex") {
+        return Some(AgentHostKind::Rex);
+    }
+
     if herdr_env.as_deref() == Some("1")
         || is_set("HERDR_PANE_ID")
         || is_set("HERDR_SOCKET_PATH")
@@ -232,6 +245,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
         AgentHostKind::Herdr => Arc::new(herdr::HerdrHost::new()),
         AgentHostKind::HerdrCore => Arc::new(herdr_core::HerdrCoreHost::new()),
         AgentHostKind::Tmux => Arc::new(tmux::TmuxHost::new()),
+        AgentHostKind::Zellij => Arc::new(zellij::ZellijHost::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -907,6 +921,38 @@ mod tests {
             Some(AgentHostKind::HerdrCore)
         );
 
+        assert_eq!(detect(&[("ZELLIJ", "0")]), Some(AgentHostKind::Zellij));
+        assert_eq!(
+            detect(&[("ZELLIJ_SESSION_NAME", "work")]),
+            Some(AgentHostKind::Zellij)
+        );
+        // Zellij preserves outer TERM_PROGRAM=rex, so ZELLIJ wins inside Rex.
+        assert_eq!(
+            detect(&[
+                ("REX_BLOCK", "b1"),
+                ("TERM_PROGRAM", "rex"),
+                ("ZELLIJ", "0")
+            ]),
+            Some(AgentHostKind::Zellij)
+        );
+        // Inner tmux/herdr inside Zellij sets TERM_PROGRAM and wins over ZELLIJ.
+        assert_eq!(
+            detect(&[
+                ("ZELLIJ", "0"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[
+                ("ZELLIJ", "0"),
+                ("HERDR_ENV", "1"),
+                ("TERM_PROGRAM", "herdr")
+            ]),
+            Some(AgentHostKind::Herdr)
+        );
+
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
         assert_eq!(
@@ -914,6 +960,7 @@ mod tests {
             "herdr-core"
         );
         assert_eq!(resolve_host(Some(AgentHostKind::Tmux)).name(), "tmux");
+        assert_eq!(resolve_host(Some(AgentHostKind::Zellij)).name(), "zellij");
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

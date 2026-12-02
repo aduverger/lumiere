@@ -1,8 +1,8 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux) the review opens
- * in a zoomed split pane beside pi and is told which pane or terminal pi runs in.
+ * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij) the review
+ * opens in a zoomed split pane beside pi and is told which pane or terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere thread`.
  *
@@ -353,14 +353,94 @@ async function detectTmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	};
 }
 
-function muxDetectors(termProgram: string | undefined): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
+async function detectZellij(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const { ZELLIJ: zellijEnv, ZELLIJ_SESSION_NAME: sessionName, ZELLIJ_PANE_ID: rawPaneId } = process.env;
+	if ((!zellijEnv && !sessionName) || !rawPaneId || !(await isOnPath(pi, "zellij"))) return undefined;
+	const target = rawPaneId.startsWith("terminal_") ? rawPaneId : `terminal_${rawPaneId}`;
+	return {
+		name: "zellij",
+		target,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+			);
+			let split = await execPi.exec("zellij", [
+				"action",
+				"new-pane",
+				"-d",
+				"right",
+				"-c",
+				"--near-current-pane",
+				"--cwd",
+				cwd,
+				"--",
+				"/bin/sh",
+				scriptPath,
+			]);
+			if (split.code !== 0) {
+				// Directional splits fail when floating panes are visible; fall back to an auto-placed pane.
+				split = await execPi.exec("zellij", [
+					"action",
+					"new-pane",
+					"-c",
+					"--cwd",
+					cwd,
+					"--",
+					"/bin/sh",
+					scriptPath,
+				]);
+			}
+			if (split.code !== 0) {
+				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
+			}
+
+			const newPaneId = split.stdout.trim();
+			const match = /^terminal_(\d+)$/.exec(newPaneId);
+			if (!match) {
+				return { status: null, error: "zellij action new-pane did not return a pane ID" };
+			}
+			const newPaneNum = Number.parseInt(match[1], 10);
+
+			await execPi.exec("zellij", ["action", "toggle-fullscreen", "-p", newPaneId]);
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec("zellij", ["action", "list-panes", "--all", "--json"]);
+				if (check.code !== 0) return false;
+				try {
+					const panes = JSON.parse(check.stdout) as Array<{
+						id?: number;
+						is_plugin?: boolean;
+						exited?: boolean;
+					}>;
+					return panes.some((pane) => !pane.is_plugin && pane.id === newPaneNum && !pane.exited);
+				} catch {
+					return false;
+				}
+			});
+		},
+	};
+}
+
+function muxDetectors(
+	termProgram: string | undefined,
+): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
 	switch (termProgram) {
-		case "rex":
-			return [detectRex, detectHerdr, detectTmux];
+		case "herdr":
+			return [detectHerdr, detectZellij, detectTmux, detectRex];
 		case "tmux":
-			return [detectTmux, detectHerdr, detectRex];
+			return [detectTmux, detectZellij, detectHerdr, detectRex];
+		case "rex":
+			return process.env.ZELLIJ || process.env.ZELLIJ_SESSION_NAME
+				? [detectZellij, detectRex, detectHerdr, detectTmux]
+				: [detectRex, detectZellij, detectHerdr, detectTmux];
 		default:
-			return [detectHerdr, detectTmux, detectRex];
+			return [detectZellij, detectHerdr, detectTmux, detectRex];
 	}
 }
 

@@ -44,6 +44,27 @@ fn executable_basename(token: &str) -> String {
         .to_ascii_lowercase()
 }
 
+pub(super) fn is_interactive_shell(cmdline: &str) -> bool {
+    let Some(first) = cmdline.split_whitespace().next() else {
+        return false;
+    };
+    matches!(
+        executable_basename(first).as_str(),
+        "sh" | "bash"
+            | "zsh"
+            | "fish"
+            | "dash"
+            | "ksh"
+            | "mksh"
+            | "ash"
+            | "csh"
+            | "tcsh"
+            | "nu"
+            | "elvish"
+            | "pwsh"
+    )
+}
+
 fn is_runtime_wrapper(base: &str) -> bool {
     matches!(
         base,
@@ -333,6 +354,11 @@ mod tests {
             agent_from_cmdline("node -e 'console.log(\"claude\")'"),
             None
         );
+
+        assert!(is_interactive_shell("-zsh"));
+        assert!(is_interactive_shell("/bin/bash -l"));
+        assert!(!is_interactive_shell("node /usr/local/bin/pi"));
+        assert!(!is_interactive_shell(""));
     }
 
     #[test]

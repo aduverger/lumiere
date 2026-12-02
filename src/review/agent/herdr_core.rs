@@ -6,6 +6,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
+use super::process::is_interactive_shell;
 use super::{
     cwd_in_review_roots, is_known_agent, json_error_message, json_str, run_cli_output, AgentHost,
     AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
@@ -116,26 +117,6 @@ fn terminal_from(value: &Value) -> Option<HcTerminal> {
         status_state,
         status_ms: value["status_ms"].as_u64().unwrap_or(0),
     })
-}
-
-fn is_interactive_shell(name: &str) -> bool {
-    let trimmed = name.trim_start_matches('-');
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    matches!(
-        base,
-        "sh" | "bash"
-            | "zsh"
-            | "fish"
-            | "dash"
-            | "ksh"
-            | "mksh"
-            | "ash"
-            | "csh"
-            | "tcsh"
-            | "nu"
-            | "elvish"
-            | "pwsh"
-    )
 }
 
 /// `hc` keeps the last OSC 7501 status after an agent exits back to an interactive shell,
