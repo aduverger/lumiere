@@ -183,15 +183,15 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
 
     let herdr_env = get_env("HERDR_ENV");
     let mut is_set = |key: &str| get_env(key).is_some_and(|value| !value.is_empty());
-    if is_set("REX_SESSION") || is_set("REX_BLOCK") {
-        return Some(AgentHostKind::Rex);
-    }
     if herdr_env.as_deref() == Some("1")
         || is_set("HERDR_PANE_ID")
         || is_set("HERDR_SOCKET_PATH")
         || is_set("HERDR_SESSION")
     {
         return Some(AgentHostKind::Herdr);
+    }
+    if is_set("REX_SESSION") || is_set("REX_BLOCK") {
+        return Some(AgentHostKind::Rex);
     }
 
     None
@@ -257,16 +257,15 @@ pub(super) fn run_cli_output(
         .stderr(Stdio::piped());
 
     let mut child = command.spawn().map_err(cannot_run)?;
-    if let (Some(input), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
-        if let Err(error) = stdin.write_all(input.as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(cannot_run(error));
-        }
-    }
-
     let stdout_handle = drain_pipe(child.stdout.take());
     let stderr_handle = drain_pipe(child.stderr.take());
+    let stdin_handle = match (stdin_data, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => {
+            let bytes = input.as_bytes().to_vec();
+            Some(thread::spawn(move || stdin.write_all(&bytes)))
+        }
+        _ => None,
+    };
 
     let deadline = Instant::now() + timeout;
     let status = loop {
@@ -275,6 +274,9 @@ pub(super) fn run_cli_output(
             None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
+                if let Some(handle) = stdin_handle {
+                    let _ = handle.join();
+                }
                 let _ = stdout_handle.join();
                 let _ = stderr_handle.join();
                 return Err(format!("{program_label} timed out"));
@@ -283,6 +285,12 @@ pub(super) fn run_cli_output(
         }
     };
 
+    let stdin_error = stdin_handle.and_then(|handle| handle.join().ok()?.err());
+    if status.success() {
+        if let Some(error) = stdin_error {
+            return Err(cannot_run(error));
+        }
+    }
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
     Ok(Output {
@@ -795,9 +803,13 @@ mod tests {
             detect(&[("HERDR_SOCKET_PATH", "/tmp/herdr.sock")]),
             Some(AgentHostKind::Herdr)
         );
-        // Nested mux: inner TERM_PROGRAM wins over outer inherited env vars.
+        // Nested mux: inner TERM_PROGRAM wins, and HERDR_* takes precedence if TERM_PROGRAM is unset.
         assert_eq!(
             detect(&[("REX_BLOCK", "b1"), ("TERM_PROGRAM", "herdr")]),
+            Some(AgentHostKind::Herdr)
+        );
+        assert_eq!(
+            detect(&[("REX_BLOCK", "b1"), ("HERDR_ENV", "1")]),
             Some(AgentHostKind::Herdr)
         );
         assert_eq!(
@@ -855,6 +867,32 @@ mod tests {
         slow_cmd.arg("5");
         let err = run_cli_output(&mut slow_cmd, "sleep", None, Duration::from_millis(60))
             .expect_err("slow command times out");
+        assert_eq!(err, "sleep timed out");
+
+        // Early child exit with large stdin preserves stderr instead of failing with EPIPE.
+        let big_input = "x".repeat(128 * 1024);
+        let mut early_exit = Command::new("sh");
+        early_exit.args(["-c", "echo closed >&2; exit 1"]);
+        let output = run_cli_output(
+            &mut early_exit,
+            "sh",
+            Some(&big_input),
+            Duration::from_secs(2),
+        )
+        .expect("early exit returns stderr output");
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "closed");
+
+        // Stalled child that ignores a large stdin payload still respects timeout.
+        let mut stalled_stdin = Command::new("sleep");
+        stalled_stdin.arg("5");
+        let err = run_cli_output(
+            &mut stalled_stdin,
+            "sleep",
+            Some(&big_input),
+            Duration::from_millis(60),
+        )
+        .expect_err("stalled stdin times out");
         assert_eq!(err, "sleep timed out");
     }
 }

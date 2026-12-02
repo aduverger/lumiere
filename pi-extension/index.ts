@@ -232,7 +232,7 @@ async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 
 async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	const detectors =
-		process.env.TERM_PROGRAM === "herdr" ? [detectHerdr, detectRex] : [detectRex, detectHerdr];
+		process.env.TERM_PROGRAM === "rex" ? [detectRex, detectHerdr] : [detectHerdr, detectRex];
 	for (const detect of detectors) {
 		const mux = await detect(pi);
 		if (mux) return mux;
