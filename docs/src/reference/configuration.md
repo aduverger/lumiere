@@ -34,8 +34,8 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 
 | Family | Theme name(s) | Mode |
 |---|---|---|
-| Default | `dark` (`default-dark`), `light` (`default-light`) — inherits terminal background | Dark / Light |
-| Lumiere | `lumiere-dark`, `lumiere-light` — Carbon / Warm Paper canvas | Dark / Light |
+| Default | `dark` (`default-dark`), `light` (`default-light`) — inherits terminal background and text | Dark / Light |
+| Lumiere | `lumiere-dark`, `lumiere-light` — Carbon / Warm Ivory & Warm Paper palette | Dark / Light |
 | Catppuccin | `catppuccin-mocha` (alias `catppuccin`), `catppuccin-latte` | Dark / Light |
 | Dracula | `dracula` | Dark |
 | Nord | `nord` | Dark |

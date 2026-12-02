@@ -247,20 +247,25 @@ impl Theme {
     }
 
     pub fn dark() -> Self {
-        Self::lumiere_dark_with_bg(Color::Reset)
+        Self::lumiere_dark_variant(true)
     }
 
     pub fn lumiere_dark() -> Self {
-        Self::lumiere_dark_with_bg(LUMIERE_DARK_CANVAS)
+        Self::lumiere_dark_variant(false)
     }
 
-    fn lumiere_dark_with_bg(bg: Color) -> Self {
+    fn lumiere_dark_variant(inherit_terminal: bool) -> Self {
         let carbon = LUMIERE_DARK_CANVAS;
         let ivory = rgb(0xE9E5D8);
         let amber = rgb(0xF0B849);
         let code_bg = rgb(0x181C22);
         let added = rgb(0x82B886);
         let deleted = rgb(0xE0726E);
+        let (bg, text_primary, text_secondary, punctuation) = if inherit_terminal {
+            (Color::Reset, Color::Reset, rgb(0xB8BFC9), rgb(0xB4BBC6))
+        } else {
+            (carbon, ivory, rgb(0xCDC9BD), rgb(0xC8C5BC))
+        };
 
         Self::from_palette(
             Palette {
@@ -269,10 +274,10 @@ impl Theme {
                 surface_code: code_bg,
                 surface_inline_code: rgb(0x1D2229),
                 surface_raised: rgb(0x1F242B),
-                border: rgb(0x2A3038),
+                border: rgb(0x444C58),
                 border_focused: blend(carbon, amber, 54),
-                text_primary: ivory,
-                text_secondary: rgb(0xCDC9BD),
+                text_primary,
+                text_secondary,
                 text_muted: rgb(0x90969F),
                 line_number: rgb(0x686E78),
                 accent: amber,
@@ -282,7 +287,7 @@ impl Theme {
                 modified: amber,
                 deleted,
                 search_match_bg: rgb(0x3D3118),
-                search_match_fg: ivory,
+                search_match_fg: text_primary,
                 search_current_bg: amber,
                 search_current_fg: carbon,
             },
@@ -314,21 +319,21 @@ impl Theme {
                 tag: rgb(0x88D695),
                 attribute: rgb(0x8EC2F0),
                 label: rgb(0xF0A07E),
-                punctuation: rgb(0xC8C5BC),
-                default_text: ivory,
+                punctuation,
+                default_text: text_primary,
             },
         )
     }
 
     pub fn light() -> Self {
-        Self::lumiere_light_with_bg(Color::Reset)
+        Self::lumiere_light_variant(true)
     }
 
     pub fn lumiere_light() -> Self {
-        Self::lumiere_light_with_bg(LUMIERE_LIGHT_CANVAS)
+        Self::lumiere_light_variant(false)
     }
 
-    fn lumiere_light_with_bg(bg: Color) -> Self {
+    fn lumiere_light_variant(inherit_terminal: bool) -> Self {
         let paper = LUMIERE_LIGHT_CANVAS;
         let graphite = rgb(0x292D30);
         let deep_amber = rgb(0xB67B15);
@@ -337,6 +342,17 @@ impl Theme {
         let added = rgb(0x2E7239);
         let modified = rgb(0x94610B);
         let deleted = rgb(0xB83B37);
+        let (bg, border, text_primary, text_secondary, punctuation) = if inherit_terminal {
+            (
+                Color::Reset,
+                rgb(0xB6BCC6),
+                Color::Reset,
+                rgb(0x4E555E),
+                rgb(0x525861),
+            )
+        } else {
+            (paper, rgb(0xC0B9AA), graphite, rgb(0x54585B), rgb(0x54585B))
+        };
 
         Self::from_palette(
             Palette {
@@ -345,10 +361,10 @@ impl Theme {
                 surface_code: code_bg,
                 surface_inline_code: rgb(0xE5E0D4),
                 surface_raised: rgb(0xE9E4D8),
-                border: rgb(0xD6D0C3),
+                border,
                 border_focused: deep_amber,
-                text_primary: graphite,
-                text_secondary: rgb(0x54585B),
+                text_primary,
+                text_secondary,
                 text_muted: rgb(0x707375),
                 line_number: rgb(0x929490),
                 accent: amber_text,
@@ -358,7 +374,7 @@ impl Theme {
                 modified,
                 deleted,
                 search_match_bg: rgb(0xF0DCA8),
-                search_match_fg: graphite,
+                search_match_fg: text_primary,
                 search_current_bg: modified,
                 search_current_fg: paper,
             },
@@ -390,8 +406,8 @@ impl Theme {
                 tag: rgb(0x1F6E3D),
                 attribute: rgb(0x0E57A6),
                 label: rgb(0xA84F0C),
-                punctuation: rgb(0x54585B),
-                default_text: graphite,
+                punctuation,
+                default_text: text_primary,
             },
         )
     }
@@ -1262,13 +1278,40 @@ mod tests {
                     matches!(theme.ui.bg, Color::Rgb(_, _, _)),
                     "preset {name} should use explicit RGB bg"
                 );
+                assert!(
+                    matches!(theme.ui.text_primary, Color::Rgb(_, _, _)),
+                    "preset {name} should use explicit RGB text_primary"
+                );
+                assert!(
+                    matches!(theme.syntax.default_text, Color::Rgb(_, _, _)),
+                    "preset {name} should use explicit RGB default_text"
+                );
             } else {
                 assert_eq!(
                     theme.ui.bg,
                     Color::Reset,
                     "default preset {name} should inherit terminal bg"
                 );
+                assert_eq!(
+                    theme.ui.text_primary,
+                    Color::Reset,
+                    "default preset {name} should inherit terminal fg"
+                );
+                assert_eq!(
+                    theme.syntax.default_text,
+                    Color::Reset,
+                    "default preset {name} should inherit terminal syntax default_text"
+                );
+                assert_eq!(
+                    theme.ui.search_match_fg,
+                    Color::Reset,
+                    "default preset {name} should inherit terminal search_match_fg"
+                );
             }
+            assert_ne!(
+                theme.ui.border, theme.ui.border_focused,
+                "preset {name} should distinguish focused and inactive borders"
+            );
             for color in [
                 theme.canvas_color(),
                 theme.ui.surface_code,

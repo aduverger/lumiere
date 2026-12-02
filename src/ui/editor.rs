@@ -28,11 +28,19 @@ pub struct AnnotationEditor<'a> {
     pub comment_id: Option<String>,
 }
 
+fn cursor_style_for_theme(t: &theme::Theme) -> Style {
+    if t.ui.text_primary == Color::Reset {
+        Style::default().add_modifier(Modifier::REVERSED)
+    } else {
+        Style::default().bg(t.ui.text_primary).fg(t.canvas_color())
+    }
+}
+
 fn configure_textarea_theme(textarea: &mut TextArea<'_>) {
     let t = theme::get();
     textarea.set_style(Style::default().fg(t.ui.text_primary).bg(t.ui.bg));
     textarea.set_cursor_line_style(Style::default());
-    textarea.set_cursor_style(Style::default().bg(t.ui.text_primary).fg(t.canvas_color()));
+    textarea.set_cursor_style(cursor_style_for_theme(t));
     textarea.set_selection_style(Style::default().bg(t.ui.selection_bg));
 }
 
@@ -342,5 +350,20 @@ mod tests {
         assert_eq!(cell_c.symbol(), "c");
         assert_eq!(cell_c.fg, t.ui.text_primary);
         assert_eq!(cell_c.bg, t.ui.selection_bg);
+    }
+
+    #[test]
+    fn test_cursor_style_uses_reversed_for_reset_text_and_explicit_colors_otherwise() {
+        for default_theme in [theme::Theme::dark(), theme::Theme::light()] {
+            let cursor = cursor_style_for_theme(&default_theme);
+            assert!(cursor.add_modifier.contains(Modifier::REVERSED));
+            assert_eq!(cursor.bg, None);
+        }
+
+        for lumiere_theme in [theme::Theme::lumiere_dark(), theme::Theme::lumiere_light()] {
+            let cursor = cursor_style_for_theme(&lumiere_theme);
+            assert_eq!(cursor.bg, Some(lumiere_theme.ui.text_primary));
+            assert_eq!(cursor.fg, Some(lumiere_theme.canvas_color()));
+        }
     }
 }

@@ -195,8 +195,13 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         content_area
     };
 
-    let border_style = Style::default().fg(t.ui.border);
-    let title_style = if state.focused_panel == FocusedPanel::DiffView {
+    let is_focused = state.focused_panel == FocusedPanel::DiffView;
+    let border_style = Style::default().fg(if is_focused {
+        t.ui.border_focused
+    } else {
+        t.ui.border
+    });
+    let title_style = if is_focused {
         Style::default().fg(t.ui.accent)
     } else {
         Style::default().fg(t.ui.text_muted)
@@ -261,7 +266,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     };
 
     if state.show_sidebar {
-        draw_sidebar_junctions(frame, main_area, t.ui.border);
+        draw_sidebar_junctions(frame, main_area, t.ui.border_focused, !is_focused);
     }
 
     let line_stats = if diff.is_binary {
@@ -300,7 +305,12 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     output
 }
 
-fn draw_sidebar_junctions(frame: &mut Frame, main_area: Rect, border_color: Color) {
+fn draw_sidebar_junctions(
+    frame: &mut Frame,
+    main_area: Rect,
+    border_color: Color,
+    recolor_shared_edge: bool,
+) {
     let junction_x = main_area.x;
     let top_y = main_area.y;
     let bottom_y = main_area.y + main_area.height.saturating_sub(1);
@@ -308,6 +318,13 @@ fn draw_sidebar_junctions(frame: &mut Frame, main_area: Rect, border_color: Colo
     if let Some(cell) = buf.cell_mut(Position::new(junction_x, top_y)) {
         cell.set_char('┬');
         cell.set_fg(border_color);
+    }
+    if recolor_shared_edge {
+        for y in (top_y + 1)..bottom_y {
+            if let Some(cell) = buf.cell_mut(Position::new(junction_x, y)) {
+                cell.set_fg(border_color);
+            }
+        }
     }
     if bottom_y > top_y {
         if let Some(cell) = buf.cell_mut(Position::new(junction_x, bottom_y)) {
@@ -1273,38 +1290,37 @@ mod tests {
         assert!(output.annotation_rects[0].area.height >= 3);
     }
 
+    fn render_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
+        state.ensure_cache();
+        state.get_highlighters();
+        let (old_hl, new_hl) = state.highlighters_ref().unwrap();
+        let review = ReviewStatus {
+            agent: "none",
+            queued_comments: 0,
+            notice: None,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_diff(
+                    frame,
+                    &DiffRenderInput {
+                        state,
+                        commit_ref: "main",
+                        pr_info: None,
+                        old_highlighter: old_hl,
+                        new_highlighter: new_hl,
+                        editor: None,
+                        review: &review,
+                    },
+                );
+            })
+            .unwrap();
+        terminal.backend().buffer().clone()
+    }
+
     #[test]
     fn test_render_single_panel_uses_colored_gutter_and_neutral_background() {
-        let render_buffer = |state: &mut AppState| {
-            state.show_sidebar = false;
-            state.ensure_cache();
-            state.get_highlighters();
-            let (old_hl, new_hl) = state.highlighters_ref().unwrap();
-            let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
-            let review = ReviewStatus {
-                agent: "none",
-                queued_comments: 0,
-                notice: None,
-            };
-            terminal
-                .draw(|frame| {
-                    render_diff(
-                        frame,
-                        &DiffRenderInput {
-                            state,
-                            commit_ref: "main",
-                            pr_info: None,
-                            old_highlighter: old_hl,
-                            new_highlighter: new_hl,
-                            editor: None,
-                            review: &review,
-                        },
-                    );
-                })
-                .unwrap();
-            terminal.backend().buffer().clone()
-        };
-
         let t = theme::get();
 
         let mut added = AppState::new(
@@ -1315,6 +1331,7 @@ mod tests {
             )],
             None,
         );
+        added.show_sidebar = false;
         added.add_thread(
             "new.rs".into(),
             AnnotationTarget::LineRange {
@@ -1324,7 +1341,7 @@ mod tests {
             },
             "note".into(),
         );
-        let buf = render_buffer(&mut added);
+        let buf = render_buffer(&mut added, 80, 10);
         assert_eq!(buf.cell((1, 1)).unwrap().symbol(), " ");
         let line_num = buf.cell((5, 1)).unwrap();
         assert_eq!(line_num.symbol(), "1");
@@ -1343,12 +1360,79 @@ mod tests {
             )],
             None,
         );
-        let del_buf = render_buffer(&mut deleted);
+        deleted.show_sidebar = false;
+        let del_buf = render_buffer(&mut deleted, 80, 10);
         assert_eq!(del_buf.cell((1, 1)).unwrap().symbol(), " ");
         let del_num = del_buf.cell((5, 1)).unwrap();
         assert_eq!(del_num.symbol(), "1");
         assert_eq!(del_num.fg, t.diff.deleted_gutter_fg);
         assert_eq!(del_num.bg, t.diff.deleted_gutter_bg);
         assert_eq!(del_buf.cell((7, 1)).unwrap().bg, t.ui.bg);
+    }
+
+    #[test]
+    fn test_focused_and_inactive_pane_borders_and_shared_divider() {
+        let width = 100u16;
+        let height = 12u16;
+        let sidebar_w = (width / 4).clamp(20, 35);
+        let right_x = width - 1;
+        let bottom_y = height - 2;
+
+        let render_with_focus = |focused: FocusedPanel| {
+            let mut state = AppState::new(
+                vec![FileDiff::from_contents(
+                    "src/lib.rs".into(),
+                    "fn old() {}\n".into(),
+                    "fn new() {}\n".into(),
+                )],
+                None,
+            );
+            state.focused_panel = focused;
+            state.show_sidebar = true;
+            render_buffer(&mut state, width, height)
+        };
+
+        let t = theme::get();
+
+        let diff_buf = render_with_focus(FocusedPanel::DiffView);
+        assert_eq!(diff_buf.cell((0, 0)).unwrap().fg, t.ui.border);
+        assert_eq!(diff_buf.cell((0, 5)).unwrap().fg, t.ui.border);
+        assert_eq!(diff_buf.cell((sidebar_w, 0)).unwrap().symbol(), "┬");
+        assert_eq!(
+            diff_buf.cell((sidebar_w, 0)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(
+            diff_buf.cell((sidebar_w, 5)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(diff_buf.cell((sidebar_w, bottom_y)).unwrap().symbol(), "┴");
+        assert_eq!(
+            diff_buf.cell((sidebar_w, bottom_y)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(diff_buf.cell((right_x, 5)).unwrap().fg, t.ui.border_focused);
+
+        let sidebar_buf = render_with_focus(FocusedPanel::Sidebar);
+        assert_eq!(sidebar_buf.cell((0, 0)).unwrap().fg, t.ui.border_focused);
+        assert_eq!(sidebar_buf.cell((0, 5)).unwrap().fg, t.ui.border_focused);
+        assert_eq!(sidebar_buf.cell((sidebar_w, 0)).unwrap().symbol(), "┬");
+        assert_eq!(
+            sidebar_buf.cell((sidebar_w, 0)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(
+            sidebar_buf.cell((sidebar_w, 5)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(
+            sidebar_buf.cell((sidebar_w, bottom_y)).unwrap().symbol(),
+            "┴"
+        );
+        assert_eq!(
+            sidebar_buf.cell((sidebar_w, bottom_y)).unwrap().fg,
+            t.ui.border_focused
+        );
+        assert_eq!(sidebar_buf.cell((right_x, 5)).unwrap().fg, t.ui.border);
     }
 }
