@@ -353,17 +353,22 @@ async function detectTmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	};
 }
 
+function muxDetectors(termProgram: string | undefined): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
+	switch (termProgram) {
+		case "rex":
+			return [detectRex, detectHerdr, detectTmux];
+		case "tmux":
+			return [detectTmux, detectHerdr, detectRex];
+		default:
+			return [detectHerdr, detectTmux, detectRex];
+	}
+}
+
 async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	if (process.env.HC_TERMINAL_ID && process.env.HERDR_ENV !== "1") {
 		return detectHerdrCore(pi);
 	}
-	const detectors =
-		process.env.TERM_PROGRAM === "rex"
-			? [detectRex, detectHerdr, detectTmux]
-			: process.env.TERM_PROGRAM === "tmux"
-				? [detectTmux, detectHerdr, detectRex]
-				: [detectHerdr, detectTmux, detectRex];
-	for (const detect of detectors) {
+	for (const detect of muxDetectors(process.env.TERM_PROGRAM)) {
 		const mux = await detect(pi);
 		if (mux) return mux;
 	}
