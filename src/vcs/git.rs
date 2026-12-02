@@ -1,11 +1,18 @@
 use std::collections::HashMap;
+use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
-use git2::{Commit, Delta, DiffOptions as GitDiffOptions, Repository, Status, StatusOptions, Tree};
+use git2::{
+    Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, FileMode, Patch, Repository, Status,
+    StatusOptions, Tree,
+};
 
 use super::backend::{FileStatus, StackedCommitInfo, VcsBackend, VcsError};
 
 const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const MAX_WORKDIR_STATS_BYTES: u64 = 512 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8000;
 
 pub struct GitBackend {
     repo: Repository,
@@ -109,23 +116,110 @@ pub fn compute_git_diff_stats(
         }
     }
 
-    let diff = match new_ref {
+    match new_ref {
         Some(to) => {
             let new_tree = tree_for(to)?;
-            repo.diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))
-                .ok()?
+            let diff = repo
+                .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))
+                .ok()?;
+            let stats = diff.stats().ok()?;
+            Some((stats.insertions(), stats.deletions()))
         }
-        None => {
-            opts.include_untracked(true)
-                .show_untracked_content(true)
-                .recurse_untracked_dirs(true);
-            repo.diff_tree_to_workdir_with_index(old_tree.as_ref(), Some(&mut opts))
-                .ok()?
-        }
-    };
+        None => compute_workdir_diff_stats(&repo, old_tree.as_ref(), &mut opts),
+    }
+}
 
-    let stats = diff.stats().ok()?;
-    Some((stats.insertions(), stats.deletions()))
+// Avoid `diff.stats()` on working-tree diffs: libgit2 mmaps working-tree files,
+// which raises SIGBUS if another process or test truncates a file concurrently.
+fn compute_workdir_diff_stats(
+    repo: &Repository,
+    old_tree: Option<&Tree<'_>>,
+    opts: &mut GitDiffOptions,
+) -> Option<(usize, usize)> {
+    let workdir = repo.workdir()?;
+    opts.include_untracked(true).recurse_untracked_dirs(true);
+    let diff = repo
+        .diff_tree_to_workdir_with_index(old_tree, Some(opts))
+        .ok()?;
+
+    let mut total_added = 0usize;
+    let mut total_removed = 0usize;
+
+    for delta in diff.deltas() {
+        let old_blob = (!delta.old_file().id().is_zero())
+            .then(|| repo.find_blob(delta.old_file().id()).ok())
+            .flatten();
+        let old_bytes = old_blob.as_ref().map_or(&[][..], |blob| blob.content());
+        if is_binary_prefix(old_bytes) {
+            continue;
+        }
+        let Some(new_bytes) = read_workdir_bytes(workdir, &delta) else {
+            continue;
+        };
+        if old_bytes == new_bytes.as_slice() {
+            continue;
+        }
+        let Ok(patch) = Patch::from_buffers(
+            old_bytes,
+            delta.old_file().path(),
+            &new_bytes,
+            delta.new_file().path(),
+            None,
+        ) else {
+            continue;
+        };
+        if let Ok((_, additions, deletions)) = patch.line_stats() {
+            total_added += additions;
+            total_removed += deletions;
+        }
+    }
+
+    Some((total_added, total_removed))
+}
+
+fn is_binary_prefix(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
+}
+
+fn read_workdir_bytes(workdir: &Path, delta: &DiffDelta<'_>) -> Option<Vec<u8>> {
+    if delta.status() == Delta::Deleted {
+        return Some(Vec::new());
+    }
+    let rel_path = delta.new_file().path()?;
+    let full_path = workdir.join(rel_path);
+    match delta.new_file().mode() {
+        FileMode::Link => {
+            let target = fs::read_link(&full_path).ok()?;
+            Some(target.as_os_str().as_encoded_bytes().to_vec())
+        }
+        FileMode::Blob | FileMode::BlobExecutable | FileMode::Unreadable => {
+            let file = fs::File::open(&full_path).ok()?;
+            let meta = file.metadata().ok()?;
+            let file_len = meta.len();
+            if !meta.is_file() || file_len > MAX_WORKDIR_STATS_BYTES {
+                return None;
+            }
+            let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES.min(file_len as usize));
+            let mut reader = file.take(MAX_WORKDIR_STATS_BYTES + 1);
+            reader
+                .by_ref()
+                .take(BINARY_SNIFF_BYTES as u64)
+                .read_to_end(&mut buf)
+                .ok()?;
+            if buf.contains(&0) {
+                return None;
+            }
+            if buf.len() == BINARY_SNIFF_BYTES {
+                buf.reserve((file_len as usize).saturating_sub(buf.len()));
+                reader.read_to_end(&mut buf).ok()?;
+                if buf.len() as u64 > MAX_WORKDIR_STATS_BYTES {
+                    return None;
+                }
+            }
+            Some(buf)
+        }
+        _ => None,
+    }
 }
 
 impl VcsBackend for GitBackend {
@@ -365,8 +459,6 @@ impl VcsBackend for GitBackend {
 
 #[cfg(test)]
 mod tests {
-    use std::fs;
-
     use tempfile::TempDir;
 
     use super::*;
@@ -499,5 +591,96 @@ mod tests {
         assert_eq!(commits[0].commit_id.len(), 40);
         assert_eq!(commits[0].short_id.len(), 7);
         assert!(commits[0].change_id.is_none());
+    }
+
+    #[test]
+    fn test_compute_git_diff_stats_handles_workdir_deltas_binaries_and_filters() {
+        let dir = TempDir::new().expect("temp dir");
+        let p = dir.path();
+        git(p, &["init"]);
+        git(p, &["config", "user.email", "test@example.com"]);
+        git(p, &["config", "user.name", "Test User"]);
+        fs::write(p.join("modified.rs"), "a\nb\n").unwrap();
+        fs::write(p.join("deleted.rs"), "d1\nd2\n").unwrap();
+        fs::write(p.join("control.txt"), "\x01\x02\x03\n").unwrap();
+        fs::write(p.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "init"]);
+
+        assert_eq!(
+            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA, Some("HEAD"), None),
+            Some((5, 0))
+        );
+
+        fs::write(p.join("modified.rs"), "a\nb2\nc\n").unwrap();
+        fs::remove_file(p.join("deleted.rs")).unwrap();
+        fs::write(p.join("control.txt"), "\x01\x02\x03\nnext\n").unwrap();
+        fs::write(p.join("staged.rs"), "s1\n").unwrap();
+        git(p, &["add", "staged.rs"]);
+        fs::write(p.join("staged.rs"), "s1\ns2\ns3\n").unwrap();
+        fs::create_dir_all(p.join("nested")).unwrap();
+        fs::write(p.join("nested/untracked.rs"), "u1\nu2\n").unwrap();
+        fs::write(p.join("bin.dat"), b"\x00\x09\x08\x07\x06").unwrap();
+        let mut large_bin = vec![b'x'; BINARY_SNIFF_BYTES + 2048];
+        large_bin[100] = 0;
+        fs::write(p.join("new.bin"), &large_bin).unwrap();
+
+        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((8, 3)));
+        assert_eq!(
+            compute_git_diff_stats(
+                p,
+                "HEAD",
+                None,
+                Some(&["modified.rs".to_string(), "nested/untracked.rs".to_string()])
+            ),
+            Some((4, 1))
+        );
+        assert_eq!(
+            compute_git_diff_stats(p, "HEAD", None, Some(&[])),
+            Some((0, 0))
+        );
+    }
+
+    #[test]
+    fn test_compute_git_diff_stats_survives_concurrent_workdir_truncation() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let dir = init_repo();
+        let p = dir.path();
+        let file = p.join("big.rs");
+        let base: String = (0..1500)
+            .map(|i| format!("let base_{i} = {i};\n"))
+            .collect();
+        fs::write(&file, &base).unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "add big"]);
+
+        let large: String = (0..2500)
+            .map(|i| format!("let line_{i} = {i};\n"))
+            .collect();
+        fs::write(&file, &large).unwrap();
+
+        let done = Arc::new(AtomicBool::new(false));
+        let writer_done = Arc::clone(&done);
+        let writer_file = file.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..150 {
+                let content = if i % 2 == 0 {
+                    "short\n"
+                } else {
+                    large.as_str()
+                };
+                fs::write(&writer_file, content).unwrap();
+            }
+            writer_done.store(true, Ordering::Release);
+        });
+
+        let mut polls = 0usize;
+        while !done.load(Ordering::Acquire) || polls == 0 {
+            assert!(compute_git_diff_stats(p, "HEAD", None, None).is_some());
+            polls += 1;
+        }
+        writer.join().unwrap();
     }
 }
