@@ -157,6 +157,6 @@ Shelling out to a multiplexer CLI takes tens to hundreds of milliseconds. To kee
 
 ### cmux host discovery & delivery (`src/review/agent/cmux.rs`)
 
-- Discovery runs `cmux tree --all --json` paired with per-window `cmux list-workspaces --json` (`current_directory`) and one POSIX `ps` snapshot (`src/review/agent/process.rs`) to match terminal surfaces (`type == "terminal"`) whose TTY foreground process is a recognized coding agent and whose workspace directory falls inside `review_roots`, excluding `CMUX_SURFACE_ID`.
-- Candidates are ordered by `(focused, selected, workspace_selected)` descending and carry `AgentState::Unknown`. Target hints accept either surface UUIDs or refs (e.g. `surface:2`) and resolve to the canonical surface UUID.
+- Discovery runs `cmux --id-format both tree --all --json` paired with per-window `cmux --id-format both list-workspaces --json` (`current_directory`) and one POSIX `ps` snapshot (`src/review/agent/process.rs`) to match terminal surfaces (`type == "terminal"`) whose TTY foreground process is a recognized coding agent and whose workspace directory falls inside `review_roots`, excluding `CMUX_SURFACE_ID`.
+- Candidates are ordered by `(workspace_selected, focused, selected)` descending and carry `AgentState::Unknown`. Target hints accept either surface UUIDs or refs (e.g. `surface:2`) and resolve to the canonical surface UUID. Refresh (`inspect_agent`) queries `tree` only without re-fetching workspace CWDs.
 - Delivery pipes the review prompt via stdin to `cmux paste --surface <id> --submit -`, using cmux's native Cmd+V bracketed-paste path and server-side Draft/Dialog guard.

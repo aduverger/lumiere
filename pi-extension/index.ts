@@ -445,6 +445,8 @@ async function detectCmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 				process.env.EDITOR,
 			);
 			const split = await execPi.exec("cmux", [
+				"--id-format",
+				"both",
 				"new-split",
 				"right",
 				"--surface",
@@ -472,7 +474,7 @@ async function detectCmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 			}
 
 			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("cmux", ["tree", "--all", "--json"]);
+				const check = await execPi.exec("cmux", ["--id-format", "both", "tree", "--all", "--json"]);
 				if (check.code !== 0) return false;
 				try {
 					const tree = JSON.parse(check.stdout) as {
