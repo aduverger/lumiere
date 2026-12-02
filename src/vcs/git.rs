@@ -12,6 +12,7 @@ use super::backend::{FileStatus, StackedCommitInfo, VcsBackend, VcsError};
 
 const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const MAX_WORKDIR_STATS_BYTES: u64 = 512 * 1024 * 1024;
+const BINARY_SNIFF_BYTES: usize = 8000;
 
 pub struct GitBackend {
     repo: Repository,
@@ -148,13 +149,13 @@ fn compute_workdir_diff_stats(
         let old_blob = (!delta.old_file().id().is_zero())
             .then(|| repo.find_blob(delta.old_file().id()).ok())
             .flatten();
-        if old_blob.as_ref().is_some_and(git2::Blob::is_binary) {
+        let old_bytes = old_blob.as_ref().map_or(&[][..], |blob| blob.content());
+        if is_binary_prefix(old_bytes) {
             continue;
         }
         let Some(new_bytes) = read_workdir_bytes(workdir, &delta) else {
             continue;
         };
-        let old_bytes = old_blob.as_ref().map_or(&[][..], |blob| blob.content());
         if old_bytes == new_bytes.as_slice() {
             continue;
         }
@@ -176,6 +177,10 @@ fn compute_workdir_diff_stats(
     Some((total_added, total_removed))
 }
 
+fn is_binary_prefix(bytes: &[u8]) -> bool {
+    bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
+}
+
 fn read_workdir_bytes(workdir: &Path, delta: &DiffDelta<'_>) -> Option<Vec<u8>> {
     if delta.status() == Delta::Deleted {
         return Some(Vec::new());
@@ -190,15 +195,26 @@ fn read_workdir_bytes(workdir: &Path, delta: &DiffDelta<'_>) -> Option<Vec<u8>> 
         FileMode::Blob | FileMode::BlobExecutable | FileMode::Unreadable => {
             let file = fs::File::open(&full_path).ok()?;
             let meta = file.metadata().ok()?;
-            if !meta.is_file() || meta.len() > MAX_WORKDIR_STATS_BYTES {
+            let file_len = meta.len();
+            if !meta.is_file() || file_len > MAX_WORKDIR_STATS_BYTES {
                 return None;
             }
-            let mut buf = Vec::with_capacity(meta.len() as usize);
-            file.take(MAX_WORKDIR_STATS_BYTES + 1)
+            let mut buf = Vec::with_capacity(BINARY_SNIFF_BYTES.min(file_len as usize));
+            let mut reader = file.take(MAX_WORKDIR_STATS_BYTES + 1);
+            reader
+                .by_ref()
+                .take(BINARY_SNIFF_BYTES as u64)
                 .read_to_end(&mut buf)
                 .ok()?;
-            if buf.len() as u64 > MAX_WORKDIR_STATS_BYTES {
+            if buf.contains(&0) {
                 return None;
+            }
+            if buf.len() == BINARY_SNIFF_BYTES {
+                buf.reserve((file_len as usize).saturating_sub(buf.len()));
+                reader.read_to_end(&mut buf).ok()?;
+                if buf.len() as u64 > MAX_WORKDIR_STATS_BYTES {
+                    return None;
+                }
             }
             Some(buf)
         }
@@ -586,26 +602,30 @@ mod tests {
         git(p, &["config", "user.name", "Test User"]);
         fs::write(p.join("modified.rs"), "a\nb\n").unwrap();
         fs::write(p.join("deleted.rs"), "d1\nd2\n").unwrap();
+        fs::write(p.join("control.txt"), "\x01\x02\x03\n").unwrap();
         fs::write(p.join("bin.dat"), b"\x00\x01\x02\x03").unwrap();
         git(p, &["add", "."]);
         git(p, &["commit", "-m", "init"]);
 
         assert_eq!(
             compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA, Some("HEAD"), None),
-            Some((4, 0))
+            Some((5, 0))
         );
 
         fs::write(p.join("modified.rs"), "a\nb2\nc\n").unwrap();
         fs::remove_file(p.join("deleted.rs")).unwrap();
+        fs::write(p.join("control.txt"), "\x01\x02\x03\nnext\n").unwrap();
         fs::write(p.join("staged.rs"), "s1\n").unwrap();
         git(p, &["add", "staged.rs"]);
         fs::write(p.join("staged.rs"), "s1\ns2\ns3\n").unwrap();
         fs::create_dir_all(p.join("nested")).unwrap();
         fs::write(p.join("nested/untracked.rs"), "u1\nu2\n").unwrap();
         fs::write(p.join("bin.dat"), b"\x00\x09\x08\x07\x06").unwrap();
-        fs::write(p.join("new.bin"), b"\x00binary\n").unwrap();
+        let mut large_bin = vec![b'x'; BINARY_SNIFF_BYTES + 2048];
+        large_bin[100] = 0;
+        fs::write(p.join("new.bin"), &large_bin).unwrap();
 
-        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((7, 3)));
+        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((8, 3)));
         assert_eq!(
             compute_git_diff_stats(
                 p,
