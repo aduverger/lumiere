@@ -346,6 +346,17 @@ impl<T> ZellijHost<T> {
     }
 }
 
+fn find_pane(
+    transport: &impl ZellijTransport,
+    session: &ZellijSession,
+    pane_id: &str,
+) -> Option<ZellijPane> {
+    transport
+        .list_panes(session)
+        .into_iter()
+        .find(|pane| !pane.is_plugin && pane.pane_id() == pane_id)
+}
+
 impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
     fn name(&self) -> &'static str {
         "zellij"
@@ -377,21 +388,12 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
         if target_hint.contains(TARGET_ID_SEP) {
             let (session, raw_pane_id) = decode_target_id(target_hint);
             let pane_id = normalize_pane_id(raw_pane_id)?;
-            return self
-                .transport
-                .list_panes(&session)
-                .into_iter()
-                .find(|pane| !pane.is_plugin && pane.pane_id() == pane_id)
-                .and_then(|pane| to_target(&session, pane).map(|(_, _, target)| target));
+            let pane = find_pane(&self.transport, &session, &pane_id)?;
+            return to_target(&session, pane).map(|(_, _, target)| target);
         }
         let wanted_pane_id = normalize_pane_id(target_hint)?;
         for session in self.transport.sessions() {
-            if let Some(pane) = self
-                .transport
-                .list_panes(&session)
-                .into_iter()
-                .find(|pane| !pane.is_plugin && pane.pane_id() == wanted_pane_id)
-            {
+            if let Some(pane) = find_pane(&self.transport, &session, &wanted_pane_id) {
                 return to_target(&session, pane).map(|(_, _, target)| target);
             }
         }
@@ -401,11 +403,7 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
         let (session, raw_pane_id) = decode_target_id(id);
         let pane_id = normalize_pane_id(raw_pane_id)?;
-        let pane = self
-            .transport
-            .list_panes(&session)
-            .into_iter()
-            .find(|pane| !pane.is_plugin && pane.pane_id() == pane_id)?;
+        let pane = find_pane(&self.transport, &session, &pane_id)?;
         running_agent(&pane).map(|(_, status)| status)
     }
 

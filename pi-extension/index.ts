@@ -436,9 +436,7 @@ function muxDetectors(
 		case "tmux":
 			return [detectTmux, detectZellij, detectHerdr, detectRex];
 		case "rex":
-			return process.env.ZELLIJ || process.env.ZELLIJ_SESSION_NAME
-				? [detectZellij, detectRex, detectHerdr, detectTmux]
-				: [detectRex, detectZellij, detectHerdr, detectTmux];
+			return [detectZellij, detectRex, detectHerdr, detectTmux];
 		default:
 			return [detectZellij, detectHerdr, detectTmux, detectRex];
 	}
