@@ -19,6 +19,7 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` by default, or the path su
 | `theme` | `string` | auto-detected | Color theme name (see table below) |
 | `wrap` | `boolean` | `false` | Soft-wrap long diff lines instead of horizontal scrolling |
 | `view` | `"hunks" \| "full"` | `"hunks"` | Default diff view mode (`z` toggles interactively) |
+| `agent_host` | `"auto" \| "rex" \| "herdr" \| "none"` | `"auto"` | Multiplexer host used for live coding-agent integration |
 
 A missing default config file is silently ignored. A malformed JSON file or a missing explicit `--config` path is reported as a clear error on startup.
 
@@ -27,6 +28,7 @@ A missing default config file is silently ignored. A malformed JSON file or a mi
 - **Theme:** `--theme` CLI flag → `theme` in config file → `LUMIERE_THEME` environment variable → terminal light/dark background auto-detection.
 - **Wrap:** `--wrap` CLI flag OR `wrap: true` in config file.
 - **View mode:** `--view` CLI flag → `view` in config file → `"hunks"`.
+- **Agent host:** `--agent-host` CLI flag → `agent_host` in config file → environment auto-detection → `"none"`.
 
 ## Built-in themes
 
@@ -51,5 +53,6 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 | `LUMIERE_THEME` | Default theme when neither `--theme` nor `config.theme` is set |
 | `EDITOR` | External editor launched by <kbd>e</kbd> (supports arguments, e.g. `code --wait`; defaults to `vim`) |
 | `XDG_STATE_HOME` | Base directory for persisted review files (`reviews/*.json`) on Linux (defaults to `~/.local/state`) |
-| `REX_SESSION` | Current Rex session ID used with `--agent-block` |
+| `REX_SESSION`, `REX_BLOCK` | Active Rex session and block IDs for auto-detection and `--agent-block` |
+| `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_BIN_PATH` | Active Herdr pane, session, socket, and binary path for auto-detection and `/lumiere` splits |
 | `LUMIERE_BIN` | Override binary path used by the `pi-extension/` `/lumiere` command |

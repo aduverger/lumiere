@@ -1,12 +1,14 @@
 //! Rex multiplexer implementation of `AgentHost` using `rex` CLI and OSC 7501 status records.
 
-use std::io::Write;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use serde_json::Value;
 
-use super::{is_known_agent, AgentHost, AgentState, AgentStatus, AgentTarget};
+use super::{
+    bracketed_paste, cwd_in_review_roots, is_known_agent, json_str, run_cli_output, AgentHost,
+    AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
+};
 
 const TARGET_ID_SEP: char = '\x1f';
 
@@ -67,13 +69,14 @@ impl RexCli {
         let mut command = Command::new("rex");
         command
             .args(["--autostart=false", "--timeout", "3s"])
-            .args(args)
-            .stdin(Stdio::null());
+            .args(args);
         command
     }
 
     fn json(args: &[&str]) -> Option<Value> {
-        let output = Self::command(args).arg("--json").output().ok()?;
+        let mut command = Self::command(args);
+        command.arg("--json");
+        let output = run_cli_output(&mut command, "rex", None, CLI_TIMEOUT).ok()?;
         if !output.status.success() {
             return None;
         }
@@ -91,18 +94,9 @@ impl RexCli {
             .unwrap_or_default()
     }
 
-    fn run(args: &[&str], input: &str) -> Result<(), String> {
-        let cannot_run = |error: std::io::Error| format!("cannot run rex: {error}");
-        let mut child = Self::command(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(cannot_run)?;
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin.write_all(input.as_bytes()).map_err(cannot_run)?;
-        }
-        let output = child.wait_with_output().map_err(cannot_run)?;
+    fn run(args: &[&str], input: Option<&str>) -> Result<(), String> {
+        let mut command = Self::command(args);
+        let output = run_cli_output(&mut command, "rex", input, CLI_TIMEOUT)?;
         if output.status.success() {
             Ok(())
         } else {
@@ -121,8 +115,8 @@ impl RexTransport for RexCli {
             .into_iter()
             .flatten()
             .map(|session| RexSession {
-                id: text(session, "session_id"),
-                label: text(session, "label"),
+                id: json_str(session, "session_id"),
+                label: json_str(session, "label"),
             })
             .collect()
     }
@@ -137,14 +131,10 @@ impl RexTransport for RexCli {
 
     fn submit_message(&self, session: &str, block: &str, message: &str) -> Result<(), String> {
         // Bracketed paste delivers newlines as prompt text rather than submitting early.
-        let paste = format!("\x1b[200~{message}\x1b[201~");
-        Self::run(&["send", "-s", session, "-b", block], &paste)?;
-        Self::run(&["send-key", "-s", session, "-b", block, "enter"], "")
+        let paste = bracketed_paste(message);
+        Self::run(&["send", "-s", session, "-b", block], Some(&paste))?;
+        Self::run(&["send-key", "-s", session, "-b", block, "enter"], None)
     }
-}
-
-fn text(value: &Value, key: &str) -> String {
-    value[key].as_str().unwrap_or_default().to_string()
 }
 
 fn panes_from(panes: &Value) -> Vec<RexPane> {
@@ -153,18 +143,18 @@ fn panes_from(panes: &Value) -> Vec<RexPane> {
         let first_program = &pane["process"]["child"];
         let cwd = [foreground, first_program]
             .into_iter()
-            .map(|program| text(program, "cwd"))
+            .map(|program| json_str(program, "cwd"))
             .find(|cwd| !cwd.is_empty())
             .unwrap_or_default();
         let status_from = |record: &Value| RexStatusRecord {
-            app: text(record, "app"),
-            state: text(record, "state"),
-            updated_at: text(record, "updated_at"),
+            app: json_str(record, "app"),
+            state: json_str(record, "state"),
+            updated_at: json_str(record, "updated_at"),
             owner_pid: record["owner"]["pid"].as_u64(),
         };
         let records = pane["status"]["records"].as_array();
         RexPane {
-            block: text(pane, "block"),
+            block: json_str(pane, "block"),
             cwd: PathBuf::from(cwd),
             foreground_pid: foreground["pid"].as_u64(),
             statuses: records.into_iter().flatten().map(status_from).collect(),
@@ -258,7 +248,7 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
         for session in self.transport.sessions() {
             for pane in self.transport.terminal_panes(&session.id) {
                 let target = to_target(&session, pane)
-                    .filter(|target| review_roots.iter().any(|root| target.cwd.starts_with(root)));
+                    .filter(|target| cwd_in_review_roots(&target.cwd, review_roots));
                 targets.extend(target);
             }
         }

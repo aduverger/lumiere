@@ -38,6 +38,7 @@ pub fn run() -> Result<(), LumiereError> {
             origin,
             wrap,
             view,
+            agent_host,
             agent_target,
         } => {
             let options = DiffOptions {
@@ -52,6 +53,7 @@ pub fn run() -> Result<(), LumiereError> {
                 origin,
                 wrap: wrap || config.wrap.unwrap_or(false),
                 hunks_only: view.or(config.view) != Some(ViewMode::Full),
+                agent_host: agent_host.or(config.agent_host),
                 agent_target,
             };
             match Workspace::discover(&cwd, vcs_override) {

@@ -109,7 +109,7 @@ nix profile install github:aduverger/lumiere
 | Tool | Needed for |
 |---|---|
 | [GitHub CLI (`gh`)](https://cli.github.com/) | Reviewing GitHub PRs via `--pr` / `--detect-pr` and syncing file viewed checkboxes |
-| [Rex](https://rex.dev) | Live two-way review threads with coding agents running in sibling terminal panes |
+| [Rex](https://rex.dev) / [Herdr](https://herdr.dev) | Live two-way review threads with coding agents running in sibling terminal panes |
 | [pi](https://github.com/earendil-works/pi) | The `/lumiere` slash command inside pi (see below) |
 
 ## Installing the `pi` extension
@@ -120,4 +120,4 @@ If you use the [pi](https://github.com/earendil-works/pi) coding agent, symlink 
 ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
 ```
 
-See [Coding Agents & Rex Integration](../guide/coding-agents.md) for how `/lumiere` behaves inside and outside Rex.
+See [Coding Agents & Multiplexers](../guide/coding-agents.md) for how `/lumiere` behaves inside and outside supported multiplexers.

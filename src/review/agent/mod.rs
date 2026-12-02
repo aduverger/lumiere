@@ -1,14 +1,25 @@
 //! Host-agnostic coding agent integration: `AgentHost` abstraction, non-blocking
 //! background discovery/polling via `AgentWorker`, and safe message delivery.
 
+pub mod herdr;
 pub mod rex;
 
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
+use std::time::{Duration, Instant};
+
+use clap::ValueEnum;
+use serde::Deserialize;
+use serde_json::Value;
 
 use super::thread::EARLIER_COMMENTS_LABEL;
+
+pub(super) const CLI_TIMEOUT: Duration = Duration::from_secs(3);
+const CLI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 const KNOWN_AGENTS: &[&str] = &[
     "pi",
@@ -125,8 +136,168 @@ pub trait AgentHost: Send + Sync {
     fn send_message(&self, id: &str, message: &str) -> Result<(), String>;
 }
 
-pub fn default_host() -> Arc<dyn AgentHost> {
-    Arc::new(rex::RexHost::new())
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentHostKind {
+    /// Detect the active multiplexer from environment variables
+    #[default]
+    Auto,
+    /// Rex multiplexer
+    Rex,
+    /// Herdr multiplexer
+    Herdr,
+    /// Disable live agent integration
+    None,
+}
+
+pub struct NoopHost;
+
+impl AgentHost for NoopHost {
+    fn name(&self) -> &'static str {
+        "none"
+    }
+
+    fn list_agents(&self, _review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+        Vec::new()
+    }
+
+    fn find_agent(&self, _target_hint: &str) -> Option<AgentTarget> {
+        None
+    }
+
+    fn inspect_agent(&self, _id: &str) -> Option<AgentStatus> {
+        None
+    }
+
+    fn send_message(&self, _id: &str, _message: &str) -> Result<(), String> {
+        Err("no agent host available".to_string())
+    }
+}
+
+fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Option<AgentHostKind> {
+    match get_env("TERM_PROGRAM").as_deref() {
+        Some("rex") => return Some(AgentHostKind::Rex),
+        Some("herdr") => return Some(AgentHostKind::Herdr),
+        _ => {}
+    }
+
+    let herdr_env = get_env("HERDR_ENV");
+    let mut is_set = |key: &str| get_env(key).is_some_and(|value| !value.is_empty());
+    if herdr_env.as_deref() == Some("1")
+        || is_set("HERDR_PANE_ID")
+        || is_set("HERDR_SOCKET_PATH")
+        || is_set("HERDR_SESSION")
+    {
+        return Some(AgentHostKind::Herdr);
+    }
+    if is_set("REX_SESSION") || is_set("REX_BLOCK") {
+        return Some(AgentHostKind::Rex);
+    }
+
+    None
+}
+
+pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
+    let effective = match kind.unwrap_or(AgentHostKind::Auto) {
+        AgentHostKind::Auto => {
+            detect_host_kind_with(|key| std::env::var(key).ok()).unwrap_or(AgentHostKind::None)
+        }
+        explicit => explicit,
+    };
+    match effective {
+        AgentHostKind::Rex => Arc::new(rex::RexHost::new()),
+        AgentHostKind::Herdr => Arc::new(herdr::HerdrHost::new()),
+        AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
+    }
+}
+
+pub(super) fn bracketed_paste(message: &str) -> String {
+    format!("\x1b[200~{message}\x1b[201~")
+}
+
+pub(super) fn cwd_in_review_roots(cwd: &Path, review_roots: &[PathBuf]) -> bool {
+    if cwd.as_os_str().is_empty() {
+        return false;
+    }
+    if review_roots.iter().any(|root| cwd.starts_with(root)) {
+        return true;
+    }
+    cwd.canonicalize()
+        .is_ok_and(|canonical| review_roots.iter().any(|root| canonical.starts_with(root)))
+}
+
+pub(super) fn json_str(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or_default().to_string()
+}
+
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    })
+}
+
+pub(super) fn run_cli_output(
+    command: &mut Command,
+    program_label: &str,
+    stdin_data: Option<&str>,
+    timeout: Duration,
+) -> Result<Output, String> {
+    let cannot_run = |error: std::io::Error| format!("cannot run {program_label}: {error}");
+    command
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = command.spawn().map_err(cannot_run)?;
+    let stdout_handle = drain_pipe(child.stdout.take());
+    let stderr_handle = drain_pipe(child.stderr.take());
+    let stdin_handle = match (stdin_data, child.stdin.take()) {
+        (Some(input), Some(mut stdin)) => {
+            let bytes = input.as_bytes().to_vec();
+            Some(thread::spawn(move || stdin.write_all(&bytes)))
+        }
+        _ => None,
+    };
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait().map_err(cannot_run)? {
+            Some(status) => break status,
+            None if Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stdin_handle {
+                    let _ = handle.join();
+                }
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("{program_label} timed out"));
+            }
+            None => thread::sleep(CLI_POLL_INTERVAL),
+        }
+    };
+
+    let stdin_error = stdin_handle.and_then(|handle| handle.join().ok()?.err());
+    if status.success() {
+        if let Some(error) = stdin_error {
+            return Err(cannot_run(error));
+        }
+    }
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn discover_initial_candidates(
@@ -606,5 +777,122 @@ mod tests {
         // A stale refresh for a different target does not overwrite the attached target.
         assert!(!link.apply_refresh("first", None));
         assert_eq!(link.attached_id(), Some("second"));
+    }
+
+    #[test]
+    fn test_host_detection_precedence_and_noop_host() {
+        let detect = |pairs: &[(&str, &str)]| {
+            detect_host_kind_with(|key| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| (*v).to_string())
+            })
+        };
+
+        assert_eq!(detect(&[]), None);
+        assert_eq!(detect(&[("REX_SESSION", ""), ("HERDR_ENV", "0")]), None);
+        assert_eq!(detect(&[("REX_SESSION", "s1")]), Some(AgentHostKind::Rex));
+        assert_eq!(detect(&[("REX_BLOCK", "b1")]), Some(AgentHostKind::Rex));
+        assert_eq!(detect(&[("HERDR_ENV", "1")]), Some(AgentHostKind::Herdr));
+        assert_eq!(
+            detect(&[("HERDR_PANE_ID", "w1:p1")]),
+            Some(AgentHostKind::Herdr)
+        );
+        assert_eq!(
+            detect(&[("HERDR_SOCKET_PATH", "/tmp/herdr.sock")]),
+            Some(AgentHostKind::Herdr)
+        );
+        // Nested mux: inner TERM_PROGRAM wins, and HERDR_* takes precedence if TERM_PROGRAM is unset.
+        assert_eq!(
+            detect(&[("REX_BLOCK", "b1"), ("TERM_PROGRAM", "herdr")]),
+            Some(AgentHostKind::Herdr)
+        );
+        assert_eq!(
+            detect(&[("REX_BLOCK", "b1"), ("HERDR_ENV", "1")]),
+            Some(AgentHostKind::Herdr)
+        );
+        assert_eq!(
+            detect(&[("HERDR_ENV", "1"), ("TERM_PROGRAM", "rex")]),
+            Some(AgentHostKind::Rex)
+        );
+
+        assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
+        assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
+
+        let noop = resolve_host(Some(AgentHostKind::None));
+        assert_eq!(noop.name(), "none");
+        assert!(noop.list_agents(&[PathBuf::from("/work")]).is_empty());
+        assert!(noop.find_agent("w1:p1").is_none());
+        assert!(noop.inspect_agent("w1:p1").is_none());
+        assert!(noop.send_message("w1:p1", "hi").is_err());
+    }
+
+    #[test]
+    fn test_cwd_in_review_roots_and_cli_timeout() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical_root = dir.path().canonicalize().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        let alias_dir = tempfile::tempdir().unwrap();
+        let symlinked_sub = alias_dir.path().join("sub-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, &symlinked_sub).unwrap();
+
+        assert!(!cwd_in_review_roots(
+            Path::new(""),
+            std::slice::from_ref(&canonical_root)
+        ));
+        assert!(cwd_in_review_roots(
+            &sub,
+            std::slice::from_ref(&canonical_root)
+        ));
+        #[cfg(unix)]
+        assert!(cwd_in_review_roots(
+            &symlinked_sub,
+            std::slice::from_ref(&canonical_root)
+        ));
+        assert!(!cwd_in_review_roots(
+            Path::new("/elsewhere"),
+            &[canonical_root]
+        ));
+
+        let mut ok_cmd = Command::new("cat");
+        let output = run_cli_output(&mut ok_cmd, "cat", Some("hello"), Duration::from_secs(2))
+            .expect("cat succeeds");
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"hello");
+
+        let mut slow_cmd = Command::new("sleep");
+        slow_cmd.arg("5");
+        let err = run_cli_output(&mut slow_cmd, "sleep", None, Duration::from_millis(60))
+            .expect_err("slow command times out");
+        assert_eq!(err, "sleep timed out");
+
+        // Early child exit with large stdin preserves stderr instead of failing with EPIPE.
+        let big_input = "x".repeat(128 * 1024);
+        let mut early_exit = Command::new("sh");
+        early_exit.args(["-c", "echo closed >&2; exit 1"]);
+        let output = run_cli_output(
+            &mut early_exit,
+            "sh",
+            Some(&big_input),
+            Duration::from_secs(2),
+        )
+        .expect("early exit returns stderr output");
+        assert!(!output.status.success());
+        assert_eq!(String::from_utf8_lossy(&output.stderr).trim(), "closed");
+
+        // Stalled child that ignores a large stdin payload still respects timeout.
+        let mut stalled_stdin = Command::new("sleep");
+        stalled_stdin.arg("5");
+        let err = run_cli_output(
+            &mut stalled_stdin,
+            "sleep",
+            Some(&big_input),
+            Duration::from_millis(60),
+        )
+        .expect_err("stalled stdin times out");
+        assert_eq!(err, "sleep timed out");
     }
 }

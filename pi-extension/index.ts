@@ -1,9 +1,9 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside Rex the review opens in a zoomed split pane beside pi and is told which pane
- * pi runs in. Comments then reach the agent while the review stays open, and the
- * agent answers in the review with `lumiere thread`.
+ * Inside a supported multiplexer (Rex, Herdr) the review opens in a zoomed split pane
+ * beside pi and is told which pane pi runs in. Comments then reach the agent while the
+ * review stays open, and the agent answers in the review with `lumiere thread`.
  *
  * Elsewhere pi's UI is suspended while Lumiere owns the terminal, and the comments
  * written to stdout when the review is sent with `s` are handed to the agent as a
@@ -11,16 +11,19 @@
  */
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 
 const LUMIERE_BIN = process.env.LUMIERE_BIN ?? "lumiere";
 const DEFAULT_REVIEW_ARGS = ["diff", "origin/main...-", "--watch"];
-const AGENT_BLOCK_FLAG = "--agent-block";
 const REX_SPLIT_DIRECTION = "right";
 const REX_SPLIT_RATIO = "70";
+// Herdr's --ratio sizes the original (left) pane, so 0.3 gives the new right pane 70%.
+const HERDR_SPLIT_RATIO = "0.3";
+const POLL_INTERVAL_MS = 150;
+const LIVENESS_CHECK_EVERY_POLLS = 7;
 
 /**
  * Zooms the pane this runs in to fill its window, then runs the command given as
@@ -42,53 +45,215 @@ Discuss the comments before implementing. Only make changes after explicit user 
 
 type ReviewRun = { status: number | null; error?: string };
 
-type RexPane = { session: string; block: string };
+type SplitContext = {
+	pi: ExtensionAPI;
+	cwd: string;
+	reviewArgs: string[];
+	tempDir: string;
+	annotationsPath: string;
+	errorsPath: string;
+};
+
+type DetectedMux = {
+	name: string;
+	target: string;
+	runSplit: (ctx: SplitContext) => Promise<ReviewRun>;
+};
 
 async function isOnPath(pi: ExtensionAPI, command: string): Promise<boolean> {
 	const result = await pi.exec("sh", ["-c", 'command -v "$0"', command]);
 	return result.code === 0;
 }
 
-async function rexPane(pi: ExtensionAPI): Promise<RexPane | undefined> {
-	const { REX_SESSION: session, REX_BLOCK: block } = process.env;
-	if (!session || !block || !(await isOnPath(pi, "rex"))) return undefined;
-	return { session, block };
+function shQuote(value: string): string {
+	return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-async function runInRexSplit(
-	pi: ExtensionAPI,
-	pane: RexPane,
-	cwd: string,
-	reviewArgs: string[],
+function writeRunScript(
+	tempDir: string,
 	annotationsPath: string,
 	errorsPath: string,
+	statusPath: string,
+	commandArgs: string[],
+): string {
+	const scriptPath = join(tempDir, "run.sh");
+	const statusTmpPath = `${statusPath}.tmp`;
+	const command = commandArgs.map(shQuote).join(" ");
+	const script = [
+		"#!/bin/sh",
+		`${command} > ${shQuote(annotationsPath)} 2> ${shQuote(errorsPath)}`,
+		"rc=$?",
+		`printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`,
+		"",
+	].join("\n");
+	writeFileSync(scriptPath, script, { mode: 0o700 });
+	return scriptPath;
+}
+
+function sleep(ms: number): Promise<void> {
+	return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function readExitStatus(statusPath: string): ReviewRun | undefined {
+	if (!existsSync(statusPath)) return undefined;
+	const parsed = Number.parseInt(readFileSync(statusPath, "utf8").trim(), 10);
+	return { status: Number.isNaN(parsed) ? null : parsed };
+}
+
+async function waitForExitStatus(
+	statusPath: string,
+	isPaneAlive: () => Promise<boolean>,
 ): Promise<ReviewRun> {
-	// A Rex pane starts from Rex's environment, not pi's, so the editor that `e`
-	// opens is passed on the command line.
-	const editor = process.env.EDITOR;
-	const result = await pi.exec("rex", [
-		"split",
-		"-s",
-		pane.session,
-		"-b",
-		pane.block,
-		`--split=${REX_SPLIT_DIRECTION}`,
-		"--ratio",
-		REX_SPLIT_RATIO,
-		"--wait",
-		"-c",
-		cwd,
-		"--",
-		...(editor ? ["env", `EDITOR=${editor}`] : []),
-		"sh",
-		"-c",
-		ZOOM_THEN_REDIRECT_OUTPUT_TO_FIRST_ARGS,
-		annotationsPath,
-		errorsPath,
-		LUMIERE_BIN,
-		...reviewArgs,
-	]);
-	return { status: result.code, error: result.stderr.trim() };
+	let polls = 0;
+	while (true) {
+		const recorded = readExitStatus(statusPath);
+		if (recorded) return recorded;
+		polls += 1;
+		if (polls % LIVENESS_CHECK_EVERY_POLLS === 0 && !(await isPaneAlive())) {
+			return readExitStatus(statusPath) ?? { status: 0 };
+		}
+		await sleep(POLL_INTERVAL_MS);
+	}
+}
+
+function parseHerdrError(stderr: string): string {
+	const trimmed = stderr.trim();
+	if (!trimmed) return "";
+	try {
+		const parsed = JSON.parse(trimmed) as { error?: { message?: string } };
+		if (parsed?.error?.message) return parsed.error.message;
+	} catch {
+		// Not JSON; fall back to raw stderr.
+	}
+	return trimmed;
+}
+
+async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const { REX_SESSION: session, REX_BLOCK: block } = process.env;
+	if (!session || !block || !(await isOnPath(pi, "rex"))) return undefined;
+	return {
+		name: "rex",
+		target: block,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, annotationsPath, errorsPath }) => {
+			// A Rex pane starts from Rex's environment, not pi's, so the editor that `e`
+			// opens is passed on the command line.
+			const editor = process.env.EDITOR;
+			const result = await execPi.exec("rex", [
+				"split",
+				"-s",
+				session,
+				"-b",
+				block,
+				`--split=${REX_SPLIT_DIRECTION}`,
+				"--ratio",
+				REX_SPLIT_RATIO,
+				"--wait",
+				"-c",
+				cwd,
+				"--",
+				...(editor ? ["env", `EDITOR=${editor}`] : []),
+				"sh",
+				"-c",
+				ZOOM_THEN_REDIRECT_OUTPUT_TO_FIRST_ARGS,
+				annotationsPath,
+				errorsPath,
+				LUMIERE_BIN,
+				...reviewArgs,
+			]);
+			return { status: result.code, error: result.stderr.trim() };
+		},
+	};
+}
+
+async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const paneId = process.env.HERDR_PANE_ID;
+	if (process.env.HERDR_ENV !== "1" || !paneId) return undefined;
+	const herdrBin = process.env.HERDR_BIN_PATH || "herdr";
+	if (!(await isOnPath(pi, herdrBin))) return undefined;
+	return {
+		name: "herdr",
+		target: paneId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const editor = process.env.EDITOR;
+			const split = await execPi.exec(herdrBin, [
+				"pane",
+				"split",
+				"--pane",
+				paneId,
+				"--direction",
+				"right",
+				"--ratio",
+				HERDR_SPLIT_RATIO,
+				"--cwd",
+				cwd,
+				"--focus",
+				...(editor ? ["--env", `EDITOR=${editor}`] : []),
+			]);
+			if (split.code !== 0) {
+				return { status: split.code, error: parseHerdrError(split.stderr) };
+			}
+
+			let newPaneId: string | undefined;
+			try {
+				const parsed = JSON.parse(split.stdout) as { result?: { pane?: { pane_id?: string } } };
+				newPaneId = parsed?.result?.pane?.pane_id;
+			} catch {
+				// Handled below.
+			}
+			if (!newPaneId) {
+				return { status: null, error: "herdr pane split did not return a pane ID" };
+			}
+
+			await execPi.exec(herdrBin, ["pane", "zoom", "--pane", newPaneId, "--on"]);
+
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(tempDir, annotationsPath, errorsPath, statusPath, [
+				LUMIERE_BIN,
+				...reviewArgs,
+			]);
+			const launch = await execPi.exec(herdrBin, [
+				"pane",
+				"run",
+				newPaneId,
+				`exec /bin/sh ${shQuote(scriptPath)}`,
+			]);
+			if (launch.code !== 0) {
+				await execPi.exec(herdrBin, ["pane", "close", newPaneId]);
+				return { status: launch.code, error: parseHerdrError(launch.stderr) };
+			}
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec(herdrBin, ["pane", "get", newPaneId]);
+				return check.code === 0;
+			});
+		},
+	};
+}
+
+async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const detectors =
+		process.env.TERM_PROGRAM === "rex" ? [detectRex, detectHerdr] : [detectHerdr, detectRex];
+	for (const detect of detectors) {
+		const mux = await detect(pi);
+		if (mux) return mux;
+	}
+	return undefined;
+}
+
+function hasFlag(args: string[], flag: string): boolean {
+	return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
+}
+
+function withAgentAttachArgs(mux: DetectedMux, reviewArgs: string[]): string[] {
+	if (reviewArgs[0] !== "diff") return reviewArgs;
+	if (
+		hasFlag(reviewArgs, "--agent-host") ||
+		hasFlag(reviewArgs, "--agent-target") ||
+		hasFlag(reviewArgs, "--agent-block")
+	) {
+		return reviewArgs;
+	}
+	return [...reviewArgs, "--agent-host", mux.name, "--agent-target", mux.target];
 }
 
 async function runInPlace(
@@ -124,23 +289,22 @@ async function runInPlace(
 async function runReview(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
-	pane: RexPane | undefined,
+	mux: DetectedMux | undefined,
 	reviewArgs: string[],
 ): Promise<void> {
 	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-"));
 	const annotationsPath = join(tempDir, "annotations.md");
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
-		const attachesThisPane = pane && reviewArgs[0] === "diff" && !reviewArgs.includes(AGENT_BLOCK_FLAG);
-		const run = pane
-			? await runInRexSplit(
+		const run = mux
+			? await mux.runSplit({
 					pi,
-					pane,
-					ctx.cwd,
-					attachesThisPane ? [...reviewArgs, AGENT_BLOCK_FLAG, pane.block] : reviewArgs,
+					cwd: ctx.cwd,
+					reviewArgs: withAgentAttachArgs(mux, reviewArgs),
+					tempDir,
 					annotationsPath,
 					errorsPath,
-				)
+				})
 			: await runInPlace(ctx, reviewArgs, annotationsPath, errorsPath);
 
 		if (run.status !== 0) {
@@ -153,7 +317,9 @@ async function runReview(
 			return;
 		}
 
-		const annotations = readFileSync(annotationsPath, "utf8").trim();
+		const annotations = existsSync(annotationsPath)
+			? readFileSync(annotationsPath, "utf8").trim()
+			: "";
 		if (!annotations) {
 			ctx.ui.notify("lumiere: review closed, nothing left to send", "info");
 			return;
@@ -181,14 +347,14 @@ async function review(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: stri
 	}
 
 	const reviewArgs = args.trim() ? args.trim().split(/\s+/) : DEFAULT_REVIEW_ARGS;
-	const pane = await rexPane(pi);
-	if (!pane) {
+	const mux = await detectMux(pi);
+	if (!mux) {
 		await runReview(pi, ctx, undefined, reviewArgs);
 		return;
 	}
 	// Not awaited: pi delivers nothing to the agent while a command handler runs, and
 	// the agent has to receive comments and answer them while the review is open.
-	runReview(pi, ctx, pane, reviewArgs).catch((error: unknown) => {
+	runReview(pi, ctx, mux, reviewArgs).catch((error: unknown) => {
 		try {
 			ctx.ui.notify(`lumiere: ${error instanceof Error ? error.message : String(error)}`, "error");
 		} catch {

@@ -114,7 +114,8 @@ Live coding-agent integration is decoupled from any single terminal or multiplex
 - **`AgentHost`** exposes four host operations: `list_agents(review_roots)`, `find_agent(target_hint)`, `inspect_agent(id)`, and `send_message(id, message)`.
 - **`AgentTarget` / `AgentStatus` / `AgentState`** represent an opaque host-owned target ID, human-readable location label, working directory, app name, and semantic state (`Idle`, `Working`, `Blocked`, `Done`, `Error`, `Other`, `Unknown`).
 - **`AgentLink`** owns attachment state, `Blocked` send refusal, prompt formatting, and control-character stripping without importing any host-specific types.
-- **`RexHost` (`src/review/agent/rex.rs`)** is the current `AgentHost` implementation; future hosts (such as Herdr or tmux) plug in by implementing `AgentHost` and selecting the active host in `default_host()`.
+- **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`TERM_PROGRAM` first so nested multiplexers prefer the inner host, then mux-specific env vars) → `NoopHost`.
+- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`) and `HerdrHost` (`src/review/agent/herdr.rs`) share bounded-timeout CLI execution, CWD root matching, and bracketed-paste helpers from `src/review/agent/mod.rs`.
 
 ### Non-blocking `AgentWorker`
 
@@ -129,3 +130,9 @@ Shelling out to a multiplexer CLI takes tens to hundreds of milliseconds. To kee
 - Discovery executes a single Lua script via `rex do -s <session> --json` to read each terminal block's `process` (foreground PID and CWD) and `program_status` (OSC 7501 records).
 - Only panes where a recognized coding agent's status `owner.pid == foreground.pid` and whose CWD is inside one of the `review_roots` qualify.
 - Delivery (`AgentLink::send_comments`) performs a live `inspect_agent` refresh first, aborts if the agent exited or its state is `AgentState::Blocked`, strips non-newline control characters, and delegates to `RexHost::send_message`, which wraps the prompt in bracketed paste (`\x1b[200~...\x1b[201~`) and submits with `rex send-key ... enter`.
+
+### Herdr host discovery & delivery (`src/review/agent/herdr.rs`)
+
+- Discovery calls `herdr api snapshot` in a single round-trip (using `HERDR_BIN_PATH` when present and targeting the current session via `HERDR_SOCKET_PATH` / `HERDR_SESSION`, or scanning running sessions from `herdr session list --json` when invoked from outside Herdr).
+- Recognized agents in `snapshot.agents` are filtered to `review_roots`, excluding Lumiere's own `HERDR_PANE_ID`, and ordered by `(state_change_seq, revision, focused)` descending.
+- Refresh (`inspect_agent`) queries `herdr agent get <pane_id>` (returning `None` once the agent exits), and delivery submits via `herdr agent prompt <pane_id> <message>`, which applies bracketed paste + Enter atomically and enforces server-side `agent_blocked` and foreground-process checks.
