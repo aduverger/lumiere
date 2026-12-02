@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::review::agent::AgentHostKind;
 use crate::vcs::{CommitReference, VcsBackendType};
 
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
@@ -101,6 +102,10 @@ pub enum Commands {
         /// What to show of each file; `z` switches in the review [default: hunks]
         #[arg(value_enum, long)]
         view: Option<ViewMode>,
+
+        /// Multiplexer host used to discover and talk to coding agents [default: auto]
+        #[arg(value_enum, long = "agent-host")]
+        agent_host: Option<AgentHostKind>,
 
         /// Target pane or terminal ID of the coding agent that answers review comments
         /// (default: the latest active agent at this repository or folder)
@@ -279,6 +284,29 @@ mod tests {
             target_of(&["lumiere", "diff", "--agent-block", "block:1"]),
             Some("block:1".to_string())
         );
+
+        let host_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Diff { agent_host, .. } => agent_host,
+            _ => panic!("expected diff command"),
+        };
+        assert_eq!(host_of(&["lumiere", "diff"]), None);
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "auto"]),
+            Some(AgentHostKind::Auto)
+        );
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "rex"]),
+            Some(AgentHostKind::Rex)
+        );
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "herdr"]),
+            Some(AgentHostKind::Herdr)
+        );
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "none"]),
+            Some(AgentHostKind::None)
+        );
+        assert!(Cli::try_parse_from(["lumiere", "diff", "--agent-host", "unknown"]).is_err());
     }
 
     #[test]

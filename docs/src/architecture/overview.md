@@ -59,7 +59,7 @@ Owns all review-workflow state independent of any terminal UI:
 - `Thread`, `Comment`, `Author`, and `AnnotationTarget` model line-range and file-level conversations plus context-aware anchor re-matching.
 - `ReviewStore` reads and writes versioned per-target `Review` JSON files (`threads` + `viewed` state) safely across concurrent processes (`lumiere diff`, `lumiere thread reply`, and `lumiere review clear`) using advisory file locks and atomic temp-file rename.
 - `review::cli` implements `lumiere thread {list, show, reply}` and `lumiere review {list, clear}` directly on top of `ReviewStore` and `Workspace`.
-- `review::agent` defines the host-agnostic `AgentHost` trait (`AgentTarget`, `AgentStatus`, `AgentState`), `AgentLink`, and non-blocking `AgentWorker`, with `review::agent::rex::RexHost` providing the Rex implementation.
+- `review::agent` defines the host-agnostic `AgentHost` trait (`AgentTarget`, `AgentStatus`, `AgentState`), `AgentHostKind` resolution, `AgentLink`, and non-blocking `AgentWorker`, with built-in adapters in `review::agent::rex` (`RexHost`) and `review::agent::herdr` (`HerdrHost`).
 - `review::workspace` discovers sibling repositories under a workspace directory without importing any UI types.
 
 ### 4. `search` — In-file & global fuzzy search (`src/search/`)
@@ -81,4 +81,4 @@ Clean separation of lifecycle, state, input transitions, and pure rendering:
 - **Zero `unsafe` code:** Enforced crate-wide via `[lints.rust] unsafe_code = "deny"`.
 - **Zero `process::exit` in library code:** All failure modes bubble up as `LumiereError` to `src/main.rs`.
 - **UTF-8 safety everywhere:** Every text truncation, path abbreviation, search scan, selection extraction, and span split operates on char/grapheme boundaries — never raw byte slicing.
-- **No external I/O on the render thread:** Rex discovery, 3-second agent status refreshes, and `A` picker scans execute on the background `AgentWorker` thread over `mpsc` channels.
+- **No external I/O on the render thread:** Multiplexer discovery, 3-second agent status refreshes, and `A` picker scans execute on the background `AgentWorker` thread over `mpsc` channels.

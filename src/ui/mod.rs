@@ -38,7 +38,7 @@ use crate::diff::{
     DiffOptions, DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
-use crate::review::agent::{default_host, AgentLink, AgentRequest, AgentResponse, AgentWorker};
+use crate::review::agent::{resolve_host, AgentLink, AgentRequest, AgentResponse, AgentWorker};
 use crate::review::{resolve_review_target, Workspace};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
@@ -286,7 +286,7 @@ impl<'a> App<'a> {
         };
         review_roots.extend(launch_dir);
 
-        let host = default_host();
+        let host = resolve_host(options.agent_host);
         let agent = AgentLink::new(Arc::clone(&host), review_path);
         let agent_worker = AgentWorker::spawn(host);
         agent_worker.request(AgentRequest::Attach {

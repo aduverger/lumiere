@@ -1,32 +1,39 @@
-# Coding Agents & Rex Integration
+# Coding Agents & Multiplexers
 
-Lumiere turns code review into a live back-and-forth loop with coding agents running alongside it in [Rex](https://rex.dev) terminal panes — and still works seamlessly without Rex via stdout export or the `pi` extension.
+Lumiere turns code review into a live back-and-forth loop with coding agents running alongside it in supported terminal multiplexers — and still works seamlessly outside any multiplexer via stdout export or the `pi` extension.
+
+## Supported multiplexers
+
+| Host | Auto-detected via | Live status (`idle`/`working`/`blocked`) | Exited-agent guard | Waiting-for-input (`blocked`) guard | `/lumiere` zoomed split |
+|---|---|---|---|---|---|
+| **[Rex](https://rex.dev)** | `TERM_PROGRAM=rex`, `REX_SESSION`, `REX_BLOCK` | Yes (OSC 7501) | Yes | Yes | Yes |
+| **[Herdr](https://herdr.dev)** | `TERM_PROGRAM=herdr`, `HERDR_ENV=1`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_SESSION` | Yes (native + OSC 7501) | Yes | Yes | Yes |
+
+When running outside a detected multiplexer, Lumiere skips discovery (`no agent`) so startup stays instant. Use `--agent-host <auto|rex|herdr|none>` (or `"agent_host"` in `lumiere.config.json`) to override detection — for example, to target a running Rex or Herdr session from an external terminal or to disambiguate nested multiplexers.
 
 ## How live agent discovery works
 
 When you open `lumiere diff`, Lumiere discovers running agents in the background:
 
-1. It scans your Rex sessions and terminal panes.
-2. It matches panes running a known coding agent reporting [Rex program status](https://www.superlogical.com/rex/docs/build/program-status) whose working directory is at or inside the reviewed repository (or workspace root).
-3. It attaches to the most recently active matching agent pane and shows its name and state in the footer (for example, `· pi idle` or `· codex working`).
+1. It resolves the active multiplexer host (auto-detected from environment variables, or overridden via `--agent-host` / `agent_host`).
+2. It scans sessions, workspaces, and terminal panes for recognized coding agents whose working directory is at or inside the reviewed repository (or workspace root).
+3. It attaches to the most recently active matching agent pane and shows its name and state in the footer (for example, `· pi idle`, `· claude working`, or `· codex idle`).
 4. The attached agent's status refreshes automatically in the footer.
 
 ### Recognized agents
 
-An agent is discovered automatically when it runs in a Rex pane and reports [Rex program status](https://www.superlogical.com/rex/docs/build/program-status):
+- **Rex:** coding agents reporting [Rex program status](https://www.superlogical.com/rex/docs/build/program-status) — tested with `pi`, `claude-code`, `codex` (0.163+), and `antigravity`, and also matching `opencode`, `hermes`, `grok`, and `grok-build`.
+- **Herdr:** any coding agent recognized by Herdr's agent detection (`herdr agent list`, including `pi`, `claude`, `codex`, `agy`, `opencode`, `gemini`, `cursor`, `hermes`, `grok`, and others).
 
-- **Tested:** `pi`, `claude-code`, `codex` (0.163+), `antigravity`
-- **Recognized by name:** `opencode`, `hermes`, `grok`, `grok-build`
-
-Press <kbd>A</kbd> at any time to open the **Agents** picker, switch to another running agent pane, or choose `none` to detach. You can also target an explicit pane or terminal ID at startup with `--agent-target <TARGET>` (or the `--agent-block` alias for Rex).
+Press <kbd>A</kbd> at any time to open the **Agents** picker, switch to another running agent pane, or choose `none` to detach. You can also target an explicit pane ID or agent name at startup with `--agent-target <TARGET>` (or the `--agent-block` alias for Rex).
 
 ## Safety guards before sending
 
 Before sending comments to a terminal pane, Lumiere checks that delivery is safe:
 
-- **Active-agent check:** If the attached agent exits back to your shell, Lumiere detaches automatically and refuses to paste comments into your shell.
-- **Waiting-for-input guard:** If the agent is paused on a permission or confirmation prompt, Lumiere keeps your comments queued and notifies `<agent> is waiting for you` instead of submitting into its prompt.
-- **Safe multi-line pasting:** Multi-line comments are delivered as a single pasted message rather than triggering premature submission line by line.
+- **Active-agent check:** If the attached agent exits back to your shell (or is no longer the foreground process), Lumiere detaches automatically and refuses to paste comments into your shell.
+- **Waiting-for-input guard:** On hosts that report agent state (`rex`, `herdr`), if the agent is paused on a permission or confirmation prompt (`blocked`), Lumiere keeps your comments queued and notifies `<agent> is waiting for you` instead of submitting into its prompt.
+- **Safe multi-line pasting:** Multi-line comments are delivered via bracketed paste followed by Enter rather than triggering premature submission line by line.
 
 ## What the agent receives and how it replies
 
@@ -61,7 +68,7 @@ After symlinking `pi-extension/` into `~/.pi/agent/extensions/lumiere` and runni
 /lumiere diff HEAD~3..-     # passes any custom lumiere arguments
 ```
 
-- **Inside Rex:** `/lumiere` opens Lumiere in a zoomed split pane beside `pi`, passing `--agent-block` automatically so comments flow straight to that `pi` session while `pi` stays active behind the zoom. Unzoom the pane to view both side by side.
-- **Outside Rex:** `/lumiere` temporarily suspends `pi`'s TUI while you review. Leave comments, then press <kbd>s</kbd> and <kbd>Enter</kbd> to exit and hand the formatted review directly to `pi` as a user message. Pressing <kbd>q</kbd> discards sending.
+- **Inside Rex or Herdr:** `/lumiere` opens Lumiere in a zoomed split pane beside `pi`, passing `--agent-host` and `--agent-target` automatically so comments flow straight to that `pi` session while `pi` stays active behind the zoom. Unzoom the pane to view both side by side.
+- **Elsewhere:** `/lumiere` temporarily suspends `pi`'s TUI while you review. Leave comments, then press <kbd>s</kbd> and <kbd>Enter</kbd> to exit and hand the formatted review directly to `pi` as a user message. Pressing <kbd>q</kbd> discards sending.
 
 Set `LUMIERE_BIN=/path/to/lumiere` if your `lumiere` binary is not on `PATH`.

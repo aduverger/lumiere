@@ -13,7 +13,7 @@
 - [Review Targets & References](guide/review-targets.md)
 - [Navigating Diffs](guide/navigating-diffs.md)
 - [Review Threads](guide/review-threads.md)
-- [Coding Agents & Rex Integration](guide/coding-agents.md)
+- [Coding Agents & Multiplexers](guide/coding-agents.md)
 - [Multi-Repository Workspaces](guide/workspaces.md)
 
 # Reference

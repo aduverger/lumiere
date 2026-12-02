@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::Sender;
 use std::thread;
 
+use crate::review::agent::AgentHostKind;
 use crate::vcs::{compute_git_diff_stats, CommitReference, VcsBackend};
 
 pub use crate::vcs::FileStatus;
@@ -35,6 +36,7 @@ pub struct DiffOptions {
     pub origin: Option<String>,
     pub wrap: bool,
     pub hunks_only: bool,
+    pub agent_host: Option<AgentHostKind>,
     pub agent_target: Option<String>,
 }
 

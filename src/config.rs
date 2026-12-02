@@ -7,6 +7,7 @@ use serde::Deserialize;
 
 use crate::cli::{Cli, ViewMode};
 use crate::error::LumiereError;
+use crate::review::agent::AgentHostKind;
 
 /// Settings read from `~/.config/lumiere/lumiere.config.json`, or from the file
 /// given with `--config`. Command-line flags take precedence.
@@ -20,6 +21,9 @@ pub struct LumiereConfig {
 
     #[serde(default)]
     pub view: Option<ViewMode>,
+
+    #[serde(default)]
+    pub agent_host: Option<AgentHostKind>,
 }
 
 fn default_config_path() -> Option<PathBuf> {
@@ -66,17 +70,27 @@ mod tests {
 
         std::fs::write(
             &settings_file,
-            r#"{"theme": "nord", "wrap": true, "view": "full", "provider": "openai"}"#,
+            r#"{"theme": "nord", "wrap": true, "view": "full", "agent_host": "herdr", "provider": "openai"}"#,
         )
         .expect("write settings");
         let config = build_from(&settings_file).expect("settings load");
         assert_eq!(config.theme.as_deref(), Some("nord"));
         assert_eq!(config.wrap, Some(true));
         assert_eq!(config.view, Some(ViewMode::Full));
+        assert_eq!(config.agent_host, Some(AgentHostKind::Herdr));
 
         std::fs::write(&settings_file, "{}").expect("write settings");
         let config = build_from(&settings_file).expect("empty settings load");
-        assert_eq!((config.theme, config.wrap, config.view), (None, None, None));
+        assert_eq!(
+            (config.theme, config.wrap, config.view, config.agent_host),
+            (None, None, None, None)
+        );
+
+        std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
+        assert!(matches!(
+            build_from(&settings_file),
+            Err(LumiereError::InvalidConfiguration(_))
+        ));
 
         std::fs::write(&settings_file, r#"{"view": "unified"}"#).expect("write settings");
         assert!(matches!(
