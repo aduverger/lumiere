@@ -1,8 +1,9 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij) the review
- * opens in a zoomed split pane beside pi and is told which pane or terminal pi runs in.
+ * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij, cmux) the
+ * review opens in a split pane beside pi (zoomed where supported) and is told which pane or
+ * terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere thread`.
  *
@@ -427,18 +428,91 @@ async function detectZellij(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 	};
 }
 
+async function detectCmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const surfaceId = process.env.CMUX_SURFACE_ID;
+	if (!surfaceId || !(await isOnPath(pi, "cmux"))) return undefined;
+	return {
+		name: "cmux",
+		target: surfaceId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+			);
+			const split = await execPi.exec("cmux", [
+				"new-split",
+				"right",
+				"--surface",
+				surfaceId,
+				"--command",
+				`cd ${shQuote(cwd)} && exec /bin/sh ${shQuote(scriptPath)}`,
+				"--json",
+			]);
+			if (split.code !== 0) {
+				return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+			}
+
+			let newSurfaceId: string | undefined;
+			try {
+				const parsed = JSON.parse(split.stdout) as {
+					surface_id?: string;
+					surface_ref?: string;
+				};
+				newSurfaceId = parsed?.surface_id || parsed?.surface_ref;
+			} catch {
+				// Handled below.
+			}
+			if (!newSurfaceId) {
+				return { status: null, error: "cmux new-split did not return a surface ID" };
+			}
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec("cmux", ["tree", "--all", "--json"]);
+				if (check.code !== 0) return false;
+				try {
+					const tree = JSON.parse(check.stdout) as {
+						windows?: Array<{
+							workspaces?: Array<{
+								panes?: Array<{
+									surfaces?: Array<{ id?: string; ref?: string }>;
+								}>;
+							}>;
+						}>;
+					};
+					return (tree.windows ?? []).some((win) =>
+						(win.workspaces ?? []).some((ws) =>
+							(ws.panes ?? []).some((pane) =>
+								(pane.surfaces ?? []).some(
+									(surface) => surface.id === newSurfaceId || surface.ref === newSurfaceId,
+								),
+							),
+						),
+					);
+				} catch {
+					return false;
+				}
+			});
+		},
+	};
+}
+
 function muxDetectors(
 	termProgram: string | undefined,
 ): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
 	switch (termProgram) {
 		case "herdr":
-			return [detectHerdr, detectZellij, detectTmux, detectRex];
+			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex];
 		case "tmux":
-			return [detectTmux, detectZellij, detectHerdr, detectRex];
+			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex];
 		case "rex":
-			return [detectZellij, detectRex, detectHerdr, detectTmux];
+			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux];
 		default:
-			return [detectZellij, detectHerdr, detectTmux, detectRex];
+			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex];
 	}
 }
 

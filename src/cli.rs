@@ -319,6 +319,10 @@ mod tests {
             Some(AgentHostKind::Zellij)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "cmux"]),
+            Some(AgentHostKind::Cmux)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
             Some(AgentHostKind::None)
         );
