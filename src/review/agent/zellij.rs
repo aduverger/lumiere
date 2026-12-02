@@ -567,7 +567,11 @@ mod tests {
         ));
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
-        // Bare integer ZELLIJ_PANE_ID ("2") normalizes to "terminal_2".
+        // Both bare ZELLIJ_PANE_ID ("2") and prefixed ("terminal_2") resolve to "terminal_2".
+        assert_eq!(
+            host.find_agent("terminal_2").map(|target| target.id),
+            Some("terminal_2".to_string())
+        );
         link.attach(Some("2"), &[PathBuf::from("/work")]);
         assert_eq!(link.attached_id(), Some("terminal_2"));
         assert_eq!(link.label(), "pi blocked");
@@ -661,6 +665,16 @@ my work [Created 12m ago] (current)
                 "pane_command": "/home/u/.local/bin/node /home/u/bin/pi",
                 "terminal_command": null,
                 "program_status": [
+                    {
+                        "id": null,
+                        "state": "Working",
+                        "kind": null,
+                        "progress": null,
+                        "app": "cargo",
+                        "title": null,
+                        "msg": null,
+                        "updated_ms": 1796247599999u64
+                    },
                     {
                         "id": null,
                         "state": "Blocked",
