@@ -94,19 +94,23 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function readExitStatus(statusPath: string): ReviewRun | undefined {
+	if (!existsSync(statusPath)) return undefined;
+	const parsed = Number.parseInt(readFileSync(statusPath, "utf8").trim(), 10);
+	return { status: Number.isNaN(parsed) ? null : parsed };
+}
+
 async function waitForExitStatus(
 	statusPath: string,
 	isPaneAlive: () => Promise<boolean>,
 ): Promise<ReviewRun> {
 	let polls = 0;
 	while (true) {
-		if (existsSync(statusPath)) {
-			const parsed = Number.parseInt(readFileSync(statusPath, "utf8").trim(), 10);
-			return { status: Number.isNaN(parsed) ? null : parsed };
-		}
+		const recorded = readExitStatus(statusPath);
+		if (recorded) return recorded;
 		polls += 1;
 		if (polls % LIVENESS_CHECK_EVERY_POLLS === 0 && !(await isPaneAlive())) {
-			return { status: 0 };
+			return readExitStatus(statusPath) ?? { status: 0 };
 		}
 		await sleep(POLL_INTERVAL_MS);
 	}

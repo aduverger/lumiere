@@ -1,5 +1,6 @@
 //! Herdr multiplexer implementation of `AgentHost` using the `herdr` CLI socket API.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -114,14 +115,12 @@ impl HerdrTransport for HerdrCli {
         message: &str,
     ) -> Result<(), String> {
         // `herdr agent prompt` treats a leading `-` in `<TEXT>` as a CLI option flag.
-        let safe_message;
-        let text_arg = if message.starts_with('-') {
-            safe_message = format!(" {message}");
-            safe_message.as_str()
+        let text_arg: Cow<'_, str> = if message.starts_with('-') {
+            Cow::Owned(format!(" {message}"))
         } else {
-            message
+            Cow::Borrowed(message)
         };
-        let mut command = Self::command(session, &["agent", "prompt", target, text_arg]);
+        let mut command = Self::command(session, &["agent", "prompt", target, text_arg.as_ref()]);
         let output = run_cli_output(&mut command, "herdr", None, CLI_TIMEOUT)?;
         if output.status.success() {
             Ok(())

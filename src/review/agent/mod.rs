@@ -181,16 +181,15 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
         _ => {}
     }
 
-    let is_set = |key: &str, get: &mut dyn FnMut(&str) -> Option<String>| {
-        get(key).is_some_and(|value| !value.is_empty())
-    };
-    if is_set("REX_SESSION", &mut get_env) || is_set("REX_BLOCK", &mut get_env) {
+    let herdr_env = get_env("HERDR_ENV");
+    let mut is_set = |key: &str| get_env(key).is_some_and(|value| !value.is_empty());
+    if is_set("REX_SESSION") || is_set("REX_BLOCK") {
         return Some(AgentHostKind::Rex);
     }
-    if get_env("HERDR_ENV").as_deref() == Some("1")
-        || is_set("HERDR_PANE_ID", &mut get_env)
-        || is_set("HERDR_SOCKET_PATH", &mut get_env)
-        || is_set("HERDR_SESSION", &mut get_env)
+    if herdr_env.as_deref() == Some("1")
+        || is_set("HERDR_PANE_ID")
+        || is_set("HERDR_SOCKET_PATH")
+        || is_set("HERDR_SESSION")
     {
         return Some(AgentHostKind::Herdr);
     }
@@ -231,6 +230,16 @@ pub(super) fn json_str(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
 
+fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
+    thread::spawn(move || {
+        let mut buffer = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut buffer);
+        }
+        buffer
+    })
+}
+
 pub(super) fn run_cli_output(
     command: &mut Command,
     program_label: &str,
@@ -256,22 +265,8 @@ pub(super) fn run_cli_output(
         }
     }
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
-    let stdout_handle = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(ref mut pipe) = stdout_pipe {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
-    let stderr_handle = thread::spawn(move || {
-        let mut buffer = Vec::new();
-        if let Some(ref mut pipe) = stderr_pipe {
-            let _ = pipe.read_to_end(&mut buffer);
-        }
-        buffer
-    });
+    let stdout_handle = drain_pipe(child.stdout.take());
+    let stderr_handle = drain_pipe(child.stderr.take());
 
     let deadline = Instant::now() + timeout;
     let status = loop {
