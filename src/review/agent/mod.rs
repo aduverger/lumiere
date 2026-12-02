@@ -2,6 +2,7 @@
 //! background discovery/polling via `AgentWorker`, and safe message delivery.
 
 pub mod herdr;
+pub mod herdr_core;
 pub mod rex;
 
 use std::io::{Read, Write};
@@ -23,7 +24,9 @@ const CLI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 const KNOWN_AGENTS: &[&str] = &[
     "pi",
+    "claude",
     "claude-code",
+    "agy",
     "antigravity",
     "codex",
     "opencode",
@@ -137,15 +140,19 @@ pub trait AgentHost: Send + Sync {
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum AgentHostKind {
     /// Detect the active multiplexer from environment variables
     #[default]
     Auto,
     /// Rex multiplexer
     Rex,
-    /// Herdr multiplexer
+    /// Herdr TUI multiplexer (herdr.dev/tui)
     Herdr,
+    /// Herdr Core runtime (herdr.dev / hc)
+    #[value(alias = "hc")]
+    #[serde(alias = "hc")]
+    HerdrCore,
     /// Disable live agent integration
     None,
 }
@@ -175,13 +182,21 @@ impl AgentHost for NoopHost {
 }
 
 fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Option<AgentHostKind> {
+    let herdr_env = get_env("HERDR_ENV");
+    let in_hc = get_env("HC_TERMINAL_ID").is_some_and(|value| !value.is_empty())
+        || get_env("HC_TERMINAL_SOCKET").is_some_and(|value| !value.is_empty());
+    // `hc` preserves the outer terminal's TERM_PROGRAM, so detect herdr-core first unless
+    // running inside Herdr TUI (`HERDR_ENV=1`).
+    if in_hc && herdr_env.as_deref() != Some("1") {
+        return Some(AgentHostKind::HerdrCore);
+    }
+
     match get_env("TERM_PROGRAM").as_deref() {
         Some("rex") => return Some(AgentHostKind::Rex),
         Some("herdr") => return Some(AgentHostKind::Herdr),
         _ => {}
     }
 
-    let herdr_env = get_env("HERDR_ENV");
     let mut is_set = |key: &str| get_env(key).is_some_and(|value| !value.is_empty());
     if herdr_env.as_deref() == Some("1")
         || is_set("HERDR_PANE_ID")
@@ -207,6 +222,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
     match effective {
         AgentHostKind::Rex => Arc::new(rex::RexHost::new()),
         AgentHostKind::Herdr => Arc::new(herdr::HerdrHost::new()),
+        AgentHostKind::HerdrCore => Arc::new(herdr_core::HerdrCoreHost::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -228,6 +244,21 @@ pub(super) fn cwd_in_review_roots(cwd: &Path, review_roots: &[PathBuf]) -> bool 
 
 pub(super) fn json_str(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
+}
+
+pub(super) fn json_error_message(stderr: &[u8], fallback: &str) -> String {
+    if let Ok(json) = serde_json::from_slice::<Value>(stderr) {
+        let message = json_str(&json["error"], "message");
+        if !message.is_empty() {
+            return message;
+        }
+    }
+    let raw = String::from_utf8_lossy(stderr).trim().to_string();
+    if raw.is_empty() {
+        fallback.to_string()
+    } else {
+        raw
+    }
 }
 
 fn drain_pipe(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<Vec<u8>> {
@@ -816,9 +847,34 @@ mod tests {
             detect(&[("HERDR_ENV", "1"), ("TERM_PROGRAM", "rex")]),
             Some(AgentHostKind::Rex)
         );
+        // `hc` preserves the outer terminal's TERM_PROGRAM, so HC_* wins unless inside Herdr TUI.
+        assert_eq!(
+            detect(&[("HC_TERMINAL_ID", "t1")]),
+            Some(AgentHostKind::HerdrCore)
+        );
+        assert_eq!(
+            detect(&[
+                ("HC_TERMINAL_ID", "t1"),
+                ("REX_BLOCK", "b1"),
+                ("TERM_PROGRAM", "rex")
+            ]),
+            Some(AgentHostKind::HerdrCore)
+        );
+        assert_eq!(
+            detect(&[
+                ("HC_TERMINAL_ID", "t1"),
+                ("HERDR_ENV", "1"),
+                ("TERM_PROGRAM", "herdr")
+            ]),
+            Some(AgentHostKind::Herdr)
+        );
 
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
+        assert_eq!(
+            resolve_host(Some(AgentHostKind::HerdrCore)).name(),
+            "herdr-core"
+        );
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

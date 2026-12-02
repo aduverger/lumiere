@@ -86,6 +86,17 @@ mod tests {
             (None, None, None, None)
         );
 
+        std::fs::write(&settings_file, r#"{"agent_host": "herdr-core"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("herdr-core").agent_host,
+            Some(AgentHostKind::HerdrCore)
+        );
+        std::fs::write(&settings_file, r#"{"agent_host": "hc"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("hc alias").agent_host,
+            Some(AgentHostKind::HerdrCore)
+        );
+
         std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
         assert!(matches!(
             build_from(&settings_file),

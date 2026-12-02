@@ -115,7 +115,7 @@ Live coding-agent integration is decoupled from any single terminal or multiplex
 - **`AgentTarget` / `AgentStatus` / `AgentState`** represent an opaque host-owned target ID, human-readable location label, working directory, app name, and semantic state (`Idle`, `Working`, `Blocked`, `Done`, `Error`, `Other`, `Unknown`).
 - **`AgentLink`** owns attachment state, `Blocked` send refusal, prompt formatting, and control-character stripping without importing any host-specific types.
 - **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`TERM_PROGRAM` first so nested multiplexers prefer the inner host, then mux-specific env vars) → `NoopHost`.
-- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`) and `HerdrHost` (`src/review/agent/herdr.rs`) share bounded-timeout CLI execution, CWD root matching, and bracketed-paste helpers from `src/review/agent/mod.rs`.
+- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), and `HerdrCoreHost` (`src/review/agent/herdr_core.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, and bracketed-paste helpers from `src/review/agent/mod.rs`.
 
 ### Non-blocking `AgentWorker`
 
@@ -136,3 +136,9 @@ Shelling out to a multiplexer CLI takes tens to hundreds of milliseconds. To kee
 - Discovery calls `herdr api snapshot` in a single round-trip (using `HERDR_BIN_PATH` when present and targeting the current session via `HERDR_SOCKET_PATH` / `HERDR_SESSION`, or scanning running sessions from `herdr session list --json` when invoked from outside Herdr).
 - Recognized agents in `snapshot.agents` are filtered to `review_roots`, excluding Lumiere's own `HERDR_PANE_ID`, and ordered by `(state_change_seq, revision, focused)` descending.
 - Refresh (`inspect_agent`) queries `herdr agent get <pane_id>` (returning `None` once the agent exits), and delivery submits via `herdr agent prompt <pane_id> <message>`, which applies bracketed paste + Enter atomically and enforces server-side `agent_blocked` and foreground-process checks.
+
+### Herdr Core (`hc`) host discovery & delivery (`src/review/agent/herdr_core.rs`)
+
+- Discovery calls `hc ls --json` for live terminals reporting a known OSC 7501 agent (skipping `HC_TERMINAL_ID`), then queries `hc get --json -- <address>` for full foreground-process and CWD details, ordering candidates by `status_ms` descending.
+- Because `hc` preserves the last OSC 7501 status after a program exits back to an interactive shell, `inspect_agent` and `list_agents` require both `state == "live"` and a non-shell `foreground.name`.
+- Delivery submits via `hc send --json -- <address> <message>`, which applies bracketed paste + Enter atomically and refuses `blocked` terminals unless `--force` is passed.

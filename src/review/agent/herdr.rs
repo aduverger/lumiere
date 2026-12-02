@@ -9,8 +9,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    cwd_in_review_roots, json_str, run_cli_output, AgentHost, AgentState, AgentStatus, AgentTarget,
-    CLI_TIMEOUT,
+    cwd_in_review_roots, json_error_message, json_str, run_cli_output, AgentHost, AgentState,
+    AgentStatus, AgentTarget, CLI_TIMEOUT,
 };
 
 const TARGET_ID_SEP: char = '\x1f';
@@ -125,7 +125,10 @@ impl HerdrTransport for HerdrCli {
         if output.status.success() {
             Ok(())
         } else {
-            Err(error_message_from(&output.stderr))
+            Err(json_error_message(
+                &output.stderr,
+                "herdr agent prompt failed",
+            ))
         }
     }
 }
@@ -187,21 +190,6 @@ fn snapshot_from(value: &Value) -> Option<HerdrSnapshot> {
         workspace_labels,
         agents,
     })
-}
-
-fn error_message_from(stderr: &[u8]) -> String {
-    if let Ok(json) = serde_json::from_slice::<Value>(stderr) {
-        let message = json_str(&json["error"], "message");
-        if !message.is_empty() {
-            return message;
-        }
-    }
-    let raw = String::from_utf8_lossy(stderr).trim().to_string();
-    if raw.is_empty() {
-        "herdr agent prompt failed".to_string()
-    } else {
-        raw
-    }
 }
 
 fn parse_herdr_state(raw: &str) -> AgentState {
@@ -627,9 +615,12 @@ mod tests {
 
         let err_stderr = br#"{"error":{"code":"agent_blocked","message":"agent w1:p1 is blocked and requires interactive input"}}"#;
         assert_eq!(
-            error_message_from(err_stderr),
+            json_error_message(err_stderr, "herdr agent prompt failed"),
             "agent w1:p1 is blocked and requires interactive input"
         );
-        assert_eq!(error_message_from(b"plain failure\n"), "plain failure");
+        assert_eq!(
+            json_error_message(b"plain failure\n", "herdr agent prompt failed"),
+            "plain failure"
+        );
     }
 }

@@ -303,6 +303,14 @@ mod tests {
             Some(AgentHostKind::Herdr)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "herdr-core"]),
+            Some(AgentHostKind::HerdrCore)
+        );
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "hc"]),
+            Some(AgentHostKind::HerdrCore)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
             Some(AgentHostKind::None)
         );
