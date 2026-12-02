@@ -314,7 +314,7 @@ function hasFlag(args: string[], flag: string): boolean {
 	return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
 }
 
-function withAgentAttachArgs(mux: DetectedMux, reviewArgs: string[]): string[] {
+function withAgentArgs(mux: DetectedMux | undefined, reviewArgs: string[]): string[] {
 	if (reviewArgs[0] !== "diff") return reviewArgs;
 	if (
 		hasFlag(reviewArgs, "--agent-host") ||
@@ -322,6 +322,9 @@ function withAgentAttachArgs(mux: DetectedMux, reviewArgs: string[]): string[] {
 		hasFlag(reviewArgs, "--agent-block")
 	) {
 		return reviewArgs;
+	}
+	if (!mux) {
+		return [...reviewArgs, "--agent-host", "none"];
 	}
 	return [...reviewArgs, "--agent-host", mux.name, "--agent-target", mux.target];
 }
@@ -366,16 +369,17 @@ async function runReview(
 	const annotationsPath = join(tempDir, "annotations.md");
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
+		const args = withAgentArgs(mux, reviewArgs);
 		const run = mux
 			? await mux.runSplit({
 					pi,
 					cwd: ctx.cwd,
-					reviewArgs: withAgentAttachArgs(mux, reviewArgs),
+					reviewArgs: args,
 					tempDir,
 					annotationsPath,
 					errorsPath,
 				})
-			: await runInPlace(ctx, reviewArgs, annotationsPath, errorsPath);
+			: await runInPlace(ctx, args, annotationsPath, errorsPath);
 
 		if (run.status !== 0) {
 			const lumiereErrors = existsSync(errorsPath)

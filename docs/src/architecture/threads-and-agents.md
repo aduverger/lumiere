@@ -114,7 +114,7 @@ Live coding-agent integration is decoupled from any single terminal or multiplex
 - **`AgentHost`** exposes four host operations: `list_agents(review_roots)`, `find_agent(target_hint)`, `inspect_agent(id)`, and `send_message(id, message)`.
 - **`AgentTarget` / `AgentStatus` / `AgentState`** represent an opaque host-owned target ID, human-readable location label, working directory, app name, and semantic state (`Idle`, `Working`, `Blocked`, `Done`, `Error`, `Other`, `Unknown`).
 - **`AgentLink`** owns attachment state, `Blocked` send refusal, prompt formatting, and control-character stripping without importing any host-specific types.
-- **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`TERM_PROGRAM` first so nested multiplexers prefer the inner host, then mux-specific env vars) → `NoopHost`.
+- **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` first unless `HERDR_ENV=1`, then `TERM_PROGRAM`, then remaining mux-specific env vars) → `NoopHost`.
 - **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), and `HerdrCoreHost` (`src/review/agent/herdr_core.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, and bracketed-paste helpers from `src/review/agent/mod.rs`.
 
 ### Non-blocking `AgentWorker`
