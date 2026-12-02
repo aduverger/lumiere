@@ -553,6 +553,30 @@ mod tests {
             "the pane no longer runs claude"
         );
         assert!(!link.is_attached());
+
+        // Named sessions encode `<session>\x1f<pane_id>` and route prompts back to that session.
+        let named_transport = FakeTransport {
+            sessions: vec![HerdrSession::Named("work".to_string())],
+            snapshots: Mutex::new(HashMap::from([(
+                "work".to_string(),
+                HerdrSnapshot {
+                    workspace_labels: HashMap::from([("w1".to_string(), "repo".to_string())]),
+                    agents: vec![make_agent("w1:p9", "w1", "pi", "idle", "/work", 1)],
+                },
+            )])),
+            sent: Mutex::new(Vec::new()),
+        };
+        let named_host = Arc::new(HerdrHost::with_transport(named_transport, None));
+        let mut named_link = AgentLink::new(named_host.clone(), PathBuf::from("/work"));
+        named_link.attach(None, &[PathBuf::from("/work")]);
+        assert_eq!(
+            named_link.known_candidates()[0].picker_label(),
+            "pi · work / repo · idle · /work"
+        );
+        assert_eq!(named_link.send_comments("you: hi"), Ok(()));
+        let sent = named_host.transport.sent.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("work", "w1:p9"));
     }
 
     #[test]

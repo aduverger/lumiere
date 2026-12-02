@@ -822,6 +822,10 @@ mod tests {
         let canonical_root = dir.path().canonicalize().unwrap();
         let sub = dir.path().join("sub");
         std::fs::create_dir(&sub).unwrap();
+        let alias_dir = tempfile::tempdir().unwrap();
+        let symlinked_sub = alias_dir.path().join("sub-link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&sub, &symlinked_sub).unwrap();
 
         assert!(!cwd_in_review_roots(
             Path::new(""),
@@ -829,6 +833,11 @@ mod tests {
         ));
         assert!(cwd_in_review_roots(
             &sub,
+            std::slice::from_ref(&canonical_root)
+        ));
+        #[cfg(unix)]
+        assert!(cwd_in_review_roots(
+            &symlinked_sub,
             std::slice::from_ref(&canonical_root)
         ));
         assert!(!cwd_in_review_roots(
