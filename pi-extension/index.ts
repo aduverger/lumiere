@@ -1,9 +1,10 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside a supported multiplexer (Rex, Herdr) the review opens in a zoomed split pane
- * beside pi and is told which pane pi runs in. Comments then reach the agent while the
- * review stays open, and the agent answers in the review with `lumiere thread`.
+ * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app) the review opens
+ * in a zoomed split pane beside pi and is told which pane or terminal pi runs in.
+ * Comments then reach the agent while the review stays open, and the agent answers in
+ * the review with `lumiere thread`.
  *
  * Elsewhere pi's UI is suspended while Lumiere owns the terminal, and the comments
  * written to stdout when the review is sent with `s` are handed to the agent as a
@@ -75,18 +76,22 @@ function writeRunScript(
 	errorsPath: string,
 	statusPath: string,
 	commandArgs: string[],
+	editor?: string,
 ): string {
 	const scriptPath = join(tempDir, "run.sh");
 	const statusTmpPath = `${statusPath}.tmp`;
 	const command = commandArgs.map(shQuote).join(" ");
-	const script = [
-		"#!/bin/sh",
+	const lines = ["#!/bin/sh"];
+	if (editor) {
+		lines.push(`export EDITOR=${shQuote(editor)}`);
+	}
+	lines.push(
 		`${command} > ${shQuote(annotationsPath)} 2> ${shQuote(errorsPath)}`,
 		"rc=$?",
 		`printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`,
 		"",
-	].join("\n");
-	writeFileSync(scriptPath, script, { mode: 0o700 });
+	);
+	writeFileSync(scriptPath, lines.join("\n"), { mode: 0o700 });
 	return scriptPath;
 }
 
@@ -116,16 +121,19 @@ async function waitForExitStatus(
 	}
 }
 
-function parseHerdrError(stderr: string): string {
-	const trimmed = stderr.trim();
-	if (!trimmed) return "";
-	try {
-		const parsed = JSON.parse(trimmed) as { error?: { message?: string } };
-		if (parsed?.error?.message) return parsed.error.message;
-	} catch {
-		// Not JSON; fall back to raw stderr.
+function parseJsonError(stdout: string, stderr: string): string {
+	for (const candidate of [stderr.trim(), stdout.trim()]) {
+		if (!candidate) continue;
+		try {
+			const parsed = JSON.parse(candidate) as { error?: string | { message?: string } };
+			if (typeof parsed?.error === "string" && parsed.error) return parsed.error;
+			if (typeof parsed?.error === "object" && parsed.error?.message) return parsed.error.message;
+		} catch {
+			// Not JSON; fall through.
+		}
+		return candidate;
 	}
-	return trimmed;
+	return "";
 }
 
 async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
@@ -190,7 +198,7 @@ async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 				...(editor ? ["--env", `EDITOR=${editor}`] : []),
 			]);
 			if (split.code !== 0) {
-				return { status: split.code, error: parseHerdrError(split.stderr) };
+				return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
 			}
 
 			let newPaneId: string | undefined;
@@ -219,7 +227,7 @@ async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 			]);
 			if (launch.code !== 0) {
 				await execPi.exec(herdrBin, ["pane", "close", newPaneId]);
-				return { status: launch.code, error: parseHerdrError(launch.stderr) };
+				return { status: launch.code, error: parseJsonError(launch.stdout, launch.stderr) };
 			}
 
 			return waitForExitStatus(statusPath, async () => {
@@ -230,7 +238,69 @@ async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	};
 }
 
+async function detectHerdrCore(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const terminalId = process.env.HC_TERMINAL_ID;
+	if (!terminalId || process.env.HERDR_ENV === "1") return undefined;
+	if (!(await isOnPath(pi, "hc")) || !(await isOnPath(pi, "herdr-app"))) return undefined;
+	const appStatus = await pi.exec("herdr-app", ["status"]);
+	if (appStatus.code !== 0) return undefined;
+	return {
+		name: "herdr-core",
+		target: terminalId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+			);
+			const reviewName = `lumiere-${process.pid}-${Date.now().toString(36)}`;
+			const payload = JSON.stringify({
+				place: "right",
+				folder: cwd,
+				name: reviewName,
+				argv: ["/bin/sh", scriptPath],
+			});
+			const open = await execPi.exec("herdr-app", ["do", "terminal.open", payload]);
+			if (open.code !== 0) {
+				return { status: open.code, error: parseJsonError(open.stdout, open.stderr) };
+			}
+
+			const currentStatus = await execPi.exec("herdr-app", ["status"]);
+			let alreadyZoomed = false;
+			if (currentStatus.code === 0) {
+				try {
+					const parsed = JSON.parse(currentStatus.stdout) as { zoom?: boolean; zoomed?: boolean };
+					alreadyZoomed = Boolean(parsed?.zoom || parsed?.zoomed);
+				} catch {
+					// Ignore parse failures and attempt zoom.
+				}
+			}
+			if (!alreadyZoomed) {
+				await execPi.exec("herdr-app", ["do", "pane.zoom"]);
+			}
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec("hc", ["get", "--json", "--", reviewName]);
+				if (check.code !== 0) return false;
+				try {
+					const parsed = JSON.parse(check.stdout) as { state?: string };
+					return parsed?.state === "live";
+				} catch {
+					return false;
+				}
+			});
+		},
+	};
+}
+
 async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	if (process.env.HC_TERMINAL_ID && process.env.HERDR_ENV !== "1") {
+		return detectHerdrCore(pi);
+	}
 	const detectors =
 		process.env.TERM_PROGRAM === "rex" ? [detectRex, detectHerdr] : [detectHerdr, detectRex];
 	for (const detect of detectors) {
@@ -244,7 +314,7 @@ function hasFlag(args: string[], flag: string): boolean {
 	return args.some((arg) => arg === flag || arg.startsWith(`${flag}=`));
 }
 
-function withAgentAttachArgs(mux: DetectedMux, reviewArgs: string[]): string[] {
+function withAgentArgs(mux: DetectedMux | undefined, reviewArgs: string[]): string[] {
 	if (reviewArgs[0] !== "diff") return reviewArgs;
 	if (
 		hasFlag(reviewArgs, "--agent-host") ||
@@ -252,6 +322,9 @@ function withAgentAttachArgs(mux: DetectedMux, reviewArgs: string[]): string[] {
 		hasFlag(reviewArgs, "--agent-block")
 	) {
 		return reviewArgs;
+	}
+	if (!mux) {
+		return [...reviewArgs, "--agent-host", "none"];
 	}
 	return [...reviewArgs, "--agent-host", mux.name, "--agent-target", mux.target];
 }
@@ -296,16 +369,17 @@ async function runReview(
 	const annotationsPath = join(tempDir, "annotations.md");
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
+		const args = withAgentArgs(mux, reviewArgs);
 		const run = mux
 			? await mux.runSplit({
 					pi,
 					cwd: ctx.cwd,
-					reviewArgs: withAgentAttachArgs(mux, reviewArgs),
+					reviewArgs: args,
 					tempDir,
 					annotationsPath,
 					errorsPath,
 				})
-			: await runInPlace(ctx, reviewArgs, annotationsPath, errorsPath);
+			: await runInPlace(ctx, args, annotationsPath, errorsPath);
 
 		if (run.status !== 0) {
 			const lumiereErrors = existsSync(errorsPath)
