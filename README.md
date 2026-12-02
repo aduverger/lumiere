@@ -156,7 +156,7 @@ Full guides and architecture notes live at **[lumiere.computer](https://lumiere.
 | `--wrap` | Soft-wrap long diff lines |
 | `--view hunks\|full` | Start in hunks-only (default) or full-file view |
 | `--theme NAME`, `-t` | Override the colour theme |
-| `--agent-host HOST` | Multiplexer host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `none`) |
+| `--agent-host HOST` | Multiplexer host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `none`) |
 | `--agent-target TARGET` | Target pane/terminal ID of the coding agent (alias: `--agent-block`) |
 | `--vcs git\|jj` | Force the VCS backend (passed before `diff`) |
 
@@ -198,7 +198,7 @@ Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` o
   </tr>
 </table>
 
-- **Agent discovery:** Lumiere automatically detects the active multiplexer ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), or [Herdr TUI](https://herdr.dev/tui/)) and discovers running coding agents (such as pi, Claude Code, Codex, and Antigravity) whose working directory matches the reviewed repo or workspace. It auto-attaches to the most recently active agent; `--agent-host` overrides host detection and `--agent-target TARGET` pins a specific pane, terminal address, or agent name.
+- **Agent discovery:** Lumiere automatically detects the active multiplexer ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), [Herdr TUI](https://herdr.dev/tui/), or [tmux](https://github.com/tmux/tmux)) and discovers running coding agents (such as pi, Claude Code, Codex, and Antigravity) whose working directory matches the reviewed repo or workspace. It auto-attaches to the most recently active agent; `--agent-host` overrides host detection and `--agent-target TARGET` pins a specific pane, terminal address, or agent name.
 - **Safety when the agent is waiting for input:** If the agent is waiting on a confirmation prompt, Lumiere holds comments in the queue instead of submitting into its prompt. Answer the agent, then press `s`.
 - **Without an agent:** `Enter` queues comments, and `s` exits and prints the queued review to stdout.
 - **Storage & outdated anchors:** Threads and viewed file/hunk marks persist together per repository and target (`branch`, PR, or commit) outside the repo (`~/.local/state/lumiere/<repo-hash>/reviews/` on Linux, shared across linked `git worktree`s). Switching branches keeps each branch's review isolated. When files change, threads follow their lines (using surrounding context to disambiguate duplicate lines) or are marked `outdated`; edited files unmark at the file level while untouched hunks stay dimmed.
@@ -241,7 +241,7 @@ ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
 /lumiere diff HEAD~3..-     pass any lumiere arguments
 ```
 
-- **Inside Rex, Herdr TUI, or `herdr-app` (Herdr Core):** opens Lumiere in a zoomed split pane beside pi, pre-attached to that session while pi keeps running.
+- **Inside Rex, Herdr TUI, `herdr-app` (Herdr Core), or tmux:** opens Lumiere in a zoomed split pane beside pi, pre-attached to that session while pi keeps running.
 - **Elsewhere:** suspends pi while Lumiere owns the terminal; press `s` and `Enter` to send comments back, or `q` to cancel.
 
 Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. The extension and binary should come from the same version.

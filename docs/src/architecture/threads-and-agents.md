@@ -115,7 +115,7 @@ Live coding-agent integration is decoupled from any single terminal or multiplex
 - **`AgentTarget` / `AgentStatus` / `AgentState`** represent an opaque host-owned target ID, human-readable location label, working directory, app name, and semantic state (`Idle`, `Working`, `Blocked`, `Done`, `Error`, `Other`, `Unknown`).
 - **`AgentLink`** owns attachment state, `Blocked` send refusal, prompt formatting, and control-character stripping without importing any host-specific types.
 - **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` first unless `HERDR_ENV=1`, then `TERM_PROGRAM`, then remaining mux-specific env vars) → `NoopHost`.
-- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), and `HerdrCoreHost` (`src/review/agent/herdr_core.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, and bracketed-paste helpers from `src/review/agent/mod.rs`.
+- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), `HerdrCoreHost` (`src/review/agent/herdr_core.rs`), and `TmuxHost` (`src/review/agent/tmux.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, bracketed-paste helpers (`src/review/agent/mod.rs`), and POSIX foreground-process inspection (`src/review/agent/process.rs`).
 
 ### Non-blocking `AgentWorker`
 
@@ -142,3 +142,9 @@ Shelling out to a multiplexer CLI takes tens to hundreds of milliseconds. To kee
 - Discovery calls `hc ls --json` for live terminals reporting a known OSC 7501 agent (skipping `HC_TERMINAL_ID`), then queries `hc get --json -- <address>` for full foreground-process and CWD details, ordering candidates by `status_ms` descending.
 - Because `hc` preserves the last OSC 7501 status after a program exits back to an interactive shell, `inspect_agent` and `list_agents` require both `state == "live"` and a non-shell `foreground.name`.
 - Delivery submits via `hc send --json -- <address> <message>`, which applies bracketed paste + Enter atomically and refuses `blocked` terminals unless `--force` is passed.
+
+### tmux host discovery & delivery (`src/review/agent/tmux.rs`)
+
+- Discovery runs `tmux list-panes -a -F ...` together with one POSIX `ps -e -ww -o pid=,ppid=,tty=,stat=,args=` snapshot (`src/review/agent/process.rs`) to identify non-dead panes (excluding `TMUX_PANE`) whose foreground process group (`+` in `stat`) matches a known coding agent — handling native binaries as well as Node/Bun/Deno/Python-wrapped CLIs — and whose CWD is inside `review_roots`.
+- Candidates are ordered by `(window_activity, window_active, pane_active)` descending and carry `AgentState::Unknown` (status word omitted from the footer; no `blocked` guard).
+- Refresh (`inspect_agent`) re-queries `tmux display-message -p -t <pane_id>` and the live foreground process so exited or suspended agents detach automatically. Delivery loads a uniquely named temporary buffer via `tmux load-buffer -b <buf> -`, pastes with `tmux paste-buffer -d -p -r -b <buf> -t <pane_id>` (bracketed paste preserving LF newlines, then auto-deleting the buffer), and submits with `tmux send-keys -t <pane_id> Enter`.

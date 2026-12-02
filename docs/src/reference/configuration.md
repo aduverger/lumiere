@@ -19,7 +19,7 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` by default, or the path su
 | `theme` | `string` | auto-detected | Color theme name (see table below) |
 | `wrap` | `boolean` | `false` | Soft-wrap long diff lines instead of horizontal scrolling |
 | `view` | `"hunks" \| "full"` | `"hunks"` | Default diff view mode (`z` toggles interactively) |
-| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "none"` | `"auto"` | Multiplexer host used for live coding-agent integration |
+| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "tmux" \| "none"` | `"auto"` | Multiplexer host used for live coding-agent integration |
 
 A missing default config file is silently ignored. A malformed JSON file or a missing explicit `--config` path is reported as a clear error on startup.
 
@@ -56,4 +56,5 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 | `REX_SESSION`, `REX_BLOCK` | Active Rex session and block IDs for auto-detection and `--agent-block` |
 | `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_BIN_PATH` | Active Herdr TUI pane, session, socket, and binary path for auto-detection and `/lumiere` splits |
 | `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` | Active Herdr Core (`hc`) terminal address and socket for auto-detection and `herdr-app` `/lumiere` splits |
+| `TMUX`, `TMUX_PANE` | Active tmux server socket and pane ID for auto-detection and `/lumiere` splits |
 | `LUMIERE_BIN` | Override binary path used by the `pi-extension/` `/lumiere` command |
