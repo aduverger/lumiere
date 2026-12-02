@@ -103,7 +103,7 @@ all = "warn"
 debug = true
 strip = "none"
 lto = false
-codegen-units = 16
+codegen-units = 1
 
 [profile.release]
 lto = true
