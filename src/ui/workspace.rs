@@ -146,6 +146,7 @@ impl<'a> WorkspaceSession<'a> {
         };
         next_state.watching = state.watching;
         next_state.set_hunks_only(state.settings.hunks_only, 0);
+        next_state.set_unviewed_only(state.unviewed_only);
 
         self.parked_states[self.active] = Some(std::mem::replace(state, next_state));
         self.active = index;
@@ -258,9 +259,11 @@ mod tests {
         let options = options_for(None);
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
         let (mut session, mut state) = open_session(&workspace, &options);
+        state.set_unviewed_only(true);
         annotate(&mut state, "api.txt", "check this");
 
         let web_backend = session.switch_to(1, &options, &mut state).expect("switch");
+        assert!(state.unviewed_only);
         assert_eq!(session.active_name(), "web");
         assert_eq!(filenames(&state), vec!["web.txt"]);
         assert!(state.threads.is_empty());

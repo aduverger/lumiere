@@ -209,10 +209,42 @@ pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
     items
 }
 
+fn unviewed_ancestor_dirs<'a>(
+    items: &'a [SidebarItem],
+    viewed_files: &HashSet<usize>,
+) -> HashSet<&'a str> {
+    let mut dirs = HashSet::new();
+    for item in items {
+        if let SidebarItem::File {
+            path, file_index, ..
+        } = item
+        {
+            if !viewed_files.contains(file_index) {
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    if !dirs.insert(parent) {
+                        break;
+                    }
+                    prefix = parent;
+                }
+            }
+        }
+    }
+    dirs
+}
+
 fn build_sidebar_visible_indices(
     items: &[SidebarItem],
     collapsed_dirs: &HashSet<String>,
+    viewed_files: &HashSet<usize>,
+    unviewed_only: bool,
 ) -> Vec<usize> {
+    let unviewed_dirs = if unviewed_only {
+        unviewed_ancestor_dirs(items, viewed_files)
+    } else {
+        HashSet::new()
+    };
+
     let mut visible = Vec::new();
     let mut collapsed_stack: Vec<&str> = Vec::new();
 
@@ -229,6 +261,17 @@ fn build_sidebar_visible_indices(
             .is_some_and(|&last| is_child_path(path, last))
         {
             continue;
+        }
+        if unviewed_only {
+            match item {
+                SidebarItem::File { file_index, .. } if viewed_files.contains(file_index) => {
+                    continue;
+                }
+                SidebarItem::Directory { path, .. } if !unviewed_dirs.contains(path.as_str()) => {
+                    continue;
+                }
+                _ => {}
+            }
         }
         visible.push(idx);
         if let SidebarItem::Directory { path, .. } = item {
@@ -252,6 +295,7 @@ pub struct AppState {
     pub sidebar_items: Vec<SidebarItem>,
     pub sidebar_visible: Vec<usize>,
     pub collapsed_dirs: HashSet<String>,
+    pub unviewed_only: bool,
     pub current_file: usize,
     pub sidebar_selected: usize,
     pub sidebar_scroll: usize,
@@ -345,7 +389,9 @@ impl AppState {
             initial_total_stats(&file_diffs, &diff_source);
         let sidebar_items = build_file_tree(&file_diffs);
         let collapsed_dirs = HashSet::new();
-        let sidebar_visible = build_sidebar_visible_indices(&sidebar_items, &collapsed_dirs);
+        let viewed_files = HashSet::new();
+        let sidebar_visible =
+            build_sidebar_visible_indices(&sidebar_items, &collapsed_dirs, &viewed_files, false);
         let (sidebar_selected, current_file) = if let Some(focus_path) = focus_file {
             if let Some(file_idx) = file_diffs.iter().position(|f| f.filename == focus_path) {
                 let sidebar_idx = sidebar_visible
@@ -370,6 +416,7 @@ impl AppState {
             sidebar_items,
             sidebar_visible,
             collapsed_dirs,
+            unviewed_only: false,
             current_file,
             sidebar_selected,
             sidebar_scroll: 0,
@@ -377,7 +424,7 @@ impl AppState {
             scroll: 0,
             h_scroll: 0,
             focused_panel: FocusedPanel::default(),
-            viewed_files: HashSet::new(),
+            viewed_files,
             viewed_hunks: HashMap::new(),
             show_sidebar: true,
             settings,
@@ -542,6 +589,9 @@ impl AppState {
         self.threads.clear();
         self.viewed_files.clear();
         self.viewed_hunks.clear();
+        if self.unviewed_only {
+            self.rebuild_sidebar_visible();
+        }
     }
 
     fn open_review_store_inner(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
@@ -602,46 +652,48 @@ impl AppState {
         }
         self.viewed_hunks.clear();
         let commit_id = self.current_viewed_commit();
-        let Some(entries) = persisted.entries(viewed_scope(commit_id.as_deref())) else {
-            return;
-        };
-        if entries.is_empty() {
-            return;
-        }
-        let candidate_indices: Vec<usize> = self
-            .file_diffs
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, diff)| {
-                let entry = entries.get(&diff.filename)?;
-                let relevant = (sync_viewed_files && entry.viewed) || !entry.hunks.is_empty();
-                relevant.then_some(idx)
-            })
-            .collect();
-        if candidate_indices.is_empty() {
-            return;
-        }
-        if let Some(backend) = backend {
-            self.ensure_files_loaded(&candidate_indices, backend);
-        }
-        for idx in candidate_indices {
-            let diff = &self.file_diffs[idx];
-            let Some(entry) = entries.get(&diff.filename) else {
-                continue;
-            };
-            if sync_viewed_files
-                && entry.viewed
-                && entry.fingerprint == diff_fingerprint(&diff.old_content, &diff.new_content)
-            {
-                self.viewed_files.insert(idx);
-            }
-            if !entry.hunks.is_empty() {
-                let current_fps = self.hunk_fingerprints_for_file(idx);
-                let matched = match_viewed_hunks(&current_fps, &entry.hunks);
-                if !matched.is_empty() {
-                    self.viewed_hunks.insert(diff.filename.clone(), matched);
+        if let Some(entries) = persisted
+            .entries(viewed_scope(commit_id.as_deref()))
+            .filter(|entries| !entries.is_empty())
+        {
+            let candidate_indices: Vec<usize> = self
+                .file_diffs
+                .iter()
+                .enumerate()
+                .filter_map(|(idx, diff)| {
+                    let entry = entries.get(&diff.filename)?;
+                    let relevant = (sync_viewed_files && entry.viewed) || !entry.hunks.is_empty();
+                    relevant.then_some(idx)
+                })
+                .collect();
+            if !candidate_indices.is_empty() {
+                if let Some(backend) = backend {
+                    self.ensure_files_loaded(&candidate_indices, backend);
+                }
+                for idx in candidate_indices {
+                    let diff = &self.file_diffs[idx];
+                    let Some(entry) = entries.get(&diff.filename) else {
+                        continue;
+                    };
+                    if sync_viewed_files
+                        && entry.viewed
+                        && entry.fingerprint
+                            == diff_fingerprint(&diff.old_content, &diff.new_content)
+                    {
+                        self.viewed_files.insert(idx);
+                    }
+                    if !entry.hunks.is_empty() {
+                        let current_fps = self.hunk_fingerprints_for_file(idx);
+                        let matched = match_viewed_hunks(&current_fps, &entry.hunks);
+                        if !matched.is_empty() {
+                            self.viewed_hunks.insert(diff.filename.clone(), matched);
+                        }
+                    }
                 }
             }
+        }
+        if sync_viewed_files && self.unviewed_only {
+            self.rebuild_sidebar_visible();
         }
     }
 
@@ -713,6 +765,9 @@ impl AppState {
             } else {
                 self.viewed_files.remove(&idx);
             }
+        }
+        if self.unviewed_only {
+            self.rebuild_sidebar_visible();
         }
         self.persist_viewed_for_indices(file_indices, backend);
     }
@@ -1057,6 +1112,18 @@ impl AppState {
             .and_then(|idx| self.sidebar_items.get(*idx))
     }
 
+    pub fn unviewed_file_count(&self) -> usize {
+        self.file_diffs
+            .len()
+            .saturating_sub(self.viewed_files.len())
+    }
+
+    pub fn sidebar_item_index_for_file(&self, file_index: usize) -> Option<usize> {
+        self.sidebar_items.iter().position(
+            |item| matches!(item, SidebarItem::File { file_index: fi, .. } if *fi == file_index),
+        )
+    }
+
     pub fn sidebar_visible_index_for_file(&self, file_index: usize) -> Option<usize> {
         self.sidebar_visible.iter().position(|idx| {
             matches!(self.sidebar_items[*idx], SidebarItem::File { file_index: fi, .. } if fi == file_index)
@@ -1080,12 +1147,17 @@ impl AppState {
             .collect();
         self.collapsed_dirs
             .retain(|path| existing_dirs.contains(path.as_str()));
-        self.sidebar_visible =
-            build_sidebar_visible_indices(&self.sidebar_items, &self.collapsed_dirs);
+        self.sidebar_visible = build_sidebar_visible_indices(
+            &self.sidebar_items,
+            &self.collapsed_dirs,
+            &self.viewed_files,
+            self.unviewed_only,
+        );
 
         if self.sidebar_visible.is_empty() {
             self.sidebar_selected = 0;
             self.sidebar_scroll = 0;
+            self.sidebar_h_scroll = 0;
             return;
         }
 
@@ -1095,8 +1167,30 @@ impl AppState {
             self.sidebar_selected = self.sidebar_visible.len() - 1;
         }
 
-        if self.sidebar_scroll >= self.sidebar_visible.len() {
-            self.sidebar_scroll = self.sidebar_visible.len() - 1;
+        self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_selected);
+    }
+
+    fn select_sidebar_item(&mut self, item: &SidebarItem) {
+        let restored = match item {
+            SidebarItem::Directory { path, .. } => self.sidebar_visible_index_for_dir(path),
+            SidebarItem::File { file_index, .. } => {
+                self.sidebar_visible_index_for_file(*file_index)
+            }
+        };
+        if let Some(idx) = restored {
+            self.sidebar_selected = idx;
+        }
+    }
+
+    pub fn set_unviewed_only(&mut self, unviewed_only: bool) {
+        if self.unviewed_only == unviewed_only {
+            return;
+        }
+        let selected_item = self.sidebar_item_at_visible(self.sidebar_selected).cloned();
+        self.unviewed_only = unviewed_only;
+        self.rebuild_sidebar_visible();
+        if let Some(item) = &selected_item {
+            self.select_sidebar_item(item);
         }
     }
 
@@ -1123,19 +1217,8 @@ impl AppState {
             }
         }
 
-        if let Some(item) = selected_item {
-            match item {
-                SidebarItem::Directory { path, .. } => {
-                    if let Some(idx) = self.sidebar_visible_index_for_dir(&path) {
-                        self.sidebar_selected = idx;
-                    }
-                }
-                SidebarItem::File { file_index, .. } => {
-                    if let Some(idx) = self.sidebar_visible_index_for_file(file_index) {
-                        self.sidebar_selected = idx;
-                    }
-                }
-            }
+        if let Some(item) = &selected_item {
+            self.select_sidebar_item(item);
         }
     }
 
@@ -1203,6 +1286,9 @@ impl AppState {
                     .collect();
             } else {
                 self.viewed_files.clear();
+            }
+            if self.unviewed_only {
+                self.rebuild_sidebar_visible();
             }
         }
     }
@@ -2063,5 +2149,84 @@ mod tests {
         bad_state.set_files_viewed(&[0], true, None);
         assert!(bad_state.viewed_files.contains(&0));
         assert_eq!(std::fs::read_to_string(&review_json).unwrap(), newer);
+    }
+
+    #[test]
+    fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed() {
+        let make_diffs = || {
+            vec![
+                make_file_diff("README.md"),
+                make_file_diff("collapsed/x.rs"),
+                make_file_diff("nested/deep/file.rs"),
+                make_file_diff("src/a.rs"),
+                make_file_diff("src/b.rs"),
+                make_file_diff("tests/t1.rs"),
+                make_file_diff("tests/t2.rs"),
+            ]
+        };
+        let mut state = AppState::new(make_diffs(), None);
+        let visible_paths = |state: &AppState| -> Vec<String> {
+            state
+                .sidebar_visible
+                .iter()
+                .map(|&idx| state.sidebar_items[idx].path().to_string())
+                .collect()
+        };
+        let file_idx = |state: &AppState, path: &str| {
+            state
+                .file_diffs
+                .iter()
+                .position(|d| d.filename == path)
+                .unwrap()
+        };
+
+        state.toggle_directory("collapsed");
+        let viewed = [
+            file_idx(&state, "src/a.rs"),
+            file_idx(&state, "tests/t1.rs"),
+            file_idx(&state, "tests/t2.rs"),
+        ];
+        state.set_files_viewed(&viewed, true, None);
+        state.sidebar_scroll = 5;
+        state.set_unviewed_only(true);
+        assert!(state.sidebar_scroll <= state.sidebar_selected);
+
+        assert_eq!(state.unviewed_file_count(), 4);
+        assert_eq!(
+            visible_paths(&state),
+            vec![
+                "README.md",
+                "collapsed",
+                "nested/deep",
+                "nested/deep/file.rs",
+                "src",
+                "src/b.rs",
+            ]
+        );
+
+        let rest = [
+            file_idx(&state, "README.md"),
+            file_idx(&state, "collapsed/x.rs"),
+            file_idx(&state, "nested/deep/file.rs"),
+            file_idx(&state, "src/b.rs"),
+        ];
+        state.set_files_viewed(&rest, true, None);
+        assert_eq!(state.unviewed_file_count(), 0);
+        assert!(state.sidebar_visible.is_empty());
+        assert_eq!(state.sidebar_selected, 0);
+        assert_eq!(state.sidebar_scroll, 0);
+
+        // Reloading with a changed file unmarks it and makes it reappear in the filtered tree.
+        state.reload(
+            make_diffs(),
+            Some(&HashSet::from(["tests/t1.rs".to_string()])),
+        );
+        assert_eq!(visible_paths(&state), vec!["tests", "tests/t1.rs"]);
+
+        // Disabling the filter restores all items while keeping manual `collapsed_dirs`.
+        state.set_unviewed_only(false);
+        assert!(visible_paths(&state).contains(&"tests/t2.rs".to_string()));
+        assert!(visible_paths(&state).contains(&"collapsed".to_string()));
+        assert!(!visible_paths(&state).contains(&"collapsed/x.rs".to_string()));
     }
 }

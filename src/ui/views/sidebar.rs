@@ -12,8 +12,9 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     let bg = t.ui.bg;
     let is_focused = state.focused_panel == FocusedPanel::Sidebar;
     let visible_height = area.height.saturating_sub(2) as usize;
+    let muted_style = Style::default().fg(t.ui.text_muted);
 
-    let lines: Vec<Line> = state
+    let mut lines: Vec<Line> = state
         .sidebar_visible
         .iter()
         .enumerate()
@@ -139,6 +140,12 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             Line::from(spans)
         })
         .collect();
+    if state.unviewed_only && state.sidebar_visible.is_empty() {
+        lines = vec![
+            Line::from(Span::styled("  All files viewed", muted_style)),
+            Line::from(Span::styled("  u to show all", muted_style)),
+        ];
+    }
 
     let title_style = if is_focused {
         Style::default().fg(t.ui.accent)
@@ -150,12 +157,23 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     } else {
         t.ui.border
     });
-    let muted_style = Style::default().fg(t.ui.text_muted);
 
-    let mut title_spans = vec![
-        Span::styled(" [1] Files ", title_style),
-        Span::styled(format!("· {} ", state.file_diffs.len()), muted_style),
-    ];
+    let mut title_spans = vec![Span::styled(" [1] Files ", title_style)];
+    if state.unviewed_only {
+        title_spans.push(Span::styled(
+            format!(
+                "· {}/{} unviewed ",
+                state.unviewed_file_count(),
+                state.file_diffs.len()
+            ),
+            Style::default().fg(t.ui.accent),
+        ));
+    } else {
+        title_spans.push(Span::styled(
+            format!("· {} ", state.file_diffs.len()),
+            muted_style,
+        ));
+    }
     if state.stats_ready {
         title_spans.push(Span::styled(
             format!("+{}", state.total_added),
