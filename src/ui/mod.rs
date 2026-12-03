@@ -948,11 +948,7 @@ mod tests {
                 id: id.to_string(),
                 location: "work".to_string(),
                 cwd: self.root.clone(),
-                status: AgentStatus {
-                    app: "pi".to_string(),
-                    state: AgentState::Idle,
-                    updated_at: "2026-11-25T10:00:00Z".to_string(),
-                },
+                status: AgentStatus::new("pi", AgentState::Idle),
             }
         }
     }

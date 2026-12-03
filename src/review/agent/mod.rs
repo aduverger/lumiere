@@ -27,24 +27,12 @@ use super::thread::EARLIER_COMMENTS_LABEL;
 
 pub(super) const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(10);
-
-const KNOWN_AGENTS: &[&str] = &[
-    "pi",
-    "claude",
-    "claude-code",
-    "agy",
-    "antigravity",
-    "codex",
-    "opencode",
-    "hermes",
-    "grok",
-    "grok-build",
-];
+pub(super) const TARGET_ID_SEP: char = '\x1f';
 
 const PROGRAM_NAME: &str = "lumiere";
 
 pub fn is_known_agent(app: &str) -> bool {
-    KNOWN_AGENTS.contains(&app)
+    process::is_known_agent(app)
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -93,7 +81,19 @@ impl AgentState {
 pub struct AgentStatus {
     pub app: String,
     pub state: AgentState,
-    pub updated_at: String,
+}
+
+impl AgentStatus {
+    pub fn new(app: impl Into<String>, state: AgentState) -> Self {
+        Self {
+            app: app.into(),
+            state,
+        }
+    }
+
+    pub fn unknown(app: impl Into<String>) -> Self {
+        Self::new(app, AgentState::Unknown)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -273,6 +273,72 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
     }
 }
 
+pub(super) enum EnvOverride {
+    Env(&'static str),
+    #[cfg(test)]
+    Fixed(Option<String>),
+}
+
+impl EnvOverride {
+    pub fn resolve(&self) -> Option<String> {
+        match self {
+            Self::Env(var) => std::env::var(var).ok().filter(|value| !value.is_empty()),
+            #[cfg(test)]
+            Self::Fixed(configured) => configured.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum SessionScope {
+    Current,
+    Named(String),
+}
+
+impl SessionScope {
+    pub fn encode(&self, target_id: &str) -> String {
+        match self {
+            Self::Current => target_id.to_string(),
+            Self::Named(name) => format!("{name}{TARGET_ID_SEP}{target_id}"),
+        }
+    }
+
+    pub fn decode(id: &str) -> (Self, &str) {
+        match id.split_once(TARGET_ID_SEP) {
+            Some((session, target_id)) if !session.is_empty() => {
+                (Self::Named(session.to_string()), target_id)
+            }
+            _ => (Self::Current, id),
+        }
+    }
+
+    pub fn as_named(&self) -> Option<&str> {
+        match self {
+            Self::Named(name) => Some(name.as_str()),
+            Self::Current => None,
+        }
+    }
+}
+
+pub(super) fn any_env_set(keys: &[&str]) -> bool {
+    keys.iter()
+        .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+}
+
+pub(super) fn join_location(parts: &[&str], fallback: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    for &part in parts {
+        if !part.is_empty() && kept.last().copied() != Some(part) {
+            kept.push(part);
+        }
+    }
+    if kept.is_empty() {
+        fallback.to_string()
+    } else {
+        kept.join(" / ")
+    }
+}
+
 pub(super) fn bracketed_paste(message: &str) -> String {
     format!("\x1b[200~{message}\x1b[201~")
 }
@@ -375,6 +441,28 @@ pub(super) fn run_cli_output(
         stdout,
         stderr,
     })
+}
+
+pub(super) fn run_cli_text(
+    command: &mut Command,
+    program_label: &str,
+    stdin_data: Option<&str>,
+    fallback_error: &str,
+) -> Result<String, String> {
+    let output = run_cli_output(command, program_label, stdin_data, CLI_TIMEOUT)?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(json_error_message(&output.stderr, fallback_error))
+    }
+}
+
+pub(super) fn run_cli_json(command: &mut Command, program_label: &str) -> Option<Value> {
+    let output = run_cli_output(command, program_label, None, CLI_TIMEOUT).ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    serde_json::from_slice(&output.stdout).ok()
 }
 
 fn discover_initial_candidates(
@@ -710,11 +798,7 @@ mod tests {
             id: id.to_string(),
             location: "work".to_string(),
             cwd: PathBuf::from(cwd),
-            status: AgentStatus {
-                app: app.to_string(),
-                state,
-                updated_at: String::new(),
-            },
+            status: AgentStatus::new(app, state),
         }
     }
 
@@ -1176,5 +1260,19 @@ mod tests {
         )
         .expect_err("stalled stdin times out");
         assert_eq!(err, "sleep timed out");
+
+        // Shared target/location helpers.
+        assert_eq!(SessionScope::Current.encode("p1"), "p1");
+        assert_eq!(
+            SessionScope::Named("work".to_string()).encode("p1"),
+            "work\x1fp1"
+        );
+        assert_eq!(SessionScope::decode("p1"), (SessionScope::Current, "p1"));
+        assert_eq!(
+            SessionScope::decode("work\x1fp1"),
+            (SessionScope::Named("work".to_string()), "p1")
+        );
+        assert_eq!(join_location(&["tab", "tab", "pane"], "fb"), "tab / pane");
+        assert_eq!(join_location(&["", ""], "fb"), "fb");
     }
 }

@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::process::ProcessSnapshot;
 use super::{
-    cwd_in_review_roots, json_error_message, json_str, run_cli_output, AgentHost, AgentState,
-    AgentStatus, AgentTarget, CLI_TIMEOUT,
+    cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text, AgentHost,
+    AgentStatus, AgentTarget, EnvOverride,
 };
 
 #[derive(Clone, Debug)]
@@ -57,11 +57,7 @@ impl CmuxCli {
         let mut command = Command::new("cmux");
         command.args(["--id-format", "both"]);
         command.args(args);
-        let output = run_cli_output(&mut command, "cmux", None, CLI_TIMEOUT).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&output.stdout).ok()
+        run_cli_json(&mut command, "cmux")
     }
 
     fn workspace_cwds(tree: &Value) -> HashMap<String, PathBuf> {
@@ -112,12 +108,7 @@ impl CmuxTransport for CmuxCli {
     fn send_text(&self, surface_id: &str, message: &str) -> Result<(), String> {
         let mut command = Command::new("cmux");
         command.args(["paste", "--surface", surface_id, "--submit", "-"]);
-        let output = run_cli_output(&mut command, "cmux", Some(message), CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(json_error_message(&output.stderr, "cmux paste failed"))
-        }
+        run_cli_text(&mut command, "cmux", Some(message), "cmux paste failed").map(|_| ())
     }
 }
 
@@ -202,11 +193,7 @@ fn running_agent(surface: &CmuxSurface, snapshot: &ProcessSnapshot) -> Option<Ag
     }
     let tty = surface.tty.as_deref()?;
     let app = snapshot.foreground_agent(None, Some(tty))?;
-    Some(AgentStatus {
-        app: app.to_string(),
-        state: AgentState::Unknown,
-        updated_at: String::new(),
-    })
+    Some(AgentStatus::unknown(app))
 }
 
 fn location_for(surface: &CmuxSurface) -> String {
@@ -217,11 +204,7 @@ fn location_for(surface: &CmuxSurface) -> String {
     } else {
         surface.canonical_id()
     };
-    if !surface.title.is_empty() && surface.title != primary {
-        format!("{primary} / {}", surface.title)
-    } else {
-        primary.to_string()
-    }
+    join_location(&[primary, &surface.title], "")
 }
 
 fn to_target(surface: CmuxSurface, snapshot: &ProcessSnapshot) -> Option<AgentTarget> {
@@ -238,14 +221,14 @@ fn to_target(surface: CmuxSurface, snapshot: &ProcessSnapshot) -> Option<AgentTa
 
 pub struct CmuxHost<T = CmuxCli> {
     transport: T,
-    current_surface_id: Option<Option<String>>,
+    current_surface_id: EnvOverride,
 }
 
 impl CmuxHost<CmuxCli> {
     pub fn new() -> Self {
         Self {
             transport: CmuxCli,
-            current_surface_id: None,
+            current_surface_id: EnvOverride::Env("CMUX_SURFACE_ID"),
         }
     }
 }
@@ -261,16 +244,7 @@ impl<T> CmuxHost<T> {
     fn with_transport(transport: T, current_surface_id: Option<String>) -> Self {
         Self {
             transport,
-            current_surface_id: Some(current_surface_id),
-        }
-    }
-
-    fn self_surface_id(&self) -> Option<String> {
-        match &self.current_surface_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("CMUX_SURFACE_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            current_surface_id: EnvOverride::Fixed(current_surface_id),
         }
     }
 }
@@ -281,17 +255,26 @@ impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
     }
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        let self_id = self.self_surface_id();
+        let self_id = self.current_surface_id.resolve();
+        let candidates: Vec<CmuxSurface> = self
+            .transport
+            .list_surfaces(true)
+            .into_iter()
+            .filter(|surface| {
+                surface.surface_type == "terminal"
+                    && surface.tty.is_some()
+                    && !self_id
+                        .as_deref()
+                        .is_some_and(|current| surface.matches_hint(current))
+                    && cwd_in_review_roots(&surface.cwd, review_roots)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let snapshot = self.transport.process_snapshot();
         let mut ranked = Vec::new();
-        for surface in self.transport.list_surfaces(true) {
-            if self_id
-                .as_deref()
-                .is_some_and(|current| surface.matches_hint(current))
-                || !cwd_in_review_roots(&surface.cwd, review_roots)
-            {
-                continue;
-            }
+        for surface in candidates {
             let rank = (
                 surface.workspace_selected,
                 surface.focused,
@@ -306,21 +289,29 @@ impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
-        let snapshot = self.transport.process_snapshot();
-        self.transport
+        let surface = self
+            .transport
             .list_surfaces(true)
             .into_iter()
-            .find(|surface| surface.matches_hint(target_hint))
-            .and_then(|surface| to_target(surface, &snapshot))
+            .find(|surface| surface.matches_hint(target_hint))?;
+        if surface.surface_type != "terminal" || surface.tty.is_none() {
+            return None;
+        }
+        let snapshot = self.transport.process_snapshot();
+        to_target(surface, &snapshot)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let snapshot = self.transport.process_snapshot();
-        self.transport
+        let surface = self
+            .transport
             .list_surfaces(false)
             .into_iter()
-            .find(|surface| surface.matches_hint(id))
-            .and_then(|surface| running_agent(&surface, &snapshot))
+            .find(|surface| surface.matches_hint(id))?;
+        if surface.surface_type != "terminal" || surface.tty.is_none() {
+            return None;
+        }
+        let snapshot = self.transport.process_snapshot();
+        running_agent(&surface, &snapshot)
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -341,6 +332,7 @@ mod tests {
         sent: Mutex<Vec<(String, String)>>,
         send_error: Mutex<Option<String>>,
         include_cwds_calls: Mutex<Vec<bool>>,
+        ps_calls: Mutex<usize>,
     }
 
     impl FakeTransport {
@@ -351,6 +343,7 @@ mod tests {
                 sent: Mutex::new(Vec::new()),
                 send_error: Mutex::new(None),
                 include_cwds_calls: Mutex::new(Vec::new()),
+                ps_calls: Mutex::new(0),
             }
         }
     }
@@ -362,6 +355,7 @@ mod tests {
         }
 
         fn process_snapshot(&self) -> ProcessSnapshot {
+            *self.ps_calls.lock().unwrap() += 1;
             ProcessSnapshot::parse(&self.ps_output.lock().unwrap())
         }
 
@@ -599,5 +593,11 @@ mod tests {
         );
         assert!(!link.is_attached());
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
+
+        // Missing or non-terminal surfaces skip spawning `ps`.
+        let empty_host = CmuxHost::with_transport(FakeTransport::with(Vec::new(), ""), None);
+        assert!(empty_host.list_agents(&[PathBuf::from("/work")]).is_empty());
+        assert!(empty_host.inspect_agent("surface:9").is_none());
+        assert_eq!(*empty_host.transport.ps_calls.lock().unwrap(), 0);
     }
 }
