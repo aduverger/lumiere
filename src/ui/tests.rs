@@ -1,0 +1,899 @@
+use std::path::Path;
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::backend::TestBackend;
+use tempfile::TempDir;
+
+use super::*;
+use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget};
+use crate::vcs::test_utils::git;
+use crate::vcs::GitBackend;
+
+struct StubHost {
+    root: PathBuf,
+}
+
+impl StubHost {
+    fn target(&self, id: &str) -> AgentTarget {
+        AgentTarget {
+            id: id.to_string(),
+            location: "work".to_string(),
+            cwd: self.root.clone(),
+            status: AgentStatus::new("pi", AgentState::Idle),
+        }
+    }
+}
+
+impl AgentHost for StubHost {
+    fn name(&self) -> &'static str {
+        "stub"
+    }
+
+    fn list_agents(&self, _review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+        vec![self.target("b1")]
+    }
+
+    fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
+        (target_hint == "b1").then(|| self.target("b1"))
+    }
+
+    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
+        (id == "b1").then(|| self.target("b1").status)
+    }
+
+    fn send_message(&self, _id: &str, _message: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn init_repo_with_diff() -> (TempDir, GitBackend) {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    let base: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    let updated = base.replace("line 5\n", "line 5 edited\n");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+    let backend = GitBackend::new(p).unwrap();
+    (dir, backend)
+}
+
+fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
+    Event::Key(KeyEvent::new(code, modifiers))
+}
+
+fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) -> App<'a> {
+    let options = DiffOptions {
+        hunks_only: true,
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+    let state = AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
+    let review_roots = vec![root.to_path_buf()];
+    let agent = AgentLink::new(Arc::clone(&host), root.to_path_buf());
+    let agent_worker = AgentWorker::spawn(host);
+    let (stats_tx, stats_rx) = mpsc::channel();
+    App {
+        state,
+        options,
+        pr_info: None,
+        backend,
+        workspace_session: None,
+        active_modal: None,
+        open_picker: None,
+        annotation_editor: None,
+        pending_watch_event: None,
+        pending_events: VecDeque::new(),
+        send_annotations_on_exit: false,
+        show_resolved_threads: false,
+        watch_handle: None,
+        watch_rx: None,
+        stats_tx,
+        stats_rx,
+        stats_generation: 0,
+        review_roots,
+        agent,
+        agent_worker,
+        agent_refreshed_at: Instant::now(),
+        agent_refreshes_in_flight: 0,
+        notice: None,
+        noticed_file: None,
+        dirty: true,
+    }
+}
+
+#[test]
+fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    // Open comment editor on focused hunk, type, and queue with Alt+Enter.
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+    for c in "needs test".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
+    assert!(app.annotation_editor.is_none());
+    assert_eq!(app.queued_total(), 1);
+
+    // Pressing q with queued comments asks before exiting; Esc cancels.
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(matches!(app.open_picker, Some(Picker::Quit)));
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    // Global search jumping to line 55 (folded in hunks-only view) switches to full file.
+    assert!(app.state.settings.hunks_only);
+    app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL), screen);
+    for c in "line 55".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(!app.state.settings.hunks_only);
+    assert!(app.active_modal.is_none());
+    assert!(app
+        .notice
+        .as_ref()
+        .is_some_and(|(m, _)| m.contains("full file")));
+}
+
+#[test]
+fn test_app_agent_picker_refreshes_asynchronously_and_scroll_coalesces() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    // `A` opens picker immediately and requests candidates off-thread.
+    app.handle_event(key(KeyCode::Char('A'), KeyModifiers::NONE), screen);
+    assert!(matches!(app.open_picker, Some(Picker::Agent)));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        app.poll_background_updates();
+        if !app.agent.known_candidates().is_empty() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(app.agent.known_candidates().len(), 1);
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
+    // Switch to full-file view and coalesce multiple queued wheel events into one scroll.
+    app.state.set_hunks_only(false, 25);
+    app.state.scroll = 0;
+    let wheel = |kind| {
+        Event::Mouse(MouseEvent {
+            kind,
+            column: 80,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+    app.pending_events
+        .push_back(wheel(MouseEventKind::ScrollDown));
+    app.pending_events
+        .push_back(wheel(MouseEventKind::ScrollDown));
+    app.handle_event(wheel(MouseEventKind::ScrollDown), screen);
+    assert_eq!(app.state.scroll, 9);
+    assert!(app.pending_events.is_empty());
+}
+
+#[test]
+fn test_late_attach_respects_user_choice_and_picker_preserves_highlight() {
+    let (dir, backend) = init_repo_with_diff();
+    let host = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host.clone(), dir.path());
+
+    // Explicit disconnect before initial attach finishes must not be clobbered.
+    app.agent.set_target(None);
+    app.agent
+        .apply_attached(vec![host.target("b1"), host.target("b2")]);
+    assert!(!app.agent.is_attached());
+
+    // Highlighting b2 in the open agent picker survives a reordered candidate list.
+    app.open_picker = Some(Picker::Agent);
+    app.active_modal = Some(agent_picker_with_selection(&app.agent, Some(Some("b2"))));
+    let highlighted = app.highlighted_agent_picker_target();
+    app.agent
+        .apply_candidates(vec![host.target("b2"), host.target("b1")]);
+    app.refresh_open_agent_picker(highlighted);
+    match &app.active_modal {
+        Some(Modal {
+            content: ModalContent::Select { selected, .. },
+        }) => assert_eq!(*selected, 1),
+        _ => panic!("expected agent picker select modal"),
+    }
+}
+
+#[test]
+fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_enter() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    let (thread_id, _) = app.state.add_thread(
+        "a.rs".to_string(),
+        crate::review::AnnotationTarget::File,
+        "initial note".to_string(),
+    );
+    app.state.mark_sent(None);
+    app.draw(&mut terminal).unwrap();
+
+    let click = |column, row| {
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        })
+    };
+
+    let thread_rect = app.state.annotation_rects[0].area;
+    app.handle_event(click(thread_rect.x + 2, thread_rect.y + 1), screen);
+    assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
+    assert!(app.annotation_editor.is_none());
+
+    app.draw(&mut terminal).unwrap();
+    let reply_rect = match &app.active_modal {
+        Some(Modal {
+            content: ModalContent::ThreadView(view),
+        }) => {
+            assert_eq!(view.thread_id, thread_id);
+            view.last_reply_box_rect.get().expect("reply box rect")
+        }
+        _ => panic!("expected thread modal"),
+    };
+
+    app.handle_event(click(0, 0), screen);
+    assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
+    assert!(app.annotation_editor.is_none());
+
+    app.handle_event(click(reply_rect.x + 2, reply_rect.y + 1), screen);
+    assert!(app.annotation_editor.is_some());
+
+    app.draw(&mut terminal).unwrap();
+    let editor_rect = app.state.editor_rect.expect("editor rect");
+    app.handle_event(click(editor_rect.x + 2, editor_rect.y - 1), screen);
+    assert!(app.annotation_editor.is_none());
+    assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_none());
+    assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
+}
+
+#[test]
+fn test_enter_opens_thread_modal_in_diff_view_and_is_noop_without_thread() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert!(app.notice.is_none());
+
+    let (filename, target) = crate::ui::input::target_at_cursor(&mut app.state).unwrap();
+    let (thread_id, _) = app
+        .state
+        .add_thread(filename, target, "check this hunk".to_string());
+
+    app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(
+        app.state.focused_panel,
+        crate::ui::state::FocusedPanel::DiffView
+    );
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    match &app.active_modal {
+        Some(Modal {
+            content: ModalContent::ThreadView(view),
+        }) => assert_eq!(view.thread_id, thread_id),
+        _ => panic!("expected thread modal on Enter"),
+    }
+}
+
+#[test]
+fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    std::fs::write(p.join("a.rs"), "a old\n").unwrap();
+    std::fs::write(p.join("dir/x.rs"), "x old\n").unwrap();
+    std::fs::write(p.join("dir/y.rs"), "y old\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    std::fs::write(p.join("a.rs"), "a new\n").unwrap();
+    std::fs::write(p.join("dir/x.rs"), "x new\n").unwrap();
+    std::fs::write(p.join("dir/y.rs"), "y new\n").unwrap();
+
+    let screen = Rect::new(0, 0, 120, 30);
+    fn open_session(backend: &GitBackend) -> App<'_> {
+        let options = DiffOptions {
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+        App::new(options, None, file_diffs, diff_source, None, backend, None)
+    }
+    let file_idx = |app: &App<'_>, name: &str| {
+        app.state
+            .file_diffs
+            .iter()
+            .position(|d| d.filename == name)
+            .unwrap()
+    };
+
+    let backend = GitBackend::new(p).unwrap();
+    {
+        let mut app = open_session(&backend);
+        // Only `a.rs` is loaded initially; `dir/x.rs` and `dir/y.rs` are still unloaded.
+        assert!(!app.state.file_diffs[file_idx(&app, "dir/x.rs")].loaded);
+        assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
+
+        // Mark hunk 0 of `a.rs` viewed (`m`), then mark `a.rs` viewed (`Space`, advances to `dir/x.rs`).
+        app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.viewed_files.contains(&file_idx(&app, "a.rs")));
+        assert_eq!(
+            app.state.file_diffs[app.state.current_file].filename,
+            "dir/x.rs"
+        );
+
+        // Focus sidebar, select `dir` directory, press Space to mark both files (with `dir/y.rs` still unloaded).
+        assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
+        app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+        app.state.sidebar_selected = app.state.sidebar_visible_index_for_dir("dir").unwrap();
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/x.rs")));
+        assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/y.rs")));
+    }
+
+    // Reopen with no edits: `a.rs`, `dir/x.rs`, `dir/y.rs`, and `a.rs` hunk 0 all stay viewed.
+    {
+        let reopened = open_session(&backend);
+        assert!(reopened
+            .state
+            .viewed_files
+            .contains(&file_idx(&reopened, "a.rs")));
+        assert!(reopened
+            .state
+            .viewed_files
+            .contains(&file_idx(&reopened, "dir/x.rs")));
+        assert!(reopened
+            .state
+            .viewed_files
+            .contains(&file_idx(&reopened, "dir/y.rs")));
+        assert!(reopened
+            .state
+            .viewed_hunks
+            .get("a.rs")
+            .is_some_and(|hunks| hunks.contains(&0)));
+    }
+
+    // Edit `dir/x.rs` and `a.rs` while closed; untouched `dir/y.rs` stays viewed.
+    std::fs::write(p.join("dir/x.rs"), "x edited again\n").unwrap();
+    std::fs::write(p.join("a.rs"), "a edited again\n").unwrap();
+    {
+        let mut after_edit = open_session(&backend);
+        assert!(!after_edit
+            .state
+            .viewed_files
+            .contains(&file_idx(&after_edit, "a.rs")));
+        assert!(!after_edit
+            .state
+            .viewed_files
+            .contains(&file_idx(&after_edit, "dir/x.rs")));
+        assert!(!after_edit.state.viewed_hunks.contains_key("a.rs"));
+        assert!(after_edit
+            .state
+            .viewed_files
+            .contains(&file_idx(&after_edit, "dir/y.rs")));
+
+        // Explicitly unmark `dir/y.rs` and verify unmarking persists too.
+        after_edit.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+        after_edit.state.sidebar_selected = after_edit
+            .state
+            .sidebar_visible_index_for_file(file_idx(&after_edit, "dir/y.rs"))
+            .unwrap();
+        after_edit.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(!after_edit
+            .state
+            .viewed_files
+            .contains(&file_idx(&after_edit, "dir/y.rs")));
+    }
+
+    let after_unmark = open_session(&backend);
+    assert!(after_unmark.state.viewed_files.is_empty());
+}
+
+#[test]
+fn test_stacked_commits_persist_viewed_files_and_hunks_independently() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::write(p.join("a.rs"), "base\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "base"]);
+
+    std::fs::write(p.join("a.rs"), "commit 1\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "commit 1"]);
+
+    std::fs::write(p.join("a.rs"), "commit 2\n").unwrap();
+    std::fs::write(p.join("b.rs"), "new b\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "commit 2"]);
+
+    let backend = GitBackend::new(p).unwrap();
+    let screen = Rect::new(0, 0, 120, 30);
+
+    fn open_stacked(backend: &GitBackend) -> App<'_> {
+        let commits = backend.get_commits_in_range("HEAD~2", "HEAD").unwrap();
+        assert_eq!(commits.len(), 2);
+        let options = DiffOptions {
+            stacked: true,
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) =
+            load_lazy_single_commit_diffs(&commits[0].commit_id, &options.file, backend);
+        App::new(
+            options,
+            None,
+            file_diffs,
+            diff_source,
+            Some(commits),
+            backend,
+            None,
+        )
+    }
+
+    {
+        let mut app = open_stacked(&backend);
+        // Commit 1: mark `a.rs` viewed.
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.viewed_files.contains(&0));
+
+        // Switch to commit 2: `a.rs` is unviewed in commit 2.
+        app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
+        assert_eq!(app.state.current_commit_index, 1);
+        assert!(app.state.viewed_files.is_empty());
+
+        // Mark hunk 0 of `a.rs` viewed, then select `b.rs` and mark it viewed.
+        app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+        let b_idx = app
+            .state
+            .file_diffs
+            .iter()
+            .position(|d| d.filename == "b.rs")
+            .unwrap();
+        app.state.select_file_loaded(b_idx, &backend);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.viewed_files.contains(&b_idx));
+
+        // Switch back to commit 1: `a.rs` is still viewed, without commit 2's hunk.
+        app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL), screen);
+        assert_eq!(app.state.current_commit_index, 0);
+        assert!(app.state.viewed_files.contains(&0));
+        assert!(app.state.viewed_hunks.is_empty());
+    }
+
+    // Reopen stacked session: both commits retain their own viewed state.
+    let mut reopened = open_stacked(&backend);
+    assert!(reopened.state.viewed_files.contains(&0));
+    assert!(reopened.state.viewed_hunks.is_empty());
+
+    reopened.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
+    let b_idx = reopened
+        .state
+        .file_diffs
+        .iter()
+        .position(|d| d.filename == "b.rs")
+        .unwrap();
+    let a_idx = reopened
+        .state
+        .file_diffs
+        .iter()
+        .position(|d| d.filename == "a.rs")
+        .unwrap();
+    assert!(reopened.state.viewed_files.contains(&b_idx));
+    assert!(!reopened.state.viewed_files.contains(&a_idx));
+    assert!(reopened
+        .state
+        .viewed_hunks
+        .get("a.rs")
+        .is_some_and(|hunks| hunks.contains(&0)));
+}
+
+#[test]
+fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
+    let parent = TempDir::new().unwrap();
+    let main_repo = parent.path().join("repo");
+    std::fs::create_dir_all(&main_repo).unwrap();
+    git(&main_repo, &["init"]);
+    git(&main_repo, &["config", "user.email", "test@example.com"]);
+    git(&main_repo, &["config", "user.name", "Test User"]);
+    std::fs::write(main_repo.join("shared.rs"), "base\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "base"]);
+
+    let default_branch = GitBackend::new(&main_repo)
+        .unwrap()
+        .get_current_branch()
+        .unwrap()
+        .unwrap();
+
+    git(&main_repo, &["checkout", "-b", "branch-a"]);
+    std::fs::write(main_repo.join("shared.rs"), "branch a change\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "branch a"]);
+
+    git(&main_repo, &["checkout", &default_branch]);
+    git(&main_repo, &["checkout", "-b", "branch-b"]);
+    std::fs::write(main_repo.join("shared.rs"), "branch b change\n").unwrap();
+    git(&main_repo, &["add", "."]);
+    git(&main_repo, &["commit", "-m", "branch b"]);
+
+    let screen = Rect::new(0, 0, 120, 30);
+    fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) {
+        let backend = GitBackend::new(repo_path).unwrap();
+        let options = DiffOptions {
+            reference: Some(CommitReference::Range {
+                from: from.to_string(),
+                to: to.to_string(),
+            }),
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let mut state = AppState::for_repo_lazy(&options, file_diffs, diff_source, &backend, None);
+        state.attach_review_store(
+            resolve_review_target(Some(&options), None, &backend),
+            &backend,
+        );
+        (backend, state)
+    }
+
+    // On `branch-a`: mark `shared.rs` viewed and add a thread.
+    git(&main_repo, &["checkout", "branch-a"]);
+    {
+        let backend = GitBackend::new(&main_repo).unwrap();
+        let options = DiffOptions {
+            reference: Some(CommitReference::Single("HEAD".to_string())),
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        app.state.add_thread(
+            "shared.rs".to_string(),
+            crate::review::AnnotationTarget::File,
+            "branch-a note".to_string(),
+        );
+    }
+
+    // Switch to `branch-b`: `shared.rs` is unviewed and `branch-a` thread does not leak.
+    git(&main_repo, &["checkout", "branch-b"]);
+    {
+        let backend = GitBackend::new(&main_repo).unwrap();
+        let options = DiffOptions {
+            reference: Some(CommitReference::Single("HEAD".to_string())),
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+        assert!(app.state.viewed_files.is_empty());
+        assert!(app.state.threads.is_empty());
+
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        app.state.add_thread(
+            "shared.rs".to_string(),
+            crate::review::AnnotationTarget::File,
+            "branch-b note".to_string(),
+        );
+    }
+
+    // Switch back to `branch-a`: `shared.rs` is STILL viewed and ONLY `branch-a`'s thread appears.
+    // Live branch switch while open (`poll_background_updates` reload) switches review cleanly without corrupting `branch-a`.
+    git(&main_repo, &["checkout", "branch-a"]);
+    {
+        let backend = GitBackend::new(&main_repo).unwrap();
+        let options = DiffOptions {
+            reference: Some(CommitReference::Single("HEAD".to_string())),
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+        assert!(app.state.viewed_files.contains(&0));
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(app.state.threads[0].comments[0].body, "branch-a note");
+        assert!(!app.state.threads[0].outdated);
+
+        git(&main_repo, &["checkout", "branch-b"]);
+        app.state.needs_reload = true;
+        app.poll_background_updates();
+        assert_eq!(
+            app.state.review_target(),
+            Some(&crate::review::ReviewTarget::branch("branch-b"))
+        );
+        assert!(app.state.viewed_files.contains(&0));
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(app.state.threads[0].comments[0].body, "branch-b note");
+
+        let stored_a = crate::review::ReviewStore::for_repository(
+            backend.repository_common_dir(),
+            crate::review::ReviewTarget::branch("branch-a"),
+        )
+        .unwrap()
+        .load()
+        .unwrap();
+        assert_eq!(stored_a.threads.len(), 1);
+        assert!(!stored_a.threads[0].outdated);
+    }
+    git(&main_repo, &["checkout", "branch-a"]);
+
+    // Reviewing `<base>..branch-b` while checked out on `branch-a` resolves to `branch-b`'s review!
+    let (_, cross_branch) = open_range(&main_repo, &default_branch, "branch-b");
+    assert_eq!(
+        cross_branch.review_target(),
+        Some(&crate::review::ReviewTarget::branch("branch-b"))
+    );
+    assert!(cross_branch.viewed_files.contains(&0));
+    assert_eq!(cross_branch.threads.len(), 1);
+    assert_eq!(cross_branch.threads[0].comments[0].body, "branch-b note");
+
+    // Linked git worktree on `branch-b` shares the same repository common dir and sees `branch-b`'s review.
+    let wt_dir = parent.path().join("wt-branch-b");
+    {
+        let repo = git2::Repository::open(&main_repo).unwrap();
+        let branch_ref = repo.find_reference("refs/heads/branch-b").unwrap();
+        let mut opts = git2::WorktreeAddOptions::new();
+        opts.reference(Some(&branch_ref));
+        repo.worktree("wt-branch-b", &wt_dir, Some(&opts)).unwrap();
+    }
+    {
+        let backend = GitBackend::new(&wt_dir).unwrap();
+        let options = DiffOptions {
+            reference: Some(CommitReference::Single("HEAD".to_string())),
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+        assert!(app.state.viewed_files.contains(&0));
+        assert_eq!(app.state.threads.len(), 1);
+        assert_eq!(app.state.threads[0].comments[0].body, "branch-b note");
+    }
+}
+
+#[test]
+fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    let base = "fn top() {\n    top_old();\n}\n".to_string()
+        + &"    keep();\n".repeat(12)
+        + "fn bottom() {\n    bottom_old();\n}\n";
+    std::fs::write(p.join("b.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let v1 = "fn top() {\n    top_v1();\n}\n".to_string()
+        + &"    keep();\n".repeat(12)
+        + "fn bottom() {\n    bottom_new();\n}\n";
+    std::fs::write(p.join("b.rs"), &v1).unwrap();
+
+    let screen = Rect::new(0, 0, 120, 30);
+    fn open_session(backend: &GitBackend) -> App<'_> {
+        let options = DiffOptions {
+            hunks_only: true,
+            ..DiffOptions::default()
+        };
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+        App::new(options, None, file_diffs, diff_source, None, backend, None)
+    }
+
+    let backend = GitBackend::new(p).unwrap();
+    {
+        let mut app = open_session(&backend);
+        // Move to hunk 1 (bottom), mark it viewed (`m`), then mark the whole file viewed (`Space`).
+        app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+        assert_eq!(app.state.focused_hunk, Some(1));
+        app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.viewed_files.contains(&0));
+        assert_eq!(
+            app.state.viewed_hunks.get("b.rs"),
+            Some(&std::collections::HashSet::from([1]))
+        );
+    }
+
+    // Edit top hunk to insert 5 lines above bottom hunk (shifting bottom hunk's line numbers by +5).
+    let v2 = "fn top() {\n    top_v2();\n    a();\n    b();\n    c();\n    d();\n    e();\n}\n"
+        .to_string()
+        + &"    keep();\n".repeat(12)
+        + "fn bottom() {\n    bottom_new();\n}\n";
+    std::fs::write(p.join("b.rs"), &v2).unwrap();
+
+    let reopened = open_session(&backend);
+    // Whole file unmarks so reviewer visits the new edit, while untouched bottom hunk stays viewed!
+    assert!(!reopened.state.viewed_files.contains(&0));
+    assert_eq!(
+        reopened.state.viewed_hunks.get("b.rs"),
+        Some(&std::collections::HashSet::from([1]))
+    );
+}
+
+#[test]
+fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::create_dir_all(p.join("dir")).unwrap();
+    for path in ["a.rs", "dir/x.rs", "dir/y.rs", "m.rs", "z.rs"] {
+        std::fs::write(p.join(path), "old\n").unwrap();
+    }
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    for path in ["a.rs", "dir/x.rs", "dir/y.rs", "m.rs", "z.rs"] {
+        std::fs::write(p.join(path), "new\n").unwrap();
+    }
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    fn current_name<'a>(app: &'a App<'_>) -> &'a str {
+        app.state.file_diffs[app.state.current_file]
+            .filename
+            .as_str()
+    }
+    let buffer_text = |terminal: &Terminal<TestBackend>| -> String {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    assert_eq!(current_name(&app), "a.rs");
+
+    // Press `u` from DiffView to enable unviewed-only filter.
+    app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+    assert!(app.state.unviewed_only);
+    assert_eq!(
+        app.notice.as_ref().map(|(m, _)| m.as_str()),
+        Some("unviewed files only")
+    );
+
+    // Mark `a.rs` viewed (`Space`): advances to `dir/x.rs` and hides `a.rs`.
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "dir/x.rs");
+    app.draw(&mut terminal).unwrap();
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("4/5 unviewed"), "{rendered}");
+
+    // Mark `dir/x.rs` viewed (`Space`): advances to `dir/y.rs` without skipping it.
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "dir/y.rs");
+
+    // Jump via file picker to viewed `dir/x.rs` while filter stays on; `Alt+k` goes to `dir/y.rs`, `Alt+j` does nothing (`a.rs` is viewed).
+    let x_idx = app
+        .state
+        .file_diffs
+        .iter()
+        .position(|d| d.filename == "dir/x.rs")
+        .unwrap();
+    app.state.select_file_loaded(x_idx, &backend);
+    assert!(app.state.unviewed_only);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::ALT), screen);
+    assert_eq!(current_name(&app), "dir/x.rs");
+    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+    assert_eq!(current_name(&app), "dir/y.rs");
+
+    // Focus sidebar, mark `dir/y.rs` viewed: `dir` disappears and cursor lands on `m.rs` (does not skip to `z.rs`).
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    app.state.sidebar_selected = app
+        .state
+        .sidebar_visible_index_for_file(
+            app.state
+                .file_diffs
+                .iter()
+                .position(|d| d.filename == "dir/y.rs")
+                .unwrap(),
+        )
+        .unwrap();
+    app.state.sidebar_h_scroll = 20;
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_h_scroll, 0);
+    assert!(matches!(
+        app.state.sidebar_item_at_visible(app.state.sidebar_selected),
+        Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "m.rs"
+    ));
+
+    // Mark remaining files (`m.rs`, `z.rs`) viewed: sidebar shows placeholder and navigation is safe.
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    app.state.sidebar_h_scroll = 15;
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert!(app.state.sidebar_visible.is_empty());
+    assert_eq!(app.state.sidebar_h_scroll, 0);
+    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let empty_rendered = buffer_text(&terminal);
+    assert!(empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
+    assert!(
+        empty_rendered.contains("All files viewed"),
+        "{empty_rendered}"
+    );
+    assert!(empty_rendered.contains("u to show all"), "{empty_rendered}");
+
+    // Unmarking the current viewed file from DiffView makes it reappear in the filtered sidebar.
+    app.handle_event(key(KeyCode::Char('2'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.state.sidebar_item_at_visible(app.state.sidebar_selected),
+        Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "dir/y.rs"
+    ));
+
+    // Press `u` again: restores all files and notice.
+    app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+    assert!(!app.state.unviewed_only);
+    assert_eq!(
+        app.notice.as_ref().map(|(m, _)| m.as_str()),
+        Some("all files")
+    );
+    assert_eq!(app.state.sidebar_visible.len(), 6);
+}

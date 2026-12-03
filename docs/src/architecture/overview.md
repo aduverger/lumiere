@@ -72,7 +72,7 @@ Owns all review state independent of the terminal UI:
 Separates terminal lifecycle, application state, input transitions, and stateless rendering:
 
 - **`ui/mod.rs`:** `TerminalGuard` (RAII `Drop` plus panic hook that restores raw mode, alternate screen, mouse capture, and kitty keyboard enhancement flags on exit or unwind), `App` runtime container, non-blocking `AgentWorker` polling, and event-driven `dirty` redraw loop.
-- **`ui/state.rs` and `ui/workspace.rs`:** `AppState` (owns `ComputedDiff`, cached branch name, sidebar tree, selection, and `ReviewStore` handle) and `WorkspaceSession` (parks and swaps `AppState` per repository).
+- **`ui/state/` and `ui/workspace.rs`:** `AppState` (split across `mod`, `sidebar`, `diff`, and `review` submodules, owning `ComputedDiff`, cached branch name, sidebar tree, selection, and `ReviewStore` handle) and `WorkspaceSession` (parks and swaps `AppState` per repository).
 - **`ui/input.rs`:** Pure keyboard and mouse handlers returning `LoopAction` (`Continue`, `Quit`, `OpenExternalEditor`), decoupled from terminal I/O so full user flows can be tested headlessly.
 - **`ui/views/`:** Stateless Ratatui rendering modules (`diff`, `diff_lines`, `overlays`, `sidebar`, `footer`, `header`, `modal/{mod, thread, global_search}`) driven by explicit input structs (`DiffRenderInput` -> `DiffRenderOutput`).
 
