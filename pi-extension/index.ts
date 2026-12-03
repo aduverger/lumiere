@@ -1,9 +1,9 @@
 /**
  * `/lumiere [args]` opens a Lumiere review.
  *
- * Inside a supported multiplexer (Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij, cmux) the
- * review opens in a split pane beside pi (zoomed where supported) and is told which pane or
- * terminal pi runs in.
+ * Inside a supported multiplexer or terminal (Rex, Herdr, Herdr Core + herdr-app, tmux,
+ * Zellij, cmux, Kitty) the review opens in a split pane beside pi (zoomed where supported)
+ * and is told which pane or terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere thread`.
  *
@@ -503,18 +503,95 @@ async function detectCmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	};
 }
 
+function kittyWindowExists(stdout: string, windowNum: number): boolean {
+	try {
+		const osWindows = JSON.parse(stdout) as Array<{
+			tabs?: Array<{
+				windows?: Array<{ id?: number }>;
+			}>;
+		}>;
+		return osWindows.some((osw) =>
+			(osw.tabs ?? []).some((tab) =>
+				(tab.windows ?? []).some((win) => win.id === windowNum),
+			),
+		);
+	} catch {
+		return false;
+	}
+}
+
+async function detectKitty(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const { KITTY_LISTEN_ON: listenOn, KITTY_WINDOW_ID: windowId } = process.env;
+	if (!listenOn || !windowId || !/^[1-9]\d*$/.test(windowId) || !(await isOnPath(pi, "kitty"))) {
+		return undefined;
+	}
+	const windowNum = Number.parseInt(windowId, 10);
+	const probe = await pi.exec("kitty", ["@", "--to", listenOn, "ls", "--match", `id:${windowId}`]);
+	if (probe.code !== 0 || !kittyWindowExists(probe.stdout, windowNum)) return undefined;
+	return {
+		name: "kitty",
+		target: windowId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+			);
+			const split = await execPi.exec("kitty", [
+				"@",
+				"--to",
+				listenOn,
+				"launch",
+				"--type=window",
+				"--location=vsplit",
+				`--cwd=${cwd}`,
+				`--match=window_id:${windowId}`,
+				...(process.env.PATH ? ["--env", `PATH=${process.env.PATH}`] : []),
+				"--",
+				"/bin/sh",
+				scriptPath,
+			]);
+			if (split.code !== 0) {
+				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
+			}
+
+			const newWindowId = split.stdout.trim();
+			if (!/^[1-9]\d*$/.test(newWindowId)) {
+				return { status: null, error: "kitty @ launch did not return a window ID" };
+			}
+			const newWindowNum = Number.parseInt(newWindowId, 10);
+
+			return waitForExitStatus(statusPath, async () => {
+				const check = await execPi.exec("kitty", [
+					"@",
+					"--to",
+					listenOn,
+					"ls",
+					"--match",
+					`id:${newWindowId}`,
+				]);
+				return check.code === 0 && kittyWindowExists(check.stdout, newWindowNum);
+			});
+		},
+	};
+}
+
 function muxDetectors(
 	termProgram: string | undefined,
 ): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
 	switch (termProgram) {
 		case "herdr":
-			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex];
+			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex, detectKitty];
 		case "tmux":
-			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex];
+			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex, detectKitty];
 		case "rex":
-			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux];
+			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux, detectKitty];
 		default:
-			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex];
+			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex, detectKitty];
 	}
 }
 
