@@ -209,31 +209,38 @@ pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
     items
 }
 
+fn unviewed_ancestor_dirs<'a>(
+    items: &'a [SidebarItem],
+    viewed_files: &HashSet<usize>,
+) -> HashSet<&'a str> {
+    let mut dirs = HashSet::new();
+    for item in items {
+        if let SidebarItem::File {
+            path, file_index, ..
+        } = item
+        {
+            if !viewed_files.contains(file_index) {
+                let mut prefix = path.as_str();
+                while let Some((parent, _)) = prefix.rsplit_once('/') {
+                    if !dirs.insert(parent) {
+                        break;
+                    }
+                    prefix = parent;
+                }
+            }
+        }
+    }
+    dirs
+}
+
 fn build_sidebar_visible_indices(
     items: &[SidebarItem],
     collapsed_dirs: &HashSet<String>,
     viewed_files: &HashSet<usize>,
     unviewed_only: bool,
 ) -> Vec<usize> {
-    let unviewed_dirs: HashSet<&str> = if unviewed_only {
-        let mut dirs = HashSet::new();
-        for item in items {
-            if let SidebarItem::File {
-                path, file_index, ..
-            } = item
-            {
-                if !viewed_files.contains(file_index) {
-                    let mut prefix = path.as_str();
-                    while let Some((parent, _)) = prefix.rsplit_once('/') {
-                        if !dirs.insert(parent) {
-                            break;
-                        }
-                        prefix = parent;
-                    }
-                }
-            }
-        }
-        dirs
+    let unviewed_dirs = if unviewed_only {
+        unviewed_ancestor_dirs(items, viewed_files)
     } else {
         HashSet::new()
     };
@@ -1164,6 +1171,18 @@ impl AppState {
         }
     }
 
+    fn select_sidebar_item(&mut self, item: &SidebarItem) {
+        let restored = match item {
+            SidebarItem::Directory { path, .. } => self.sidebar_visible_index_for_dir(path),
+            SidebarItem::File { file_index, .. } => {
+                self.sidebar_visible_index_for_file(*file_index)
+            }
+        };
+        if let Some(idx) = restored {
+            self.sidebar_selected = idx;
+        }
+    }
+
     pub fn set_unviewed_only(&mut self, unviewed_only: bool) {
         if self.unviewed_only == unviewed_only {
             return;
@@ -1171,16 +1190,8 @@ impl AppState {
         let selected_item = self.sidebar_item_at_visible(self.sidebar_selected).cloned();
         self.unviewed_only = unviewed_only;
         self.rebuild_sidebar_visible();
-        if let Some(item) = selected_item {
-            let restored = match item {
-                SidebarItem::Directory { path, .. } => self.sidebar_visible_index_for_dir(&path),
-                SidebarItem::File { file_index, .. } => {
-                    self.sidebar_visible_index_for_file(file_index)
-                }
-            };
-            if let Some(idx) = restored {
-                self.sidebar_selected = idx;
-            }
+        if let Some(item) = &selected_item {
+            self.select_sidebar_item(item);
         }
     }
 
@@ -1207,19 +1218,8 @@ impl AppState {
             }
         }
 
-        if let Some(item) = selected_item {
-            match item {
-                SidebarItem::Directory { path, .. } => {
-                    if let Some(idx) = self.sidebar_visible_index_for_dir(&path) {
-                        self.sidebar_selected = idx;
-                    }
-                }
-                SidebarItem::File { file_index, .. } => {
-                    if let Some(idx) = self.sidebar_visible_index_for_file(file_index) {
-                        self.sidebar_selected = idx;
-                    }
-                }
-            }
+        if let Some(item) = &selected_item {
+            self.select_sidebar_item(item);
         }
     }
 

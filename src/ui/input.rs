@@ -1494,32 +1494,28 @@ impl<'a> App<'a> {
         if self.state.file_diffs.is_empty() || self.state.sidebar_visible.is_empty() {
             return;
         }
-        let current_visible = self
+        let anchor_item_idx = if self
             .state
             .sidebar_visible_index_for_file(self.state.current_file)
-            .is_some();
-        let found =
-            if current_visible {
-                if forward {
-                    ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len()).find_map(
-                        |idx| match self.state.sidebar_item_at_visible(idx) {
-                            Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
-                            _ => None,
-                        },
-                    )
-                } else {
-                    (0..self.state.sidebar_selected).rev().find_map(|idx| {
-                        match self.state.sidebar_item_at_visible(idx) {
-                            Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
-                            _ => None,
-                        }
-                    })
-                }
-            } else if let Some(current_item_idx) = self
-                .state
+            .is_some()
+        {
+            self.state
+                .sidebar_visible
+                .get(self.state.sidebar_selected)
+                .copied()
+        } else {
+            self.state
                 .sidebar_item_index_for_file(self.state.current_file)
-            {
-                let visible_files = self.state.sidebar_visible.iter().enumerate().filter_map(
+        };
+        let Some(anchor_item_idx) = anchor_item_idx else {
+            return;
+        };
+        let visible_files =
+            self.state
+                .sidebar_visible
+                .iter()
+                .enumerate()
+                .filter_map(
                     |(vis_idx, &item_idx)| match &self.state.sidebar_items[item_idx] {
                         SidebarItem::File { file_index, .. } => {
                             Some((vis_idx, item_idx, *file_index))
@@ -1527,20 +1523,17 @@ impl<'a> App<'a> {
                         _ => None,
                     },
                 );
-                if forward {
-                    visible_files
-                        .filter(|&(_, item_idx, _)| item_idx > current_item_idx)
-                        .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
-                        .next()
-                } else {
-                    visible_files
-                        .filter(|&(_, item_idx, _)| item_idx < current_item_idx)
-                        .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
-                        .next_back()
-                }
-            } else {
-                None
-            };
+        let found = if forward {
+            visible_files
+                .filter(|&(_, item_idx, _)| item_idx > anchor_item_idx)
+                .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
+                .next()
+        } else {
+            visible_files
+                .filter(|&(_, item_idx, _)| item_idx < anchor_item_idx)
+                .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
+                .next_back()
+        };
         if let Some((visible_idx, file_index)) = found {
             self.state.sidebar_selected = visible_idx;
             self.state.select_file_loaded(file_index, self.backend);
