@@ -1,6 +1,5 @@
 //! Rex multiplexer implementation of `AgentHost` using `rex` CLI and OSC 7501 status records.
 
-use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -239,7 +238,7 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
                 }
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0.clone()));
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
         ranked.into_iter().map(|(_, target)| target).collect()
     }
 
