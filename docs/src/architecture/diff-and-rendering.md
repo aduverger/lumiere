@@ -17,8 +17,8 @@ For GitHub PRs (`diff::github`), Lumiere fetches metadata via parameterized Grap
 
 `compute_side_by_side` diffs `old_content` against `new_content` using `similar::TextDiff::from_lines`:
 
-1. Consecutive `Delete` and `Insert` runs within a change group are paired into `ChangeType::Modified` rows up to `min(deletes, inserts)`. Leftover lines become standalone `Delete` or `Insert` rows with diagonal stripe placeholders on the opposite side.
-2. Each `Modified` pair runs `similar::TextDiff::from_words` to emit `InlineSegment { text, emphasized }` slices for intra-line word highlighting, suppressing word emphasis when less than 20% of non-whitespace content is unchanged.
+1. Consecutive `Delete` and `Insert` runs within a replace block are aligned using order-preserving similarity-based DP pairing (`find_best_line_pairs` with `MIN_PAIR_SIMILARITY = 0.40`, `MAX_PAIRING_OFFSET = 16`, up to `MAX_PAIRING_BLOCK = 128` lines), falling back to positional pairing (`push_positional_rows`) between matched pairs and for larger blocks. Unpaired leftovers become standalone `Delete` or `Insert` rows with diagonal stripe placeholders on the opposite side.
+2. Each `Modified` pair runs `TextDiff::configure().diff_unicode_words` to emit `InlineSegment { text, emphasized }` slices for intra-line word highlighting, suppressing word emphasis when less than 20% of non-whitespace content is unchanged.
 3. Tabs are expanded consistently according to `settings.tab_width` (default 4).
 
 ### Hunks-only folding
@@ -57,7 +57,7 @@ pub struct ComputedDiff {
 Lumiere bundles 18 languages across 19 Tree-sitter grammar configurations (Rust, TypeScript, TSX, JavaScript/JSX, Python, Go, C, C++, C#, Java, Zig, Ruby, Elixir, Bash, JSON, TOML, HTML, CSS, and Markdown):
 
 - **Lazy per-language initialization:** Each language's `HighlightConfiguration` compiles once on first use via `std::sync::OnceLock`, instead of compiling all grammars at startup.
-- **Whole-file `FileHighlighter`:** Files up to 1 MB (`MAX_WHOLE_FILE_BYTES = 1_048_576`) are highlighted once into per-line byte-range token spans using a scope stack so nested captures (such as string interpolations) restore the enclosing color on `HighlightEvent::HighlightEnd`.
+- **Whole-file `FileHighlighter`:** Files up to 1 MB (`WHOLE_FILE_PARSE_LIMIT = 1024 * 1024`) are highlighted once into per-line byte-range token spans using a scope stack so nested captures (such as string interpolations) restore the enclosing color on `HighlightEvent::HighlightEnd`.
 - **Large-file fallback:** Files over 1 MB skip whole-file parsing and highlight only the visible rows on demand using a thread-local `tree_sitter_highlight::Highlighter` (`SNIPPET_HIGHLIGHTER`), avoiding per-line parser allocations.
 
 ### Sticky scope headers (`src/diff/context.rs`)

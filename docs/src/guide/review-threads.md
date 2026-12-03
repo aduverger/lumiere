@@ -57,7 +57,7 @@ Inline thread boxes stay compact so the diff remains easy to scan:
 - Press <kbd>x</kbd> on a thread (in the diff view, the Thread View modal, or the Threads list) to **resolve** or **reopen** it. Resolved threads collapse to a single muted line (`✓ resolved · author: ...`). Replying to a resolved thread reopens it automatically.
 - Press <kbd>I</kbd> to open the **Threads list** for the current repository:
   - Resolved threads are hidden by default (`Threads (2) · 3 resolved hidden`). Press <kbd>r</kbd> to show or hide them.
-  - Press <kbd>Enter</kbd> to open the Thread View modal (closing it returns to the list), <kbd>g</kbd> to jump to the thread's lines in the diff, <kbd>e</kbd> to jump and open the editor, <kbd>x</kbd> to resolve or reopen, or <kbd>d</kbd> to delete.
+  - Press <kbd>Enter</kbd> to open the Thread View modal (closing it returns to the list), <kbd>g</kbd> to jump to the thread's lines in the diff, <kbd>e</kbd> to jump and open the comment box, <kbd>x</kbd> to resolve or reopen, or <kbd>d</kbd> to delete.
 
 ## How reviews are saved and updated
 
