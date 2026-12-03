@@ -1,3 +1,12 @@
+//! Lumiere: side-by-side terminal diff viewer with live coding-agent review threads.
+//!
+//! The crate is organized around five core modules:
+//! - [`vcs`]: Git and Jujutsu repository access and revision parsing.
+//! - [`diff`]: Diff loading, side-by-side pairing, Tree-sitter highlighting, scope context, and file watching.
+//! - [`review`]: Threaded review discussions, concurrent review persistence, workspaces, and coding-agent hosts.
+//! - [`search`]: In-file and global fuzzy search.
+//! - [`ui`]: Interactive Ratatui terminal interface.
+
 pub mod cli;
 pub mod config;
 pub mod diff;

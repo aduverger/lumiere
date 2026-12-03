@@ -1,7 +1,6 @@
 # Benchmark
 
-Measures how fast Lumiere starts and reacts, so a change can be compared before and
-after.
+Measures how fast Lumiere starts and responds, so you can compare performance before and after a change.
 
 ```bash
 python3 bench/bench.py run before                      # the lumiere on PATH
@@ -12,14 +11,11 @@ python3 bench/bench.py ab --base-bin /path/to/base --pr-bin target/release/lumie
 
 For deterministic instruction-count microbenchmarks (diffing, highlighting, and Ratatui frame rendering via Valgrind/Callgrind), see `benches/core.rs` (`cargo bench --bench core` with `valgrind` and `gungraun-runner` installed). Both suites run on pull requests in `.github/workflows/bench.yml`.
 
-Linux only. Needs Python 3 and Git. A run takes about two minutes.
+Linux only. Requires Python 3 and Git. A run takes about two minutes.
 
 ## How it measures
 
-The script builds four Git repositories in a temporary folder, the same ones every
-time. It runs the tool in a hidden terminal of 140 by 40 and reads the time until an
-expected text is on screen. Each metric is measured five times (`--runs`); the tables
-show the median.
+The script builds five Git repositories in a temporary folder, identical on every run. It launches the tool inside a 140x40 pseudo-terminal and times how long it takes until expected text appears on screen. Each metric runs five times (`--runs`) and reports the median.
 
 | Repository | Content |
 |---|---|
@@ -46,21 +42,17 @@ show the median.
 | idle processor use, watch | | share of one processor over 4 seconds |
 | peak memory | | highest memory in use so far |
 
-Lumiere gathers file changes for 500 ms before it reloads, so `file change to
-screen` cannot be lower than that.
+Lumiere gathers file changes for 500 ms before reloading, so `file change to screen` cannot be lower than 500 ms.
 
 ## Limits
 
-- Files are in the disk cache: a first run after a restart is not measured.
-- When run inside Rex, the start includes Lumiere's search for an agent, which
-  depends on the panes that are open.
-- Results are saved in `bench/results/`, which Git ignores: they compare runs on one
-  machine, not machines.
+- Files are in the disk cache. A cold run right after a reboot is not measured.
+- When run inside a supported terminal or multiplexer, startup includes background agent discovery.
+- Results are saved in `bench/results/` (gitignored). Compare runs on the same machine, not across different hardware.
 
-## Another tool
+## Benchmarking other tools
 
-Built-in `--tool` presets exist for `lumiere`, `plannotator-tui`, `hunk`, and `lumen`, and
-`compare` accepts two or more saved labels:
+Built-in `--tool` presets exist for `lumiere`, `plannotator-tui`, `hunk`, and `lumen`, and `compare` accepts two or more saved labels:
 
 ```bash
 python3 bench/bench.py run lumiere --tool lumiere --bin target/release/lumiere
@@ -70,9 +62,7 @@ python3 bench/bench.py run lumen --tool lumen
 python3 bench/bench.py compare lumiere plannotator hunk lumen
 ```
 
-To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command,
-optional `--watch` argument, key bytes, and fold-toggle marker. To regenerate the
-light/dark SVG benchmark charts from saved results:
+To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts from saved results:
 
 ```bash
 python3 bench/chart.py --lumiere lumiere --hunk hunk --plannotator-tui plannotator --lumen lumen
@@ -80,7 +70,7 @@ python3 bench/chart.py --lumiere lumiere --hunk hunk --plannotator-tui plannotat
 
 ## Measured results
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) against official release binaries. Parentheses show each tool relative to Lumiere (lower is better):
+Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140x40 PTY, warm page cache) against official release binaries. Parentheses show each tool relative to Lumiere (lower is better):
 
 | Metric | **Lumiere** (`0.2.0`) | **hunk** (`0.25.0`) | **plannotator-tui** (`0.15.1`) | **lumen** (`2.32.0`) |
 | --- | ---: | ---: | ---: | ---: |

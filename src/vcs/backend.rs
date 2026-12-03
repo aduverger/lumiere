@@ -122,8 +122,8 @@ pub trait VcsBackend {
     }
 
     /// Get the merge base (common ancestor) of two refs.
-    /// Used for triple-dot diffs (A...B).
-    /// For git: runs 'git merge-base <ref1> <ref2>'.
+    /// Used for triple-dot diffs (`A...B`).
+    /// For git: runs `git merge-base <ref1> <ref2>`.
     /// For jj: uses revset to find common ancestor.
     fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError>;
 
@@ -133,7 +133,7 @@ pub trait VcsBackend {
     fn working_copy_parent_ref(&self) -> &'static str;
 
     /// Get list of files changed between two refs (range diff).
-    /// For git: runs 'git diff --name-only <from> <to>'.
+    /// For git: runs `git diff --name-only <from> <to>`.
     /// For jj: diffs the trees of the two commits.
     fn get_range_changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, VcsError>;
 

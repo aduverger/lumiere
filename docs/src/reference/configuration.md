@@ -2,13 +2,14 @@
 
 ## Configuration file
 
-Lumiere reads `~/.config/lumiere/lumiere.config.json` by default, or the path supplied with `--config <PATH>` before `diff`.
+Lumiere reads `~/.config/lumiere/lumiere.config.json` by default. You can load a different file by passing `--config <PATH>` before `diff`.
 
 ```json
 {
   "theme": "catppuccin-mocha",
   "wrap": false,
-  "view": "hunks"
+  "view": "hunks",
+  "agent_host": "auto"
 }
 ```
 
@@ -16,49 +17,45 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` by default, or the path su
 
 | Key | Type | Default | Description |
 |---|---|---|---|
-| `theme` | `string` | auto-detected | Color theme name (see table below) |
+| `theme` | `string` | auto-detected | Color theme name (see [Built-in themes](#built-in-themes)) |
 | `wrap` | `boolean` | `false` | Soft-wrap long diff lines instead of horizontal scrolling |
-| `view` | `"hunks" \| "full"` | `"hunks"` | Default diff view mode (`z` toggles interactively) |
-| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "tmux" \| "zellij" \| "cmux" \| "kitty" \| "iterm2" \| "none"` | `"auto"` | Multiplexer or terminal host used for live coding-agent integration |
+| `view` | `"hunks" \| "full"` | `"hunks"` | Default diff view mode (`z` toggles inside the viewer) |
+| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "tmux" \| "zellij" \| "cmux" \| "kitty" \| "iterm2" \| "none"` | `"auto"` | Terminal or multiplexer host used for live coding-agent integration |
 
-A missing default config file is silently ignored. A malformed JSON file or a missing explicit `--config` path is reported as a clear error on startup.
+If the default config file does not exist, Lumiere starts with defaults. Invalid JSON or a missing file passed to `--config` is reported as an error on startup.
 
 ## Precedence rules
 
-- **Theme:** `--theme` CLI flag → `theme` in config file → `LUMIERE_THEME` environment variable → terminal light/dark background auto-detection.
-- **Wrap:** `--wrap` CLI flag OR `wrap: true` in config file.
-- **View mode:** `--view` CLI flag → `view` in config file → `"hunks"`.
-- **Agent host:** `--agent-host` CLI flag → `agent_host` in config file → environment auto-detection → `"none"`.
+Command-line flags always win over the config file:
+
+- **Theme:** `--theme` -> `theme` in config -> `LUMIERE_THEME` -> automatic light or dark terminal detection.
+- **Wrap:** `--wrap` flag or `"wrap": true` in config.
+- **View mode:** `--view` -> `view` in config -> `"hunks"`.
+- **Agent host:** `--agent-host` -> `agent_host` in config -> automatic host detection -> `"none"`.
 
 ## Built-in themes
 
-Theme names are matched case-insensitively (hyphens and underscores are interchangeable for most variants):
+Theme names are case-insensitive, and hyphens and underscores are interchangeable (for example, `catppuccin_mocha` and `catppuccin-mocha` both work):
 
-| Family | Theme name(s) | Mode |
+| Family | Theme names (and aliases) | Mode |
 |---|---|---|
-| Default | `dark` (`default-dark`), `light` (`default-light`) — inherits terminal background and text | Dark / Light |
-| Lumiere | `lumiere-dark`, `lumiere-light` — Carbon / Warm Ivory & Warm Paper palette | Dark / Light |
-| Catppuccin | `catppuccin-mocha` (alias `catppuccin`), `catppuccin-latte` | Dark / Light |
+| Default | `dark` (`default-dark`), `light` (`default-light`). Inherits your terminal background and foreground | Dark / Light |
+| Lumiere | `lumiere-dark`, `lumiere-light` | Dark / Light |
+| Catppuccin | `catppuccin-mocha` (`mocha`), `catppuccin-latte` (`latte`) | Dark / Light |
 | Dracula | `dracula` | Dark |
 | Nord | `nord` | Dark |
-| One Dark | `one-dark` (alias `onedark`) | Dark |
-| Gruvbox | `gruvbox-dark` (alias `gruvbox`), `gruvbox-light` | Dark / Light |
-| Solarized | `solarized-dark` (alias `solarized`), `solarized-light` | Dark / Light |
-| Flexoki | `flexoki-dark` (alias `flexoki`), `flexoki-light` | Dark / Light |
+| One Dark | `one-dark` (`onedark`) | Dark |
+| Gruvbox | `gruvbox-dark`, `gruvbox-light` | Dark / Light |
+| Solarized | `solarized-dark`, `solarized-light` | Dark / Light |
+| Flexoki | `flexoki-dark`, `flexoki-light` | Dark / Light |
 
 ## Environment variables
 
 | Variable | Effect |
 |---|---|
 | `LUMIERE_THEME` | Default theme when neither `--theme` nor `config.theme` is set |
-| `EDITOR` | External editor launched by <kbd>e</kbd> (supports arguments, e.g. `code --wait`; defaults to `vim`) |
-| `XDG_STATE_HOME` | Base directory for persisted review files (`reviews/*.json`) on Linux (defaults to `~/.local/state`) |
-| `REX_SESSION`, `REX_BLOCK` | Active Rex session and block IDs for auto-detection and `--agent-block` |
-| `HERDR_ENV`, `HERDR_PANE_ID`, `HERDR_SOCKET_PATH`, `HERDR_SESSION`, `HERDR_BIN_PATH` | Active Herdr TUI pane, session, socket, and binary path for auto-detection and `/lumiere` splits |
-| `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` | Active Herdr Core (`hc`) terminal address and socket for auto-detection and `herdr-app` `/lumiere` splits |
-| `TMUX`, `TMUX_PANE` | Active tmux server socket and pane ID for auto-detection and `/lumiere` splits |
-| `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Active Zellij session and pane ID for auto-detection and `/lumiere` splits |
-| `CMUX_SURFACE_ID`, `CMUX_SOCKET_PATH`, `CMUX_WORKSPACE_ID` | Active cmux surface, socket, and workspace IDs for auto-detection and `/lumiere` splits |
-| `KITTY_LISTEN_ON`, `KITTY_WINDOW_ID` | Active Kitty remote-control socket and window ID for auto-detection and `/lumiere` splits |
-| `ITERM_SESSION_ID`, `TERM_PROGRAM` | Active iTerm2 session ID (`w0t0pN:<UUID>`) and terminal identifier (`iTerm.app`) for auto-detection and `/lumiere` splits on macOS |
-| `LUMIERE_BIN` | Override binary path used by the `pi-extension/` `/lumiere` command |
+| `EDITOR` | External editor opened by <kbd>e</kbd>. Supports arguments such as `code --wait` (default: `vim`) |
+| `XDG_STATE_HOME` | Base directory for saved review files on Linux (default: `~/.local/state`) |
+| `LUMIERE_BIN` | Override the `lumiere` binary path used by the `/lumiere` command in `pi` |
+
+Lumiere also reads standard terminal and multiplexer environment variables for automatic agent host detection. See [Threads, Storage & Agent Protocol](../architecture/threads-and-agents.md#host-auto-detection-and-environment-variables) for the full detection list and precedence order.

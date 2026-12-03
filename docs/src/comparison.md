@@ -1,6 +1,6 @@
 # Comparison
 
-Lumiere sits in a growing ecosystem of terminal diff viewers and review tools. This page compares Lumiere with the tools developers most often evaluate alongside it — including interactive review TUIs and non-interactive Git pagers — and outlines where each tool is the better fit.
+There are many terminal diff viewers and Git pagers. This page compares Lumiere with the tools developers most often weigh it against, and explains when another tool may be a better fit.
 
 ## Feature matrix
 
@@ -22,13 +22,13 @@ Lumiere sits in a growing ecosystem of terminal diff viewers and review tools. T
 | Git pager / stdin patch mode | ❌ | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
 | Markdown / plan review & gate | ❌ | ❌ | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
-1. **`delta`** is primarily a Git pager, with an optional interactive `--tui` mode powered by `gitu`.
+1. **`delta`** is primarily a Git pager, with an optional interactive `--tui` mode backed by `gitu`.
 2. **`hunk`** supports Sapling (`sl`) in addition to Git and Jujutsu.
-3. **Lumiere** renders side-by-side by default and lets you focus one panel (`0` old, `-` new, `=` both).
+3. **Lumiere** renders side-by-side by default and lets you focus a single panel (`0` for old, `-` for new, `=` for both).
 
 ## Performance comparison
 
-End-to-end PTY benchmarks run with [`bench/bench.py`](https://github.com/aduverger/lumiere/blob/main/bench/bench.py) (140×40 terminal, median of 5 runs on a 2-vCPU Linux `aarch64` host, warm page cache) against official `linux-arm64` release binaries. Parentheses show each tool relative to Lumiere (lower is better):
+These end-to-end benchmarks come from [`bench/bench.py`](https://github.com/aduverger/lumiere/blob/main/bench/bench.py), measuring the median of 5 runs in a 140x40 terminal on a 2-vCPU Linux `aarch64` host with a warm disk cache against official release binaries. Numbers in parentheses compare each tool to Lumiere (lower is better):
 
 - **Lumiere** `0.2.0` (`lumiere diff`)
 - **hunk** `0.25.0` (`hunk diff`)
@@ -66,47 +66,49 @@ End-to-end PTY benchmarks run with [`bench/bench.py`](https://github.com/aduverg
 
 </div>
 
-1. **`hunk`** does not auto-render the 5.3 MiB file (`File too large to render automatically.`), so `open the large file` and `whole file view` are skipped.
-2. **`plannotator-tui`** streams only the unified patch hunks in a continuous view (so `z_large.py`'s first hunk is already on screen at startup with just `16.8 MB` RSS), and caps its whole-file view (`o`) at 5 MiB (`z_large.py is 5.3 MiB; the whole-file view shows files up to 5 MiB.`).
-3. **Lumiere** intentionally debounces filesystem events for 500 ms before reloading so atomic editor saves settle into one reload.
-4. **`lumen 2.32.0`** re-triggers reloads continuously on file-access events in `--watch` mode, explaining its `1.5%` idle CPU and erratic edit-to-screen timing.
+1. **`hunk`** skips auto-rendering the 5.3 MiB file (`File too large to render automatically.`), so opening the large file and toggling whole-file view are skipped.
+2. **`plannotator-tui`** streams only unified patch hunks in a continuous view (keeping peak memory at 16.8 MB) and caps whole-file view (`o`) at 5 MiB.
+3. **Lumiere** waits 500 ms before reloading in watch mode so rapid editor saves collapse into one refresh.
+4. **`lumen 2.32.0`** re-triggers reloads continuously on file-access events in `--watch` mode, which causes its 1.5% idle CPU and uneven edit-to-screen timing.
 
-To reproduce on your own machine:
+To reproduce these benchmarks locally, see [Performance & Benchmarks](architecture/performance.md).
 
-```bash
-python3 bench/bench.py run lumiere --tool lumiere --bin target/release/lumiere
-python3 bench/bench.py run plannotator --tool plannotator-tui
-python3 bench/bench.py run hunk --tool hunk
-python3 bench/bench.py run lumen --tool lumen
-python3 bench/bench.py compare lumiere plannotator hunk lumen
-```
-
-## How they differ & when to choose each
+## When to choose each tool
 
 ### Lumiere
-Built specifically for the **live back-and-forth code-review loop with a coding agent** in the terminal. Choose Lumiere if you want:
-- **Two-way inline review threads** where you comment on a hunk or selection and your agent replies directly inside the same thread while the review stays open.
-- **Multi-repository workspace reviews** (`api/`, `web/`, …) with per-repo state and single-shot feedback dispatch across repos.
-- **A fast, self-contained Rust TUI** with hunks-only default view, live watch mode, GitHub PR viewed-file sync, stacked commits, and native `libgit2` + `jj-lib` support.
+
+Built for live back-and-forth code review with a coding agent in the terminal. Choose Lumiere if you want:
+
+- Two-way inline threads where you comment on a hunk or selection and your agent answers inside the same thread.
+- Multi-repository workspace reviews (`api/`, `web/`, and so on) with per-repo state and combined feedback sending.
+- A fast, standalone binary with hunks-only view by default, live watch mode, GitHub PR viewed-file sync, stacked commits, and native Git and Jujutsu support.
 
 ### [hunk](https://github.com/modem-dev/hunk)
-An interactive diff viewer built on OpenTUI and Pierre diffs. Choose Hunk if you want:
-- **Git / Jujutsu / Sapling pager mode** (`git config core.pager "hunk pager"`) and stdin patch viewing.
-- **Responsive auto split/unified layouts** or an optional **browser review mode** (`hunk diff --web`).
-- **TypeScript extensions** or an embeddable OpenTUI component.
-- Hunk supports agent-authored review notes (pushed into a live session via a skill), whereas Lumiere focuses on interactive two-way threads initiated by the human reviewer.
+
+An interactive diff viewer built on OpenTUI and Pierre diffs. Choose `hunk` if you want:
+
+- A Git, Jujutsu, or Sapling pager (`git config core.pager "hunk pager"`) and stdin patch mode.
+- Automatic switching between split and unified layouts, or browser review mode (`hunk diff --web`).
+- TypeScript extensions or an embeddable terminal UI component.
+
+`hunk` focuses on agent-authored review notes pushed into a session, while Lumiere focuses on interactive two-way threads started by the human reviewer.
 
 ### [plannotator-tui](https://github.com/plannotator/plannotator-tui)
-A Rust + Ratatui review TUI from the Plannotator ecosystem. Choose `plannotator-tui` if you review **Markdown plans, design docs, and agent transcripts** alongside code diffs, want **scriptable approval gates** (`--gate --require-approval`), or need built-in **Herdr**, **Rex**, and **pi** dispatch. Its code review uses one-way notes/suggestions sent to an agent rather than two-way in-thread replies.
+
+A Rust review TUI from the Plannotator ecosystem. Choose `plannotator-tui` if you review Markdown plans, design docs, and agent transcripts alongside code diffs, or if you want scriptable approval gates (`--gate --require-approval`). Its code review sends one-way notes and suggestions to an agent rather than hosting two-way threads.
 
 ### [lumen](https://github.com/jnsahaj/lumen)
-Lumiere's upstream origin (`v2.32.0`). Choose Lumen if you want built-in **LLM CLI subcommands** (`lumen explain`, `lumen draft`, `lumen operate`) across 10+ AI providers alongside a full-file side-by-side diff viewer. Choose Lumiere if you want hunks-only view by default, multi-repo workspaces, and live two-way coding-agent threads instead of standalone LLM commands.
+
+Lumiere's upstream origin (`v2.32.0`). Choose Lumen if you want built-in LLM CLI subcommands (`lumen explain`, `lumen draft`, `lumen operate`) across multiple AI providers alongside a full-file diff viewer. Choose Lumiere if you prefer hunks-only view by default, multi-repo workspaces, and live two-way coding-agent threads.
 
 ### [difftastic](https://github.com/Wilfred/difftastic)
-A **structural (AST-aware) diff** tool rather than a line-based interactive reviewer. Difftastic excels at comparing refactored code where indentation or formatting changed dramatically; use it as your `git difftool` or pager when structural semantics matter more than interactive review workflows.
+
+A syntax-aware structural diff tool rather than an interactive reviewer. Difftastic shines when comparing refactored code with heavy indentation or formatting changes. Use it as a `git difftool` or pager when structural semantics matter more than interactive review workflows.
 
 ### [delta](https://github.com/dandavison/delta), [diff-so-fancy](https://github.com/so-fancy/diff-so-fancy), and GNU [diff](https://www.gnu.org/software/diffutils/)
-Classic **stream / pager** tools designed to sit behind `git diff` and `git show` in your scrollback:
-- **`delta`** adds rich syntax highlighting, side-by-side or unified output, merge-conflict formatting, and an optional `gitu`-backed `--tui` mode.
-- **`diff-so-fancy`** focuses on clean, readable plain-text Git diffs without full syntax highlighting.
-- **GNU `diff`** is the ubiquitous POSIX baseline for scripting and patch generation.
+
+Stream and pager tools built to sit behind `git diff` and `git show` in your scrollback:
+
+- **`delta`** adds syntax highlighting, side-by-side or unified output, merge-conflict formatting, and an optional `gitu`-backed `--tui` mode.
+- **`diff-so-fancy`** focuses on clean, readable plain-text Git diffs without syntax highlighting.
+- **GNU `diff`** is the standard baseline for scripting and patch generation.
