@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Review diffs in the terminal and discuss them live with your agent.</strong>
+  <strong>Review diffs in the terminal and discuss them live with your coding agent.</strong>
 </p>
 
 <p align="center">
@@ -26,37 +26,37 @@
   <img src="https://img.shields.io/badge/rust-1.97.1%2B-orange?style=flat-square" alt="Rust 1.97.1+" />
 </p>
 
-Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewing code alongside a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub PR, or a whole folder of repositories — comment directly on hunks or line selections, and watch your agent answer inside the same inline thread without leaving the review.
+Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewing code alongside a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub PR, or a folder of repositories. Comment directly on hunks or line selections, and read your agent's answers inside the same inline thread without leaving the review.
 
 <table>
   <tr>
     <td width="50%" align="center">
       <img src="assets/screenshots/hunks-only.png" alt="Hunks-only side-by-side diff folding unchanged lines with file tree hidden" />
       <br />
-      <sub>Hunks-only view by default — press <code>Tab</code> to toggle the file tree and <code>z</code> to unfold the full file.</sub>
+      <sub>Hunks-only view by default. Press <code>Tab</code> to toggle the file tree and <code>z</code> to unfold the full file.</sub>
     </td>
     <td width="50%" align="center">
       <img src="assets/screenshots/thread.png" alt="Inline review thread with live agent reply" />
       <br />
-      <sub>Comment on a selection, hunk, or file — your agent replies live in the same thread.</sub>
+      <sub>Comment on a selection, hunk, or file. Your agent replies live in the same thread.</sub>
     </td>
   </tr>
 </table>
 
 ## How it works
 
-1. **Open any diff** — working tree changes, a feature branch (`origin/main...-`), a commit range, a GitHub PR (`--pr 123`), or a multi-repo workspace directory.
-2. **Comment right on the code** — focus a hunk (`[` / `]`) or drag with the mouse, press `i`, and hit `Enter` to send immediately (or `Alt+Enter` / `Ctrl+S` to queue a batch and send together with `s`).
-3. **Iterate inside the thread** — Lumiere dispatches the exact file, lines, code context, and reply command to your coding agent. When the agent answers with `lumiere thread reply`, its Markdown-formatted response appears live in the open TUI.
+1. **Open any diff:** working tree changes, a feature branch (`origin/main...-`), a commit range, a GitHub PR (`--pr 123`), or a multi-repo workspace folder.
+2. **Comment right on the code:** focus a hunk (`[` / `]`) or drag with the mouse, press `i`, and hit `Enter` to send immediately (or `Alt+Enter` / `Ctrl+S` to queue a batch and send together with `s`).
+3. **Iterate inside the thread:** Lumiere sends the file, lines, code context, and reply command to your coding agent. When the agent answers with `lumiere thread reply`, its Markdown response appears live inside the open viewer.
 
 ### Highlights
 
-- **Two-way review threads, not one-way notes** — Inline threads anchored to selections, hunks, or files with Markdown + syntax-highlighted code blocks, queued batches, resolve/reopen tracking, and a focused modal for long discussions.
-- **Hunks-only by default, full file one key away** — Opens focused on changes with three context lines around each hunk (like GitHub PR reviews); press `z` to switch to full files while keeping your hunk in place.
-- **Multi-repository workspaces** — Run `lumiere diff` in a parent folder containing multiple repositories (`api/`, `web/`, …), switch with `R`, and dispatch queued feedback across every repository in one message.
-- **GitHub PRs & stacked commits** — Review PRs via `--pr` / `--detect-pr` with GitHub viewed-file sync, or step commit-by-commit through a range with `--stacked`.
-- **Git & Jujutsu native, built for speed** — Native Git and Jujutsu backends with Tree-sitter syntax highlighting, ~25 ms startup even on large repositories, and 0% idle watch CPU.
-- **`pi` coding agent integration** — Includes a [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
+- **Two-way review threads:** Inline discussions anchored to selections, hunks, or files with Markdown formatting, syntax-highlighted code blocks, queued batches, resolve/reopen tracking, and a focused modal for long conversations.
+- **Hunks-only by default, full file one key away:** Opens focused on changes with three context lines around each hunk, like GitHub PR reviews. Press `z` to expand the full file while keeping your hunk in place.
+- **Multi-repository workspaces:** Run `lumiere diff` in a parent folder containing multiple repositories (`api/`, `web/`, and so on), switch with `R`, and send queued feedback across every opened repository in one message.
+- **GitHub PRs and stacked commits:** Review PRs with `--pr` or `--detect-pr` with GitHub viewed-file sync, or step commit by commit through a range with `--stacked`.
+- **Git and Jujutsu native, built for speed:** Native Git and Jujutsu support with syntax highlighting, ~25 ms startup even on large repositories, and 0% idle watch CPU.
+- **Works with your terminal and coding agent:** Auto-detects Rex, Herdr, tmux, Zellij, cmux, Kitty, and iTerm2 (macOS), and includes a [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
 
 ## Install
 
@@ -94,7 +94,7 @@ Inside the viewer: press `[` / `]` to jump between hunks, `i` to comment, `Enter
 
 ## Comparison
 
-How Lumiere compares to other interactive terminal code-review TUIs on **features** and **measured performance** (see the [full comparison guide](docs/src/comparison.md) for `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics):
+How Lumiere compares to other interactive terminal code-review tools on features and measured performance. See the [full comparison guide](docs/src/comparison.md) for `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics.
 
 ### Features
 
@@ -125,7 +125,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`bench/bench.py`](bench/ben
   </picture>
 </p>
 
-<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>168.3 ms</strong> (33.4× faster than lumen; skipped by hunk), and toggles full-file view in <strong>110.1 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a> and <a href="docs/src/comparison.md">docs/src/comparison.md</a>.</sub>
+<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>168.3 ms</strong> (33.4x faster than lumen, skipped by hunk), and toggles full-file view in <strong>110.1 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a> and <a href="docs/src/comparison.md">docs/src/comparison.md</a>.</sub>
 
 ---
 
@@ -140,11 +140,11 @@ Full guides and architecture notes live at **[lumiere.computer](https://lumiere.
 | *(none)* | Uncommitted changes |
 | `SHA` | One commit |
 | `A..B` | From `A` to `B` |
-| `A...B` | From the merge base of `A` and `B` to `B` |
+| `A...B` | From the common ancestor of `A` and `B` to `B` |
 | `A..-` | From `A` to the working tree |
-| `A...-` | From the merge base of `A` and `HEAD` to the working tree |
+| `A...-` | From the common ancestor of `A` and `HEAD` to the working tree |
 
-`A...-` is the form to use on a feature branch: it keeps showing only your branch's changes even after `A` moves forward.
+Use `A...-` on a feature branch so you keep seeing only your branch's changes even after `A` moves forward.
 
 | Option | Effect |
 | --- | --- |
@@ -155,12 +155,12 @@ Full guides and architecture notes live at **[lumiere.computer](https://lumiere.
 | `--pr N`, `--detect-pr` | Review a GitHub PR, or auto-detect the current branch's PR |
 | `--wrap` | Soft-wrap long diff lines |
 | `--view hunks\|full` | Start in hunks-only (default) or full-file view |
-| `--theme NAME`, `-t` | Override the colour theme |
-| `--agent-host HOST` | Multiplexer or terminal host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `iterm2`, `none`) |
-| `--agent-target TARGET` | Target pane/terminal ID of the coding agent (alias: `--agent-block`) |
+| `--theme NAME`, `-t` | Override the color theme |
+| `--agent-host HOST` | Terminal or multiplexer host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `iterm2`, `none`) |
+| `--agent-target TARGET` | Target pane or terminal ID of the coding agent (alias: `--agent-block`) |
 | `--vcs git\|jj` | Force the VCS backend (passed before `diff`) |
 
-`lumiere diff` works from any subdirectory of a repository. On Linux, `--watch` skips gitignored directories such as `node_modules` and `.venv`. Files over 1 MB use lightweight line-by-line highlighting to stay responsive.
+`lumiere diff` works from any subdirectory of a repository. On Linux, `--watch` skips gitignored directories such as `node_modules` and `.venv`. Files over 1 MB highlight visible lines on demand to stay responsive.
 
 <p align="center">
   <img src="assets/screenshots/diff.png" width="760" alt="Full-file side-by-side diff view with file tree sidebar" />
@@ -170,7 +170,7 @@ Full guides and architecture notes live at **[lumiere.computer](https://lumiere.
 
 ### Review threads & coding agents
 
-Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` opens a file-level thread. Hunk comments anchor to the hunk's new lines (or old lines when only the old panel is shown with `0`).
+Select lines with the mouse or focus a hunk with `[` / `]`. With neither active, `i` opens a file-level thread. Hunk comments attach to the hunk's new lines (or old lines when viewing only the old panel with `0`).
 
 | Key | Effect |
 | --- | --- |
@@ -198,10 +198,10 @@ Select lines with the mouse, or focus a hunk with `[` / `]`; with neither, `i` o
   </tr>
 </table>
 
-- **Agent discovery:** Lumiere automatically detects the active multiplexer or terminal ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), [Herdr TUI](https://herdr.dev/tui/), [tmux](https://github.com/tmux/tmux), [Zellij](https://zellij.dev), [cmux](https://github.com/manaflow-ai/cmux), [Kitty](https://sw.kovidgoyal.net/kitty/), or [iTerm2](https://iterm2.com) on macOS) and discovers running coding agents (such as pi, Claude Code, Codex, and Antigravity) whose working directory matches the reviewed repo or workspace. It auto-attaches to the most recently active agent; `--agent-host` overrides host detection and `--agent-target TARGET` pins a specific pane, terminal address, or agent name.
-- **Safety when the agent is waiting for input:** If the agent is waiting on a confirmation prompt, Lumiere holds comments in the queue instead of submitting into its prompt. Answer the agent, then press `s`.
+- **Agent discovery:** Lumiere detects your terminal or multiplexer ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), [Herdr TUI](https://herdr.dev/tui/), [tmux](https://github.com/tmux/tmux), [Zellij](https://zellij.dev), [cmux](https://github.com/manaflow-ai/cmux), [Kitty](https://sw.kovidgoyal.net/kitty/), or [iTerm2](https://iterm2.com) on macOS) and attaches to coding agents such as pi, Claude Code, Codex, and Antigravity working in the reviewed repository or workspace. Over SSH from iTerm2, run `tmux -CC` on the remote host to keep native iTerm2 tabs and splits alongside full agent support.
+- **Safety checks:** Lumiere checks that the agent is still running before sending so it never pastes into a shell prompt. On hosts that report waiting-for-input state, it holds comments in the queue instead of submitting into a confirmation prompt.
 - **Without an agent:** `Enter` queues comments, and `s` exits and prints the queued review to stdout.
-- **Storage & outdated anchors:** Threads and viewed file/hunk marks persist together per repository and target (`branch`, PR, or commit) outside the repo (`~/.local/state/lumiere/<repo-hash>/reviews/` on Linux, shared across linked `git worktree`s). Switching branches keeps each branch's review isolated. When files change, threads follow their lines (using surrounding context to disambiguate duplicate lines) or are marked `outdated`; edited files unmark at the file level while untouched hunks stay dimmed.
+- **Saved per branch or PR:** Threads and viewed marks persist automatically outside your repository and stay separated per branch, PR, or commit. As code changes, threads follow moved lines or become `outdated`.
 
 Agents and reviewers interact with stored threads and reviews via:
 
@@ -223,10 +223,10 @@ cd ~/code/my-workspace      # contains api/, web/, ...
 lumiere diff origin/main...-
 ```
 
-- Opens the first repository (alphabetically) that has changes; press `R` to switch repositories.
+- Opens the first repository (alphabetically) that has changes. Press `R` to switch repositories.
 - Each repository keeps its own threads, viewed markers, and scroll position.
 - Pressing `s` sends queued comments across every opened repository in one message.
-- Symlinks and plain non-repo folders are ignored; `--pr`, `--detect-pr`, and `--stacked` require a single repository.
+- Symlinks and plain folders are ignored. `--pr`, `--detect-pr`, and `--stacked` require a single repository.
 
 ### `pi` command (`/lumiere`)
 
@@ -241,10 +241,10 @@ ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
 /lumiere diff HEAD~3..-     pass any lumiere arguments
 ```
 
-- **Inside Rex, Herdr TUI, `herdr-app` (Herdr Core), tmux, Zellij, cmux, Kitty (with remote control socket), or iTerm2 (macOS):** opens Lumiere in a split pane beside pi (zoomed where supported), pre-attached to that session while pi keeps running.
-- **Elsewhere:** suspends pi while Lumiere owns the terminal; press `s` and `Enter` to send comments back, or `q` to cancel.
+- **Inside a supported terminal or multiplexer:** opens Lumiere in a split pane beside pi (zoomed where supported), pre-attached to that session while pi keeps running.
+- **Elsewhere:** suspends pi while Lumiere owns the terminal. Press `s` and `Enter` to send comments back, or `q` to cancel.
 
-Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. The extension and binary should come from the same version.
+Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. Keep the extension and binary on the same version.
 
 ### Keybindings & settings
 
@@ -280,13 +280,14 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` (or `--config PATH` passed
 {
   "theme": "catppuccin-mocha",
   "wrap": true,
-  "view": "hunks"
+  "view": "hunks",
+  "agent_host": "auto"
 }
 ```
 
-Theme precedence: `--theme` → config file → `LUMIERE_THEME` → terminal background auto-detection.
+Theme precedence: `--theme` -> config file -> `LUMIERE_THEME` -> terminal background auto-detection.
 
-Supported themes: `dark`, `light`, `lumiere-dark`, `lumiere-light`, `catppuccin-mocha`, `catppuccin-latte`, `dracula`, `nord`, `one-dark`, `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
+Supported themes: `dark`, `light`, `lumiere-dark`, `lumiere-light`, `catppuccin-mocha` (`mocha`), `catppuccin-latte` (`latte`), `dracula`, `nord`, `one-dark` (`onedark`), `gruvbox-dark`, `gruvbox-light`, `solarized-dark`, `solarized-light`, `flexoki-dark`, `flexoki-light`.
 
 ### Relation to Lumen
 
@@ -295,7 +296,7 @@ Lumiere started as a fork of [Lumen](https://github.com/jnsahaj/lumen) v2.32.0 b
 - Replaces Lumen's one-way annotations with live two-way review threads backed by a coding agent.
 - Adds hunks-only view by default, multi-repository workspace reviews, the `A...-` reference, and the `pi` extension.
 - Removes Lumen's standalone LLM subcommands (`draft`, `explain`, `operate`, `list`, `configure`).
-- Uses `lumiere`, `lumiere.config.json`, and `LUMIERE_THEME` (Lumen's config and env vars are not read).
+- Uses `lumiere`, `lumiere.config.json`, and `LUMIERE_THEME` (Lumen's config and environment variables are not read).
 
 ## Development
 
@@ -306,13 +307,13 @@ cargo test
 cargo test --no-default-features
 ```
 
-Lumiere is organized around five core primitives (`vcs`, `diff`, `review`, `search`, `ui`) documented in [`docs/`](docs/src/architecture/overview.md). Preview the documentation site locally with [mdBook](https://rust-lang.github.io/mdBook/):
+Lumiere is organized around five core modules (`vcs`, `diff`, `review`, `search`, `ui`) documented in [Architecture & Internals](docs/src/architecture/overview.md). Preview the documentation site locally with [mdBook](https://rust-lang.github.io/mdBook/):
 
 ```bash
 mdbook serve docs --open
 ```
 
-`bench/` measures startup, memory, navigation, and watch latency across changes — see [bench/README.md](bench/README.md).
+`bench/` measures startup, memory, navigation, and watch latency across changes. See [bench/README.md](bench/README.md).
 
 ## License
 

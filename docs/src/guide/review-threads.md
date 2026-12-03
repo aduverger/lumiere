@@ -1,73 +1,72 @@
 # Review Threads
 
-Review threads are the heart of Lumiere. Instead of copying line numbers into a chat window and losing context, you attach threaded discussions directly to the diff and let your coding agent reply right back inside Lumiere.
+Review threads let you discuss changes right where they happen instead of copying file paths and line numbers into a separate chat window. Your comments attach to the code, and your coding agent's answers appear in the same thread inside Lumiere.
 
-## Anchoring targets
+## What a comment attaches to
 
-When you press <kbd>i</kbd> to comment, Lumiere picks the target automatically using a clear precedence order:
+When you press <kbd>i</kbd>, Lumiere chooses the target automatically:
 
-1. **Active mouse selection** — attaches to the selected line range on the selected panel (`Old` or `New`).
-2. **Focused hunk** — if no lines are selected, attaches to the changed lines of the focused hunk (`New` side by default, `Old` side for pure deletions or when viewing only the Old panel via <kbd>0</kbd>).
-3. **Whole file** — if neither lines nor a hunk are focused, attaches a file-level thread pinned at the top of the diff.
+1. **Selected lines.** If you selected lines with the mouse, the thread attaches to that line range on the panel you selected (`Old` or `New`).
+2. **Focused hunk.** If nothing is selected, the thread attaches to the focused hunk. It targets the `New` side by default, or the `Old` side for deleted blocks and when viewing only the Old panel (<kbd>0</kbd>).
+3. **Whole file.** If neither lines nor a hunk are focused, the thread attaches to the top of the file.
 
-If an open thread already overlaps the target lines, pressing <kbd>i</kbd> continues that thread (editing your unsent draft if one exists, or starting a reply if everything was already sent). Clicking an inline thread opens it in the focused Thread View modal.
+If an open thread already covers those lines, pressing <kbd>i</kbd> continues it. If you already have an unsent draft there, Lumiere opens that draft for editing. Clicking an inline thread opens it in the focused Thread View modal.
 
 ## Writing, sending, and queueing comments
 
-Inside the inline comment editor:
+Inside the comment box:
 
 | Key | Action |
 |---|---|
-| <kbd>Enter</kbd> | Save the comment and **send it immediately** to the attached agent |
-| <kbd>Alt+Enter</kbd> or <kbd>Ctrl+S</kbd> | Save the comment as **queued** (not sent yet) |
-| <kbd>Shift+Enter</kbd> or <kbd>Ctrl+J</kbd> | Insert a newline |
-| <kbd>Ctrl+U</kbd> / <kbd>Cmd+Backspace</kbd> | Delete back to start of line |
+| <kbd>Enter</kbd> | Save the comment and send it right away to the attached agent |
+| <kbd>Alt+Enter</kbd> or <kbd>Ctrl+S</kbd> | Save the comment as **queued** (send later in a batch) |
+| <kbd>Shift+Enter</kbd> or <kbd>Ctrl+J</kbd> | Insert a new line |
+| <kbd>Ctrl+U</kbd> / <kbd>Cmd+Backspace</kbd> | Delete back to the start of the line |
 | <kbd>Esc</kbd> or <kbd>Ctrl+C</kbd> | Cancel without saving |
 
-- Clicking outside the inline editor saves a non-empty draft as queued (or deletes an emptied existing draft).
-- While a comment is queued, it is marked `· queued` in the thread box and counted in the footer (`· 3 queued`). Queued comments stay private from the agent until you send them with <kbd>s</kbd>.
-- If no agent is attached, <kbd>Enter</kbd> queues the comment instead, and pressing <kbd>s</kbd> prompts to exit Lumiere and write all queued comments to `stdout` in GitHub-style Markdown (for piping or the non-Rex `pi` integration).
-- Pressing <kbd>q</kbd> with queued comments still unsent prompts you to send/export them, exit keeping them queued for later, or cancel.
+- Clicking outside the comment box saves any non-empty text as a queued draft, or removes a draft if you cleared it.
+- Queued comments show `· queued` inside the thread box and a total in the footer (`· 3 queued`). They stay private from your agent until you send them with <kbd>s</kbd>.
+- When no agent is attached, <kbd>Enter</kbd> queues the comment instead. Pressing <kbd>s</kbd> then asks whether to exit and print all queued comments to stdout in Markdown, which is useful for piping or running `/lumiere` without a split pane.
+- Pressing <kbd>q</kbd> while queued comments remain asks whether to send or export them, quit while keeping them saved for later, or cancel.
 
-## Reading long threads and Markdown formatting
+## Reading long threads
 
-Inline thread boxes stay compact so they never overwhelm the diff:
+Inline thread boxes stay compact so the diff remains easy to scan:
 
-- Older comments fold into `⋯ N earlier comments (enter to view)`.
-- Very long single comments fold trailing lines into `⋯ N more lines (enter to view)`.
-- Press <kbd>Enter</kbd> on a thread (or click anywhere on an inline thread) to open the **focused Thread View modal**:
-  - Displays up to 8 lines of syntax-highlighted anchored code at the top.
-  - Renders full CommonMark comments including headings, **bold**, *italic*, ~~strikethrough~~, bullet/numbered/task lists, blockquotes, links, inline code, and fenced code blocks highlighted with Tree-sitter (falling back to the reviewed file's language when a fence is untagged).
-  - Opens pinned to the latest reply with an unfocused reply box docked at the bottom; scroll with <kbd>j</kbd>/<kbd>k</kbd>, arrows, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>/<kbd>G</kbd>, or the mouse wheel.
-  - Press <kbd>i</kbd>, <kbd>Enter</kbd>, or click the reply box inside the modal to focus the reply editor while keeping the conversation readable above.
+- Earlier replies fold into `⋯ N earlier comments (enter to view)`.
+- Very long comments fold extra lines into `⋯ N more lines (enter to view)`.
+- Press <kbd>Enter</kbd> on a thread (or click it) to open the **Thread View** modal:
+  - Shows up to 8 lines of the anchored code at the top.
+  - Renders Markdown including headings, bold, italic, strikethrough, lists, task checkboxes, blockquotes, links, inline code, and syntax-highlighted fenced code blocks.
+  - Opens scrolled to the latest reply with a reply box docked at the bottom. Scroll with <kbd>j</kbd>/<kbd>k</kbd>, arrow keys, <kbd>PageUp</kbd>/<kbd>PageDown</kbd>, <kbd>Home</kbd>/<kbd>End</kbd>/<kbd>G</kbd>, or the mouse wheel.
+  - Press <kbd>i</kbd>, <kbd>Enter</kbd>, or click the reply box to start typing while keeping the conversation visible above.
 
 <div class="screenshot-grid">
   <figure class="screenshot-card">
     <img src="../assets/screenshots/thread.png" alt="Inline review thread with live Markdown agent reply" />
-    <figcaption>Inline thread anchored to a hunk with live Markdown rendering.</figcaption>
+    <figcaption>Inline thread anchored to a hunk with live Markdown formatting.</figcaption>
   </figure>
   <figure class="screenshot-card">
     <img src="../assets/screenshots/thread-modal.png" alt="Focused Thread View modal with anchored code and reply box" />
-    <figcaption>Focused Thread View modal (<kbd>Enter</kbd>) showing anchored code, full history, and reply box.</figcaption>
+    <figcaption>Focused Thread View (<kbd>Enter</kbd>) showing anchored code, full history, and the reply box.</figcaption>
   </figure>
 </div>
 
 ## Resolving and browsing threads
 
-- Press <kbd>x</kbd> on a thread (in the diff view, the thread modal, or the threads list) to **resolve** or **reopen** it. Resolved threads collapse to a single muted line (`✓ resolved · author: ...`). Replying to a resolved thread automatically reopens it.
-- Press <kbd>I</kbd> to open the **Threads list** across the current repository:
-  - By default, resolved threads are hidden (`Threads (2) · 3 resolved hidden`). Press <kbd>r</kbd> to toggle showing resolved threads.
-  - Press <kbd>Enter</kbd> to open the focused Thread View (dismissing returns to the list), <kbd>g</kbd> to jump straight to the thread's lines in the diff, <kbd>e</kbd> to jump and open the inline editor, <kbd>x</kbd> to resolve/reopen, or <kbd>d</kbd> to delete.
+- Press <kbd>x</kbd> on a thread (in the diff view, the Thread View modal, or the Threads list) to **resolve** or **reopen** it. Resolved threads collapse to a single muted line (`✓ resolved · author: ...`). Replying to a resolved thread reopens it automatically.
+- Press <kbd>I</kbd> to open the **Threads list** for the current repository:
+  - Resolved threads are hidden by default (`Threads (2) · 3 resolved hidden`). Press <kbd>r</kbd> to show or hide them.
+  - Press <kbd>Enter</kbd> to open the Thread View modal (closing it returns to the list), <kbd>g</kbd> to jump to the thread's lines in the diff, <kbd>e</kbd> to jump and open the comment box, <kbd>x</kbd> to resolve or reopen, or <kbd>d</kbd> to delete.
 
-## Persistence and outdated tracking
+## How reviews are saved and updated
 
-Threads and viewed file/hunk marks are persisted together in a single per-target review file outside your working tree at `~/.local/state/lumiere/<repo-hash>/reviews/<target-hash>.json` (respecting `XDG_STATE_HOME` on Linux and `~/Library/Application Support/lumiere/` on macOS):
+Lumiere saves threads and viewed marks automatically outside your repository, so `git status` stays clean:
 
-- **Scoped per review target:** Reviews are isolated by target (`branch:<name>`, `pr:<owner>/<repo>#<number>`, `commit:<sha>`, or `detached`). Switching branches keeps each branch's threads and viewed marks cleanly separated, and reviewing `main..feat/auth` from `main` shares the same review as checking out `feat/auth`.
-- **Shared across worktrees:** Repository identity is derived from the shared VCS common directory (`git --git-common-dir` / `.jj/repo`), so linked `git worktree` checkouts share reviews seamlessly with the main checkout.
-- **Live updates:** External replies written by `lumiere thread reply` (as well as `lumiere review clear` or viewed updates from another window) are picked up automatically by the running TUI without manual refresh.
-- **Inspect or reset:** Run `lumiere review list` to see stored reviews and `lumiere review clear` to wipe the current branch's review (or `--target` / `--all`).
-- **Anchor re-matching:** Whenever the diff reloads, Lumiere re-anchors every line-range thread:
-  - If the exact anchored snippet still matches the same line range, nothing changes.
-  - If lines shifted up or down, Lumiere relocates the thread when the snippet matches uniquely — using up to 2 lines of surrounding context to disambiguate duplicate lines such as `return None;` or `}`.
-  - If the snippet was edited, deleted, or still matches ambiguously, the thread is marked `outdated` while preserving its conversation history.
+- **Separated by branch or PR.** Each branch, pull request, or commit target gets its own review. Switching branches switches cleanly to that branch's review. Reviewing `main..feat/auth` from `main` shares the same review as checking out `feat/auth`.
+- **Shared across worktrees.** Linked `git worktree` checkouts and Jujutsu workspaces share reviews with the main checkout.
+- **Live updates.** Replies posted through `lumiere thread reply` and changes from `lumiere review clear` appear automatically in an open Lumiere window, even when watch mode is off.
+- **Line tracking across edits.** Whenever the diff reloads, Lumiere follows anchored code as lines move up or down, using nearby lines to tell apart repeated statements like `return None` or `}`. If the anchored code itself changes or disappears, the thread is marked `outdated` while keeping its full history.
+- **Manage stored reviews.** Run `lumiere review list` to see saved reviews and `lumiere review clear` to reset the current branch's review (or pass `--target` or `--all`).
+
+For storage file paths, JSON schema, and concurrency details, see [Threads, Storage & Agent Protocol](../architecture/threads-and-agents.md).

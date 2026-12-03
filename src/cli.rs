@@ -42,7 +42,7 @@ const VERSION: &str = match option_env!("LUMIERE_VERSION") {
 #[command(about = "Review diffs in the terminal and discuss them with your coding agent", long_about = None)]
 #[command(version = VERSION)]
 pub struct Cli {
-    /// Path to configuration file eg: ./path/to/lumiere.config.json
+    /// Path to a JSON config file (e.g. ./lumiere.config.json)
     #[arg(long)]
     pub config: Option<String>,
 
@@ -58,8 +58,8 @@ pub struct Cli {
 pub enum Commands {
     /// Launch interactive side-by-side diff viewer
     Diff {
-        /// Commit reference: SHA, HEAD, HEAD~3..HEAD, main..feature, main...feature
-        /// Can also be a PR number or URL (e.g., 123 or https://github.com/owner/repo/pull/123)
+        /// Revision or range (e.g. HEAD~3..HEAD, main..feature, origin/main...-),
+        /// or a GitHub PR number or URL (e.g. 123 or <https://github.com/owner/repo/pull/123>)
         #[arg(value_parser = clap::value_parser!(CommitReference))]
         reference: Option<CommitReference>,
 
@@ -99,7 +99,7 @@ pub enum Commands {
         #[arg(long)]
         wrap: bool,
 
-        /// What to show of each file; `z` switches in the review [default: hunks]
+        /// Initial diff view mode (press `z` inside the viewer to toggle) [default: hunks]
         #[arg(value_enum, long)]
         view: Option<ViewMode>,
 
@@ -174,7 +174,7 @@ pub enum ThreadAction {
     },
     /// Show one review thread with its code and comments
     Show {
-        /// Thread id, as shown by `lumiere thread list`
+        /// Thread ID shown by `lumiere thread list`
         thread_id: String,
 
         /// Repository, or folder of repositories (default: current directory)
@@ -187,7 +187,7 @@ pub enum ThreadAction {
     },
     /// Add a reply to a thread
     Reply {
-        /// Thread id, as shown by `lumiere thread list`
+        /// Thread ID shown by `lumiere thread list`
         thread_id: String,
 
         /// Text of the reply

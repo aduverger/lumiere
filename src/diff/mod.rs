@@ -235,7 +235,7 @@ pub struct LineStats {
     pub removed: usize,
 }
 
-/// Which panel side of the diff is targeted. Serialized in `threads.json`.
+/// Which panel side of the diff is targeted. Serialized in stored review JSON files.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffPanelFocus {

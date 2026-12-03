@@ -2,7 +2,7 @@
   <h1 class="sr-only">Lumiere</h1>
   <img class="hero-logo hero-logo-dark" src="assets/logo-wordmark.svg" alt="Lumiere" />
   <img class="hero-logo hero-logo-light" src="assets/light/logo-wordmark.svg" alt="Lumiere" />
-  <p>Review diffs in the terminal and discuss them live with your agent.</p>
+  <p>Review diffs in the terminal and discuss them live with your coding agent.</p>
   <div class="install-tabs" data-install-tabs>
     <div class="install-tabs-bar" role="tablist" aria-label="Install method">
       <button type="button" class="install-tab" role="tab" aria-selected="true" data-tab="curl" data-cmd="curl -fsSL https://lumiere.computer/install.sh | sh">curl</button>
@@ -22,42 +22,42 @@
   </div>
 </div>
 
-**Lumiere** is a high-performance, side-by-side terminal diff viewer written in Rust. It is built for the modern code-review loop with coding agents: inspect uncommitted changes, feature branches, commit ranges, or GitHub pull requests, leave inline threaded comments directly on hunks or line selections, and converse with your agent inside the same thread without ever leaving the review.
+**Lumiere** is a fast, side-by-side terminal diff viewer built for reviewing code with a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub pull request, or a folder of repositories. Leave inline comments right on the code, and read your agent's replies in the same thread without leaving the diff.
 
 <div class="screenshot-grid">
   <figure class="screenshot-card">
     <img src="assets/screenshots/hunks-only.png" alt="Hunks-only view folding unchanged code with the file tree hidden" />
-    <figcaption>Hunks-only view by default — press <kbd>Tab</kbd> to hide the file tree and <kbd>z</kbd> to unfold the full file.</figcaption>
+    <figcaption>Hunks-only view by default. Press <kbd>Tab</kbd> to toggle the file tree and <kbd>z</kbd> to expand the full file.</figcaption>
   </figure>
   <figure class="screenshot-card">
     <img src="assets/screenshots/diff.png" alt="Side-by-side diff view in full-file mode with file tree sidebar" />
-    <figcaption>Full-file side-by-side diff with file tree sidebar, Tree-sitter highlighting, and word-level emphasis.</figcaption>
+    <figcaption>Full-file side-by-side diff with a file tree sidebar, syntax highlighting, and word-level change highlights.</figcaption>
   </figure>
   <figure class="screenshot-card">
     <img src="assets/screenshots/thread-modal.png" alt="Focused Thread View modal with anchored code and Markdown agent reply" />
-    <figcaption>Press <kbd>Enter</kbd> on any thread for a focused view with anchored code, Markdown, and live agent replies.</figcaption>
+    <figcaption>Press <kbd>Enter</kbd> on any thread for a focused view with the anchored code, Markdown formatting, and live replies.</figcaption>
   </figure>
   <figure class="screenshot-card">
-    <img src="assets/screenshots/agents.png" alt="Agent picker listing coding agents running in Rex" />
-    <figcaption>Press <kbd>A</kbd> to discover and attach to coding agents running in the repository.</figcaption>
+    <img src="assets/screenshots/agents.png" alt="Agent picker listing running coding agents" />
+    <figcaption>Press <kbd>A</kbd> to pick any coding agent running in your repository or workspace.</figcaption>
   </figure>
 </div>
 
-## What makes Lumiere different
+## Why Lumiere
 
-- **Built around review threads, not one-way notes.** Start a thread on a mouse selection, a focused hunk, or an entire file. Send comments immediately (<kbd>Enter</kbd>) or queue a batch (<kbd>Alt+Enter</kbd> / <kbd>Ctrl+S</kbd>) and dispatch them together (<kbd>s</kbd>). Your agent replies via `lumiere thread reply`, and its response appears live inside the open TUI.
-- **Hunks-only by default, full file one key away.** Just like GitHub PR reviews, Lumiere opens focused on changes with three context lines around every hunk. Lines anchored by review threads remain visible even when far from a diff hunk.
-- **Multi-repository workspaces.** Run `lumiere diff` in a folder containing several repositories (such as `api/` and `web/`). Switch between them with <kbd>R</kbd> while preserving each repository's threads, viewed markers, and scroll position, and send queued feedback across all repositories in one message.
-- **Git and Jujutsu native.** Reads Git and Jujutsu repositories directly via `libgit2` and `jj-lib`.
-- **Fast startup, zero idle overhead.** Opens in ~25 ms even on large repositories and uses 0% CPU while idle in watch mode.
+- **Two-way review threads.** Comment on a line selection, a hunk, or a whole file. Send right away with <kbd>Enter</kbd>, or queue several notes with <kbd>Alt+Enter</kbd> and send them together with <kbd>s</kbd>. Your agent replies through `lumiere thread reply`, and its answer shows up live in the diff.
+- **Focused on changes by default.** Like a GitHub pull request review, Lumiere opens in hunks-only view with three lines of context around each change. Lines with review threads stay visible even when they sit far from a change, and <kbd>z</kbd> expands the whole file at any time.
+- **Multi-repository workspaces.** Run `lumiere diff` inside a folder that holds several repositories, such as `api/` and `web/`. Switch between them with <kbd>R</kbd> without losing your place, and send queued feedback across every open repository in one message.
+- **Works with Git, Jujutsu, and GitHub PRs.** Review local branches, commit ranges, stacked commits, or GitHub pull requests with bidirectional viewed-file sync.
+- **Fast and quiet.** Opens in about 25 ms on large repositories and uses 0% CPU while idle in watch mode.
 
 ## Where to go next
 
-- New to Lumiere? Start with [Installation](getting-started/installation.md), the [Quick Start](getting-started/quick-start.md), or see how it compares to other tools in [Comparison](comparison.md).
-- Want to connect your coding agent? Read [Review Threads](guide/review-threads.md) and [Coding Agents & Rex Integration](guide/coding-agents.md).
-- Looking for flags, themes, or keys? Jump to the [CLI Reference](reference/cli.md), [Configuration & Themes](reference/configuration.md), or [Keybindings](reference/keybindings.md).
-- Curious how it is built? Read [Architecture & Core Primitives](architecture/overview.md).
+- **New to Lumiere?** Follow [Installation](getting-started/installation.md) and the [Quick Start](getting-started/quick-start.md), or read [Comparison](comparison.md) to see how it differs from other diff viewers.
+- **Reviewing with an agent?** Read [Review Threads](guide/review-threads.md) and [Coding Agents & Multiplexers](guide/coding-agents.md).
+- **Looking up a flag or shortcut?** Check the [CLI Reference](reference/cli.md), [Configuration & Themes](reference/configuration.md), or [Keybindings](reference/keybindings.md).
+- **Want to know how it works under the hood?** Explore [Architecture & Internals](architecture/overview.md).
 
-## Origin & License
+## Origin and license
 
-Lumiere started as a fork of [Lumen](https://github.com/jnsahaj/lumen) v2.32.0 by Sahaj Jain and is now independently developed and architected around threaded agent reviews, workspace reviews, and high-performance TUI primitives. Licensed under the MIT License.
+Lumiere began as a fork of [Lumen](https://github.com/jnsahaj/lumen) v2.32.0 by Sahaj Jain and is now developed independently around live agent threads, workspace reviews, and fast terminal rendering. It is licensed under the MIT License.
