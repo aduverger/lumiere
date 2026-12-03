@@ -45,7 +45,7 @@ lumiere diff [OPTIONS] [REFERENCE]
 | `--origin <OWNER/REPO>` | GitHub `owner/repo` override when `--pr` is given as a number |
 | `--wrap` | Soft-wrap long diff lines instead of horizontal scrolling |
 | `--view <hunks\|full>` | Initial view mode (`hunks` default, `full` for whole files) |
-| `--agent-host <HOST>` | Multiplexer or terminal host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `none`) [default: `auto`] |
+| `--agent-host <HOST>` | Multiplexer or terminal host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `iterm2`, `none`) [default: `auto`] |
 | `--agent-target <TARGET>` | Explicit target pane ID or agent name to attach to (alias: `--agent-block`) |
 
 ---

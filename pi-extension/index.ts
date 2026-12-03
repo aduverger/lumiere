@@ -2,7 +2,7 @@
  * `/lumiere [args]` opens a Lumiere review.
  *
  * Inside a supported multiplexer or terminal (Rex, Herdr, Herdr Core + herdr-app, tmux,
- * Zellij, cmux, Kitty) the review opens in a split pane beside pi (zoomed where supported)
+ * Zellij, cmux, Kitty, iTerm2) the review opens in a split pane beside pi (zoomed where supported)
  * and is told which pane or terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere thread`.
@@ -78,18 +78,29 @@ function writeRunScript(
 	statusPath: string,
 	commandArgs: string[],
 	editor?: string,
+	options?: { cwd?: string; path?: string },
 ): string {
 	const scriptPath = join(tempDir, "run.sh");
 	const statusTmpPath = `${statusPath}.tmp`;
 	const command = commandArgs.map(shQuote).join(" ");
+	const writeStatus = `printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`;
 	const lines = ["#!/bin/sh"];
+	if (options?.cwd) {
+		lines.push(
+			`cd ${shQuote(options.cwd)} 2> ${shQuote(errorsPath)} || { rc=$?; ${writeStatus}; exit "$rc"; }`,
+		);
+	}
+	if (options?.path) {
+		lines.push(`export PATH=${shQuote(options.path)}`);
+	}
 	if (editor) {
 		lines.push(`export EDITOR=${shQuote(editor)}`);
 	}
 	lines.push(
 		`${command} > ${shQuote(annotationsPath)} 2> ${shQuote(errorsPath)}`,
 		"rc=$?",
-		`printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`,
+		writeStatus,
+		'exit "$rc"',
 		"",
 	);
 	writeFileSync(scriptPath, lines.join("\n"), { mode: 0o700 });
@@ -580,18 +591,155 @@ async function detectKitty(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	};
 }
 
+const ITERM2_SESSION_EXISTS_JXA = `
+function run(argv) {
+  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
+  if (!targetId) return "false";
+  var app;
+  try {
+    app = Application("iTerm2");
+  } catch (e) {
+    try {
+      app = Application("com.googlecode.iterm2");
+    } catch (_) {
+      return "false";
+    }
+  }
+  if (!app.running()) return "false";
+  var windows = [];
+  try { windows = app.windows(); } catch (_) {}
+  for (var wi = 0; wi < windows.length; wi++) {
+    var tabs = [];
+    try { tabs = windows[wi].tabs(); } catch (_) {}
+    for (var ti = 0; ti < tabs.length; ti++) {
+      var sessions = [];
+      try { sessions = tabs[ti].sessions(); } catch (_) {}
+      for (var si = 0; si < sessions.length; si++) {
+        var sid = "";
+        try { sid = String(sessions[si].id() || ""); } catch (_) {}
+        if (sid === targetId) return "true";
+      }
+    }
+  }
+  return "false";
+}
+`;
+
+const ITERM2_SPLIT_JXA = `
+function run(argv) {
+  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
+  var cmd = argv.length > 1 ? String(argv[1] || "") : "";
+  if (!targetId || !cmd) throw new Error("missing iTerm2 split arguments");
+  var app;
+  try {
+    app = Application("iTerm2");
+  } catch (e) {
+    app = Application("com.googlecode.iterm2");
+  }
+  if (!app.running()) throw new Error("iTerm2 is not running");
+  var windows = app.windows();
+  for (var wi = 0; wi < windows.length; wi++) {
+    var tabs = [];
+    try { tabs = windows[wi].tabs(); } catch (_) {}
+    for (var ti = 0; ti < tabs.length; ti++) {
+      var sessions = [];
+      try { sessions = tabs[ti].sessions(); } catch (_) {}
+      for (var si = 0; si < sessions.length; si++) {
+        var s = sessions[si];
+        var sid = "";
+        try { sid = String(s.id() || ""); } catch (_) {}
+        if (sid === targetId) {
+          var created = s.splitVerticallyWithSameProfile({ command: cmd });
+          if (!created) throw new Error("iTerm2 split did not return a session");
+          try { created.select(); } catch (_) {}
+          return String(created.id() || "");
+        }
+      }
+    }
+  }
+  throw new Error("iTerm2 session not found: " + targetId);
+}
+`;
+
+function iterm2QuoteCommandArg(value: string): string {
+	// Escape literal backslashes for iTerm2's strict interpolated-string evaluator before
+	// single-quoting without backslashes (`'"'"'`), so paths with `'`, `\`, or `\(` survive intact.
+	const escaped = value.replace(/\\/g, "\\\\").replace(/'/g, `'"'"'`);
+	return `'${escaped}'`;
+}
+
+function normalizeIterm2SessionId(raw: string | undefined): string | undefined {
+	if (!raw) return undefined;
+	const trimmed = raw.trim();
+	const colon = trimmed.lastIndexOf(":");
+	const guid = (colon >= 0 ? trimmed.slice(colon + 1) : trimmed).trim();
+	return guid || undefined;
+}
+
+async function iterm2SessionExists(pi: ExtensionAPI, sessionId: string): Promise<boolean> {
+	const check = await pi.exec("osascript", [
+		"-l",
+		"JavaScript",
+		"-e",
+		ITERM2_SESSION_EXISTS_JXA,
+		"--",
+		sessionId,
+	]);
+	return check.code === 0 && check.stdout.trim() === "true";
+}
+
+async function detectIterm2(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const sessionId = normalizeIterm2SessionId(process.env.ITERM_SESSION_ID);
+	if (!sessionId || !(await isOnPath(pi, "osascript"))) return undefined;
+	if (!(await iterm2SessionExists(pi, sessionId))) return undefined;
+	return {
+		name: "iterm2",
+		target: sessionId,
+		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
+			const statusPath = join(tempDir, "status");
+			const scriptPath = writeRunScript(
+				tempDir,
+				annotationsPath,
+				errorsPath,
+				statusPath,
+				[LUMIERE_BIN, ...reviewArgs],
+				process.env.EDITOR,
+				{ cwd, path: process.env.PATH },
+			);
+			const splitCommand = `/bin/sh ${iterm2QuoteCommandArg(scriptPath)}`;
+			const split = await execPi.exec("osascript", [
+				"-l",
+				"JavaScript",
+				"-e",
+				ITERM2_SPLIT_JXA,
+				"--",
+				sessionId,
+				splitCommand,
+			]);
+			if (split.code !== 0) {
+				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
+			}
+			const newSessionId = normalizeIterm2SessionId(split.stdout);
+			if (!newSessionId) {
+				return { status: null, error: "iTerm2 split did not return a session ID" };
+			}
+			return waitForExitStatus(statusPath, () => iterm2SessionExists(execPi, newSessionId));
+		},
+	};
+}
+
 function muxDetectors(
 	termProgram: string | undefined,
 ): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
 	switch (termProgram) {
 		case "herdr":
-			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex, detectKitty];
+			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex, detectKitty, detectIterm2];
 		case "tmux":
-			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex, detectKitty];
+			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex, detectKitty, detectIterm2];
 		case "rex":
-			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux, detectKitty];
+			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux, detectKitty, detectIterm2];
 		default:
-			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex, detectKitty];
+			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex, detectKitty, detectIterm2];
 	}
 }
 
