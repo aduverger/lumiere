@@ -478,7 +478,7 @@ impl<'a> App<'a> {
                     self.handle_editor_key(key);
                     LoopAction::Continue
                 } else if self.active_modal.is_some() {
-                    self.handle_modal_key(key, term_size.height)
+                    self.handle_modal_key(key, term_size)
                 } else {
                     self.handle_normal_key(key, term_size)
                 }
@@ -570,7 +570,8 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_modal_key(&mut self, key: KeyEvent, term_height: u16) -> LoopAction {
+    fn handle_modal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
+        let term_height = term_size.height;
         let Some(result) = self
             .active_modal
             .as_mut()
@@ -681,6 +682,11 @@ impl<'a> App<'a> {
                                         .flatten();
                                     self.state.watching = watcher.is_some();
                                     (self.watch_handle, self.watch_rx) = watcher.unzip();
+                                    ensure_sidebar_visible(
+                                        &mut self.state,
+                                        term_height.saturating_sub(5) as usize,
+                                    );
+                                    clamp_sidebar_h_scroll(&mut self.state, term_size.width);
                                     self.start_stats_job();
                                 }
                                 Err(error) => {
@@ -1337,7 +1343,7 @@ impl<'a> App<'a> {
                     ));
                 }
             }
-            KeyCode::Char(' ') => self.handle_toggle_viewed(term_size.height),
+            KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
             KeyCode::PageDown => {
                 let max_scroll_u16 = max_scroll.min(u16::MAX as usize) as u16;
                 self.state.scroll = self.state.scroll.saturating_add(20).min(max_scroll_u16);
@@ -1541,16 +1547,17 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_toggle_viewed(&mut self, term_height: u16) {
+    fn handle_toggle_viewed(&mut self, term_size: Rect) {
         if self.state.file_diffs.is_empty() {
             return;
         }
-        let sidebar_visible_height = term_height.saturating_sub(5) as usize;
+        let sidebar_visible_height = term_size.height.saturating_sub(5) as usize;
         if self.state.focused_panel == FocusedPanel::Sidebar {
             let prev_selected = self.state.sidebar_selected;
-            let Some(selected) = self.state.sidebar_item_at_visible(prev_selected).cloned() else {
+            let Some(&prev_item_idx) = self.state.sidebar_visible.get(prev_selected) else {
                 return;
             };
+            let selected = self.state.sidebar_items[prev_item_idx].clone();
             match selected {
                 SidebarItem::File { file_index, .. } => {
                     let filename = self.state.file_diffs[file_index].filename.clone();
@@ -1586,8 +1593,12 @@ impl<'a> App<'a> {
                 }
             }
             if self.state.unviewed_only && !self.state.sidebar_visible.is_empty() {
-                self.state.sidebar_selected =
-                    prev_selected.min(self.state.sidebar_visible.len() - 1);
+                self.state.sidebar_selected = self
+                    .state
+                    .sidebar_visible
+                    .iter()
+                    .position(|&idx| idx >= prev_item_idx)
+                    .unwrap_or(self.state.sidebar_visible.len() - 1);
                 ensure_sidebar_visible(&mut self.state, sidebar_visible_height);
             }
         } else {
@@ -1627,6 +1638,9 @@ impl<'a> App<'a> {
                 }
             }
             self.sync_pr_file_viewed(&filename, now_viewed);
+        }
+        if self.state.unviewed_only {
+            clamp_sidebar_h_scroll(&mut self.state, term_size.width);
         }
     }
 

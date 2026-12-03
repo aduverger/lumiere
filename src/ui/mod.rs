@@ -1707,12 +1707,12 @@ mod tests {
         git(p, &["config", "user.email", "test@example.com"]);
         git(p, &["config", "user.name", "Test User"]);
         std::fs::create_dir_all(p.join("dir")).unwrap();
-        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "z.rs"] {
+        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "m.rs", "z.rs"] {
             std::fs::write(p.join(path), "old\n").unwrap();
         }
         git(p, &["add", "."]);
         git(p, &["commit", "-m", "init"]);
-        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "z.rs"] {
+        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "m.rs", "z.rs"] {
             std::fs::write(p.join(path), "new\n").unwrap();
         }
 
@@ -1756,7 +1756,7 @@ mod tests {
         assert_eq!(current_name(&app), "dir/x.rs");
         app.draw(&mut terminal).unwrap();
         let rendered = buffer_text(&terminal);
-        assert!(rendered.contains("3/4 unviewed"), "{rendered}");
+        assert!(rendered.contains("4/5 unviewed"), "{rendered}");
 
         // Mark `dir/x.rs` viewed (`Space`): advances to `dir/y.rs` without skipping it.
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
@@ -1776,7 +1776,7 @@ mod tests {
         app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
         assert_eq!(current_name(&app), "dir/y.rs");
 
-        // Focus sidebar, mark `dir/y.rs` viewed: `dir` disappears and cursor stays on `z.rs`.
+        // Focus sidebar, mark `dir/y.rs` viewed: `dir` disappears and cursor lands on `m.rs` (does not skip to `z.rs`).
         app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
         app.state.sidebar_selected = app
             .state
@@ -1788,20 +1788,25 @@ mod tests {
                     .unwrap(),
             )
             .unwrap();
+        app.state.sidebar_h_scroll = 20;
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert_eq!(app.state.sidebar_h_scroll, 0);
         assert!(matches!(
             app.state.sidebar_item_at_visible(app.state.sidebar_selected),
-            Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "z.rs"
+            Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "m.rs"
         ));
 
-        // Mark final unviewed file (`z.rs`) viewed: sidebar shows placeholder and navigation is safe.
+        // Mark remaining files (`m.rs`, `z.rs`) viewed: sidebar shows placeholder and navigation is safe.
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        app.state.sidebar_h_scroll = 15;
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         assert!(app.state.sidebar_visible.is_empty());
+        assert_eq!(app.state.sidebar_h_scroll, 0);
         app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
         app.draw(&mut terminal).unwrap();
         let empty_rendered = buffer_text(&terminal);
-        assert!(empty_rendered.contains("0/4 unviewed"), "{empty_rendered}");
+        assert!(empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
         assert!(
             empty_rendered.contains("All files viewed"),
             "{empty_rendered}"
@@ -1823,6 +1828,6 @@ mod tests {
             app.notice.as_ref().map(|(m, _)| m.as_str()),
             Some("all files")
         );
-        assert_eq!(app.state.sidebar_visible.len(), 5);
+        assert_eq!(app.state.sidebar_visible.len(), 6);
     }
 }

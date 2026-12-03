@@ -1157,6 +1157,7 @@ impl AppState {
         if self.sidebar_visible.is_empty() {
             self.sidebar_selected = 0;
             self.sidebar_scroll = 0;
+            self.sidebar_h_scroll = 0;
             return;
         }
 
@@ -1166,9 +1167,7 @@ impl AppState {
             self.sidebar_selected = self.sidebar_visible.len() - 1;
         }
 
-        if self.sidebar_scroll >= self.sidebar_visible.len() {
-            self.sidebar_scroll = self.sidebar_visible.len() - 1;
-        }
+        self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_selected);
     }
 
     fn select_sidebar_item(&mut self, item: &SidebarItem) {
@@ -2188,7 +2187,9 @@ mod tests {
             file_idx(&state, "tests/t2.rs"),
         ];
         state.set_files_viewed(&viewed, true, None);
+        state.sidebar_scroll = 5;
         state.set_unviewed_only(true);
+        assert!(state.sidebar_scroll <= state.sidebar_selected);
 
         assert_eq!(state.unviewed_file_count(), 4);
         assert_eq!(
