@@ -4,6 +4,7 @@
 pub mod cmux;
 pub mod herdr;
 pub mod herdr_core;
+pub mod kitty;
 mod process;
 pub mod rex;
 pub mod tmux;
@@ -146,7 +147,7 @@ pub trait AgentHost: Send + Sync {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AgentHostKind {
-    /// Detect the active multiplexer from environment variables
+    /// Detect the active multiplexer or terminal from environment variables
     #[default]
     Auto,
     /// Rex multiplexer
@@ -163,6 +164,8 @@ pub enum AgentHostKind {
     Zellij,
     /// cmux multiplexer (macOS)
     Cmux,
+    /// Kitty terminal emulator (requires listen_on and allow_remote_control)
+    Kitty,
     /// Disable live agent integration
     None,
 }
@@ -235,6 +238,11 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     if is_set("REX_SESSION") || is_set("REX_BLOCK") {
         return Some(AgentHostKind::Rex);
     }
+    // Only auto-detect Kitty when a remote-control socket is exported (`KITTY_LISTEN_ON`);
+    // without a socket, `kitty @` communicates over `/dev/tty` and would collide with the TUI.
+    if is_set("KITTY_LISTEN_ON") {
+        return Some(AgentHostKind::Kitty);
+    }
 
     None
 }
@@ -253,6 +261,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
         AgentHostKind::Tmux => Arc::new(tmux::TmuxHost::new()),
         AgentHostKind::Zellij => Arc::new(zellij::ZellijHost::new()),
         AgentHostKind::Cmux => Arc::new(cmux::CmuxHost::new()),
+        AgentHostKind::Kitty => Arc::new(kitty::KittyHost::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -985,6 +994,36 @@ mod tests {
             Some(AgentHostKind::Zellij)
         );
 
+        // Bare KITTY_WINDOW_ID without a remote-control socket does not auto-detect Kitty.
+        assert_eq!(detect(&[("KITTY_WINDOW_ID", "1")]), None);
+        assert_eq!(
+            detect(&[
+                ("KITTY_WINDOW_ID", "1"),
+                ("KITTY_LISTEN_ON", "unix:/tmp/kitty-123")
+            ]),
+            Some(AgentHostKind::Kitty)
+        );
+        // Inner muxes nested inside Kitty win over inherited KITTY_LISTEN_ON.
+        assert_eq!(
+            detect(&[
+                ("KITTY_LISTEN_ON", "unix:/tmp/kitty-123"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[("KITTY_LISTEN_ON", "unix:/tmp/kitty-123"), ("ZELLIJ", "0")]),
+            Some(AgentHostKind::Zellij)
+        );
+        assert_eq!(
+            detect(&[
+                ("KITTY_LISTEN_ON", "unix:/tmp/kitty-123"),
+                ("REX_SESSION", "s1")
+            ]),
+            Some(AgentHostKind::Rex)
+        );
+
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
         assert_eq!(
@@ -994,6 +1033,7 @@ mod tests {
         assert_eq!(resolve_host(Some(AgentHostKind::Tmux)).name(), "tmux");
         assert_eq!(resolve_host(Some(AgentHostKind::Zellij)).name(), "zellij");
         assert_eq!(resolve_host(Some(AgentHostKind::Cmux)).name(), "cmux");
+        assert_eq!(resolve_host(Some(AgentHostKind::Kitty)).name(), "kitty");
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

@@ -103,7 +103,7 @@ pub enum Commands {
         #[arg(value_enum, long)]
         view: Option<ViewMode>,
 
-        /// Multiplexer host used to discover and talk to coding agents [default: auto]
+        /// Multiplexer or terminal host used to discover and talk to coding agents [default: auto]
         #[arg(value_enum, long = "agent-host")]
         agent_host: Option<AgentHostKind>,
 
@@ -321,6 +321,10 @@ mod tests {
         assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "cmux"]),
             Some(AgentHostKind::Cmux)
+        );
+        assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "kitty"]),
+            Some(AgentHostKind::Kitty)
         );
         assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
