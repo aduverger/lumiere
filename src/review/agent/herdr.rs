@@ -9,17 +9,9 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    cwd_in_review_roots, json_error_message, json_str, run_cli_output, AgentHost, AgentState,
-    AgentStatus, AgentTarget, CLI_TIMEOUT,
+    any_env_set, cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text,
+    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, SessionScope, TARGET_ID_SEP,
 };
-
-const TARGET_ID_SEP: char = '\x1f';
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum HerdrSession {
-    Current,
-    Named(String),
-}
 
 #[derive(Clone, Debug)]
 struct HerdrAgent {
@@ -41,12 +33,12 @@ struct HerdrSnapshot {
 }
 
 trait HerdrTransport: Send + Sync {
-    fn sessions(&self) -> Vec<HerdrSession>;
-    fn snapshot(&self, session: &HerdrSession) -> Option<HerdrSnapshot>;
-    fn get_agent(&self, session: &HerdrSession, target: &str) -> Option<HerdrAgent>;
+    fn sessions(&self) -> Vec<SessionScope>;
+    fn snapshot(&self, session: &SessionScope) -> Option<HerdrSnapshot>;
+    fn get_agent(&self, session: &SessionScope, target: &str) -> Option<HerdrAgent>;
     fn prompt_agent(
         &self,
-        session: &HerdrSession,
+        session: &SessionScope,
         target: &str,
         message: &str,
     ) -> Result<(), String>;
@@ -62,55 +54,45 @@ impl HerdrCli {
             .unwrap_or_else(|| OsString::from("herdr"))
     }
 
-    fn command(session: &HerdrSession, args: &[&str]) -> Command {
+    fn command(session: &SessionScope, args: &[&str]) -> Command {
         let mut command = Command::new(Self::program());
-        if let HerdrSession::Named(name) = session {
+        if let Some(name) = session.as_named() {
             command.args(["--session", name]);
         }
         command.args(args);
         command
     }
 
-    fn json(session: &HerdrSession, args: &[&str]) -> Option<Value> {
+    fn json(session: &SessionScope, args: &[&str]) -> Option<Value> {
         let mut command = Self::command(session, args);
-        let output = run_cli_output(&mut command, "herdr", None, CLI_TIMEOUT).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&output.stdout).ok()
-    }
-
-    fn has_current_session_env() -> bool {
-        ["HERDR_SOCKET_PATH", "HERDR_SESSION"]
-            .into_iter()
-            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        run_cli_json(&mut command, "herdr")
     }
 }
 
 impl HerdrTransport for HerdrCli {
-    fn sessions(&self) -> Vec<HerdrSession> {
-        if Self::has_current_session_env() {
-            return vec![HerdrSession::Current];
+    fn sessions(&self) -> Vec<SessionScope> {
+        if any_env_set(&["HERDR_SOCKET_PATH", "HERDR_SESSION"]) {
+            return vec![SessionScope::Current];
         }
-        let Some(json) = Self::json(&HerdrSession::Current, &["session", "list", "--json"]) else {
+        let Some(json) = Self::json(&SessionScope::Current, &["session", "list", "--json"]) else {
             return Vec::new();
         };
         sessions_from(&json)
     }
 
-    fn snapshot(&self, session: &HerdrSession) -> Option<HerdrSnapshot> {
+    fn snapshot(&self, session: &SessionScope) -> Option<HerdrSnapshot> {
         let json = Self::json(session, &["api", "snapshot"])?;
         snapshot_from(&json)
     }
 
-    fn get_agent(&self, session: &HerdrSession, target: &str) -> Option<HerdrAgent> {
+    fn get_agent(&self, session: &SessionScope, target: &str) -> Option<HerdrAgent> {
         let json = Self::json(session, &["agent", "get", target])?;
         agent_from(&json["result"]["agent"])
     }
 
     fn prompt_agent(
         &self,
-        session: &HerdrSession,
+        session: &SessionScope,
         target: &str,
         message: &str,
     ) -> Result<(), String> {
@@ -121,19 +103,11 @@ impl HerdrTransport for HerdrCli {
             Cow::Borrowed(message)
         };
         let mut command = Self::command(session, &["agent", "prompt", target, text_arg.as_ref()]);
-        let output = run_cli_output(&mut command, "herdr", None, CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(json_error_message(
-                &output.stderr,
-                "herdr agent prompt failed",
-            ))
-        }
+        run_cli_text(&mut command, "herdr", None, "herdr agent prompt failed").map(|_| ())
     }
 }
 
-fn sessions_from(value: &Value) -> Vec<HerdrSession> {
+fn sessions_from(value: &Value) -> Vec<SessionScope> {
     value["sessions"]
         .as_array()
         .into_iter()
@@ -141,7 +115,7 @@ fn sessions_from(value: &Value) -> Vec<HerdrSession> {
         .filter(|session| session["running"].as_bool() == Some(true))
         .map(|session| json_str(session, "name"))
         .filter(|name| !name.is_empty())
-        .map(HerdrSession::Named)
+        .map(SessionScope::Named)
         .collect()
 }
 
@@ -199,52 +173,31 @@ fn parse_herdr_state(raw: &str) -> AgentState {
     }
 }
 
-fn encode_target_id(session: &HerdrSession, pane_id: &str) -> String {
-    match session {
-        HerdrSession::Current => pane_id.to_string(),
-        HerdrSession::Named(name) => format!("{name}{TARGET_ID_SEP}{pane_id}"),
-    }
-}
-
-fn decode_target_id(id: &str) -> (HerdrSession, &str) {
-    match id.split_once(TARGET_ID_SEP) {
-        Some((session, pane_id)) if !session.is_empty() => {
-            (HerdrSession::Named(session.to_string()), pane_id)
-        }
-        _ => (HerdrSession::Current, id),
-    }
-}
-
-fn location_for(session: &HerdrSession, workspace_label: Option<&str>, agent_name: &str) -> String {
-    let session_label = match session {
-        HerdrSession::Named(name) if name != "default" => name.as_str(),
-        _ => "",
-    };
-    [
-        session_label,
-        workspace_label.unwrap_or_default(),
-        agent_name,
-    ]
-    .into_iter()
-    .filter(|part| !part.is_empty())
-    .collect::<Vec<_>>()
-    .join(" / ")
+fn location_for(session: &SessionScope, workspace_label: Option<&str>, agent_name: &str) -> String {
+    let session_label = session
+        .as_named()
+        .filter(|name| *name != "default")
+        .unwrap_or_default();
+    join_location(
+        &[
+            session_label,
+            workspace_label.unwrap_or_default(),
+            agent_name,
+        ],
+        "",
+    )
 }
 
 fn to_status(agent: &HerdrAgent) -> AgentStatus {
-    AgentStatus {
-        app: agent.agent.clone(),
-        state: parse_herdr_state(&agent.state),
-        updated_at: String::new(),
-    }
+    AgentStatus::new(agent.agent.clone(), parse_herdr_state(&agent.state))
 }
 
 fn to_target(
-    session: &HerdrSession,
+    session: &SessionScope,
     agent: HerdrAgent,
     workspace_label: Option<&str>,
 ) -> AgentTarget {
-    let id = encode_target_id(session, &agent.pane_id);
+    let id = session.encode(&agent.pane_id);
     let location = location_for(session, workspace_label, &agent.name);
     let status = to_status(&agent);
     AgentTarget {
@@ -257,14 +210,14 @@ fn to_target(
 
 pub struct HerdrHost<T = HerdrCli> {
     transport: T,
-    current_pane_id: Option<Option<String>>,
+    current_pane_id: EnvOverride,
 }
 
 impl HerdrHost<HerdrCli> {
     pub fn new() -> Self {
         Self {
             transport: HerdrCli,
-            current_pane_id: None,
+            current_pane_id: EnvOverride::Env("HERDR_PANE_ID"),
         }
     }
 }
@@ -280,16 +233,7 @@ impl<T> HerdrHost<T> {
     fn with_transport(transport: T, current_pane_id: Option<String>) -> Self {
         Self {
             transport,
-            current_pane_id: Some(current_pane_id),
-        }
-    }
-
-    fn self_pane_id(&self) -> Option<String> {
-        match &self.current_pane_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("HERDR_PANE_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            current_pane_id: EnvOverride::Fixed(current_pane_id),
         }
     }
 }
@@ -300,7 +244,7 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
     }
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        let self_pane = self.self_pane_id();
+        let self_pane = self.current_pane_id.resolve();
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
             let Some(snapshot) = self.transport.snapshot(&session) else {
@@ -327,7 +271,7 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         if target_hint.contains(TARGET_ID_SEP) {
-            let (session, target) = decode_target_id(target_hint);
+            let (session, target) = SessionScope::decode(target_hint);
             return self
                 .transport
                 .get_agent(&session, target)
@@ -342,13 +286,13 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let (session, pane_id) = decode_target_id(id);
+        let (session, pane_id) = SessionScope::decode(id);
         let agent = self.transport.get_agent(&session, pane_id)?;
         Some(to_status(&agent))
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        let (session, pane_id) = decode_target_id(id);
+        let (session, pane_id) = SessionScope::decode(id);
         self.transport.prompt_agent(&session, pane_id, message)
     }
 }
@@ -358,10 +302,10 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::AgentLink;
+    use crate::review::agent::{json_error_message, AgentLink};
 
     struct FakeTransport {
-        sessions: Vec<HerdrSession>,
+        sessions: Vec<SessionScope>,
         snapshots: Mutex<HashMap<String, HerdrSnapshot>>,
         sent: Mutex<Vec<(String, String, String)>>,
     }
@@ -371,38 +315,35 @@ mod tests {
             let mut snapshots = HashMap::new();
             snapshots.insert(String::new(), snapshot);
             Self {
-                sessions: vec![HerdrSession::Current],
+                sessions: vec![SessionScope::Current],
                 snapshots: Mutex::new(snapshots),
                 sent: Mutex::new(Vec::new()),
             }
         }
 
-        fn key(session: &HerdrSession) -> String {
-            match session {
-                HerdrSession::Current => String::new(),
-                HerdrSession::Named(name) => name.clone(),
-            }
+        fn key(session: &SessionScope) -> &str {
+            session.as_named().unwrap_or_default()
         }
     }
 
     impl HerdrTransport for FakeTransport {
-        fn sessions(&self) -> Vec<HerdrSession> {
+        fn sessions(&self) -> Vec<SessionScope> {
             self.sessions.clone()
         }
 
-        fn snapshot(&self, session: &HerdrSession) -> Option<HerdrSnapshot> {
+        fn snapshot(&self, session: &SessionScope) -> Option<HerdrSnapshot> {
             self.snapshots
                 .lock()
                 .unwrap()
-                .get(&Self::key(session))
+                .get(Self::key(session))
                 .cloned()
         }
 
-        fn get_agent(&self, session: &HerdrSession, target: &str) -> Option<HerdrAgent> {
+        fn get_agent(&self, session: &SessionScope, target: &str) -> Option<HerdrAgent> {
             self.snapshots
                 .lock()
                 .unwrap()
-                .get(&Self::key(session))?
+                .get(Self::key(session))?
                 .agents
                 .iter()
                 .find(|agent| {
@@ -413,12 +354,12 @@ mod tests {
 
         fn prompt_agent(
             &self,
-            session: &HerdrSession,
+            session: &SessionScope,
             target: &str,
             message: &str,
         ) -> Result<(), String> {
             self.sent.lock().unwrap().push((
-                Self::key(session),
+                Self::key(session).to_string(),
                 target.to_string(),
                 message.to_string(),
             ));
@@ -544,7 +485,7 @@ mod tests {
 
         // Named sessions encode `<session>\x1f<pane_id>` and route prompts back to that session.
         let named_transport = FakeTransport {
-            sessions: vec![HerdrSession::Named("work".to_string())],
+            sessions: vec![SessionScope::Named("work".to_string())],
             snapshots: Mutex::new(HashMap::from([(
                 "work".to_string(),
                 HerdrSnapshot {
@@ -577,7 +518,7 @@ mod tests {
         });
         assert_eq!(
             sessions_from(&sessions_json),
-            vec![HerdrSession::Named("work".to_string())]
+            vec![SessionScope::Named("work".to_string())]
         );
 
         let snapshot_json = serde_json::json!({

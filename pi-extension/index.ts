@@ -62,6 +62,13 @@ type DetectedMux = {
 	runSplit: (ctx: SplitContext) => Promise<ReviewRun>;
 };
 
+type ScriptSplitSpec = {
+	scriptOptions?: { cwd?: string; path?: string };
+	exportEditor?: boolean;
+	open: (scriptPath: string) => Promise<{ id: string } | ReviewRun>;
+	isAlive: (id: string) => Promise<boolean>;
+};
+
 async function isOnPath(pi: ExtensionAPI, command: string): Promise<boolean> {
 	const result = await pi.exec("sh", ["-c", 'command -v "$0"', command]);
 	return result.code === 0;
@@ -133,6 +140,22 @@ async function waitForExitStatus(
 	}
 }
 
+async function runScriptSplit(ctx: SplitContext, spec: ScriptSplitSpec): Promise<ReviewRun> {
+	const statusPath = join(ctx.tempDir, "status");
+	const scriptPath = writeRunScript(
+		ctx.tempDir,
+		ctx.annotationsPath,
+		ctx.errorsPath,
+		statusPath,
+		[LUMIERE_BIN, ...ctx.reviewArgs],
+		spec.exportEditor === false ? undefined : process.env.EDITOR,
+		spec.scriptOptions,
+	);
+	const opened = await spec.open(scriptPath);
+	if ("status" in opened) return opened;
+	return waitForExitStatus(statusPath, () => spec.isAlive(opened.id));
+}
+
 function parseJsonError(stdout: string, stderr: string): string {
 	for (const candidate of [stderr.trim(), stdout.trim()]) {
 		if (!candidate) continue;
@@ -193,60 +216,59 @@ async function detectHerdr(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	return {
 		name: "herdr",
 		target: paneId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const editor = process.env.EDITOR;
-			const split = await execPi.exec(herdrBin, [
-				"pane",
-				"split",
-				"--pane",
-				paneId,
-				"--direction",
-				"right",
-				"--ratio",
-				HERDR_SPLIT_RATIO,
-				"--cwd",
-				cwd,
-				"--focus",
-				...(editor ? ["--env", `EDITOR=${editor}`] : []),
-			]);
-			if (split.code !== 0) {
-				return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
-			}
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				exportEditor: false,
+				open: async (scriptPath) => {
+					const editor = process.env.EDITOR;
+					const split = await ctx.pi.exec(herdrBin, [
+						"pane",
+						"split",
+						"--pane",
+						paneId,
+						"--direction",
+						"right",
+						"--ratio",
+						HERDR_SPLIT_RATIO,
+						"--cwd",
+						ctx.cwd,
+						"--focus",
+						...(editor ? ["--env", `EDITOR=${editor}`] : []),
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
 
-			let newPaneId: string | undefined;
-			try {
-				const parsed = JSON.parse(split.stdout) as { result?: { pane?: { pane_id?: string } } };
-				newPaneId = parsed?.result?.pane?.pane_id;
-			} catch {
-				// Handled below.
-			}
-			if (!newPaneId) {
-				return { status: null, error: "herdr pane split did not return a pane ID" };
-			}
+					let newPaneId: string | undefined;
+					try {
+						const parsed = JSON.parse(split.stdout) as { result?: { pane?: { pane_id?: string } } };
+						newPaneId = parsed?.result?.pane?.pane_id;
+					} catch {
+						// Handled below.
+					}
+					if (!newPaneId) {
+						return { status: null, error: "herdr pane split did not return a pane ID" };
+					}
 
-			await execPi.exec(herdrBin, ["pane", "zoom", "--pane", newPaneId, "--on"]);
+					await ctx.pi.exec(herdrBin, ["pane", "zoom", "--pane", newPaneId, "--on"]);
 
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(tempDir, annotationsPath, errorsPath, statusPath, [
-				LUMIERE_BIN,
-				...reviewArgs,
-			]);
-			const launch = await execPi.exec(herdrBin, [
-				"pane",
-				"run",
-				newPaneId,
-				`exec /bin/sh ${shQuote(scriptPath)}`,
-			]);
-			if (launch.code !== 0) {
-				await execPi.exec(herdrBin, ["pane", "close", newPaneId]);
-				return { status: launch.code, error: parseJsonError(launch.stdout, launch.stderr) };
-			}
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec(herdrBin, ["pane", "get", newPaneId]);
-				return check.code === 0;
-			});
-		},
+					const launch = await ctx.pi.exec(herdrBin, [
+						"pane",
+						"run",
+						newPaneId,
+						`exec /bin/sh ${shQuote(scriptPath)}`,
+					]);
+					if (launch.code !== 0) {
+						await ctx.pi.exec(herdrBin, ["pane", "close", newPaneId]);
+						return { status: launch.code, error: parseJsonError(launch.stdout, launch.stderr) };
+					}
+					return { id: newPaneId };
+				},
+				isAlive: async (newPaneId) => {
+					const check = await ctx.pi.exec(herdrBin, ["pane", "get", newPaneId]);
+					return check.code === 0;
+				},
+			}),
 	};
 }
 
@@ -259,53 +281,47 @@ async function detectHerdrCore(pi: ExtensionAPI): Promise<DetectedMux | undefine
 	return {
 		name: "herdr-core",
 		target: terminalId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-			);
-			const reviewName = `lumiere-${process.pid}-${Date.now().toString(36)}`;
-			const payload = JSON.stringify({
-				place: "right",
-				folder: cwd,
-				name: reviewName,
-				argv: ["/bin/sh", scriptPath],
-			});
-			const open = await execPi.exec("herdr-app", ["do", "terminal.open", payload]);
-			if (open.code !== 0) {
-				return { status: open.code, error: parseJsonError(open.stdout, open.stderr) };
-			}
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				open: async (scriptPath) => {
+					const reviewName = `lumiere-${process.pid}-${Date.now().toString(36)}`;
+					const payload = JSON.stringify({
+						place: "right",
+						folder: ctx.cwd,
+						name: reviewName,
+						argv: ["/bin/sh", scriptPath],
+					});
+					const open = await ctx.pi.exec("herdr-app", ["do", "terminal.open", payload]);
+					if (open.code !== 0) {
+						return { status: open.code, error: parseJsonError(open.stdout, open.stderr) };
+					}
 
-			const currentStatus = await execPi.exec("herdr-app", ["status"]);
-			let alreadyZoomed = false;
-			if (currentStatus.code === 0) {
-				try {
-					const parsed = JSON.parse(currentStatus.stdout) as { zoom?: boolean; zoomed?: boolean };
-					alreadyZoomed = Boolean(parsed?.zoom || parsed?.zoomed);
-				} catch {
-					// Ignore parse failures and attempt zoom.
-				}
-			}
-			if (!alreadyZoomed) {
-				await execPi.exec("herdr-app", ["do", "pane.zoom"]);
-			}
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("hc", ["get", "--json", "--", reviewName]);
-				if (check.code !== 0) return false;
-				try {
-					const parsed = JSON.parse(check.stdout) as { state?: string };
-					return parsed?.state === "live";
-				} catch {
-					return false;
-				}
-			});
-		},
+					const currentStatus = await ctx.pi.exec("herdr-app", ["status"]);
+					let alreadyZoomed = false;
+					if (currentStatus.code === 0) {
+						try {
+							const parsed = JSON.parse(currentStatus.stdout) as { zoom?: boolean; zoomed?: boolean };
+							alreadyZoomed = Boolean(parsed?.zoom || parsed?.zoomed);
+						} catch {
+							// Ignore parse failures and attempt zoom.
+						}
+					}
+					if (!alreadyZoomed) {
+						await ctx.pi.exec("herdr-app", ["do", "pane.zoom"]);
+					}
+					return { id: reviewName };
+				},
+				isAlive: async (reviewName) => {
+					const check = await ctx.pi.exec("hc", ["get", "--json", "--", reviewName]);
+					if (check.code !== 0) return false;
+					try {
+						const parsed = JSON.parse(check.stdout) as { state?: string };
+						return parsed?.state === "live";
+					} catch {
+						return false;
+					}
+				},
+			}),
 	};
 }
 
@@ -315,53 +331,46 @@ async function detectTmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	return {
 		name: "tmux",
 		target: paneId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-			);
-			const split = await execPi.exec("tmux", [
-				"split-window",
-				"-h",
-				"-l",
-				"70%",
-				"-t",
-				paneId,
-				"-c",
-				cwd,
-				"-P",
-				"-F",
-				"#{pane_id}",
-				"--",
-				"/bin/sh",
-				scriptPath,
-			]);
-			if (split.code !== 0) {
-				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
-			}
-			const newPaneId = split.stdout.trim();
-			if (!newPaneId.startsWith("%")) {
-				return { status: null, error: "tmux split-window did not return a pane ID" };
-			}
-
-			await execPi.exec("tmux", ["resize-pane", "-Z", "-t", newPaneId]);
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("tmux", [
-					"display-message",
-					"-p",
-					"-t",
-					newPaneId,
-					"#{pane_id}",
-				]);
-				return check.code === 0 && check.stdout.trim() === newPaneId;
-			});
-		},
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				open: async (scriptPath) => {
+					const split = await ctx.pi.exec("tmux", [
+						"split-window",
+						"-h",
+						"-l",
+						"70%",
+						"-t",
+						paneId,
+						"-c",
+						ctx.cwd,
+						"-P",
+						"-F",
+						"#{pane_id}",
+						"--",
+						"/bin/sh",
+						scriptPath,
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
+					const newPaneId = split.stdout.trim();
+					if (!newPaneId.startsWith("%")) {
+						return { status: null, error: "tmux split-window did not return a pane ID" };
+					}
+					await ctx.pi.exec("tmux", ["resize-pane", "-Z", "-t", newPaneId]);
+					return { id: newPaneId };
+				},
+				isAlive: async (newPaneId) => {
+					const check = await ctx.pi.exec("tmux", [
+						"display-message",
+						"-p",
+						"-t",
+						newPaneId,
+						"#{pane_id}",
+					]);
+					return check.code === 0 && check.stdout.trim() === newPaneId;
+				},
+			}),
 	};
 }
 
@@ -372,70 +381,63 @@ async function detectZellij(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 	return {
 		name: "zellij",
 		target,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-			);
-			let split = await execPi.exec("zellij", [
-				"action",
-				"new-pane",
-				"-d",
-				"right",
-				"-c",
-				"--near-current-pane",
-				"--cwd",
-				cwd,
-				"--",
-				"/bin/sh",
-				scriptPath,
-			]);
-			if (split.code !== 0) {
-				// Directional splits fail when floating panes are visible; fall back to an auto-placed pane.
-				split = await execPi.exec("zellij", [
-					"action",
-					"new-pane",
-					"-c",
-					"--cwd",
-					cwd,
-					"--",
-					"/bin/sh",
-					scriptPath,
-				]);
-			}
-			if (split.code !== 0) {
-				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
-			}
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				open: async (scriptPath) => {
+					let split = await ctx.pi.exec("zellij", [
+						"action",
+						"new-pane",
+						"-d",
+						"right",
+						"-c",
+						"--near-current-pane",
+						"--cwd",
+						ctx.cwd,
+						"--",
+						"/bin/sh",
+						scriptPath,
+					]);
+					if (split.code !== 0) {
+						// Directional splits fail when floating panes are visible; fall back to an auto-placed pane.
+						split = await ctx.pi.exec("zellij", [
+							"action",
+							"new-pane",
+							"-c",
+							"--cwd",
+							ctx.cwd,
+							"--",
+							"/bin/sh",
+							scriptPath,
+						]);
+					}
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
 
-			const newPaneId = split.stdout.trim();
-			const match = /^terminal_(\d+)$/.exec(newPaneId);
-			if (!match) {
-				return { status: null, error: "zellij action new-pane did not return a pane ID" };
-			}
-			const newPaneNum = Number.parseInt(match[1], 10);
-
-			await execPi.exec("zellij", ["action", "toggle-fullscreen", "-p", newPaneId]);
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("zellij", ["action", "list-panes", "--all", "--json"]);
-				if (check.code !== 0) return false;
-				try {
-					const panes = JSON.parse(check.stdout) as Array<{
-						id?: number;
-						is_plugin?: boolean;
-						exited?: boolean;
-					}>;
-					return panes.some((pane) => !pane.is_plugin && pane.id === newPaneNum && !pane.exited);
-				} catch {
-					return false;
-				}
-			});
-		},
+					const newPaneId = split.stdout.trim();
+					const match = /^terminal_(\d+)$/.exec(newPaneId);
+					if (!match) {
+						return { status: null, error: "zellij action new-pane did not return a pane ID" };
+					}
+					await ctx.pi.exec("zellij", ["action", "toggle-fullscreen", "-p", newPaneId]);
+					return { id: match[1] };
+				},
+				isAlive: async (paneNumStr) => {
+					const newPaneNum = Number.parseInt(paneNumStr, 10);
+					const check = await ctx.pi.exec("zellij", ["action", "list-panes", "--all", "--json"]);
+					if (check.code !== 0) return false;
+					try {
+						const panes = JSON.parse(check.stdout) as Array<{
+							id?: number;
+							is_plugin?: boolean;
+							exited?: boolean;
+						}>;
+						return panes.some((pane) => !pane.is_plugin && pane.id === newPaneNum && !pane.exited);
+					} catch {
+						return false;
+					}
+				},
+			}),
 	};
 }
 
@@ -445,72 +447,66 @@ async function detectCmux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	return {
 		name: "cmux",
 		target: surfaceId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-			);
-			const split = await execPi.exec("cmux", [
-				"--id-format",
-				"both",
-				"new-split",
-				"right",
-				"--surface",
-				surfaceId,
-				"--command",
-				`cd ${shQuote(cwd)} && exec /bin/sh ${shQuote(scriptPath)}`,
-				"--json",
-			]);
-			if (split.code !== 0) {
-				return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
-			}
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				open: async (scriptPath) => {
+					const split = await ctx.pi.exec("cmux", [
+						"--id-format",
+						"both",
+						"new-split",
+						"right",
+						"--surface",
+						surfaceId,
+						"--command",
+						`cd ${shQuote(ctx.cwd)} && exec /bin/sh ${shQuote(scriptPath)}`,
+						"--json",
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
 
-			let newSurfaceId: string | undefined;
-			try {
-				const parsed = JSON.parse(split.stdout) as {
-					surface_id?: string;
-					surface_ref?: string;
-				};
-				newSurfaceId = parsed?.surface_id || parsed?.surface_ref;
-			} catch {
-				// Handled below.
-			}
-			if (!newSurfaceId) {
-				return { status: null, error: "cmux new-split did not return a surface ID" };
-			}
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("cmux", ["--id-format", "both", "tree", "--all", "--json"]);
-				if (check.code !== 0) return false;
-				try {
-					const tree = JSON.parse(check.stdout) as {
-						windows?: Array<{
-							workspaces?: Array<{
-								panes?: Array<{
-									surfaces?: Array<{ id?: string; ref?: string }>;
+					let newSurfaceId: string | undefined;
+					try {
+						const parsed = JSON.parse(split.stdout) as {
+							surface_id?: string;
+							surface_ref?: string;
+						};
+						newSurfaceId = parsed?.surface_id || parsed?.surface_ref;
+					} catch {
+						// Handled below.
+					}
+					if (!newSurfaceId) {
+						return { status: null, error: "cmux new-split did not return a surface ID" };
+					}
+					return { id: newSurfaceId };
+				},
+				isAlive: async (newSurfaceId) => {
+					const check = await ctx.pi.exec("cmux", ["--id-format", "both", "tree", "--all", "--json"]);
+					if (check.code !== 0) return false;
+					try {
+						const tree = JSON.parse(check.stdout) as {
+							windows?: Array<{
+								workspaces?: Array<{
+									panes?: Array<{
+										surfaces?: Array<{ id?: string; ref?: string }>;
+									}>;
 								}>;
 							}>;
-						}>;
-					};
-					return (tree.windows ?? []).some((win) =>
-						(win.workspaces ?? []).some((ws) =>
-							(ws.panes ?? []).some((pane) =>
-								(pane.surfaces ?? []).some(
-									(surface) => surface.id === newSurfaceId || surface.ref === newSurfaceId,
+						};
+						return (tree.windows ?? []).some((win) =>
+							(win.workspaces ?? []).some((ws) =>
+								(ws.panes ?? []).some((pane) =>
+									(pane.surfaces ?? []).some(
+										(surface) => surface.id === newSurfaceId || surface.ref === newSurfaceId,
+									),
 								),
 							),
-						),
-					);
-				} catch {
-					return false;
-				}
-			});
-		},
+						);
+					} catch {
+						return false;
+					}
+				},
+			}),
 	};
 }
 
@@ -542,102 +538,72 @@ async function detectKitty(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	return {
 		name: "kitty",
 		target: windowId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-			);
-			const split = await execPi.exec("kitty", [
-				"@",
-				"--to",
-				listenOn,
-				"launch",
-				"--type=window",
-				"--location=vsplit",
-				`--cwd=${cwd}`,
-				`--match=window_id:${windowId}`,
-				...(process.env.PATH ? ["--env", `PATH=${process.env.PATH}`] : []),
-				"--",
-				"/bin/sh",
-				scriptPath,
-			]);
-			if (split.code !== 0) {
-				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
-			}
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				open: async (scriptPath) => {
+					const split = await ctx.pi.exec("kitty", [
+						"@",
+						"--to",
+						listenOn,
+						"launch",
+						"--type=window",
+						"--location=vsplit",
+						`--cwd=${ctx.cwd}`,
+						`--match=window_id:${windowId}`,
+						...(process.env.PATH ? ["--env", `PATH=${process.env.PATH}`] : []),
+						"--",
+						"/bin/sh",
+						scriptPath,
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
 
-			const newWindowId = split.stdout.trim();
-			if (!/^[1-9]\d*$/.test(newWindowId)) {
-				return { status: null, error: "kitty @ launch did not return a window ID" };
-			}
-			const newWindowNum = Number.parseInt(newWindowId, 10);
-
-			return waitForExitStatus(statusPath, async () => {
-				const check = await execPi.exec("kitty", [
-					"@",
-					"--to",
-					listenOn,
-					"ls",
-					"--match",
-					`id:${newWindowId}`,
-				]);
-				return check.code === 0 && kittyWindowExists(check.stdout, newWindowNum);
-			});
-		},
+					const newWindowId = split.stdout.trim();
+					if (!/^[1-9]\d*$/.test(newWindowId)) {
+						return { status: null, error: "kitty @ launch did not return a window ID" };
+					}
+					return { id: newWindowId };
+				},
+				isAlive: async (newWindowId) => {
+					const newWindowNum = Number.parseInt(newWindowId, 10);
+					const check = await ctx.pi.exec("kitty", [
+						"@",
+						"--to",
+						listenOn,
+						"ls",
+						"--match",
+						`id:${newWindowId}`,
+					]);
+					return check.code === 0 && kittyWindowExists(check.stdout, newWindowNum);
+				},
+			}),
 	};
 }
 
-const ITERM2_SESSION_EXISTS_JXA = `
-function run(argv) {
-  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
-  if (!targetId) return "false";
+const ITERM2_FIND_SESSION_JS = `
+function findItermSession(targetId, strict) {
   var app;
   try {
     app = Application("iTerm2");
   } catch (e) {
     try {
       app = Application("com.googlecode.iterm2");
-    } catch (_) {
-      return "false";
+    } catch (e2) {
+      if (strict) throw e2;
+      return null;
     }
   }
-  if (!app.running()) return "false";
+  if (!app.running()) {
+    if (strict) throw new Error("iTerm2 is not running");
+    return null;
+  }
   var windows = [];
-  try { windows = app.windows(); } catch (_) {}
-  for (var wi = 0; wi < windows.length; wi++) {
-    var tabs = [];
-    try { tabs = windows[wi].tabs(); } catch (_) {}
-    for (var ti = 0; ti < tabs.length; ti++) {
-      var sessions = [];
-      try { sessions = tabs[ti].sessions(); } catch (_) {}
-      for (var si = 0; si < sessions.length; si++) {
-        var sid = "";
-        try { sid = String(sessions[si].id() || ""); } catch (_) {}
-        if (sid === targetId) return "true";
-      }
-    }
+  if (strict) {
+    windows = app.windows();
+  } else {
+    try { windows = app.windows(); } catch (_) {}
   }
-  return "false";
-}
-`;
-
-const ITERM2_SPLIT_JXA = `
-function run(argv) {
-  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
-  var cmd = argv.length > 1 ? String(argv[1] || "") : "";
-  if (!targetId || !cmd) throw new Error("missing iTerm2 split arguments");
-  var app;
-  try {
-    app = Application("iTerm2");
-  } catch (e) {
-    app = Application("com.googlecode.iterm2");
-  }
-  if (!app.running()) throw new Error("iTerm2 is not running");
-  var windows = app.windows();
   for (var wi = 0; wi < windows.length; wi++) {
     var tabs = [];
     try { tabs = windows[wi].tabs(); } catch (_) {}
@@ -648,16 +614,32 @@ function run(argv) {
         var s = sessions[si];
         var sid = "";
         try { sid = String(s.id() || ""); } catch (_) {}
-        if (sid === targetId) {
-          var created = s.splitVerticallyWithSameProfile({ command: cmd });
-          if (!created) throw new Error("iTerm2 split did not return a session");
-          try { created.select(); } catch (_) {}
-          return String(created.id() || "");
-        }
+        if (sid === targetId) return s;
       }
     }
   }
-  throw new Error("iTerm2 session not found: " + targetId);
+  return null;
+}
+`;
+
+const ITERM2_SESSION_EXISTS_JXA = `${ITERM2_FIND_SESSION_JS}
+function run(argv) {
+  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
+  return targetId && findItermSession(targetId, false) ? "true" : "false";
+}
+`;
+
+const ITERM2_SPLIT_JXA = `${ITERM2_FIND_SESSION_JS}
+function run(argv) {
+  var targetId = argv.length > 0 ? String(argv[0] || "") : "";
+  var cmd = argv.length > 1 ? String(argv[1] || "") : "";
+  if (!targetId || !cmd) throw new Error("missing iTerm2 split arguments");
+  var s = findItermSession(targetId, true);
+  if (!s) throw new Error("iTerm2 session not found: " + targetId);
+  var created = s.splitVerticallyWithSameProfile({ command: cmd });
+  if (!created) throw new Error("iTerm2 split did not return a session");
+  try { created.select(); } catch (_) {}
+  return String(created.id() || "");
 }
 `;
 
@@ -695,52 +677,58 @@ async function detectIterm2(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 	return {
 		name: "iterm2",
 		target: sessionId,
-		runSplit: async ({ pi: execPi, cwd, reviewArgs, tempDir, annotationsPath, errorsPath }) => {
-			const statusPath = join(tempDir, "status");
-			const scriptPath = writeRunScript(
-				tempDir,
-				annotationsPath,
-				errorsPath,
-				statusPath,
-				[LUMIERE_BIN, ...reviewArgs],
-				process.env.EDITOR,
-				{ cwd, path: process.env.PATH },
-			);
-			const splitCommand = `/bin/sh ${iterm2QuoteCommandArg(scriptPath)}`;
-			const split = await execPi.exec("osascript", [
-				"-l",
-				"JavaScript",
-				"-e",
-				ITERM2_SPLIT_JXA,
-				"--",
-				sessionId,
-				splitCommand,
-			]);
-			if (split.code !== 0) {
-				return { status: split.code, error: split.stderr.trim() || split.stdout.trim() };
-			}
-			const newSessionId = normalizeIterm2SessionId(split.stdout);
-			if (!newSessionId) {
-				return { status: null, error: "iTerm2 split did not return a session ID" };
-			}
-			return waitForExitStatus(statusPath, () => iterm2SessionExists(execPi, newSessionId));
-		},
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				scriptOptions: { cwd: ctx.cwd, path: process.env.PATH },
+				open: async (scriptPath) => {
+					const splitCommand = `/bin/sh ${iterm2QuoteCommandArg(scriptPath)}`;
+					const split = await ctx.pi.exec("osascript", [
+						"-l",
+						"JavaScript",
+						"-e",
+						ITERM2_SPLIT_JXA,
+						"--",
+						sessionId,
+						splitCommand,
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
+					const newSessionId = normalizeIterm2SessionId(split.stdout);
+					if (!newSessionId) {
+						return { status: null, error: "iTerm2 split did not return a session ID" };
+					}
+					return { id: newSessionId };
+				},
+				isAlive: (newSessionId) => iterm2SessionExists(ctx.pi, newSessionId),
+			}),
 	};
 }
 
-function muxDetectors(
-	termProgram: string | undefined,
-): Array<(pi: ExtensionAPI) => Promise<DetectedMux | undefined>> {
-	switch (termProgram) {
-		case "herdr":
-			return [detectHerdr, detectZellij, detectTmux, detectCmux, detectRex, detectKitty, detectIterm2];
-		case "tmux":
-			return [detectTmux, detectZellij, detectHerdr, detectCmux, detectRex, detectKitty, detectIterm2];
-		case "rex":
-			return [detectZellij, detectRex, detectHerdr, detectTmux, detectCmux, detectKitty, detectIterm2];
-		default:
-			return [detectZellij, detectHerdr, detectTmux, detectCmux, detectRex, detectKitty, detectIterm2];
-	}
+type MuxDetector = (pi: ExtensionAPI) => Promise<DetectedMux | undefined>;
+
+const BASE_MUX_DETECTORS: MuxDetector[] = [
+	detectZellij,
+	detectHerdr,
+	detectTmux,
+	detectCmux,
+	detectRex,
+	detectKitty,
+	detectIterm2,
+];
+
+function muxDetectors(termProgram: string | undefined): MuxDetector[] {
+	const prioritized: Partial<Record<string, { detector: MuxDetector; index: number }>> = {
+		herdr: { detector: detectHerdr, index: 0 },
+		tmux: { detector: detectTmux, index: 0 },
+		// Zellij preserves outer TERM_PROGRAM=rex, so keep detectZellij ahead of detectRex.
+		rex: { detector: detectRex, index: 1 },
+	};
+	const match = termProgram ? prioritized[termProgram] : undefined;
+	if (!match) return BASE_MUX_DETECTORS;
+	const ordered = BASE_MUX_DETECTORS.filter((detector) => detector !== match.detector);
+	ordered.splice(match.index, 0, match.detector);
+	return ordered;
 }
 
 async function detectMux(pi: ExtensionAPI): Promise<DetectedMux | undefined> {

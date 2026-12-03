@@ -4,14 +4,14 @@
 
 use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 
 use serde_json::Value;
 
 use super::process::{agent_from_argv, canonical_agent_name, is_interactive_shell};
 use super::{
-    bracketed_paste, cwd_in_review_roots, is_known_agent, json_error_message, json_str,
-    run_cli_output, AgentHost, AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
+    bracketed_paste, cwd_in_review_roots, is_known_agent, join_location, json_str, run_cli_json,
+    run_cli_text, AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride,
 };
 
 #[derive(Clone, Debug)]
@@ -60,11 +60,11 @@ impl KittyCli {
             .filter(|value| !value.is_empty())
     }
 
-    fn run(listen_on: &str, args: &[&str], stdin_data: Option<&str>) -> Result<Output, String> {
+    fn command(listen_on: &str, args: &[&str]) -> Command {
         let mut command = Command::new("kitty");
         command.args(["@", "--to", listen_on]);
         command.args(args);
-        run_cli_output(&mut command, "kitty", stdin_data, CLI_TIMEOUT)
+        command
     }
 }
 
@@ -77,16 +77,10 @@ impl KittyTransport for KittyCli {
             Some(expr) => vec!["ls", "--match", expr],
             None => vec!["ls"],
         };
-        let Ok(output) = Self::run(&listen_on, &args, None) else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
-            return Vec::new();
-        };
-        windows_from_json(&value)
+        let mut command = Self::command(&listen_on, &args);
+        run_cli_json(&mut command, "kitty")
+            .map(|value| windows_from_json(&value))
+            .unwrap_or_default()
     }
 
     fn send_text(&self, window_id: u64, payload: &str) -> Result<(), String> {
@@ -97,19 +91,17 @@ impl KittyTransport for KittyCli {
             );
         };
         let match_expr = format!("id:{window_id}");
-        let output = Self::run(
+        let mut command = Self::command(
             &listen_on,
             &["send-text", "--match", &match_expr, "--stdin"],
+        );
+        run_cli_text(
+            &mut command,
+            "kitty",
             Some(payload),
-        )?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(json_error_message(
-                &output.stderr,
-                "kitty @ send-text failed",
-            ))
-        }
+            "kitty @ send-text failed",
+        )
+        .map(|_| ())
     }
 }
 
@@ -257,11 +249,7 @@ fn best_program_status(window: &KittyWindow, fg_app: Option<&'static str>) -> Op
             Some(((status_urgency(&state), index), resolved_app, state))
         })
         .max_by_key(|(rank, _, _)| *rank)
-        .map(|(_, app, state)| AgentStatus {
-            app: app.to_string(),
-            state,
-            updated_at: String::new(),
-        })
+        .map(|(_, app, state)| AgentStatus::new(app, state))
 }
 
 fn running_agent(window: &KittyWindow) -> Option<AgentStatus> {
@@ -272,11 +260,7 @@ fn running_agent(window: &KittyWindow) -> Option<AgentStatus> {
         }
     }
     let app = fg_app?;
-    Some(AgentStatus {
-        app: app.to_string(),
-        state: AgentState::Unknown,
-        updated_at: String::new(),
-    })
+    Some(AgentStatus::unknown(app))
 }
 
 fn effective_cwd(window: &KittyWindow) -> PathBuf {
@@ -300,11 +284,7 @@ fn location_for(window: &KittyWindow) -> String {
     } else {
         fallback.as_str()
     };
-    if !window.title.is_empty() && window.title != primary {
-        format!("{primary} / {}", window.title)
-    } else {
-        primary.to_string()
-    }
+    join_location(&[primary, &window.title], "")
 }
 
 fn to_target(window: KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
@@ -320,14 +300,14 @@ fn to_target(window: KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
 
 pub struct KittyHost<T = KittyCli> {
     transport: T,
-    current_window_id: Option<Option<u64>>,
+    current_window_id: EnvOverride,
 }
 
 impl KittyHost<KittyCli> {
     pub fn new() -> Self {
         Self {
             transport: KittyCli,
-            current_window_id: None,
+            current_window_id: EnvOverride::Env("KITTY_WINDOW_ID"),
         }
     }
 }
@@ -343,17 +323,14 @@ impl<T> KittyHost<T> {
     fn with_transport(transport: T, current_window_id: Option<u64>) -> Self {
         Self {
             transport,
-            current_window_id: Some(current_window_id),
+            current_window_id: EnvOverride::Fixed(current_window_id.map(|id| id.to_string())),
         }
     }
 
     fn self_window_id(&self) -> Option<u64> {
-        match &self.current_window_id {
-            Some(configured) => *configured,
-            None => std::env::var("KITTY_WINDOW_ID")
-                .ok()
-                .and_then(|value| parse_window_id(&value)),
-        }
+        self.current_window_id
+            .resolve()
+            .and_then(|value| parse_window_id(&value))
     }
 }
 
@@ -781,11 +758,7 @@ mod tests {
         }];
         assert_eq!(
             running_agent(&codex_with_stale_pi),
-            Some(AgentStatus {
-                app: "codex".to_string(),
-                state: AgentState::Unknown,
-                updated_at: String::new(),
-            })
+            Some(AgentStatus::unknown("codex"))
         );
 
         // 2. Omitted OSC 7501 `app` still applies to a recognized foreground agent (`blocked` guard).
@@ -800,11 +773,7 @@ mod tests {
         }];
         assert_eq!(
             running_agent(&omitted_app),
-            Some(AgentStatus {
-                app: "claude-code".to_string(),
-                state: AgentState::Blocked,
-                updated_at: String::new(),
-            })
+            Some(AgentStatus::new("claude-code", AgentState::Blocked))
         );
 
         // 3. Wrapped/SSH agent (`fg == None`) with coexisting live `working` and unseen `done`:
@@ -826,11 +795,7 @@ mod tests {
         ];
         assert_eq!(
             running_agent(&ssh_agent),
-            Some(AgentStatus {
-                app: "pi".to_string(),
-                state: AgentState::Working,
-                updated_at: String::new(),
-            })
+            Some(AgentStatus::new("pi", AgentState::Working))
         );
 
         // 4. Shell exit guard when `at_prompt == false` and an empty `cmdline` accompanies `-zsh`.

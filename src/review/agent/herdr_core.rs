@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::process::is_interactive_shell;
 use super::{
-    cwd_in_review_roots, is_known_agent, json_error_message, json_str, run_cli_output, AgentHost,
-    AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
+    cwd_in_review_roots, is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost,
+    AgentState, AgentStatus, AgentTarget, EnvOverride,
 };
 
 #[derive(Clone, Debug)]
@@ -45,11 +45,7 @@ impl HcCli {
     fn json(args: &[&str]) -> Option<Value> {
         let mut command = Command::new("hc");
         command.args(args);
-        let output = run_cli_output(&mut command, "hc", None, CLI_TIMEOUT).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&output.stdout).ok()
+        run_cli_json(&mut command, "hc")
     }
 }
 
@@ -68,12 +64,7 @@ impl HcTransport for HcCli {
     fn send_text(&self, target: &str, message: &str) -> Result<(), String> {
         let mut command = Command::new("hc");
         command.args(["send", "--json", "--", target, message]);
-        let output = run_cli_output(&mut command, "hc", None, CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(json_error_message(&output.stderr, "hc send failed"))
-        }
+        run_cli_text(&mut command, "hc", None, "hc send failed").map(|_| ())
     }
 }
 
@@ -129,11 +120,10 @@ fn running_agent(terminal: &HcTerminal) -> Option<AgentStatus> {
     if is_interactive_shell(foreground) {
         return None;
     }
-    Some(AgentStatus {
-        app: terminal.status_app.clone(),
-        state: AgentState::parse(&terminal.status_state),
-        updated_at: String::new(),
-    })
+    Some(AgentStatus::new(
+        terminal.status_app.clone(),
+        AgentState::parse(&terminal.status_state),
+    ))
 }
 
 fn to_target(terminal: HcTerminal) -> Option<AgentTarget> {
@@ -153,14 +143,14 @@ fn to_target(terminal: HcTerminal) -> Option<AgentTarget> {
 
 pub struct HerdrCoreHost<T = HcCli> {
     transport: T,
-    current_terminal_id: Option<Option<String>>,
+    current_terminal_id: EnvOverride,
 }
 
 impl HerdrCoreHost<HcCli> {
     pub fn new() -> Self {
         Self {
             transport: HcCli,
-            current_terminal_id: None,
+            current_terminal_id: EnvOverride::Env("HC_TERMINAL_ID"),
         }
     }
 }
@@ -176,16 +166,7 @@ impl<T> HerdrCoreHost<T> {
     fn with_transport(transport: T, current_terminal_id: Option<String>) -> Self {
         Self {
             transport,
-            current_terminal_id: Some(current_terminal_id),
-        }
-    }
-
-    fn self_terminal_id(&self) -> Option<String> {
-        match &self.current_terminal_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("HC_TERMINAL_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            current_terminal_id: EnvOverride::Fixed(current_terminal_id),
         }
     }
 }
@@ -196,7 +177,7 @@ impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
     }
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        let self_id = self.self_terminal_id();
+        let self_id = self.current_terminal_id.resolve();
         let mut ranked = Vec::new();
         for summary in self.transport.list_terminals() {
             if summary.state != "live"
@@ -242,7 +223,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::AgentLink;
+    use crate::review::agent::{json_error_message, AgentLink};
 
     struct FakeTransport {
         terminals: Mutex<Vec<HcTerminal>>,

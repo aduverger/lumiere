@@ -9,17 +9,10 @@ use serde_json::Value;
 
 use super::process::{agent_from_cmdline, is_interactive_shell};
 use super::{
-    cwd_in_review_roots, is_known_agent, json_str, run_cli_output, AgentHost, AgentState,
-    AgentStatus, AgentTarget, CLI_TIMEOUT,
+    any_env_set, cwd_in_review_roots, is_known_agent, join_location, json_str, run_cli_json,
+    run_cli_text, AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, SessionScope,
+    TARGET_ID_SEP,
 };
-
-const TARGET_ID_SEP: char = '\x1f';
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum ZellijSession {
-    Current,
-    Named(String),
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ZellijProgramStatus {
@@ -48,58 +41,38 @@ impl ZellijPane {
 }
 
 trait ZellijTransport: Send + Sync {
-    fn sessions(&self) -> Vec<ZellijSession>;
-    fn list_panes(&self, session: &ZellijSession) -> Vec<ZellijPane>;
-    fn send_text(
-        &self,
-        session: &ZellijSession,
-        pane_id: &str,
-        message: &str,
-    ) -> Result<(), String>;
+    fn sessions(&self) -> Vec<SessionScope>;
+    fn list_panes(&self, session: &SessionScope) -> Vec<ZellijPane>;
+    fn send_text(&self, session: &SessionScope, pane_id: &str, message: &str)
+        -> Result<(), String>;
 }
 
 #[derive(Clone, Copy, Default)]
 pub struct ZellijCli;
 
 impl ZellijCli {
-    fn command(session: &ZellijSession, args: &[&str]) -> Command {
+    fn command(session: &SessionScope, args: &[&str]) -> Command {
         let mut command = Command::new("zellij");
-        if let ZellijSession::Named(name) = session {
+        if let Some(name) = session.as_named() {
             command.args(["--session", name]);
         }
         command.args(args);
         command
     }
 
-    fn run(session: &ZellijSession, args: &[&str], fallback_error: &str) -> Result<String, String> {
+    fn run(session: &SessionScope, args: &[&str], fallback_error: &str) -> Result<String, String> {
         let mut command = Self::command(session, args);
-        let output = run_cli_output(&mut command, "zellij", None, CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                fallback_error.to_string()
-            } else {
-                stderr
-            })
-        }
-    }
-
-    fn has_current_session_env() -> bool {
-        ["ZELLIJ", "ZELLIJ_SESSION_NAME"]
-            .into_iter()
-            .any(|key| std::env::var_os(key).is_some_and(|value| !value.is_empty()))
+        run_cli_text(&mut command, "zellij", None, fallback_error)
     }
 }
 
 impl ZellijTransport for ZellijCli {
-    fn sessions(&self) -> Vec<ZellijSession> {
-        if Self::has_current_session_env() {
-            return vec![ZellijSession::Current];
+    fn sessions(&self) -> Vec<SessionScope> {
+        if any_env_set(&["ZELLIJ", "ZELLIJ_SESSION_NAME"]) {
+            return vec![SessionScope::Current];
         }
         let Ok(stdout) = Self::run(
-            &ZellijSession::Current,
+            &SessionScope::Current,
             &["list-sessions", "--no-formatting"],
             "",
         ) else {
@@ -108,19 +81,16 @@ impl ZellijTransport for ZellijCli {
         parse_sessions(&stdout)
     }
 
-    fn list_panes(&self, session: &ZellijSession) -> Vec<ZellijPane> {
-        let Ok(stdout) = Self::run(session, &["action", "list-panes", "--all", "--json"], "")
-        else {
-            return Vec::new();
-        };
-        serde_json::from_str::<Value>(&stdout)
+    fn list_panes(&self, session: &SessionScope) -> Vec<ZellijPane> {
+        let mut command = Self::command(session, &["action", "list-panes", "--all", "--json"]);
+        run_cli_json(&mut command, "zellij")
             .map(|value| panes_from(&value))
             .unwrap_or_default()
     }
 
     fn send_text(
         &self,
-        session: &ZellijSession,
+        session: &SessionScope,
         pane_id: &str,
         message: &str,
     ) -> Result<(), String> {
@@ -138,7 +108,7 @@ impl ZellijTransport for ZellijCli {
     }
 }
 
-fn parse_sessions(output: &str) -> Vec<ZellijSession> {
+fn parse_sessions(output: &str) -> Vec<SessionScope> {
     output
         .lines()
         .filter_map(|line| {
@@ -147,7 +117,7 @@ fn parse_sessions(output: &str) -> Vec<ZellijSession> {
                 return None;
             }
             let name = trimmed.split(" [Created").next().unwrap_or(trimmed).trim();
-            (!name.is_empty()).then(|| ZellijSession::Named(name.to_string()))
+            (!name.is_empty()).then(|| SessionScope::Named(name.to_string()))
         })
         .collect()
 }
@@ -203,22 +173,6 @@ fn normalize_pane_id(raw: &str) -> Option<String> {
         .map(|id| format!("terminal_{id}"))
 }
 
-fn encode_target_id(session: &ZellijSession, pane_id: &str) -> String {
-    match session {
-        ZellijSession::Current => pane_id.to_string(),
-        ZellijSession::Named(name) => format!("{name}{TARGET_ID_SEP}{pane_id}"),
-    }
-}
-
-fn decode_target_id(id: &str) -> (ZellijSession, &str) {
-    match id.split_once(TARGET_ID_SEP) {
-        Some((session, pane_id)) if !session.is_empty() => {
-            (ZellijSession::Named(session.to_string()), pane_id)
-        }
-        _ => (ZellijSession::Current, id),
-    }
-}
-
 /// Resolves a running agent from OSC 7501 `program_status` (when not back in an interactive shell)
 /// or falls back to foreground `pane_command` inspection with `AgentState::Unknown`.
 fn running_agent(pane: &ZellijPane) -> Option<(u64, AgentStatus)> {
@@ -238,14 +192,7 @@ fn running_agent(pane: &ZellijPane) -> Option<(u64, AgentStatus)> {
                     cmdline_agent?.to_string()
                 };
                 let state = AgentState::parse(&entry.state.to_ascii_lowercase());
-                Some((
-                    entry.updated_ms,
-                    AgentStatus {
-                        app,
-                        state,
-                        updated_at: String::new(),
-                    },
-                ))
+                Some((entry.updated_ms, AgentStatus::new(app, state)))
             })
             .max_by_key(|(updated_ms, _)| *updated_ms);
         if best_status.is_some() {
@@ -254,44 +201,23 @@ fn running_agent(pane: &ZellijPane) -> Option<(u64, AgentStatus)> {
     }
 
     let app = cmdline_agent?;
-    Some((
-        0,
-        AgentStatus {
-            app: app.to_string(),
-            state: AgentState::Unknown,
-            updated_at: String::new(),
-        },
-    ))
+    Some((0, AgentStatus::unknown(app)))
 }
 
-fn location_for(session: &ZellijSession, pane: &ZellijPane) -> String {
-    let session_label = match session {
-        ZellijSession::Named(name) => name.as_str(),
-        ZellijSession::Current => "",
-    };
+fn location_for(session: &SessionScope, pane: &ZellijPane) -> String {
+    let session_label = session.as_named().unwrap_or_default();
     let pane_label = if !pane.tab_name.is_empty() {
         pane.tab_name.as_str()
-    } else if !pane.title.is_empty() {
+    } else {
         pane.title.as_str()
-    } else {
-        ""
     };
-    let joined = [session_label, pane_label]
-        .into_iter()
-        .filter(|part| !part.is_empty())
-        .collect::<Vec<_>>()
-        .join(" / ");
-    if joined.is_empty() {
-        pane.pane_id()
-    } else {
-        joined
-    }
+    join_location(&[session_label, pane_label], &pane.pane_id())
 }
 
-fn to_target(session: &ZellijSession, pane: ZellijPane) -> Option<(u64, bool, AgentTarget)> {
+fn to_target(session: &SessionScope, pane: ZellijPane) -> Option<(u64, bool, AgentTarget)> {
     let (updated_ms, status) = running_agent(&pane)?;
     let pane_id = pane.pane_id();
-    let id = encode_target_id(session, &pane_id);
+    let id = session.encode(&pane_id);
     let location = location_for(session, &pane);
     let is_focused = pane.is_focused;
     Some((
@@ -308,14 +234,14 @@ fn to_target(session: &ZellijSession, pane: ZellijPane) -> Option<(u64, bool, Ag
 
 pub struct ZellijHost<T = ZellijCli> {
     transport: T,
-    current_pane_id: Option<Option<String>>,
+    current_pane_id: EnvOverride,
 }
 
 impl ZellijHost<ZellijCli> {
     pub fn new() -> Self {
         Self {
             transport: ZellijCli,
-            current_pane_id: None,
+            current_pane_id: EnvOverride::Env("ZELLIJ_PANE_ID"),
         }
     }
 }
@@ -331,24 +257,20 @@ impl<T> ZellijHost<T> {
     fn with_transport(transport: T, current_pane_id: Option<String>) -> Self {
         Self {
             transport,
-            current_pane_id: Some(current_pane_id),
+            current_pane_id: EnvOverride::Fixed(current_pane_id),
         }
     }
 
     fn self_pane_id(&self) -> Option<String> {
-        let raw = match &self.current_pane_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("ZELLIJ_PANE_ID")
-                .ok()
-                .filter(|value| !value.is_empty()),
-        }?;
-        normalize_pane_id(&raw)
+        self.current_pane_id
+            .resolve()
+            .and_then(|raw| normalize_pane_id(&raw))
     }
 }
 
 fn find_pane(
     transport: &impl ZellijTransport,
-    session: &ZellijSession,
+    session: &SessionScope,
     pane_id: &str,
 ) -> Option<ZellijPane> {
     transport
@@ -367,7 +289,7 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
             for pane in self.transport.list_panes(&session) {
-                if session == ZellijSession::Current
+                if session == SessionScope::Current
                     && self_pane.as_deref() == Some(pane.pane_id().as_str())
                 {
                     continue;
@@ -386,7 +308,7 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         if target_hint.contains(TARGET_ID_SEP) {
-            let (session, raw_pane_id) = decode_target_id(target_hint);
+            let (session, raw_pane_id) = SessionScope::decode(target_hint);
             let pane_id = normalize_pane_id(raw_pane_id)?;
             let pane = find_pane(&self.transport, &session, &pane_id)?;
             return to_target(&session, pane).map(|(_, _, target)| target);
@@ -403,14 +325,14 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let (session, raw_pane_id) = decode_target_id(id);
+        let (session, raw_pane_id) = SessionScope::decode(id);
         let pane_id = normalize_pane_id(raw_pane_id)?;
         let pane = find_pane(&self.transport, &session, &pane_id)?;
         running_agent(&pane).map(|(_, status)| status)
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        let (session, raw_pane_id) = decode_target_id(id);
+        let (session, raw_pane_id) = SessionScope::decode(id);
         let pane_id = normalize_pane_id(raw_pane_id)
             .ok_or_else(|| format!("invalid zellij pane id: {raw_pane_id}"))?;
         self.transport.send_text(&session, &pane_id, message)
@@ -426,7 +348,7 @@ mod tests {
     use crate::review::agent::AgentLink;
 
     struct FakeTransport {
-        sessions: Vec<ZellijSession>,
+        sessions: Vec<SessionScope>,
         panes: Mutex<HashMap<String, Vec<ZellijPane>>>,
         sent: Mutex<Vec<(String, String, String)>>,
     }
@@ -434,42 +356,39 @@ mod tests {
     impl FakeTransport {
         fn current(panes: Vec<ZellijPane>) -> Self {
             Self {
-                sessions: vec![ZellijSession::Current],
+                sessions: vec![SessionScope::Current],
                 panes: Mutex::new(HashMap::from([(String::new(), panes)])),
                 sent: Mutex::new(Vec::new()),
             }
         }
 
-        fn key(session: &ZellijSession) -> String {
-            match session {
-                ZellijSession::Current => String::new(),
-                ZellijSession::Named(name) => name.clone(),
-            }
+        fn key(session: &SessionScope) -> &str {
+            session.as_named().unwrap_or_default()
         }
     }
 
     impl ZellijTransport for FakeTransport {
-        fn sessions(&self) -> Vec<ZellijSession> {
+        fn sessions(&self) -> Vec<SessionScope> {
             self.sessions.clone()
         }
 
-        fn list_panes(&self, session: &ZellijSession) -> Vec<ZellijPane> {
+        fn list_panes(&self, session: &SessionScope) -> Vec<ZellijPane> {
             self.panes
                 .lock()
                 .unwrap()
-                .get(&Self::key(session))
+                .get(Self::key(session))
                 .cloned()
                 .unwrap_or_default()
         }
 
         fn send_text(
             &self,
-            session: &ZellijSession,
+            session: &SessionScope,
             pane_id: &str,
             message: &str,
         ) -> Result<(), String> {
             self.sent.lock().unwrap().push((
-                Self::key(session),
+                Self::key(session).to_string(),
                 pane_id.to_string(),
                 message.to_string(),
             ));
@@ -603,8 +522,8 @@ mod tests {
         // `<session>\x1fterminal_<id>`, and route prompts back to the matching session.
         let named_transport = FakeTransport {
             sessions: vec![
-                ZellijSession::Named("idle-shell".to_string()),
-                ZellijSession::Named("work".to_string()),
+                SessionScope::Named("idle-shell".to_string()),
+                SessionScope::Named("work".to_string()),
             ],
             panes: Mutex::new(HashMap::from([
                 (
@@ -644,8 +563,8 @@ my work [Created 12m ago] (current)
         assert_eq!(
             parse_sessions(sessions_output),
             vec![
-                ZellijSession::Named("alpha".to_string()),
-                ZellijSession::Named("my work".to_string()),
+                SessionScope::Named("alpha".to_string()),
+                SessionScope::Named("my work".to_string()),
             ]
         );
 

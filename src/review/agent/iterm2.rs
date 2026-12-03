@@ -9,27 +9,39 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use super::process::ProcessSnapshot;
+use super::process::{capture_process_cwds, ProcessSnapshot};
 use super::{
-    bracketed_paste, cwd_in_review_roots, json_error_message, json_str, run_cli_output, AgentHost,
-    AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
+    bracketed_paste, cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text,
+    AgentHost, AgentStatus, AgentTarget, EnvOverride,
 };
 
-const LIST_SESSIONS_JXA: &str = r#"
-function run(argv) {
-  var includeMetadata = argv.length === 0 || argv[0] !== "0";
-  var targetId = argv.length > 1 ? String(argv[1] || "") : "";
+const ITERM2_APP_HELPER_JXA: &str = r#"
+function findItermApp(strict) {
   var app;
   try {
     app = Application("iTerm2");
   } catch (e) {
     try {
       app = Application("com.googlecode.iterm2");
-    } catch (_) {
-      return "[]";
+    } catch (e2) {
+      if (strict) throw e2;
+      return null;
     }
   }
-  if (!app.running()) return "[]";
+  if (!app.running()) {
+    if (strict) throw new Error("iTerm2 is not running");
+    return null;
+  }
+  return app;
+}
+"#;
+
+const LIST_SESSIONS_JXA: &str = r#"
+function run(argv) {
+  var includeMetadata = argv.length === 0 || argv[0] !== "0";
+  var targetId = argv.length > 1 ? String(argv[1] || "") : "";
+  var app = findItermApp(false);
+  if (!app) return "[]";
   var currentWindowId = null;
   if (!targetId) {
     try {
@@ -128,13 +140,7 @@ function run(argv) {
   ObjC.import("Foundation");
   var targetId = argv.length > 0 ? String(argv[0] || "") : "";
   if (!targetId) throw new Error("missing iTerm2 session id");
-  var app;
-  try {
-    app = Application("iTerm2");
-  } catch (e) {
-    app = Application("com.googlecode.iterm2");
-  }
-  if (!app.running()) throw new Error("iTerm2 is not running");
+  var app = findItermApp(true);
   var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
   var nsText = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
   var text = nsText && !nsText.isNil() ? ObjC.unwrap(nsText) : "";
@@ -184,15 +190,12 @@ trait Iterm2Transport: Send + Sync {
 pub struct Iterm2Cli;
 
 impl Iterm2Cli {
-    fn run_jxa(
-        script: &str,
-        args: &[&str],
-        stdin_data: Option<&str>,
-    ) -> Result<std::process::Output, String> {
+    fn jxa_command(body: &str, args: &[&str]) -> Command {
+        let script = format!("{ITERM2_APP_HELPER_JXA}\n{body}");
         let mut command = Command::new("osascript");
-        command.args(["-l", "JavaScript", "-e", script, "--"]);
+        command.args(["-l", "JavaScript", "-e", &script, "--"]);
         command.args(args);
-        run_cli_output(&mut command, "osascript", stdin_data, CLI_TIMEOUT)
+        command
     }
 }
 
@@ -203,16 +206,10 @@ impl Iterm2Transport for Iterm2Cli {
             Some(id) => vec![include_flag, id],
             None => vec![include_flag],
         };
-        let Ok(output) = Self::run_jxa(LIST_SESSIONS_JXA, &args, None) else {
-            return Vec::new();
-        };
-        if !output.status.success() {
-            return Vec::new();
-        }
-        let Ok(value) = serde_json::from_slice::<Value>(&output.stdout) else {
-            return Vec::new();
-        };
-        sessions_from_json(&value)
+        let mut command = Self::jxa_command(LIST_SESSIONS_JXA, &args);
+        run_cli_json(&mut command, "osascript")
+            .map(|value| sessions_from_json(&value))
+            .unwrap_or_default()
     }
 
     fn process_snapshot(&self) -> ProcessSnapshot {
@@ -220,35 +217,18 @@ impl Iterm2Transport for Iterm2Cli {
     }
 
     fn process_cwds(&self, pids: &[u32]) -> HashMap<u32, PathBuf> {
-        if pids.is_empty() {
-            return HashMap::new();
-        }
-        let pid_list = pids
-            .iter()
-            .map(u32::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut command = Command::new("lsof");
-        command.args(["-a", "-d", "cwd", "-Ffn", "-p", &pid_list]);
-        let Ok(output) = run_cli_output(&mut command, "lsof", None, CLI_TIMEOUT) else {
-            return HashMap::new();
-        };
-        if output.stdout.is_empty() {
-            return HashMap::new();
-        }
-        parse_lsof_cwds(&String::from_utf8_lossy(&output.stdout))
+        capture_process_cwds(pids)
     }
 
     fn send_text(&self, session_id: &str, payload: &str) -> Result<(), String> {
-        let output = Self::run_jxa(SEND_TEXT_JXA, &[session_id], Some(payload))?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(json_error_message(
-                &output.stderr,
-                "osascript iTerm2 write failed",
-            ))
-        }
+        let mut command = Self::jxa_command(SEND_TEXT_JXA, &[session_id]);
+        run_cli_text(
+            &mut command,
+            "osascript",
+            Some(payload),
+            "osascript iTerm2 write failed",
+        )
+        .map(|_| ())
     }
 }
 
@@ -288,29 +268,6 @@ fn sessions_from_json(value: &Value) -> Vec<Iterm2Session> {
         .collect()
 }
 
-fn parse_lsof_cwds(output: &str) -> HashMap<u32, PathBuf> {
-    let mut cwds = HashMap::new();
-    let mut current_pid: Option<u32> = None;
-    let mut in_cwd = false;
-
-    for line in output.lines() {
-        if let Some(pid_str) = line.strip_prefix('p') {
-            current_pid = pid_str.trim().parse::<u32>().ok();
-            in_cwd = false;
-        } else if let Some(fd) = line.strip_prefix('f') {
-            in_cwd = fd.trim() == "cwd";
-        } else if let Some(path) = line.strip_prefix('n') {
-            if in_cwd && !path.is_empty() {
-                if let Some(pid) = current_pid {
-                    cwds.insert(pid, PathBuf::from(path));
-                }
-            }
-            in_cwd = false;
-        }
-    }
-    cwds
-}
-
 fn running_agent(
     session: &Iterm2Session,
     snapshot: &ProcessSnapshot,
@@ -320,41 +277,23 @@ fn running_agent(
     }
     let tty = session.tty.as_deref()?;
     let (app, pid) = snapshot.foreground_agent_with_pid(None, Some(tty))?;
-    Some((
-        AgentStatus {
-            app: app.to_string(),
-            state: AgentState::Unknown,
-            updated_at: String::new(),
-        },
-        pid,
-    ))
+    Some((AgentStatus::unknown(app), pid))
 }
 
 fn location_for(session: &Iterm2Session) -> String {
-    let primary = if !session.tab_title.is_empty() {
-        session.tab_title.as_str()
-    } else if !session.name.is_empty() {
-        session.name.as_str()
-    } else {
-        session.id.as_str()
-    };
-    if !session.name.is_empty() && session.name != primary {
-        format!("{primary} / {}", session.name)
-    } else {
-        primary.to_string()
-    }
+    join_location(&[&session.tab_title, &session.name], &session.id)
 }
 
 pub struct Iterm2Host<T = Iterm2Cli> {
     transport: T,
-    current_session_id: Option<Option<String>>,
+    current_session_id: EnvOverride,
 }
 
 impl Iterm2Host<Iterm2Cli> {
     pub fn new() -> Self {
         Self {
             transport: Iterm2Cli,
-            current_session_id: None,
+            current_session_id: EnvOverride::Env("ITERM_SESSION_ID"),
         }
     }
 }
@@ -370,16 +309,14 @@ impl<T> Iterm2Host<T> {
     fn with_transport(transport: T, current_session_id: Option<String>) -> Self {
         Self {
             transport,
-            current_session_id: Some(current_session_id),
+            current_session_id: EnvOverride::Fixed(current_session_id),
         }
     }
 
     fn self_session_id(&self) -> Option<String> {
-        let raw = match &self.current_session_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("ITERM_SESSION_ID").ok(),
-        }?;
-        normalize_session_id(&raw).map(str::to_string)
+        self.current_session_id
+            .resolve()
+            .and_then(|raw| normalize_session_id(&raw).map(str::to_string))
     }
 }
 
@@ -591,7 +528,7 @@ mod tests {
     }
 
     #[test]
-    fn test_normalizes_iterm_session_ids_and_parses_lsof_cwds() {
+    fn test_normalizes_iterm_session_ids() {
         assert_eq!(
             normalize_session_id("w0t0p1:11111111-2222-3333-4444-555555555555"),
             Some("11111111-2222-3333-4444-555555555555")
@@ -602,26 +539,6 @@ mod tests {
         );
         assert_eq!(normalize_session_id("w0t0p1:"), None);
         assert_eq!(normalize_session_id("   "), None);
-
-        let lsof_output = "\
-p210
-fcwd
-n/Users/alice/my repo/work
-p410
-ftxt
-n/usr/bin/codex
-fcwd
-n/Users/alice/my repo/work/api
-";
-        let cwds = parse_lsof_cwds(lsof_output);
-        assert_eq!(
-            cwds.get(&210),
-            Some(&PathBuf::from("/Users/alice/my repo/work"))
-        );
-        assert_eq!(
-            cwds.get(&410),
-            Some(&PathBuf::from("/Users/alice/my repo/work/api"))
-        );
     }
 
     #[test]

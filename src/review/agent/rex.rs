@@ -6,11 +6,9 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    bracketed_paste, cwd_in_review_roots, is_known_agent, json_str, run_cli_output, AgentHost,
-    AgentState, AgentStatus, AgentTarget, CLI_TIMEOUT,
+    bracketed_paste, cwd_in_review_roots, is_known_agent, json_str, run_cli_json, run_cli_text,
+    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, TARGET_ID_SEP,
 };
-
-const TARGET_ID_SEP: char = '\x1f';
 
 const PANES_SCRIPT: &str = r#"
 local session = rex.session_id
@@ -76,11 +74,7 @@ impl RexCli {
     fn json(args: &[&str]) -> Option<Value> {
         let mut command = Self::command(args);
         command.arg("--json");
-        let output = run_cli_output(&mut command, "rex", None, CLI_TIMEOUT).ok()?;
-        if !output.status.success() {
-            return None;
-        }
-        serde_json::from_slice(&output.stdout).ok()
+        run_cli_json(&mut command, "rex")
     }
 
     fn panes(session: &str, only_block: Option<&str>) -> Vec<RexPane> {
@@ -96,12 +90,7 @@ impl RexCli {
 
     fn run(args: &[&str], input: Option<&str>) -> Result<(), String> {
         let mut command = Self::command(args);
-        let output = run_cli_output(&mut command, "rex", input, CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(())
-        } else {
-            Err(String::from_utf8_lossy(&output.stderr).trim().to_string())
-        }
+        run_cli_text(&mut command, "rex", input, "rex failed").map(|_| ())
     }
 }
 
@@ -178,39 +167,41 @@ fn decode_target_id(id: &str) -> Option<(&str, &str)> {
 
 /// Only statuses reported by the current foreground PID count so exited agents never
 /// let comments get pasted into an interactive shell.
-fn running_agent(pane: &RexPane) -> Option<AgentStatus> {
+fn running_agent(pane: &RexPane) -> Option<(String, AgentStatus)> {
     let record = pane.statuses.iter().find(|status| {
         is_known_agent(&status.app)
             && status.owner_pid.is_some()
             && status.owner_pid == pane.foreground_pid
     })?;
-    Some(AgentStatus {
-        app: record.app.clone(),
-        state: AgentState::parse(&record.state),
-        updated_at: record.updated_at.clone(),
-    })
+    Some((
+        record.updated_at.clone(),
+        AgentStatus::new(record.app.clone(), AgentState::parse(&record.state)),
+    ))
 }
 
-fn to_target(session: &RexSession, pane: RexPane) -> Option<AgentTarget> {
-    let status = running_agent(&pane)?;
-    Some(AgentTarget {
-        id: encode_target_id(&session.id, &pane.block),
-        location: session.label.clone(),
-        cwd: pane.cwd,
-        status,
-    })
+fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget)> {
+    let (updated_at, status) = running_agent(&pane)?;
+    Some((
+        updated_at,
+        AgentTarget {
+            id: encode_target_id(&session.id, &pane.block),
+            location: session.label.clone(),
+            cwd: pane.cwd,
+            status,
+        },
+    ))
 }
 
 pub struct RexHost<T = RexCli> {
     transport: T,
-    current_session: Option<Option<String>>,
+    current_session: EnvOverride,
 }
 
 impl RexHost<RexCli> {
     pub fn new() -> Self {
         Self {
             transport: RexCli,
-            current_session: None,
+            current_session: EnvOverride::Env("REX_SESSION"),
         }
     }
 }
@@ -226,14 +217,7 @@ impl<T> RexHost<T> {
     fn with_transport(transport: T, current_session: Option<String>) -> Self {
         Self {
             transport,
-            current_session: Some(current_session),
-        }
-    }
-
-    fn active_session(&self) -> Option<String> {
-        match &self.current_session {
-            Some(configured) => configured.clone(),
-            None => std::env::var("REX_SESSION").ok(),
+            current_session: EnvOverride::Fixed(current_session),
         }
     }
 }
@@ -244,22 +228,24 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
     }
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        let mut targets = Vec::new();
+        let mut ranked = Vec::new();
         for session in self.transport.sessions() {
             for pane in self.transport.terminal_panes(&session.id) {
-                let target = to_target(&session, pane)
-                    .filter(|target| cwd_in_review_roots(&target.cwd, review_roots));
-                targets.extend(target);
+                if let Some((updated_at, target)) = to_target(&session, pane) {
+                    if cwd_in_review_roots(&target.cwd, review_roots) {
+                        ranked.push((updated_at, target));
+                    }
+                }
             }
         }
-        targets.sort_by(|a, b| b.status.updated_at.cmp(&a.status.updated_at));
-        targets
+        ranked.sort_by(|a, b| b.0.cmp(&a.0));
+        ranked.into_iter().map(|(_, target)| target).collect()
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         let (session_id, block) = match decode_target_id(target_hint) {
             Some((session, block)) => (session.to_string(), block),
-            None => (self.active_session()?, target_hint),
+            None => (self.current_session.resolve()?, target_hint),
         };
         let session = RexSession {
             id: session_id.clone(),
@@ -268,6 +254,7 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
         self.transport
             .terminal_pane(&session_id, block)
             .and_then(|pane| to_target(&session, pane))
+            .map(|(_, target)| target)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
@@ -276,6 +263,7 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
             .terminal_pane(session, block)
             .as_ref()
             .and_then(running_agent)
+            .map(|(_, status)| status)
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -529,7 +517,8 @@ mod tests {
         let panes = panes_from(&panes);
         assert_eq!(panes.len(), 2);
         assert_eq!(panes[0].cwd, PathBuf::from("/work/api"));
-        let agent = running_agent(&panes[0]).unwrap();
+        let (updated_at, agent) = running_agent(&panes[0]).unwrap();
+        assert_eq!(updated_at, "2026-11-23T16:18:13Z");
         assert_eq!(
             (agent.app.as_str(), agent.state),
             ("pi", AgentState::Working)

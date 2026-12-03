@@ -6,10 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::process::{canonical_agent_name, ProcessSnapshot};
-use super::{
-    cwd_in_review_roots, run_cli_output, AgentHost, AgentState, AgentStatus, AgentTarget,
-    CLI_TIMEOUT,
-};
+use super::{cwd_in_review_roots, run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride};
 
 const FIELD_SEP: char = '\t';
 const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}:#{window_name}\t#{pane_current_path}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_command}\t#{pane_dead}\t#{pane_active}\t#{window_active}\t#{window_activity}";
@@ -48,17 +45,7 @@ impl TmuxCli {
     ) -> Result<String, String> {
         let mut command = Command::new("tmux");
         command.args(args);
-        let output = run_cli_output(&mut command, "tmux", stdin_data, CLI_TIMEOUT)?;
-        if output.status.success() {
-            Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-        } else {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            Err(if stderr.is_empty() {
-                fallback_error.to_string()
-            } else {
-                stderr
-            })
-        }
+        run_cli_text(&mut command, "tmux", stdin_data, fallback_error)
     }
 }
 
@@ -166,11 +153,7 @@ fn running_agent(pane: &TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentSta
     let app = snapshot
         .foreground_agent(pane.pid, Some(&pane.tty))
         .or_else(|| canonical_agent_name(&pane.current_command))?;
-    Some(AgentStatus {
-        app: app.to_string(),
-        state: AgentState::Unknown,
-        updated_at: String::new(),
-    })
+    Some(AgentStatus::unknown(app))
 }
 
 fn to_target(pane: TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentTarget> {
@@ -190,14 +173,14 @@ fn to_target(pane: TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentTarget> 
 
 pub struct TmuxHost<T = TmuxCli> {
     transport: T,
-    current_pane_id: Option<Option<String>>,
+    current_pane_id: EnvOverride,
 }
 
 impl TmuxHost<TmuxCli> {
     pub fn new() -> Self {
         Self {
             transport: TmuxCli,
-            current_pane_id: None,
+            current_pane_id: EnvOverride::Env("TMUX_PANE"),
         }
     }
 }
@@ -213,16 +196,7 @@ impl<T> TmuxHost<T> {
     fn with_transport(transport: T, current_pane_id: Option<String>) -> Self {
         Self {
             transport,
-            current_pane_id: Some(current_pane_id),
-        }
-    }
-
-    fn self_pane_id(&self) -> Option<String> {
-        match &self.current_pane_id {
-            Some(configured) => configured.clone(),
-            None => std::env::var("TMUX_PANE")
-                .ok()
-                .filter(|value| !value.is_empty()),
+            current_pane_id: EnvOverride::Fixed(current_pane_id),
         }
     }
 }
@@ -233,15 +207,23 @@ impl<T: TmuxTransport> AgentHost for TmuxHost<T> {
     }
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        let self_id = self.self_pane_id();
+        let self_id = self.current_pane_id.resolve();
+        let candidates: Vec<TmuxPane> = self
+            .transport
+            .list_panes()
+            .into_iter()
+            .filter(|pane| {
+                !pane.dead
+                    && self_id.as_deref() != Some(pane.pane_id.as_str())
+                    && cwd_in_review_roots(&pane.cwd, review_roots)
+            })
+            .collect();
+        if candidates.is_empty() {
+            return Vec::new();
+        }
         let snapshot = self.transport.process_snapshot();
         let mut ranked = Vec::new();
-        for pane in self.transport.list_panes() {
-            if self_id.as_deref() == Some(pane.pane_id.as_str())
-                || !cwd_in_review_roots(&pane.cwd, review_roots)
-            {
-                continue;
-            }
+        for pane in candidates {
             let rank = (pane.window_activity, pane.window_active, pane.pane_active);
             if let Some(target) = to_target(pane, &snapshot) {
                 ranked.push((rank, target));
@@ -253,12 +235,18 @@ impl<T: TmuxTransport> AgentHost for TmuxHost<T> {
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         let pane = self.transport.get_pane(target_hint)?;
+        if pane.dead {
+            return None;
+        }
         let snapshot = self.transport.process_snapshot();
         to_target(pane, &snapshot)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
         let pane = self.transport.get_pane(id)?;
+        if pane.dead {
+            return None;
+        }
         let snapshot = self.transport.process_snapshot();
         running_agent(&pane, &snapshot)
     }
@@ -279,6 +267,7 @@ mod tests {
         panes: Mutex<Vec<TmuxPane>>,
         ps_output: Mutex<String>,
         sent: Mutex<Vec<(String, String)>>,
+        ps_calls: Mutex<usize>,
     }
 
     impl FakeTransport {
@@ -287,6 +276,7 @@ mod tests {
                 panes: Mutex::new(panes),
                 ps_output: Mutex::new(ps_output.to_string()),
                 sent: Mutex::new(Vec::new()),
+                ps_calls: Mutex::new(0),
             }
         }
     }
@@ -306,6 +296,7 @@ mod tests {
         }
 
         fn process_snapshot(&self) -> ProcessSnapshot {
+            *self.ps_calls.lock().unwrap() += 1;
             ProcessSnapshot::parse(&self.ps_output.lock().unwrap())
         }
 
@@ -483,6 +474,11 @@ mod tests {
         );
         assert!(!link.is_attached());
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
+
+        // Empty or dead pane results short-circuit before spawning `ps`.
+        let empty_host = TmuxHost::with_transport(FakeTransport::with(Vec::new(), ""), None);
+        assert!(empty_host.list_agents(&[PathBuf::from("/work")]).is_empty());
+        assert_eq!(*empty_host.transport.ps_calls.lock().unwrap(), 0);
     }
 
     #[test]

@@ -1,38 +1,42 @@
 //! Portable POSIX foreground-process inspection shared by process-based multiplexer hosts.
 
-use std::collections::HashSet;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{run_cli_output, CLI_TIMEOUT};
 
+// (alias, canonical_name, match_as_package_dir)
+const KNOWN_AGENTS: &[(&str, &str, bool)] = &[
+    ("pi", "pi", false),
+    ("pi-coding-agent", "pi", true),
+    ("claude", "claude-code", false),
+    ("claude-code", "claude-code", true),
+    ("agy", "antigravity", false),
+    ("antigravity", "antigravity", true),
+    ("codex", "codex", true),
+    ("opencode", "opencode", true),
+    ("hermes", "hermes", true),
+    ("grok", "grok", false),
+    ("grok-build", "grok-build", true),
+];
+
+pub(super) fn is_known_agent(app: &str) -> bool {
+    KNOWN_AGENTS.iter().any(|(alias, _, _)| *alias == app)
+}
+
 pub(super) fn canonical_agent_name(raw: &str) -> Option<&'static str> {
-    let trimmed = raw.trim().trim_start_matches('-');
-    let base = trimmed.rsplit('/').next().unwrap_or(trimmed);
-    match base.to_ascii_lowercase().as_str() {
-        "pi" | "pi-coding-agent" => Some("pi"),
-        "claude" | "claude-code" => Some("claude-code"),
-        "agy" | "antigravity" => Some("antigravity"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "hermes" => Some("hermes"),
-        "grok" => Some("grok"),
-        "grok-build" => Some("grok-build"),
-        _ => None,
-    }
+    let base = executable_basename(raw);
+    KNOWN_AGENTS
+        .iter()
+        .find_map(|(alias, canonical, _)| (*alias == base).then_some(*canonical))
 }
 
 fn canonical_package_dir_name(component: &str) -> Option<&'static str> {
-    match component.to_ascii_lowercase().as_str() {
-        "pi-coding-agent" => Some("pi"),
-        "claude-code" => Some("claude-code"),
-        "antigravity" => Some("antigravity"),
-        "codex" => Some("codex"),
-        "opencode" => Some("opencode"),
-        "hermes" => Some("hermes"),
-        "grok-build" => Some("grok-build"),
-        _ => None,
-    }
+    let lowered = component.to_ascii_lowercase();
+    KNOWN_AGENTS
+        .iter()
+        .find_map(|(alias, canonical, as_dir)| (*as_dir && *alias == lowered).then_some(*canonical))
 }
 
 fn executable_basename(token: &str) -> String {
@@ -288,6 +292,49 @@ impl ProcessSnapshot {
     }
 }
 
+pub(super) fn capture_process_cwds(pids: &[u32]) -> HashMap<u32, PathBuf> {
+    if pids.is_empty() {
+        return HashMap::new();
+    }
+    let pid_list = pids
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut command = Command::new("lsof");
+    command.args(["-a", "-d", "cwd", "-Ffn", "-p", &pid_list]);
+    let Ok(output) = run_cli_output(&mut command, "lsof", None, CLI_TIMEOUT) else {
+        return HashMap::new();
+    };
+    if output.stdout.is_empty() {
+        return HashMap::new();
+    }
+    parse_lsof_cwds(&String::from_utf8_lossy(&output.stdout))
+}
+
+pub(super) fn parse_lsof_cwds(output: &str) -> HashMap<u32, PathBuf> {
+    let mut cwds = HashMap::new();
+    let mut current_pid: Option<u32> = None;
+    let mut in_cwd = false;
+
+    for line in output.lines() {
+        if let Some(pid_str) = line.strip_prefix('p') {
+            current_pid = pid_str.trim().parse::<u32>().ok();
+            in_cwd = false;
+        } else if let Some(fd) = line.strip_prefix('f') {
+            in_cwd = fd.trim() == "cwd";
+        } else if let Some(path) = line.strip_prefix('n') {
+            if in_cwd && !path.is_empty() {
+                if let Some(pid) = current_pid {
+                    cwds.insert(pid, PathBuf::from(path));
+                }
+            }
+            in_cwd = false;
+        }
+    }
+    cwds
+}
+
 fn parse_ps_line(line: &str) -> Option<ProcessEntry> {
     let trimmed = line.trim_start();
     let (pid_str, rest) = split_next_field(trimmed)?;
@@ -416,5 +463,34 @@ mod tests {
         // Fallback by PID tree when TTY is absent.
         assert_eq!(snapshot.foreground_agent(Some(300), None), Some("codex"));
         assert_eq!(snapshot.foreground_agent(Some(200), None), None);
+    }
+
+    #[test]
+    fn test_known_agent_registry_and_lsof_cwd_parsing() {
+        assert!(is_known_agent("pi"));
+        assert!(is_known_agent("pi-coding-agent"));
+        assert!(is_known_agent("claude-code"));
+        assert!(!is_known_agent("/usr/bin/pi"));
+        assert!(!is_known_agent("cargo"));
+
+        let lsof_output = "\
+p210
+fcwd
+n/Users/alice/my repo/work
+p410
+ftxt
+n/usr/bin/codex
+fcwd
+n/Users/alice/my repo/work/api
+";
+        let cwds = parse_lsof_cwds(lsof_output);
+        assert_eq!(
+            cwds.get(&210),
+            Some(&PathBuf::from("/Users/alice/my repo/work"))
+        );
+        assert_eq!(
+            cwds.get(&410),
+            Some(&PathBuf::from("/Users/alice/my repo/work/api"))
+        );
     }
 }
