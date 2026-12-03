@@ -19,7 +19,7 @@ Lumiere reads `~/.config/lumiere/lumiere.config.json` by default, or the path su
 | `theme` | `string` | auto-detected | Color theme name (see table below) |
 | `wrap` | `boolean` | `false` | Soft-wrap long diff lines instead of horizontal scrolling |
 | `view` | `"hunks" \| "full"` | `"hunks"` | Default diff view mode (`z` toggles interactively) |
-| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "tmux" \| "zellij" \| "none"` | `"auto"` | Multiplexer host used for live coding-agent integration |
+| `agent_host` | `"auto" \| "rex" \| "herdr" \| "herdr-core" \| "hc" \| "tmux" \| "zellij" \| "cmux" \| "none"` | `"auto"` | Multiplexer host used for live coding-agent integration |
 
 A missing default config file is silently ignored. A malformed JSON file or a missing explicit `--config` path is reported as a clear error on startup.
 
@@ -58,4 +58,5 @@ Theme names are matched case-insensitively (hyphens and underscores are intercha
 | `HC_TERMINAL_ID`, `HC_TERMINAL_SOCKET` | Active Herdr Core (`hc`) terminal address and socket for auto-detection and `herdr-app` `/lumiere` splits |
 | `TMUX`, `TMUX_PANE` | Active tmux server socket and pane ID for auto-detection and `/lumiere` splits |
 | `ZELLIJ`, `ZELLIJ_SESSION_NAME`, `ZELLIJ_PANE_ID` | Active Zellij session and pane ID for auto-detection and `/lumiere` splits |
+| `CMUX_SURFACE_ID`, `CMUX_SOCKET_PATH`, `CMUX_WORKSPACE_ID` | Active cmux surface, socket, and workspace IDs for auto-detection and `/lumiere` splits |
 | `LUMIERE_BIN` | Override binary path used by the `pi-extension/` `/lumiere` command |

@@ -1,6 +1,7 @@
 //! Host-agnostic coding agent integration: `AgentHost` abstraction, non-blocking
 //! background discovery/polling via `AgentWorker`, and safe message delivery.
 
+pub mod cmux;
 pub mod herdr;
 pub mod herdr_core;
 mod process;
@@ -160,6 +161,8 @@ pub enum AgentHostKind {
     Tmux,
     /// Zellij multiplexer
     Zellij,
+    /// cmux multiplexer (macOS)
+    Cmux,
     /// Disable live agent integration
     None,
 }
@@ -226,6 +229,9 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     if is_set("TMUX") {
         return Some(AgentHostKind::Tmux);
     }
+    if is_set("CMUX_SURFACE_ID") || is_set("CMUX_SOCKET_PATH") || is_set("CMUX_WORKSPACE_ID") {
+        return Some(AgentHostKind::Cmux);
+    }
     if is_set("REX_SESSION") || is_set("REX_BLOCK") {
         return Some(AgentHostKind::Rex);
     }
@@ -246,6 +252,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
         AgentHostKind::HerdrCore => Arc::new(herdr_core::HerdrCoreHost::new()),
         AgentHostKind::Tmux => Arc::new(tmux::TmuxHost::new()),
         AgentHostKind::Zellij => Arc::new(zellij::ZellijHost::new()),
+        AgentHostKind::Cmux => Arc::new(cmux::CmuxHost::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -953,6 +960,31 @@ mod tests {
             Some(AgentHostKind::Herdr)
         );
 
+        assert_eq!(
+            detect(&[
+                ("CMUX_SURFACE_ID", "surface:1"),
+                ("TERM_PROGRAM", "ghostty")
+            ]),
+            Some(AgentHostKind::Cmux)
+        );
+        assert_eq!(
+            detect(&[("CMUX_SOCKET_PATH", "/tmp/cmux.sock")]),
+            Some(AgentHostKind::Cmux)
+        );
+        // Inner muxes nested inside cmux win over inherited CMUX_* variables.
+        assert_eq!(
+            detect(&[
+                ("CMUX_SURFACE_ID", "surface:1"),
+                ("TMUX", "/tmp/tmux-1000/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[("CMUX_SURFACE_ID", "surface:1"), ("ZELLIJ", "0")]),
+            Some(AgentHostKind::Zellij)
+        );
+
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
         assert_eq!(
@@ -961,6 +993,7 @@ mod tests {
         );
         assert_eq!(resolve_host(Some(AgentHostKind::Tmux)).name(), "tmux");
         assert_eq!(resolve_host(Some(AgentHostKind::Zellij)).name(), "zellij");
+        assert_eq!(resolve_host(Some(AgentHostKind::Cmux)).name(), "cmux");
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

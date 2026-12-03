@@ -115,7 +115,7 @@ Live coding-agent integration is decoupled from any single terminal or multiplex
 - **`AgentTarget` / `AgentStatus` / `AgentState`** represent an opaque host-owned target ID, human-readable location label, working directory, app name, and semantic state (`Idle`, `Working`, `Blocked`, `Done`, `Error`, `Other`, `Unknown`).
 - **`AgentLink`** owns attachment state, `Blocked` send refusal, prompt formatting, and control-character stripping without importing any host-specific types.
 - **`AgentHostKind` & `resolve_host()`** select the active host with precedence `--agent-host` CLI flag → `agent_host` config → environment auto-detection (`HC_TERMINAL_ID`/`HC_TERMINAL_SOCKET` first unless `HERDR_ENV=1`, then `TERM_PROGRAM` for `herdr`/`tmux`, then `ZELLIJ`/`ZELLIJ_SESSION_NAME` ahead of inherited `TERM_PROGRAM=rex`, then remaining mux-specific env vars) → `NoopHost`.
-- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), `HerdrCoreHost` (`src/review/agent/herdr_core.rs`), `TmuxHost` (`src/review/agent/tmux.rs`), and `ZellijHost` (`src/review/agent/zellij.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, bracketed-paste helpers (`src/review/agent/mod.rs`), and foreground-process/command helpers (`src/review/agent/process.rs`).
+- **Built-in hosts:** `RexHost` (`src/review/agent/rex.rs`), `HerdrHost` (`src/review/agent/herdr.rs`), `HerdrCoreHost` (`src/review/agent/herdr_core.rs`), `TmuxHost` (`src/review/agent/tmux.rs`), `ZellijHost` (`src/review/agent/zellij.rs`), and `CmuxHost` (`src/review/agent/cmux.rs`) share bounded-timeout CLI execution, CWD root matching, JSON error extraction, bracketed-paste helpers (`src/review/agent/mod.rs`), and foreground-process/command helpers (`src/review/agent/process.rs`).
 
 ### Non-blocking `AgentWorker`
 
@@ -154,3 +154,9 @@ Shelling out to a multiplexer CLI takes tens to hundreds of milliseconds. To kee
 - Discovery calls `zellij action list-panes --all --json` for the active session (or iterates active non-exited sessions from `zellij list-sessions --no-formatting` when invoked from outside Zellij), skipping plugins, exited panes, Lumiere's own `ZELLIJ_PANE_ID`, and panes outside `review_roots`.
 - Each pane uses hybrid detection: when `pane_command` is not an interactive shell, live OSC 7501 `program_status` entries (Zellij 0.46+, PascalCase states normalized to lowercase) provide full `AgentState` and `blocked` guards; otherwise `agent_from_cmdline` inspects `pane_command` directly with `AgentState::Unknown`. Candidates are ordered by `(updated_ms, is_focused)` descending.
 - Delivery pastes via `zellij action paste -p <pane_id> -- <message>` (native bracketed paste preserving newlines) followed by `zellij action write -p <pane_id> 13` (Enter).
+
+### cmux host discovery & delivery (`src/review/agent/cmux.rs`)
+
+- Discovery runs `cmux --id-format both tree --all --json` paired with per-window `cmux --id-format both list-workspaces --json` (`current_directory`) and one POSIX `ps` snapshot (`src/review/agent/process.rs`) to match terminal surfaces (`type == "terminal"`) whose TTY foreground process is a recognized coding agent and whose workspace directory falls inside `review_roots`, excluding `CMUX_SURFACE_ID`.
+- Candidates are ordered by `(workspace_selected, focused, selected)` descending and carry `AgentState::Unknown`. Target hints accept either surface UUIDs or refs (e.g. `surface:2`) and resolve to the canonical surface UUID. Refresh (`inspect_agent`) queries `tree` only without re-fetching workspace CWDs.
+- Delivery pipes the review prompt via stdin to `cmux paste --surface <id> --submit -`, using cmux's native Cmd+V bracketed-paste path and server-side Draft/Dialog guard.

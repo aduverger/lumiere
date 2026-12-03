@@ -106,6 +106,11 @@ mod tests {
             build_from(&settings_file).expect("zellij").agent_host,
             Some(AgentHostKind::Zellij)
         );
+        std::fs::write(&settings_file, r#"{"agent_host": "cmux"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("cmux").agent_host,
+            Some(AgentHostKind::Cmux)
+        );
 
         std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
         assert!(matches!(
