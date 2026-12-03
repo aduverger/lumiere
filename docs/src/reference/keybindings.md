@@ -31,6 +31,7 @@ Press <kbd>?</kbd> anywhere inside Lumiere to open the interactive shortcut shee
 | <kbd>h</kbd> / <kbd>l</kbd> or <kbd>Left</kbd> / <kbd>Right</kbd> | Scroll horizontally |
 | <kbd>Enter</kbd> | Open file in diff view, or collapse and expand a folder |
 | <kbd>Space</kbd> | Toggle viewed status for a file or entire folder |
+| <kbd>u</kbd> | Toggle unviewed files only / all files (works from any panel) |
 
 ## Diff view
 

@@ -47,6 +47,14 @@ fn lines_are_selected(state: &AppState) -> bool {
 }
 
 fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
+    if visible_height == 0 || state.sidebar_visible.is_empty() {
+        state.sidebar_scroll = 0;
+        return;
+    }
+    let max_scroll = state.sidebar_visible_len().saturating_sub(visible_height);
+    if state.sidebar_scroll > max_scroll {
+        state.sidebar_scroll = max_scroll;
+    }
     if state.sidebar_selected >= state.sidebar_scroll + visible_height {
         state.sidebar_scroll = state.sidebar_selected.saturating_sub(visible_height) + 1;
     } else if state.sidebar_selected < state.sidebar_scroll {
@@ -115,9 +123,9 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
     let sidebar_width = (term_width / 4).clamp(20, 35) as usize;
     let inner_width = sidebar_width.saturating_sub(1);
     let max_label = state
-        .sidebar_items
+        .sidebar_visible
         .iter()
-        .map(|item| match item {
+        .map(|&idx| match &state.sidebar_items[idx] {
             SidebarItem::Directory { name, depth, .. } | SidebarItem::File { name, depth, .. } => {
                 depth * 2 + 4 + name.chars().count()
             }
@@ -1253,6 +1261,20 @@ impl<'a> App<'a> {
                     "full file"
                 });
             }
+            KeyCode::Char('u') => {
+                let unviewed_only = !self.state.unviewed_only;
+                self.state.set_unviewed_only(unviewed_only);
+                ensure_sidebar_visible(
+                    &mut self.state,
+                    term_size.height.saturating_sub(5) as usize,
+                );
+                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+                self.set_notice(if unviewed_only {
+                    "unviewed files only"
+                } else {
+                    "all files"
+                });
+            }
             KeyCode::Char('w') => {
                 if self.pr_info.is_none() {
                     self.state.watching = !self.state.watching;
@@ -1469,24 +1491,56 @@ impl<'a> App<'a> {
     }
 
     fn select_adjacent_file(&mut self, forward: bool, term_height: u16) {
-        if self.state.file_diffs.is_empty() {
+        if self.state.file_diffs.is_empty() || self.state.sidebar_visible.is_empty() {
             return;
         }
-        let found = if forward {
-            ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len()).find_map(|idx| {
-                match self.state.sidebar_item_at_visible(idx) {
-                    Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
-                    _ => None,
+        let current_visible = self
+            .state
+            .sidebar_visible_index_for_file(self.state.current_file)
+            .is_some();
+        let found =
+            if current_visible {
+                if forward {
+                    ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len()).find_map(
+                        |idx| match self.state.sidebar_item_at_visible(idx) {
+                            Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
+                            _ => None,
+                        },
+                    )
+                } else {
+                    (0..self.state.sidebar_selected).rev().find_map(|idx| {
+                        match self.state.sidebar_item_at_visible(idx) {
+                            Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
+                            _ => None,
+                        }
+                    })
                 }
-            })
-        } else {
-            (0..self.state.sidebar_selected).rev().find_map(|idx| {
-                match self.state.sidebar_item_at_visible(idx) {
-                    Some(SidebarItem::File { file_index, .. }) => Some((idx, *file_index)),
-                    _ => None,
+            } else if let Some(current_item_idx) = self
+                .state
+                .sidebar_item_index_for_file(self.state.current_file)
+            {
+                let visible_files = self.state.sidebar_visible.iter().enumerate().filter_map(
+                    |(vis_idx, &item_idx)| match &self.state.sidebar_items[item_idx] {
+                        SidebarItem::File { file_index, .. } => {
+                            Some((vis_idx, item_idx, *file_index))
+                        }
+                        _ => None,
+                    },
+                );
+                if forward {
+                    visible_files
+                        .filter(|&(_, item_idx, _)| item_idx > current_item_idx)
+                        .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
+                        .next()
+                } else {
+                    visible_files
+                        .filter(|&(_, item_idx, _)| item_idx < current_item_idx)
+                        .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
+                        .next_back()
                 }
-            })
-        };
+            } else {
+                None
+            };
         if let Some((visible_idx, file_index)) = found {
             self.state.sidebar_selected = visible_idx;
             self.state.select_file_loaded(file_index, self.backend);
@@ -1498,12 +1552,10 @@ impl<'a> App<'a> {
         if self.state.file_diffs.is_empty() {
             return;
         }
+        let sidebar_visible_height = term_height.saturating_sub(5) as usize;
         if self.state.focused_panel == FocusedPanel::Sidebar {
-            let Some(selected) = self
-                .state
-                .sidebar_item_at_visible(self.state.sidebar_selected)
-                .cloned()
-            else {
+            let prev_selected = self.state.sidebar_selected;
+            let Some(selected) = self.state.sidebar_item_at_visible(prev_selected).cloned() else {
                 return;
             };
             match selected {
@@ -1540,31 +1592,45 @@ impl<'a> App<'a> {
                     }
                 }
             }
+            if self.state.unviewed_only && !self.state.sidebar_visible.is_empty() {
+                self.state.sidebar_selected =
+                    prev_selected.min(self.state.sidebar_visible.len() - 1);
+                ensure_sidebar_visible(&mut self.state, sidebar_visible_height);
+            }
         } else {
             let current_file = self.state.current_file;
             let filename = self.state.file_diffs[current_file].filename.clone();
             let now_viewed = !self.state.viewed_files.contains(&current_file);
-            self.state
-                .set_files_viewed(&[current_file], now_viewed, Some(self.backend));
-            if now_viewed {
-                let next_unviewed = ((self.state.sidebar_selected + 1)
-                    ..self.state.sidebar_visible_len())
-                    .chain(0..self.state.sidebar_selected)
+            let next_unviewed = if now_viewed && !self.state.sidebar_visible.is_empty() {
+                ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len())
+                    .chain(0..=self.state.sidebar_selected)
                     .find_map(|visible_idx| {
                         let item_idx = self.state.sidebar_visible[visible_idx];
                         match &self.state.sidebar_items[item_idx] {
                             SidebarItem::File { file_index, .. }
-                                if !self.state.viewed_files.contains(file_index) =>
+                                if *file_index != current_file
+                                    && !self.state.viewed_files.contains(file_index) =>
                             {
-                                Some((visible_idx, *file_index))
+                                Some(*file_index)
                             }
                             _ => None,
                         }
-                    });
-                if let Some((idx, file_idx)) = next_unviewed {
+                    })
+            } else {
+                None
+            };
+            self.state
+                .set_files_viewed(&[current_file], now_viewed, Some(self.backend));
+            if let Some(file_idx) = next_unviewed {
+                self.state.select_file_loaded(file_idx, self.backend);
+                if let Some(idx) = self.state.sidebar_visible_index_for_file(file_idx) {
                     self.state.sidebar_selected = idx;
-                    self.state.select_file_loaded(file_idx, self.backend);
-                    ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+                    ensure_sidebar_visible(&mut self.state, sidebar_visible_height);
+                }
+            } else if !now_viewed {
+                if let Some(idx) = self.state.sidebar_visible_index_for_file(current_file) {
+                    self.state.sidebar_selected = idx;
+                    ensure_sidebar_visible(&mut self.state, sidebar_visible_height);
                 }
             }
             self.sync_pr_file_viewed(&filename, now_viewed);

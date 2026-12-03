@@ -42,6 +42,7 @@ pub fn help_sections() -> Vec<KeyBindSection> {
                 bind("h/l or left/right", "Scroll horizontally"),
                 bind("enter", "Open file in diff view / toggle directory"),
                 bind("space", "Toggle file as viewed"),
+                bind("u", "Unviewed files only / all files"),
             ],
         },
         KeyBindSection {
@@ -80,10 +81,7 @@ pub fn help_sections() -> Vec<KeyBindSection> {
                 bind("alt+enter / ctrl+s", "In a comment: save and queue"),
                 bind("shift+enter / ctrl+j", "In a comment: new line"),
                 bind("x", "Resolve / reopen the thread here"),
-                bind(
-                    "I",
-                    "List threads (enter opens, g jumps, x resolves, r shows resolved)",
-                ),
+                bind("I", "List threads"),
                 bind("s", "Send queued comments (exits if no agent)"),
             ],
         },

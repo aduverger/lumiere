@@ -730,6 +730,9 @@ fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
                 state.viewed_files.insert(idx);
             }
         }
+        if state.unviewed_only {
+            state.rebuild_sidebar_visible();
+        }
     }
 }
 
@@ -1694,5 +1697,124 @@ mod tests {
             reopened.state.viewed_hunks.get("b.rs"),
             Some(&std::collections::HashSet::from([1]))
         );
+    }
+
+    #[test]
+    fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
+        let dir = TempDir::new().unwrap();
+        let p = dir.path();
+        git(p, &["init"]);
+        git(p, &["config", "user.email", "test@example.com"]);
+        git(p, &["config", "user.name", "Test User"]);
+        std::fs::create_dir_all(p.join("dir")).unwrap();
+        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "z.rs"] {
+            std::fs::write(p.join(path), "old\n").unwrap();
+        }
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "init"]);
+        for path in ["a.rs", "dir/x.rs", "dir/y.rs", "z.rs"] {
+            std::fs::write(p.join(path), "new\n").unwrap();
+        }
+
+        let backend = GitBackend::new(p).unwrap();
+        let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+            root: p.to_path_buf(),
+        });
+        let mut app = test_app(&backend, host, p);
+        let screen = Rect::new(0, 0, 120, 30);
+        let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+        fn current_name<'a>(app: &'a App<'_>) -> &'a str {
+            app.state.file_diffs[app.state.current_file]
+                .filename
+                .as_str()
+        }
+        let buffer_text = |terminal: &Terminal<TestBackend>| -> String {
+            let buf = terminal.backend().buffer();
+            (0..buf.area.height)
+                .map(|y| {
+                    (0..buf.area.width)
+                        .map(|x| buf[(x, y)].symbol())
+                        .collect::<String>()
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        assert_eq!(current_name(&app), "a.rs");
+
+        // Press `u` from DiffView to enable unviewed-only filter.
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+        assert!(app.state.unviewed_only);
+        assert_eq!(
+            app.notice.as_ref().map(|(m, _)| m.as_str()),
+            Some("unviewed files only")
+        );
+
+        // Mark `a.rs` viewed (`Space`): advances to `dir/x.rs` and hides `a.rs`.
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert_eq!(current_name(&app), "dir/x.rs");
+        app.draw(&mut terminal).unwrap();
+        let rendered = buffer_text(&terminal);
+        assert!(rendered.contains("3/4 unviewed"), "{rendered}");
+
+        // Mark `dir/x.rs` viewed (`Space`): advances to `dir/y.rs` without skipping it.
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert_eq!(current_name(&app), "dir/y.rs");
+
+        // Jump via file picker to viewed `dir/x.rs` while filter stays on; `Alt+k` goes to `dir/y.rs`, `Alt+j` does nothing (`a.rs` is viewed).
+        let x_idx = app
+            .state
+            .file_diffs
+            .iter()
+            .position(|d| d.filename == "dir/x.rs")
+            .unwrap();
+        app.state.select_file_loaded(x_idx, &backend);
+        assert!(app.state.unviewed_only);
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::ALT), screen);
+        assert_eq!(current_name(&app), "dir/x.rs");
+        app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+        assert_eq!(current_name(&app), "dir/y.rs");
+
+        // Focus sidebar, mark `dir/y.rs` viewed: `dir` disappears and cursor stays on `z.rs`.
+        app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+        app.state.sidebar_selected = app
+            .state
+            .sidebar_visible_index_for_file(
+                app.state
+                    .file_diffs
+                    .iter()
+                    .position(|d| d.filename == "dir/y.rs")
+                    .unwrap(),
+            )
+            .unwrap();
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(matches!(
+            app.state.sidebar_item_at_visible(app.state.sidebar_selected),
+            Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "z.rs"
+        ));
+
+        // Mark final unviewed file (`z.rs`) viewed: sidebar shows placeholder and navigation is safe.
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(app.state.sidebar_visible.is_empty());
+        app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+        app.draw(&mut terminal).unwrap();
+        let empty_rendered = buffer_text(&terminal);
+        assert!(empty_rendered.contains("0/4 unviewed"), "{empty_rendered}");
+        assert!(
+            empty_rendered.contains("All files viewed"),
+            "{empty_rendered}"
+        );
+        assert!(empty_rendered.contains("u to show all"), "{empty_rendered}");
+
+        // Press `u` again: restores all files and notice.
+        app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+        assert!(!app.state.unviewed_only);
+        assert_eq!(
+            app.notice.as_ref().map(|(m, _)| m.as_str()),
+            Some("all files")
+        );
+        assert_eq!(app.state.sidebar_visible.len(), 5);
     }
 }
