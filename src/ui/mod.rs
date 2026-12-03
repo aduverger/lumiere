@@ -1808,6 +1808,14 @@ mod tests {
         );
         assert!(empty_rendered.contains("u to show all"), "{empty_rendered}");
 
+        // Unmarking the current viewed file from DiffView makes it reappear in the filtered sidebar.
+        app.handle_event(key(KeyCode::Char('2'), KeyModifiers::NONE), screen);
+        app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+        assert!(matches!(
+            app.state.sidebar_item_at_visible(app.state.sidebar_selected),
+            Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "dir/y.rs"
+        ));
+
         // Press `u` again: restores all files and notice.
         app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
         assert!(!app.state.unviewed_only);
