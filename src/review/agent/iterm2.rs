@@ -17,7 +17,7 @@ use super::{
 
 const LIST_SESSIONS_JXA: &str = r#"
 function run(argv) {
-  var includePaths = argv.length === 0 || argv[0] !== "0";
+  var includeMetadata = argv.length === 0 || argv[0] !== "0";
   var targetId = argv.length > 1 ? String(argv[1] || "") : "";
   var app;
   try {
@@ -31,39 +31,51 @@ function run(argv) {
   }
   if (!app.running()) return "[]";
   var currentWindowId = null;
-  try {
-    var cw = app.currentWindow();
-    if (cw) currentWindowId = cw.id();
-  } catch (_) {}
+  if (!targetId) {
+    try {
+      var cw = app.currentWindow();
+      if (cw) currentWindowId = cw.id();
+    } catch (_) {}
+  }
   var out = [];
   var windows = [];
   try { windows = app.windows(); } catch (_) {}
   for (var wi = 0; wi < windows.length; wi++) {
     var win = windows[wi];
     var winActive = false;
-    try {
-      var winId = win.id();
-      winActive = (currentWindowId !== null && winId === currentWindowId) || Boolean(win.frontmost());
-    } catch (_) {}
     var currentTabIndex = null;
-    try {
-      var ct = win.currentTab();
-      if (ct) currentTabIndex = ct.index();
-    } catch (_) {}
+    if (!targetId) {
+      try {
+        if (currentWindowId !== null) {
+          winActive = win.id() === currentWindowId;
+        } else {
+          winActive = Boolean(win.frontmost());
+        }
+      } catch (_) {}
+      try {
+        var ct = win.currentTab();
+        if (ct) currentTabIndex = ct.index();
+      } catch (_) {}
+    }
     var tabs = [];
     try { tabs = win.tabs(); } catch (_) {}
     for (var ti = 0; ti < tabs.length; ti++) {
       var tab = tabs[ti];
-      var tabIndex = null;
       var tabTitle = "";
-      try { tabIndex = tab.index(); } catch (_) {}
-      try { tabTitle = String(tab.title() || ""); } catch (_) {}
-      var tabActive = currentTabIndex !== null && tabIndex === currentTabIndex;
+      var tabActive = false;
       var currentSessionId = null;
-      try {
-        var cs = tab.currentSession();
-        if (cs) currentSessionId = String(cs.id() || "");
-      } catch (_) {}
+      if (includeMetadata) {
+        try { tabTitle = String(tab.title() || ""); } catch (_) {}
+      }
+      if (!targetId) {
+        var tabIndex = null;
+        try { tabIndex = tab.index(); } catch (_) {}
+        tabActive = currentTabIndex !== null && tabIndex === currentTabIndex;
+        try {
+          var cs = tab.currentSession();
+          if (cs) currentSessionId = String(cs.id() || "");
+        } catch (_) {}
+      }
       var sessions = [];
       try { sessions = tab.sessions(); } catch (_) {}
       for (var si = 0; si < sessions.length; si++) {
@@ -75,20 +87,27 @@ function run(argv) {
         var name = "";
         var tty = "";
         var path = "";
+        var resolvedTabTitle = tabTitle;
         var atPrompt = false;
-        try { name = String(s.name() || ""); } catch (_) {}
         try { tty = String(s.tty() || ""); } catch (_) {}
-        if (includePaths) {
+        try { atPrompt = Boolean(s.isAtShellPrompt()); } catch (_) {}
+        if (includeMetadata) {
+          try { name = String(s.name() || ""); } catch (_) {}
           try {
             var p = s.variable({ named: "path" });
             if (p) path = String(p);
           } catch (_) {}
+          if (!resolvedTabTitle) {
+            try {
+              var t = s.variable({ named: "tab.title" });
+              if (t) resolvedTabTitle = String(t);
+            } catch (_) {}
+          }
         }
-        try { atPrompt = Boolean(s.isAtShellPrompt()); } catch (_) {}
         out.push({
           id: sid,
           name: name,
-          tab_title: tabTitle,
+          tab_title: resolvedTabTitle,
           tty: tty,
           path: path,
           window_active: winActive,
@@ -118,12 +137,14 @@ function run(argv) {
   if (!app.running()) throw new Error("iTerm2 is not running");
   var data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
   var nsText = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
-  var text = nsText ? ObjC.unwrap(nsText) : "";
+  var text = nsText && !nsText.isNil() ? ObjC.unwrap(nsText) : "";
   var windows = app.windows();
   for (var wi = 0; wi < windows.length; wi++) {
-    var tabs = windows[wi].tabs();
+    var tabs = [];
+    try { tabs = windows[wi].tabs(); } catch (_) {}
     for (var ti = 0; ti < tabs.length; ti++) {
-      var sessions = tabs[ti].sessions();
+      var sessions = [];
+      try { sessions = tabs[ti].sessions(); } catch (_) {}
       for (var si = 0; si < sessions.length; si++) {
         var s = sessions[si];
         var sid = "";
@@ -369,16 +390,26 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
 
     fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
         let self_id = self.self_session_id();
+        let sessions: Vec<Iterm2Session> = self
+            .transport
+            .list_sessions(true, None)
+            .into_iter()
+            .filter(|session| {
+                self_id.as_deref() != Some(session.id.as_str())
+                    && !session.at_prompt
+                    && session.tty.is_some()
+            })
+            .collect();
+        if sessions.is_empty() {
+            return Vec::new();
+        }
         let snapshot = self.transport.process_snapshot();
 
         let mut matched = Vec::new();
         let mut missing_cwd_pids = Vec::new();
         let mut seen_pids = HashSet::new();
 
-        for session in self.transport.list_sessions(true, None) {
-            if self_id.as_deref() == Some(session.id.as_str()) {
-                continue;
-            }
+        for session in sessions {
             let Some((status, pid)) = running_agent(&session, &snapshot) else {
                 continue;
             };
@@ -427,12 +458,15 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         let target_id = normalize_session_id(target_hint)?;
-        let snapshot = self.transport.process_snapshot();
         let session = self
             .transport
             .list_sessions(true, Some(target_id))
             .into_iter()
             .find(|session| session.id == target_id)?;
+        if session.at_prompt || session.tty.is_none() {
+            return None;
+        }
+        let snapshot = self.transport.process_snapshot();
         let (status, pid) = running_agent(&session, &snapshot)?;
         let cwd = if !session.path.as_os_str().is_empty() {
             session.path.clone()
@@ -453,12 +487,15 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
         let target_id = normalize_session_id(id)?;
-        let snapshot = self.transport.process_snapshot();
         let session = self
             .transport
             .list_sessions(false, Some(target_id))
             .into_iter()
             .find(|session| session.id == target_id)?;
+        if session.at_prompt || session.tty.is_none() {
+            return None;
+        }
+        let snapshot = self.transport.process_snapshot();
         running_agent(&session, &snapshot).map(|(status, _)| status)
     }
 
@@ -483,7 +520,9 @@ mod tests {
         ps_output: Mutex<String>,
         lsof_cwds: Mutex<HashMap<u32, PathBuf>>,
         sent: Mutex<Vec<(String, String)>>,
+        send_error: Mutex<Option<String>>,
         list_calls: Mutex<Vec<(bool, Option<String>)>>,
+        ps_calls: Mutex<usize>,
         cwd_calls: Mutex<Vec<Vec<u32>>>,
     }
 
@@ -498,7 +537,9 @@ mod tests {
                 ps_output: Mutex::new(ps_output.to_string()),
                 lsof_cwds: Mutex::new(lsof_cwds),
                 sent: Mutex::new(Vec::new()),
+                send_error: Mutex::new(None),
                 list_calls: Mutex::new(Vec::new()),
+                ps_calls: Mutex::new(0),
                 cwd_calls: Mutex::new(Vec::new()),
             }
         }
@@ -525,6 +566,7 @@ mod tests {
         }
 
         fn process_snapshot(&self) -> ProcessSnapshot {
+            *self.ps_calls.lock().unwrap() += 1;
             ProcessSnapshot::parse(&self.ps_output.lock().unwrap())
         }
 
@@ -537,6 +579,9 @@ mod tests {
         }
 
         fn send_text(&self, session_id: &str, payload: &str) -> Result<(), String> {
+            if let Some(error) = self.send_error.lock().unwrap().clone() {
+                return Err(error);
+            }
             self.sent
                 .lock()
                 .unwrap()
@@ -796,5 +841,62 @@ n/Users/alice/my repo/work/api
             *host.transport.cwd_calls.lock().unwrap(),
             vec![vec![210], vec![210]]
         );
+        // `at_prompt = true` short-circuited before spawning `ps` (4 `ps` calls across 5 lookups).
+        assert_eq!(*host.transport.ps_calls.lock().unwrap(), 4);
+    }
+
+    #[test]
+    fn test_send_failure_aborts_enter_and_empty_sessions_or_lsof_skip_extra_work() {
+        let session = Iterm2Session {
+            id: "AAAA-1".to_string(),
+            name: "pi".to_string(),
+            tab_title: "work".to_string(),
+            tty: Some("/dev/ttys002".to_string()),
+            path: PathBuf::new(),
+            window_active: true,
+            tab_active: true,
+            session_active: true,
+            at_prompt: false,
+        };
+        let ps_running = "  210   200 ttys002  Sl+  node /usr/local/bin/pi\n";
+
+        // Missing `path` and empty `lsof` result filters the session out cleanly.
+        let no_cwd_host = Iterm2Host::with_transport(
+            FakeTransport::with(vec![session.clone()], ps_running, HashMap::new()),
+            None,
+        );
+        assert!(no_cwd_host
+            .list_agents(&[PathBuf::from("/work")])
+            .is_empty());
+
+        // Empty session list (e.g. iTerm2 closed or TCC denied) skips `ps`.
+        let closed_host = Iterm2Host::with_transport(
+            FakeTransport::with(Vec::new(), ps_running, HashMap::new()),
+            None,
+        );
+        assert!(closed_host
+            .list_agents(&[PathBuf::from("/work")])
+            .is_empty());
+        assert_eq!(*closed_host.transport.ps_calls.lock().unwrap(), 0);
+
+        // Failed bracketed-paste write returns the error without sending `\r` or detaching.
+        let mut with_path = session;
+        with_path.path = PathBuf::from("/work");
+        let host = Arc::new(Iterm2Host::with_transport(
+            FakeTransport::with(vec![with_path], ps_running, HashMap::new()),
+            None,
+        ));
+        let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
+        link.attach(Some("AAAA-1"), &[PathBuf::from("/work")]);
+        assert!(link.is_attached());
+
+        *host.transport.send_error.lock().unwrap() =
+            Some("Not authorized to send Apple events to iTerm2".to_string());
+        assert_eq!(
+            link.send_comments("you: hi").unwrap_err(),
+            "Not authorized to send Apple events to iTerm2"
+        );
+        assert!(link.is_attached());
+        assert!(host.transport.sent.lock().unwrap().is_empty());
     }
 }

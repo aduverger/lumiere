@@ -83,9 +83,12 @@ function writeRunScript(
 	const scriptPath = join(tempDir, "run.sh");
 	const statusTmpPath = `${statusPath}.tmp`;
 	const command = commandArgs.map(shQuote).join(" ");
+	const writeStatus = `printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`;
 	const lines = ["#!/bin/sh"];
 	if (options?.cwd) {
-		lines.push(`cd ${shQuote(options.cwd)} || exit 1`);
+		lines.push(
+			`cd ${shQuote(options.cwd)} 2> ${shQuote(errorsPath)} || { rc=$?; ${writeStatus}; exit "$rc"; }`,
+		);
 	}
 	if (options?.path) {
 		lines.push(`export PATH=${shQuote(options.path)}`);
@@ -96,7 +99,7 @@ function writeRunScript(
 	lines.push(
 		`${command} > ${shQuote(annotationsPath)} 2> ${shQuote(errorsPath)}`,
 		"rc=$?",
-		`printf '%s' "$rc" > ${shQuote(statusTmpPath)} && mv ${shQuote(statusTmpPath)} ${shQuote(statusPath)}`,
+		writeStatus,
 		'exit "$rc"',
 		"",
 	);
@@ -636,9 +639,11 @@ function run(argv) {
   if (!app.running()) throw new Error("iTerm2 is not running");
   var windows = app.windows();
   for (var wi = 0; wi < windows.length; wi++) {
-    var tabs = windows[wi].tabs();
+    var tabs = [];
+    try { tabs = windows[wi].tabs(); } catch (_) {}
     for (var ti = 0; ti < tabs.length; ti++) {
-      var sessions = tabs[ti].sessions();
+      var sessions = [];
+      try { sessions = tabs[ti].sessions(); } catch (_) {}
       for (var si = 0; si < sessions.length; si++) {
         var s = sessions[si];
         var sid = "";
@@ -655,6 +660,13 @@ function run(argv) {
   throw new Error("iTerm2 session not found: " + targetId);
 }
 `;
+
+function iterm2QuoteCommandArg(value: string): string {
+	// Escape literal backslashes for iTerm2's strict interpolated-string evaluator before
+	// single-quoting without backslashes (`'"'"'`), so paths with `'`, `\`, or `\(` survive intact.
+	const escaped = value.replace(/\\/g, "\\\\").replace(/'/g, `'"'"'`);
+	return `'${escaped}'`;
+}
 
 function normalizeIterm2SessionId(raw: string | undefined): string | undefined {
 	if (!raw) return undefined;
@@ -694,8 +706,7 @@ async function detectIterm2(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 				process.env.EDITOR,
 				{ cwd, path: process.env.PATH },
 			);
-			// iTerm2 evaluates backslash escapes in custom profile command lines.
-			const splitCommand = `/bin/sh ${shQuote(scriptPath)}`.replace(/\\/g, "\\\\");
+			const splitCommand = `/bin/sh ${iterm2QuoteCommandArg(scriptPath)}`;
 			const split = await execPi.exec("osascript", [
 				"-l",
 				"JavaScript",

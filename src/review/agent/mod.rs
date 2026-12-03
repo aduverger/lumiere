@@ -1075,6 +1075,20 @@ mod tests {
             ]),
             Some(AgentHostKind::Rex)
         );
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("CMUX_SURFACE_ID", "surface:1")
+            ]),
+            Some(AgentHostKind::Cmux)
+        );
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("KITTY_LISTEN_ON", "unix:/tmp/kitty-123")
+            ]),
+            Some(AgentHostKind::Kitty)
+        );
 
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
