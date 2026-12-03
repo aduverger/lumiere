@@ -7,6 +7,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.3](https://github.com/aduverger/lumiere/compare/v0.2.2...v0.2.3) - 2026-12-03
+
+### Added
+
+- *(agent)* add iTerm2 host and pi-extension split support ([#111](https://github.com/aduverger/lumiere/pull/111))
+- *(agent)* add Kitty host and pi-extension split support ([#110](https://github.com/aduverger/lumiere/pull/110))
+- *(agent)* add cmux host and pi-extension split support ([#109](https://github.com/aduverger/lumiere/pull/109))
+- *(agent)* add zellij host and pi-extension split support ([#108](https://github.com/aduverger/lumiere/pull/108))
+- *(agent)* add tmux host and shared POSIX process detector ([#106](https://github.com/aduverger/lumiere/pull/106))
+- *(agent)* add Herdr Core (hc) host and herdr-app split support ([#105](https://github.com/aduverger/lumiere/pull/105))
+- *(agent)* add multi-host selection and Herdr multiplexer support ([#104](https://github.com/aduverger/lumiere/pull/104))
+
+### Fixed
+
+- *(review)* avoid panic when no duplicate anchor matches its context ([#103](https://github.com/aduverger/lumiere/pull/103))
+- *(vcs)* avoid libgit2 workdir mmap in diff stats to prevent SIGBUS ([#100](https://github.com/aduverger/lumiere/pull/100))
+
+### Other
+
+- replace screenshot ([#114](https://github.com/aduverger/lumiere/pull/114))
+- revamp public developer documentation and API docs ([#113](https://github.com/aduverger/lumiere/pull/113))
+- *(agent)* share CLI, session, process, and split-lifecycle primitives ([#112](https://github.com/aduverger/lumiere/pull/112))
+- *(bench)* use single codegen unit for deterministic microbenchmarks ([#107](https://github.com/aduverger/lumiere/pull/107))
+
 ## [0.2.2](https://github.com/aduverger/lumiere/compare/v0.2.1...v0.2.2) - 2026-12-02
 
 ### Fixed
