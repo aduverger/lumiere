@@ -4,6 +4,7 @@
 pub mod cmux;
 pub mod herdr;
 pub mod herdr_core;
+pub mod iterm2;
 pub mod kitty;
 mod process;
 pub mod rex;
@@ -166,6 +167,8 @@ pub enum AgentHostKind {
     Cmux,
     /// Kitty terminal emulator (requires listen_on and allow_remote_control)
     Kitty,
+    /// iTerm2 terminal emulator (macOS)
+    Iterm2,
     /// Disable live agent integration
     None,
 }
@@ -243,6 +246,9 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     if is_set("KITTY_LISTEN_ON") {
         return Some(AgentHostKind::Kitty);
     }
+    if is_set("ITERM_SESSION_ID") || term_program.as_deref() == Some("iTerm.app") {
+        return Some(AgentHostKind::Iterm2);
+    }
 
     None
 }
@@ -262,6 +268,7 @@ pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
         AgentHostKind::Zellij => Arc::new(zellij::ZellijHost::new()),
         AgentHostKind::Cmux => Arc::new(cmux::CmuxHost::new()),
         AgentHostKind::Kitty => Arc::new(kitty::KittyHost::new()),
+        AgentHostKind::Iterm2 => Arc::new(iterm2::Iterm2Host::new()),
         AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
     }
 }
@@ -1024,6 +1031,51 @@ mod tests {
             Some(AgentHostKind::Rex)
         );
 
+        assert_eq!(
+            detect(&[(
+                "ITERM_SESSION_ID",
+                "w0t0p0:11111111-2222-3333-4444-555555555555"
+            )]),
+            Some(AgentHostKind::Iterm2)
+        );
+        assert_eq!(
+            detect(&[("TERM_PROGRAM", "iTerm.app")]),
+            Some(AgentHostKind::Iterm2)
+        );
+        // Inner muxes nested inside iTerm2 win over inherited ITERM_SESSION_ID / TERM_PROGRAM.
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("TERM_PROGRAM", "iTerm.app"),
+                ("ZELLIJ", "0")
+            ]),
+            Some(AgentHostKind::Zellij)
+        );
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("TMUX", "/tmp/tmux-501/default,12,0"),
+                ("TERM_PROGRAM", "tmux")
+            ]),
+            Some(AgentHostKind::Tmux)
+        );
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("TERM_PROGRAM", "iTerm.app"),
+                ("HC_TERMINAL_ID", "t1")
+            ]),
+            Some(AgentHostKind::HerdrCore)
+        );
+        assert_eq!(
+            detect(&[
+                ("ITERM_SESSION_ID", "w0t0p0:uuid"),
+                ("REX_SESSION", "s1"),
+                ("TERM_PROGRAM", "rex")
+            ]),
+            Some(AgentHostKind::Rex)
+        );
+
         assert_eq!(resolve_host(Some(AgentHostKind::Rex)).name(), "rex");
         assert_eq!(resolve_host(Some(AgentHostKind::Herdr)).name(), "herdr");
         assert_eq!(
@@ -1034,6 +1086,7 @@ mod tests {
         assert_eq!(resolve_host(Some(AgentHostKind::Zellij)).name(), "zellij");
         assert_eq!(resolve_host(Some(AgentHostKind::Cmux)).name(), "cmux");
         assert_eq!(resolve_host(Some(AgentHostKind::Kitty)).name(), "kitty");
+        assert_eq!(resolve_host(Some(AgentHostKind::Iterm2)).name(), "iterm2");
 
         let noop = resolve_host(Some(AgentHostKind::None));
         assert_eq!(noop.name(), "none");

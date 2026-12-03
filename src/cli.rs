@@ -327,6 +327,10 @@ mod tests {
             Some(AgentHostKind::Kitty)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "iterm2"]),
+            Some(AgentHostKind::Iterm2)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
             Some(AgentHostKind::None)
         );

@@ -116,6 +116,11 @@ mod tests {
             build_from(&settings_file).expect("kitty").agent_host,
             Some(AgentHostKind::Kitty)
         );
+        std::fs::write(&settings_file, r#"{"agent_host": "iterm2"}"#).expect("write settings");
+        assert_eq!(
+            build_from(&settings_file).expect("iterm2").agent_host,
+            Some(AgentHostKind::Iterm2)
+        );
 
         std::fs::write(&settings_file, r#"{"agent_host": "invalid"}"#).expect("write settings");
         assert!(matches!(

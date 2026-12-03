@@ -236,6 +236,15 @@ impl ProcessSnapshot {
         pane_pid: Option<u32>,
         pane_tty: Option<&str>,
     ) -> Option<&'static str> {
+        self.foreground_agent_with_pid(pane_pid, pane_tty)
+            .map(|(app, _)| app)
+    }
+
+    pub fn foreground_agent_with_pid(
+        &self,
+        pane_pid: Option<u32>,
+        pane_tty: Option<&str>,
+    ) -> Option<(&'static str, u32)> {
         let target_tty = pane_tty.and_then(normalize_tty);
         let descendants = if target_tty.is_none() {
             pane_pid.map(|root| self.descendant_pids(root))
@@ -256,7 +265,7 @@ impl ProcessSnapshot {
                 continue;
             }
             if let Some(agent) = agent_from_cmdline(&entry.args) {
-                return Some(agent);
+                return Some((agent, entry.pid));
             }
         }
         None
@@ -378,6 +387,10 @@ mod tests {
 
         // Linux pts/2: foreground node-wrapped pi alongside child subprocess.
         assert_eq!(
+            snapshot.foreground_agent_with_pid(Some(100), Some("/dev/pts/2")),
+            Some(("pi", 120))
+        );
+        assert_eq!(
             snapshot.foreground_agent(Some(100), Some("/dev/pts/2")),
             Some("pi")
         );
@@ -387,6 +400,10 @@ mod tests {
             None
         );
         // macOS ttys004: foreground native codex.
+        assert_eq!(
+            snapshot.foreground_agent_with_pid(Some(300), Some("/dev/ttys004")),
+            Some(("codex", 310))
+        );
         assert_eq!(
             snapshot.foreground_agent(Some(300), Some("/dev/ttys004")),
             Some("codex")
