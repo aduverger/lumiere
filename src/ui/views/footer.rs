@@ -14,6 +14,12 @@ pub struct ReviewStatus<'a> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    Hunk,
+    Thread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FooterFocus {
     Hunks {
         focused: Option<usize>,
@@ -22,6 +28,11 @@ pub enum FooterFocus {
     Threads {
         focused: Option<usize>,
         total: usize,
+    },
+    Mixed {
+        focused: Option<(usize, StopKind)>,
+        hunks: usize,
+        threads: usize,
     },
     ResolvedThread,
 }
@@ -287,11 +298,30 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                     None => format!("({total} {noun}) "),
                 }
             }
-            FooterFocus::Threads { focused, total } => match focused {
-                Some(idx) => format!("(thread {}/{total}) ", idx + 1),
+            FooterFocus::Threads { focused, total } => {
+                let noun = if total == 1 { "thread" } else { "threads" };
+                match focused {
+                    Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
+                    None => format!("({total} {noun}) "),
+                }
+            }
+            FooterFocus::Mixed {
+                focused,
+                hunks,
+                threads,
+            } => match focused {
+                Some((idx, kind)) => {
+                    let total = hunks + threads;
+                    let kind_label = match kind {
+                        StopKind::Hunk => "hunk",
+                        StopKind::Thread => "thread",
+                    };
+                    format!("({}/{total} · {kind_label}) ", idx + 1)
+                }
                 None => {
-                    let noun = if total == 1 { "thread" } else { "threads" };
-                    format!("({total} {noun}) ")
+                    let h_noun = if hunks == 1 { "hunk" } else { "hunks" };
+                    let t_noun = if threads == 1 { "thread" } else { "threads" };
+                    format!("({hunks} {h_noun} · {threads} {t_noun}) ")
                 }
             },
             FooterFocus::ResolvedThread => "(resolved thread) ".to_string(),

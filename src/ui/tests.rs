@@ -1224,7 +1224,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
         .iter()
         .map(|c| c.symbol())
         .collect();
-    assert!(second_buf.contains("(thread 2/2)"), "{second_buf}");
+    assert!(second_buf.contains("(2/2 threads)"), "{second_buf}");
     assert!(second_buf.contains("second new-file note"), "{second_buf}");
 
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);

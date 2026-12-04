@@ -22,7 +22,7 @@ use crate::ui::views::diff_lines::{
     pad_line_bg, push_wrapped_diff_line, render_context_lines, segments_to_emphasis_ranges,
     separator_line, top_line_position, DiffLineStyle, LineHighlightParams,
 };
-use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, ReviewStatus};
+use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, ReviewStatus, StopKind};
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::overlays::{
     build_slots, compute_target_index_ranges, file_slots_height, is_in_ann_range,
@@ -114,54 +114,57 @@ fn footer_focus_for(state: &AppState, diff: &FileDiff) -> FooterFocus {
             total: 0,
         };
     }
-    match state.diff_focus.as_ref() {
-        Some(DiffFocus::Hunk(idx)) => FooterFocus::Hunks {
-            focused: Some(*idx),
+    if state
+        .focused_thread_id()
+        .and_then(|id| state.thread_by_id(id))
+        .is_some_and(|thread| thread.resolved)
+    {
+        return FooterFocus::ResolvedThread;
+    }
+    if !state
+        .threads
+        .iter()
+        .any(|t| t.filename == diff.filename && !t.resolved)
+    {
+        return FooterFocus::Hunks {
+            focused: state.focused_hunk(),
             total: state.hunks_ref().len(),
-        },
-        Some(DiffFocus::Thread(id)) => {
-            if state.thread_by_id(id).is_some_and(|thread| thread.resolved) {
-                return FooterFocus::ResolvedThread;
-            }
-            let stops = state.nav_stops_ref();
-            let mut thread_pos = None;
-            let mut total = 0usize;
-            for stop in &stops {
-                if let DiffFocus::Thread(ref stop_id) = stop.focus {
-                    if stop_id == id {
-                        thread_pos = Some(total);
-                    }
-                    total += 1;
-                }
-            }
-            FooterFocus::Threads {
-                focused: thread_pos,
-                total,
-            }
+        };
+    }
+
+    let stops = state.nav_stops_ref();
+    let hunks = stops
+        .iter()
+        .filter(|s| matches!(s.focus, DiffFocus::Hunk(_)))
+        .count();
+    let threads = stops.len() - hunks;
+    let focused_idx = state
+        .diff_focus
+        .as_ref()
+        .and_then(|focus| stops.iter().position(|stop| &stop.focus == focus));
+
+    if threads == 0 {
+        FooterFocus::Hunks {
+            focused: focused_idx,
+            total: hunks,
         }
-        None => {
-            if (diff.is_new_file() || diff.is_deleted_file())
-                && state
-                    .threads
-                    .iter()
-                    .any(|t| t.filename == diff.filename && !t.resolved)
-            {
-                let total = state
-                    .nav_stops_ref()
-                    .iter()
-                    .filter(|stop| matches!(stop.focus, DiffFocus::Thread(_)))
-                    .count();
-                if total > 0 {
-                    return FooterFocus::Threads {
-                        focused: None,
-                        total,
-                    };
-                }
-            }
-            FooterFocus::Hunks {
-                focused: None,
-                total: state.hunks_ref().len(),
-            }
+    } else if hunks == 0 {
+        FooterFocus::Threads {
+            focused: focused_idx,
+            total: threads,
+        }
+    } else {
+        let focused = focused_idx.map(|idx| {
+            let kind = match stops[idx].focus {
+                DiffFocus::Hunk(_) => StopKind::Hunk,
+                DiffFocus::Thread(_) => StopKind::Thread,
+            };
+            (idx, kind)
+        });
+        FooterFocus::Mixed {
+            focused,
+            hunks,
+            threads,
         }
     }
 }
@@ -1443,9 +1446,9 @@ mod tests {
         );
         state.threads[0].outdated = true;
 
-        // Focused on hunk: footer shows hunk count, outdated thread uses unfocused border.
+        // Focused on hunk in mixed file (1 hunk + 1 standalone thread): unified counter shows `(1/2 · hunk)`.
         let (hunk_screen, hunk_out) = render_state(&mut state, 100, 24);
-        assert!(hunk_screen.contains("(1/1 hunk)"));
+        assert!(hunk_screen.contains("(1/2 · hunk)"));
         let box_rect = hunk_out.annotation_rects[0].area;
         let unfocused_buf = render_buffer(&mut state, 100, 24);
         assert_eq!(
@@ -1453,10 +1456,10 @@ mod tests {
             t.ui.border
         );
 
-        // Focused on outdated thread: footer shows thread count, box border highlights in accent.
+        // Focused on outdated thread: unified counter advances to `(2/2 · thread)`, border highlights in accent.
         state.diff_focus = Some(DiffFocus::Thread(outdated_id.clone()));
         let (thread_screen, _) = render_state(&mut state, 100, 24);
-        assert!(thread_screen.contains("(thread 1/1)"));
+        assert!(thread_screen.contains("(2/2 · thread)"));
         let focused_buf = render_buffer(&mut state, 100, 24);
         assert_eq!(
             focused_buf.cell((box_rect.x + 1, box_rect.y)).unwrap().fg,
