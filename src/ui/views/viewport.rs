@@ -86,6 +86,10 @@ impl DiffPaneGeometry {
         }
     }
 
+    pub fn viewport_height_for(term_height: u16, stacked_mode: bool) -> usize {
+        term_height.saturating_sub(3 + u16::from(stacked_mode)) as usize
+    }
+
     pub fn viewport_height(&self) -> usize {
         self.main_area.height.saturating_sub(2) as usize
     }
@@ -355,7 +359,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     fn context_count_at(&self, scroll: usize) -> usize {
-        if !self.state.settings.context.enabled || scroll == 0 {
+        if !self.state.settings.context.enabled {
             return 0;
         }
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
@@ -648,5 +652,34 @@ mod tests {
             .scroll_to_editor(0)
             .expect("tiny screen scrolls");
         assert_eq!(tiny_target, 59);
+
+        // 7. In default hunks_only mode, scroll == 0 can start with a folded separator followed by
+        // lines nested inside AST scopes; context_count_at(0) must include those sticky context rows.
+        let mut hunks_state = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/lib.rs".to_string(),
+                old_src.clone(),
+                old_src.replace("    let v50 = 50;", "    let v50 = 500;"),
+            )],
+            None,
+        );
+        hunks_state.ensure_cache();
+        assert!(hunks_state.side_by_side_ref()[0].hidden_lines > 0);
+        let nested_editor = AnnotationEditor::new(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 50,
+                end_line: 50,
+            },
+        );
+        // rows: [sep, L47, L48, L49, L50, L51, L52, L53] -> end_row = 4 (5 rows through L50).
+        // Editor height = 6 -> 11 rows without context; with 1 sticky context row (`fn big() {`),
+        // total = 12 rows. With viewport_height = 15 (term height 18), budget = 15 - 4 = 11,
+        // so scroll == 0 overflows by the 1 sticky context line and must scroll to 1.
+        let tight_screen = Rect::new(0, 0, 120, 18);
+        let hunks_vp = DiffViewport::new(&hunks_state, Some(&nested_editor), tight_screen);
+        assert_eq!(hunks_vp.context_count_at(0), 1);
+        assert_eq!(hunks_vp.scroll_to_editor(0), Some(1));
     }
 }
