@@ -1404,11 +1404,23 @@ impl<'a> App<'a> {
                         }
                     }
                 } else if let Some(thread_id) = thread_id_at_cursor(&mut self.state) {
-                    self.active_modal = Some(Modal::thread_view(
-                        thread_id,
-                        self.state.settings.tab_width,
-                        false,
-                    ));
+                    if let Some(thread) = self
+                        .state
+                        .thread_by_id(&thread_id)
+                        .filter(|thread| !thread.resolved && thread.is_draft_only())
+                    {
+                        self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
+                        if lines_are_selected(&self.state) {
+                            self.state.clear_selection();
+                        }
+                        self.ensure_editor_visible(term_size);
+                    } else {
+                        self.active_modal = Some(Modal::thread_view(
+                            thread_id,
+                            self.state.settings.tab_width,
+                            false,
+                        ));
+                    }
                 }
             }
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
@@ -1436,6 +1448,21 @@ impl<'a> App<'a> {
                     self.state.clear_selection();
                 }
                 self.ensure_editor_visible(term_size);
+            }
+            KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
+                let draft_target = thread_id_at_cursor(&mut self.state).and_then(|thread_id| {
+                    let thread = self.state.thread_by_id(&thread_id)?;
+                    (!thread.resolved)
+                        .then(|| thread.draft_comment().map(|c| (thread_id, c.id.clone())))
+                        .flatten()
+                });
+                match draft_target {
+                    Some((thread_id, comment_id)) => {
+                        self.state.remove_comment(&thread_id, &comment_id);
+                        self.set_notice("draft discarded");
+                    }
+                    None => self.set_notice("no draft here"),
+                }
             }
             KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
                 Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),

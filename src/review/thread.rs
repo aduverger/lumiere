@@ -169,6 +169,14 @@ impl Thread {
         self.comments.last().filter(|comment| !comment.is_sent())
     }
 
+    pub fn draft_comment(&self) -> Option<&Comment> {
+        self.comments.last().filter(|comment| comment.is_draft())
+    }
+
+    pub fn is_draft_only(&self) -> bool {
+        !self.comments.is_empty() && self.comments.iter().all(Comment::is_draft)
+    }
+
     pub fn draft_count(&self) -> usize {
         self.comments
             .iter()

@@ -1348,8 +1348,11 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     ));
     assert!(app.active_modal.is_none());
 
-    // 3. Reopen draft with `i`: Ctrl+C discards edits; outside click saves draft without queueing.
-    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    // 3. Enter on a draft-only thread resumes inline editing (no modal); Ctrl+C discards edits;
+    // outside click saves draft without queueing.
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+    assert!(app.active_modal.is_none());
     for c in " discarded".chars() {
         app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
     }
@@ -1374,12 +1377,20 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     assert_eq!(app.state.threads[0].comments[0].state, CommentState::Draft);
     assert_eq!(app.queued_total(), 0);
 
-    // 4. Promote draft -> queued via Alt+Enter; editing queued + Esc or outside-click reverts.
+    // 4. Promote draft -> queued via Alt+Enter; `d` refuses to delete queued comments;
+    // editing queued + Esc or outside-click reverts.
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
     assert_eq!(app.draft_total(), 0);
     assert_eq!(app.queued_total(), 1);
     assert_eq!(app.state.threads[0].comments[0].state, CommentState::Queued);
+
+    app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
+    assert_eq!(app.queued_total(), 1);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("no draft here")
+    );
 
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     for c in " oops".chars() {
@@ -1413,12 +1424,56 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     assert_eq!(app.state.threads[0].comments.len(), 2);
     assert_eq!(app.state.threads[0].comments[1].state, CommentState::Draft);
 
-    // Clearing a draft reply and pressing Esc deletes only the draft, preserving the sent thread.
+    // Enter on a sent thread with a draft reply still opens ThreadView (not inline editor).
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
+    assert!(app.annotation_editor.is_none());
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    // Pressing `d` on a thread with a draft reply discards only the draft, preserving sent comments.
+    app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
+    assert_eq!(app.draft_total(), 0);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("draft discarded")
+    );
+    assert_eq!(app.state.threads.len(), 1);
+    assert_eq!(app.state.threads[0].comments.len(), 1);
+    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Sent);
+
+    // Clearing a draft reply and pressing Esc also deletes only the draft.
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    for c in "cleared draft".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert_eq!(app.draft_total(), 1);
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL), screen);
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert_eq!(app.draft_total(), 0);
     assert_eq!(app.state.threads.len(), 1);
     assert_eq!(app.state.threads[0].comments.len(), 1);
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Sent);
+
+    // Pressing `d` on a draft-only thread removes the entire draft thread.
+    app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("no draft here")
+    );
+    app.state.remove_thread(&app.state.threads[0].id.clone());
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    for c in "ephemeral".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.threads.len(), 1);
+    app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
+    assert_eq!(app.draft_total(), 0);
+    assert!(app.state.threads.is_empty());
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("draft discarded")
+    );
 }
