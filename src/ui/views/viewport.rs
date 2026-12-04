@@ -530,15 +530,31 @@ mod tests {
         let with_eof_editor = DiffViewport::new(&state, Some(&editor), screen).max_scroll();
         assert_eq!(with_eof_editor, base_max + editor.desired_height());
 
-        // Wrapped long lines near EOF also expand max_scroll by their extra wrapped rows.
+        // Wrapped long lines near EOF expand max_scroll by their exact wrapped row count.
+        let long_wrapped = format!("\t{}", "word ".repeat(40));
         let mut wrapped_lines: Vec<String> = (1..=99).map(|n| format!("line {n}")).collect();
-        wrapped_lines.push("word ".repeat(40));
+        wrapped_lines.push(long_wrapped.clone());
         let wrapped_text = format!("{}\n", wrapped_lines.join("\n"));
         let mut wrapped_state = state_with_lines(&wrapped_text, &wrapped_text);
         let unwrapped_max = DiffViewport::new(&wrapped_state, None, screen).max_scroll();
         wrapped_state.settings.wrap = true;
-        let wrapped_max = DiffViewport::new(&wrapped_state, None, screen).max_scroll();
-        assert!(wrapped_max > unwrapped_max);
+        let wrapped_vp = DiffViewport::new(&wrapped_state, None, screen);
+        let expected_rows = {
+            let mut rendered = Vec::new();
+            let expanded =
+                crate::diff::expand_tabs(&long_wrapped, wrapped_state.settings.tab_width);
+            crate::ui::views::diff_lines::push_wrapped_diff_line(
+                &mut rendered,
+                vec![Span::raw(" "), Span::raw(" 100 ")],
+                vec![Span::raw(expanded)],
+                wrapped_vp.geometry.old_row_target_width(),
+                Color::Reset,
+                true,
+            );
+            rendered.len()
+        };
+        assert!(expected_rows > 1);
+        assert_eq!(wrapped_vp.max_scroll(), unwrapped_max + expected_rows - 1);
     }
 
     #[test]

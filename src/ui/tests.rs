@@ -1037,4 +1037,16 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
         .editor_rect
         .expect("scrolled-up editor must be visible");
     assert_eq!(up_rect.height, initial_height);
+
+    // 6. Shrinking the terminal while an inline editor is open scrolls to keep it unclipped.
+    let shorter = Rect::new(0, 0, 120, 14);
+    app.handle_event(Event::Resize(shorter.width, shorter.height), shorter);
+    let mut shorter_terminal =
+        Terminal::new(TestBackend::new(shorter.width, shorter.height)).unwrap();
+    app.draw(&mut shorter_terminal).unwrap();
+    let resized_rect = app
+        .state
+        .editor_rect
+        .expect("editor must remain visible after terminal shrink");
+    assert_eq!(resized_rect.height, initial_height);
 }
