@@ -21,8 +21,8 @@ use crate::ui::coordinates::{
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::help_sections;
 use crate::ui::state::{
-    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, thread_row_span, AppState,
-    DiffFocus, FocusedPanel, HunkThreads, PendingKey, SidebarItem,
+    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, AppState, DiffFocus,
+    FocusedPanel, HunkThreads, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
@@ -465,9 +465,17 @@ fn dismiss_editor_on_outside_click(
             if editor.is_empty() {
                 remove_edited_comment(state, editor);
             } else {
-                save_comment(state, editor);
+                let is_new_thread = editor.thread_id.is_none();
+                let saved = save_comment(state, editor);
                 if let Some(modal) = active_modal.as_mut() {
                     modal.pin_thread_to_bottom();
+                } else if is_new_thread {
+                    if let Some((ref thread_id, _)) = saved {
+                        state.ensure_cache();
+                        if let Some(focus) = state.focus_for_thread(thread_id) {
+                            state.diff_focus = Some(focus);
+                        }
+                    }
                 }
             }
         }
@@ -643,7 +651,6 @@ impl<'a> App<'a> {
                     remove_edited_comment(&mut self.state, editor);
                 }
                 self.annotation_editor = None;
-                self.state.reconcile_diff_focus();
             }
             AnnotationEditorResult::Cancel => {
                 self.annotation_editor = None;
@@ -691,7 +698,6 @@ impl<'a> App<'a> {
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
-                self.state.reconcile_diff_focus();
                 self.active_modal = (!self.state.threads.is_empty())
                     .then(|| threads_modal(&self.state.threads, None, self.show_resolved_threads));
             }
@@ -1750,7 +1756,11 @@ impl<'a> App<'a> {
             } else {
                 cur.saturating_sub(1)
             }
-        } else if let Some(pos) = self.hidden_focused_thread_order() {
+        } else if let Some(pos) = self
+            .state
+            .focused_thread_id()
+            .and_then(|id| self.state.thread_order_key(id))
+        {
             if forward {
                 stops
                     .iter()
@@ -1801,28 +1811,6 @@ impl<'a> App<'a> {
                 {
                     self.state.scroll = target.min(u16::MAX as usize) as u16;
                 }
-            }
-        }
-    }
-
-    fn hidden_focused_thread_order(&self) -> Option<(u8, usize, u8)> {
-        let thread_id = self.state.focused_thread_id()?;
-        let filename = self
-            .state
-            .file_diffs
-            .get(self.state.current_file)?
-            .filename
-            .as_str();
-        let thread = self
-            .state
-            .thread_by_id(thread_id)
-            .filter(|t| t.filename == filename)?;
-        match &thread.target {
-            AnnotationTarget::File => Some((0, 0, 0)),
-            AnnotationTarget::LineRange { .. } => {
-                let (start_row, _) =
-                    thread_row_span(self.state.side_by_side_ref(), &thread.target)?;
-                Some((1, start_row, 1))
             }
         }
     }

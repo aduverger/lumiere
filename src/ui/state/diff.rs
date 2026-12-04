@@ -17,15 +17,12 @@ use super::{AppState, DiffFocus};
 pub struct DiffNavStop {
     pub focus: DiffFocus,
     pub anchor_row: Option<usize>,
+    order_key: (u8, usize, u8, usize),
 }
 
 impl DiffNavStop {
-    pub fn order_key(&self) -> (u8, usize, u8) {
-        match (&self.focus, self.anchor_row) {
-            (_, None) => (0, 0, 0),
-            (DiffFocus::Hunk(_), Some(row)) => (1, row, 0),
-            (DiffFocus::Thread(_), Some(row)) => (1, row, 1),
-        }
+    pub fn order_key(&self) -> (u8, usize, u8, usize) {
+        self.order_key
     }
 }
 
@@ -119,18 +116,37 @@ impl AppState {
         self.nav_stops_ref()
     }
 
-    fn displayed_open_threads<'a>(&'a self, filename: &str) -> Vec<(&'a Thread, Option<usize>)> {
+    fn displayed_open_threads<'a>(
+        &'a self,
+        filename: &str,
+    ) -> Vec<(usize, &'a Thread, Option<usize>)> {
         let rows = self.side_by_side_ref();
         self.threads
             .iter()
-            .filter(|thread| thread.filename == filename && !thread.resolved)
-            .filter_map(|thread| match &thread.target {
-                AnnotationTarget::File => Some((thread, None)),
-                AnnotationTarget::LineRange { .. } => {
-                    thread_row_span(rows, &thread.target).map(|(start, _)| (thread, Some(start)))
-                }
+            .enumerate()
+            .filter(|(_, thread)| thread.filename == filename && !thread.resolved)
+            .filter_map(|(thread_idx, thread)| match &thread.target {
+                AnnotationTarget::File => Some((thread_idx, thread, None)),
+                AnnotationTarget::LineRange { .. } => thread_row_span(rows, &thread.target)
+                    .map(|(start, _)| (thread_idx, thread, Some(start))),
             })
             .collect()
+    }
+
+    pub fn thread_order_key(&self, thread_id: &str) -> Option<(u8, usize, u8, usize)> {
+        let filename = self.file_diffs.get(self.current_file)?.filename.as_str();
+        let (thread_idx, thread) = self
+            .threads
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id == thread_id && t.filename == filename)?;
+        match &thread.target {
+            AnnotationTarget::File => Some((0, 0, 0, thread_idx)),
+            AnnotationTarget::LineRange { .. } => {
+                let (start_row, _) = thread_row_span(self.side_by_side_ref(), &thread.target)?;
+                Some((1, start_row, 1, thread_idx))
+            }
+        }
     }
 
     fn has_displayed_open_threads(&self, filename: &str) -> bool {
@@ -165,6 +181,7 @@ impl AppState {
                 .map(|(idx, &start)| DiffNavStop {
                     focus: DiffFocus::Hunk(idx),
                     anchor_row: Some(start),
+                    order_key: (1, start, 0, idx),
                 })
                 .collect();
         }
@@ -178,7 +195,7 @@ impl AppState {
                 .map(|&hunk_start| {
                     open_threads
                         .iter()
-                        .filter(|(thread, _)| {
+                        .filter(|(_, thread, _)| {
                             thread_overlaps_hunk(rows, hunk_start, &diff.filename, thread)
                         })
                         .count()
@@ -192,11 +209,12 @@ impl AppState {
                 stops.push(DiffNavStop {
                     focus: DiffFocus::Hunk(h_idx),
                     anchor_row: Some(hunk_start),
+                    order_key: (1, hunk_start, 0, h_idx),
                 });
             }
         }
 
-        for (thread, start_row) in open_threads {
+        for (thread_idx, thread, start_row) in open_threads {
             let linked_to_hunk = !whole_file_single_hunk
                 && hunks.iter().enumerate().any(|(h_idx, &hunk_start)| {
                     hunk_thread_counts[h_idx] == 1
@@ -205,9 +223,14 @@ impl AppState {
             if linked_to_hunk {
                 continue;
             }
+            let order_key = match start_row {
+                None => (0, 0, 0, thread_idx),
+                Some(row) => (1, row, 1, thread_idx),
+            };
             stops.push(DiffNavStop {
                 focus: DiffFocus::Thread(thread.id.clone()),
                 anchor_row: start_row,
+                order_key,
             });
         }
 

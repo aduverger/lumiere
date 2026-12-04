@@ -1198,6 +1198,23 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
     assert_eq!(app.state.diff_focus, Some(DiffFocus::Thread(h0_t2)));
 
+    // Resolving sibling `h0_t1` collapses the remaining focused `h0_t2` into `Hunk(0)` automatically.
+    app.state.toggle_thread_resolved(&h0_t1);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(0)));
+
+    // Two file-level threads sharing the top slot: resolving the first with `x` and pressing `]`
+    // steps to its sibling rather than skipping it.
+    let (file_tid_2, _) = app.state.add_thread(
+        "a_mod.rs".into(),
+        AnnotationTarget::File,
+        "second file note".into(),
+    );
+    app.state.diff_focus = Some(DiffFocus::Thread(file_tid.clone()));
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    assert!(app.state.thread_by_id(&file_tid).unwrap().resolved);
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Thread(file_tid_2)));
+
     // Switch to the new file `b_new.rs` with 2 threads at lines 10 and 60.
     let (new_t1, _) =
         app.state
