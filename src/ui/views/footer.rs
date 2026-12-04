@@ -113,11 +113,12 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         return;
     }
 
+    let show_search_footer = !data.has_selection && data.search_state.has_query();
     let watch_indicator = if data.watching { " watching" } else { "" };
-    let max_filename_len = if data.search_state.has_query() {
-        (data.area_width as usize).saturating_sub(80).min(40)
-    } else if data.has_selection {
+    let max_filename_len = if data.has_selection {
         (data.area_width as usize).saturating_sub(72).min(45)
+    } else if show_search_footer {
+        (data.area_width as usize).saturating_sub(80).min(40)
     } else {
         (data.area_width as usize).saturating_sub(60).min(50)
     };
@@ -128,7 +129,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         ""
     };
 
-    let stats_spans: Vec<Span> = if data.search_state.has_query() {
+    let stats_spans: Vec<Span> = if show_search_footer {
         vec![]
     } else {
         vec![
@@ -233,7 +234,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Span::styled("esc", key_style),
             Span::styled(" clear ", muted_style),
         ]
-    } else if data.search_state.has_query() {
+    } else if show_search_footer {
         let match_count = data.search_state.match_count();
         let current_idx = data
             .search_state
@@ -352,10 +353,11 @@ mod tests {
 
     #[test]
     fn test_footer_shows_selection_actions_while_selection_is_active() {
-        let search = SearchState {
+        let active_search = SearchState {
             query: "needle".to_string(),
             ..Default::default()
         };
+        let empty_search = SearchState::default();
         let viewed = HashSet::new();
         let review = ReviewStatus {
             agent: "pi idle",
@@ -363,7 +365,12 @@ mod tests {
             notice: Some("saved"),
         };
 
-        let render_text = |has_selection: bool, filename: &str, width: u16| -> String {
+        let render_text = |has_selection: bool,
+                           search_state: &SearchState,
+                           commit_ref: &str,
+                           filename: &str,
+                           width: u16|
+         -> String {
             let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
             terminal
                 .draw(|frame| {
@@ -372,7 +379,7 @@ mod tests {
                         frame.area(),
                         FooterData {
                             filename,
-                            commit_ref: "main",
+                            commit_ref,
                             pr_info: None,
                             watching: false,
                             current_file: 0,
@@ -381,7 +388,7 @@ mod tests {
                             line_stats_removed: 1,
                             hunk_count: 2,
                             focused_hunk: Some(0),
-                            search_state: &search,
+                            search_state,
                             has_selection,
                             area_width: width,
                             review: &review,
@@ -398,14 +405,24 @@ mod tests {
                 .collect()
         };
 
-        let selected = render_text(true, "src/lib.rs", 100);
+        let selected = render_text(true, &active_search, "main", "src/lib.rs", 100);
         assert!(selected.contains("i comment · y copy · esc clear"));
+        assert!(selected.contains("src/lib.rs"));
+        assert!(selected.contains("+3 -1"));
         assert!(!selected.contains("n/N navigate"));
 
-        let narrow_selected = render_text(true, "alpha/beta/gamma/very_long_filename.rs", 80);
+        let narrow_selected = render_text(
+            true,
+            &empty_search,
+            "origin/main",
+            "alpha/beta/gamma/very_long_filename.rs",
+            80,
+        );
         assert!(narrow_selected.contains("i comment · y copy · esc clear"));
+        assert!(narrow_selected.contains("a/b/g/"));
+        assert!(narrow_selected.contains("+3 -1"));
 
-        let unselected = render_text(false, "src/lib.rs", 100);
+        let unselected = render_text(false, &active_search, "main", "src/lib.rs", 100);
         assert!(!unselected.contains("i comment · y copy · esc clear"));
         assert!(unselected.contains("n/N navigate"));
     }
