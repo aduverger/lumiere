@@ -2067,6 +2067,7 @@ mod tests {
         assert!(show_thread(&mut state, &thread_id));
         let top_row = &state.side_by_side_ref()[state.scroll as usize];
         assert_eq!(top_row.line_number(DiffPanelFocus::New), Some(30));
+        assert_eq!(state.diff_focus, Some(DiffFocus::Thread(thread_id)));
     }
 
     #[test]
