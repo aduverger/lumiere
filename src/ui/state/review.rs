@@ -38,6 +38,7 @@ impl AppState {
         if self.unviewed_only {
             self.rebuild_sidebar_visible();
         }
+        self.reconcile_diff_focus();
     }
 
     fn open_review_store_inner(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
@@ -52,6 +53,7 @@ impl AppState {
                 }
                 self.apply_viewed_state(&review.viewed, backend, true);
                 self.refresh_thread_anchors();
+                self.reconcile_diff_focus();
             }
             Err(error) => self.review_store_error = Some(error),
         }
@@ -264,6 +266,7 @@ impl AppState {
                 self.threads = review.threads;
                 self.review_store_stamp = stamp;
                 self.apply_viewed_state(&review.viewed, backend, sync_viewed_files);
+                self.reconcile_diff_focus();
             }
             Err(error) => self.stop_saving_review(error),
         }
@@ -332,6 +335,7 @@ impl AppState {
         );
         let ids = (thread.id.clone(), thread.comments[0].id.clone());
         self.change_threads(|threads| threads.push(thread.clone()));
+        self.reconcile_diff_focus();
         ids
     }
 
@@ -344,6 +348,7 @@ impl AppState {
             thread.resolved = false;
             Some(())
         })?;
+        self.reconcile_diff_focus();
         Some(comment_id)
     }
 
@@ -367,10 +372,12 @@ impl AppState {
             }
             threads.retain(|thread| !thread.comments.is_empty());
         });
+        self.reconcile_diff_focus();
     }
 
     pub fn remove_thread(&mut self, thread_id: &str) {
         self.change_threads(|threads| threads.retain(|thread| thread.id != thread_id));
+        self.reconcile_diff_focus();
     }
 
     pub fn toggle_thread_resolved(&mut self, thread_id: &str) {
@@ -379,6 +386,7 @@ impl AppState {
                 thread.resolved = !thread.resolved;
             }
         });
+        self.reconcile_diff_focus();
     }
 
     pub fn queued_count(&self) -> usize {

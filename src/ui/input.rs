@@ -21,8 +21,8 @@ use crate::ui::coordinates::{
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::help_sections;
 use crate::ui::state::{
-    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, AppState, FocusedPanel,
-    PendingKey, SidebarItem,
+    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, AppState, DiffFocus,
+    FocusedPanel, HunkThreads, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
@@ -276,7 +276,15 @@ pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarge
         ));
     }
 
-    let Some(hunk_index) = state.focused_hunk else {
+    if let Some(thread_id) = state.focused_thread_id() {
+        if let Some(thread) = state.thread_by_id(thread_id) {
+            if thread.filename == filename {
+                return Some((filename, thread.target.clone()));
+            }
+        }
+    }
+
+    let Some(hunk_index) = state.focused_hunk() else {
         return Some((filename, AnnotationTarget::File));
     };
 
@@ -301,27 +309,44 @@ pub fn thread_at_cursor<'a>(
     target: &AnnotationTarget,
     or_resolved: bool,
 ) -> Option<&'a Thread> {
-    if let Some(thread) = state.thread_at(filename, target, or_resolved) {
-        return Some(thread);
-    }
-    let AnnotationTarget::LineRange { panel, .. } = target else {
-        return None;
-    };
     if lines_are_selected(state) {
-        return None;
+        return state.thread_at(filename, target, or_resolved);
     }
-    let hunk_start = *state.hunks_ref().get(state.focused_hunk?)?;
-    let other_side = match panel {
-        DiffPanelFocus::Old => DiffPanelFocus::New,
-        _ => DiffPanelFocus::Old,
-    };
-    let (start_line, end_line) = hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
-    let other_side_of_hunk = AnnotationTarget::LineRange {
-        panel: other_side,
-        start_line,
-        end_line,
-    };
-    state.thread_at(filename, &other_side_of_hunk, or_resolved)
+
+    match state.diff_focus.as_ref() {
+        Some(DiffFocus::Thread(thread_id)) => state
+            .thread_by_id(thread_id)
+            .filter(|t| t.filename == filename),
+        Some(DiffFocus::Hunk(hunk_idx)) => match state.hunk_threads(*hunk_idx) {
+            HunkThreads::Linked(thread) => Some(thread),
+            HunkThreads::Multiple => None,
+            HunkThreads::None => {
+                if !or_resolved {
+                    return None;
+                }
+                if let Some(thread) = state.thread_at(filename, target, true) {
+                    return Some(thread);
+                }
+                let AnnotationTarget::LineRange { panel, .. } = target else {
+                    return None;
+                };
+                let hunk_start = *state.hunks_ref().get(*hunk_idx)?;
+                let other_side = match panel {
+                    DiffPanelFocus::Old => DiffPanelFocus::New,
+                    _ => DiffPanelFocus::Old,
+                };
+                let (start_line, end_line) =
+                    hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
+                let other_side_of_hunk = AnnotationTarget::LineRange {
+                    panel: other_side,
+                    start_line,
+                    end_line,
+                };
+                state.thread_at(filename, &other_side_of_hunk, true)
+            }
+        },
+        None => None,
+    }
 }
 
 pub fn thread_id_at_cursor(state: &mut AppState) -> Option<String> {
@@ -340,22 +365,24 @@ pub fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
         return false;
     };
     state.select_file(file_index);
+    state.ensure_cache();
 
-    if let AnnotationTarget::LineRange {
-        panel, start_line, ..
-    } = target
-    {
-        state.ensure_cache();
-        if let Some(first_row) =
-            find_sbs_index_for_line(state.side_by_side_ref(), panel, start_line)
-        {
-            state.scroll = first_row as u16;
-            let hunk = state
-                .hunks_ref()
-                .iter()
-                .rposition(|&hunk_start| hunk_start <= first_row);
-            state.focused_hunk = hunk.or(state.focused_hunk);
+    match target {
+        AnnotationTarget::File => {
+            state.scroll = 0;
         }
+        AnnotationTarget::LineRange {
+            panel, start_line, ..
+        } => {
+            if let Some(first_row) =
+                find_sbs_index_for_line(state.side_by_side_ref(), panel, start_line)
+            {
+                state.scroll = first_row as u16;
+            }
+        }
+    }
+    if let Some(focus) = state.focus_for_thread(thread_id) {
+        state.diff_focus = Some(focus);
     }
     true
 }
@@ -438,9 +465,17 @@ fn dismiss_editor_on_outside_click(
             if editor.is_empty() {
                 remove_edited_comment(state, editor);
             } else {
-                save_comment(state, editor);
+                let is_new_thread = editor.thread_id.is_none();
+                let saved = save_comment(state, editor);
                 if let Some(modal) = active_modal.as_mut() {
                     modal.pin_thread_to_bottom();
+                } else if is_new_thread {
+                    if let Some((ref thread_id, _)) = saved {
+                        state.ensure_cache();
+                        if let Some(focus) = state.focus_for_thread(thread_id) {
+                            state.diff_focus = Some(focus);
+                        }
+                    }
                 }
             }
         }
@@ -579,6 +614,10 @@ impl<'a> App<'a> {
                 self.ensure_editor_visible(term_size);
             }
             result @ (AnnotationEditorResult::Send | AnnotationEditorResult::Queue) => {
+                let is_new_thread = self
+                    .annotation_editor
+                    .as_ref()
+                    .is_some_and(|editor| editor.thread_id.is_none());
                 let saved = self
                     .annotation_editor
                     .as_ref()
@@ -587,6 +626,13 @@ impl<'a> App<'a> {
                 self.annotation_editor = None;
                 if let Some(ref mut modal) = self.active_modal {
                     modal.pin_thread_to_bottom();
+                } else if is_new_thread {
+                    if let Some((ref thread_id, _)) = saved {
+                        self.state.ensure_cache();
+                        if let Some(focus) = self.state.focus_for_thread(thread_id) {
+                            self.state.diff_focus = Some(focus);
+                        }
+                    }
                 }
                 let message = match saved {
                     None => "the thread no longer exists".to_string(),
@@ -1383,8 +1429,8 @@ impl<'a> App<'a> {
             KeyCode::PageUp => {
                 self.state.scroll = self.state.scroll.saturating_sub(20);
             }
-            KeyCode::Char(']') => self.step_hunk(true, visible_height, term_size),
-            KeyCode::Char('[') => self.step_hunk(false, visible_height, term_size),
+            KeyCode::Char(']') => self.step_focus(true, visible_height, term_size),
+            KeyCode::Char('[') => self.step_focus(false, visible_height, term_size),
             KeyCode::Char('m') => self.toggle_hunk_viewed(visible_height, term_size),
             KeyCode::Char('i') => {
                 let had_selection = lines_are_selected(&self.state);
@@ -1689,36 +1735,84 @@ impl<'a> App<'a> {
         }
     }
 
-    fn step_hunk(&mut self, forward: bool, visible_height: usize, term_size: Rect) {
+    fn step_focus(&mut self, forward: bool, visible_height: usize, term_size: Rect) {
         if self.state.file_diffs.is_empty() {
             return;
         }
         self.state.clear_selection();
-        let hunks = self.state.get_hunks().to_vec();
-        if hunks.is_empty() {
+        let stops = self.state.get_nav_stops();
+        if stops.is_empty() {
             return;
         }
-        let target = if forward {
-            match self.state.focused_hunk {
-                None => hunks
-                    .iter()
-                    .position(|&h| h > self.state.scroll as usize + 5)
-                    .unwrap_or(0),
-                Some(cur) => cur.saturating_add(1).min(hunks.len().saturating_sub(1)),
+
+        let target_idx = if let Some(cur) = self
+            .state
+            .diff_focus
+            .as_ref()
+            .and_then(|focus| stops.iter().position(|stop| &stop.focus == focus))
+        {
+            if forward {
+                cur.saturating_add(1).min(stops.len() - 1)
+            } else {
+                cur.saturating_sub(1)
             }
+        } else if let Some(pos) = self
+            .state
+            .focused_thread_id()
+            .and_then(|id| self.state.thread_order_key(id))
+        {
+            if forward {
+                stops
+                    .iter()
+                    .position(|stop| stop.order_key() > pos)
+                    .unwrap_or(stops.len() - 1)
+            } else {
+                stops
+                    .iter()
+                    .rposition(|stop| stop.order_key() < pos)
+                    .unwrap_or(0)
+            }
+        } else if forward {
+            let scroll = self.state.scroll as usize;
+            stops
+                .iter()
+                .position(|stop| stop.anchor_row.unwrap_or(0) >= scroll)
+                .unwrap_or(0)
         } else {
-            match self.state.focused_hunk {
-                None => hunks
-                    .iter()
-                    .rposition(|&h| (h as u16) < self.state.scroll.saturating_sub(5))
-                    .unwrap_or(hunks.len().saturating_sub(1)),
-                Some(cur) => cur.min(hunks.len().saturating_sub(1)).saturating_sub(1),
-            }
+            let scroll = self.state.scroll as usize;
+            stops
+                .iter()
+                .rposition(|stop| {
+                    stop.anchor_row
+                        .map_or(scroll > 0, |row| row < scroll.saturating_sub(5))
+                })
+                .unwrap_or(stops.len() - 1)
         };
-        self.state.focused_hunk = Some(target);
-        let next_scroll =
-            adjust_scroll_for_hunk(hunks[target], self.state.scroll, visible_height, usize::MAX);
-        self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+
+        let chosen = stops[target_idx].clone();
+        self.state.diff_focus = Some(chosen.focus.clone());
+        match chosen.focus {
+            DiffFocus::Hunk(_) => {
+                if let Some(hunk_row) = chosen.anchor_row {
+                    let next_scroll = adjust_scroll_for_hunk(
+                        hunk_row,
+                        self.state.scroll,
+                        visible_height,
+                        usize::MAX,
+                    );
+                    self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+                }
+            }
+            DiffFocus::Thread(ref thread_id) => {
+                let current = self.state.scroll as usize;
+                if let Some(target) = self
+                    .diff_viewport(term_size)
+                    .scroll_to_thread(thread_id, current)
+                {
+                    self.state.scroll = target.min(u16::MAX as usize) as u16;
+                }
+            }
+        }
     }
 
     fn toggle_hunk_viewed(&mut self, visible_height: usize, term_size: Rect) {
@@ -1726,7 +1820,7 @@ impl<'a> App<'a> {
             return;
         }
         let hunks = self.state.get_hunks().to_vec();
-        let Some(hunk_idx) = self.state.focused_hunk.filter(|&i| i < hunks.len()) else {
+        let Some(hunk_idx) = self.state.focused_hunk().filter(|&i| i < hunks.len()) else {
             return;
         };
         let now_viewed =
@@ -1734,7 +1828,7 @@ impl<'a> App<'a> {
                 .toggle_hunk_viewed(self.state.current_file, hunk_idx, Some(self.backend));
         if now_viewed && hunk_idx + 1 < hunks.len() {
             let next = hunk_idx + 1;
-            self.state.focused_hunk = Some(next);
+            self.state.diff_focus = Some(DiffFocus::Hunk(next));
             let next_scroll =
                 adjust_scroll_for_hunk(hunks[next], self.state.scroll, visible_height, usize::MAX);
             self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
@@ -1806,7 +1900,7 @@ mod tests {
     fn test_a_comment_on_the_focused_hunk_covers_the_lines_of_that_hunk() {
         let hunk_target = |old_content: &str, new_content: &str| {
             let mut state = state_with_file(old_content, new_content);
-            assert_eq!(state.focused_hunk, Some(0));
+            assert_eq!(state.focused_hunk(), Some(0));
             target_at_cursor(&mut state).expect("target").1
         };
         let lines = |panel, start_line, end_line| AnnotationTarget::LineRange {
@@ -1961,6 +2055,7 @@ mod tests {
         assert!(show_thread(&mut state, &thread_id));
         let top_row = &state.side_by_side_ref()[state.scroll as usize];
         assert_eq!(top_row.line_number(DiffPanelFocus::New), Some(30));
+        assert_eq!(state.diff_focus, Some(DiffFocus::Thread(thread_id)));
     }
 
     #[test]

@@ -13,6 +13,30 @@ pub struct ReviewStatus<'a> {
     pub notice: Option<&'a str>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopKind {
+    Hunk,
+    Thread,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FooterFocus {
+    Hunks {
+        focused: Option<usize>,
+        total: usize,
+    },
+    Threads {
+        focused: Option<usize>,
+        total: usize,
+    },
+    Mixed {
+        focused: Option<(usize, StopKind)>,
+        hunks: usize,
+        threads: usize,
+    },
+    ResolvedThread,
+}
+
 pub struct FooterData<'a> {
     pub filename: &'a str,
     pub commit_ref: &'a str,
@@ -22,8 +46,7 @@ pub struct FooterData<'a> {
     pub viewed_files: &'a HashSet<usize>,
     pub line_stats_added: usize,
     pub line_stats_removed: usize,
-    pub hunk_count: usize,
-    pub focused_hunk: Option<usize>,
+    pub focus: FooterFocus,
     pub search_state: &'a SearchState,
     pub has_selection: bool,
     pub area_width: u16,
@@ -267,17 +290,44 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Style::default().fg(t.ui.accent).bg(bg),
         )]
     } else {
-        let noun = if data.hunk_count == 1 {
-            "hunk"
-        } else {
-            "hunks"
-        };
-        let hunk_label = match data.focused_hunk {
-            Some(idx) => format!("({}/{} {noun}) ", idx + 1, data.hunk_count),
-            None => format!("({} {noun}) ", data.hunk_count),
+        let focus_label = match data.focus {
+            FooterFocus::Hunks { focused, total } => {
+                let noun = if total == 1 { "hunk" } else { "hunks" };
+                match focused {
+                    Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
+                    None => format!("({total} {noun}) "),
+                }
+            }
+            FooterFocus::Threads { focused, total } => {
+                let noun = if total == 1 { "thread" } else { "threads" };
+                match focused {
+                    Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
+                    None => format!("({total} {noun}) "),
+                }
+            }
+            FooterFocus::Mixed {
+                focused,
+                hunks,
+                threads,
+            } => match focused {
+                Some((idx, kind)) => {
+                    let total = hunks + threads;
+                    let kind_label = match kind {
+                        StopKind::Hunk => "hunk",
+                        StopKind::Thread => "thread",
+                    };
+                    format!("({}/{total} · {kind_label}) ", idx + 1)
+                }
+                None => {
+                    let h_noun = if hunks == 1 { "hunk" } else { "hunks" };
+                    let t_noun = if threads == 1 { "thread" } else { "threads" };
+                    format!("({hunks} {h_noun} · {threads} {t_noun}) ")
+                }
+            },
+            FooterFocus::ResolvedThread => "(resolved thread) ".to_string(),
         };
         vec![
-            Span::styled(hunk_label, Style::default().fg(t.ui.text_muted).bg(bg)),
+            Span::styled(focus_label, Style::default().fg(t.ui.text_muted).bg(bg)),
             Span::styled(" ? help ", Style::default().fg(t.ui.text_muted).bg(bg)),
         ]
     };
@@ -344,8 +394,10 @@ mod tests {
                         viewed_files: &viewed,
                         line_stats_added: 0,
                         line_stats_removed: 0,
-                        hunk_count: 0,
-                        focused_hunk: None,
+                        focus: FooterFocus::Hunks {
+                            focused: None,
+                            total: 0,
+                        },
                         search_state: &search,
                         has_selection: false,
                         area_width: 20,
@@ -391,8 +443,10 @@ mod tests {
                             viewed_files: &viewed,
                             line_stats_added: 3,
                             line_stats_removed: 1,
-                            hunk_count: 2,
-                            focused_hunk: Some(0),
+                            focus: FooterFocus::Hunks {
+                                focused: Some(0),
+                                total: 2,
+                            },
                             search_state,
                             has_selection,
                             area_width: width,

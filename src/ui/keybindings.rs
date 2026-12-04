@@ -53,7 +53,7 @@ pub fn help_sections() -> Vec<KeyBindSection> {
                 bind("w", "Toggle watch mode"),
                 bind("z", "Hunks only / full file"),
                 bind("gg / G", "Scroll to top / bottom"),
-                bind("[ / ]", "Focus prev / next hunk"),
+                bind("[ / ]", "Focus prev / next hunk or thread"),
                 bind("pageup / pagedown", "Scroll by page"),
                 bind("space", "Mark viewed & next file"),
                 bind("m", "Mark hunk viewed & next hunk"),

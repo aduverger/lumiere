@@ -5,11 +5,85 @@ use tree_sitter::{Parser, Tree};
 
 use crate::diff::context::get_language_context;
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
-use crate::diff::{ComputedDiff, DiffFullscreen, DiffLine, DiffPanelFocus, LineStats};
-use crate::review::AnnotationTarget;
+use crate::diff::{
+    hunk_lines_on, ComputedDiff, DiffFullscreen, DiffLine, DiffPanelFocus, LineStats,
+};
+use crate::review::{AnnotationTarget, Thread};
 use crate::ui::coordinates::{CursorPosition, Selection, SelectionMode};
 
-use super::AppState;
+use super::{AppState, DiffFocus};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffNavStop {
+    pub focus: DiffFocus,
+    pub anchor_row: Option<usize>,
+    order_key: (u8, usize, u8, usize),
+}
+
+impl DiffNavStop {
+    pub fn order_key(&self) -> (u8, usize, u8, usize) {
+        self.order_key
+    }
+}
+
+pub enum HunkThreads<'a> {
+    None,
+    Linked(&'a Thread),
+    Multiple,
+}
+
+pub fn find_thread_anchor_row(rows: &[DiffLine], target: &AnnotationTarget) -> Option<usize> {
+    let AnnotationTarget::LineRange {
+        panel, end_line, ..
+    } = target
+    else {
+        return None;
+    };
+    rows.iter()
+        .position(|dl| dl.line_number(*panel) == Some(*end_line))
+}
+
+pub fn thread_row_span(rows: &[DiffLine], target: &AnnotationTarget) -> Option<(usize, usize)> {
+    let AnnotationTarget::LineRange {
+        panel,
+        start_line,
+        end_line,
+    } = target
+    else {
+        return None;
+    };
+    let end_row = find_thread_anchor_row(rows, target)?;
+    let start_row = rows[..=end_row]
+        .iter()
+        .position(|dl| {
+            dl.line_number(*panel)
+                .is_some_and(|n| n >= *start_line && n <= *end_line)
+        })
+        .unwrap_or(end_row);
+    Some((start_row, end_row))
+}
+
+fn thread_overlaps_hunk(
+    rows: &[DiffLine],
+    hunk_start: usize,
+    filename: &str,
+    thread: &Thread,
+) -> bool {
+    [DiffPanelFocus::New, DiffPanelFocus::Old]
+        .into_iter()
+        .any(|panel| {
+            hunk_lines_on(rows, hunk_start, panel).is_some_and(|(start_line, end_line)| {
+                thread.overlaps(
+                    filename,
+                    &AnnotationTarget::LineRange {
+                        panel,
+                        start_line,
+                        end_line,
+                    },
+                )
+            })
+        })
+}
 
 #[derive(Debug, Default)]
 pub struct TreeCache {
@@ -18,9 +92,262 @@ pub struct TreeCache {
 }
 
 impl AppState {
+    pub fn focused_hunk(&self) -> Option<usize> {
+        match self.diff_focus {
+            Some(DiffFocus::Hunk(idx)) => Some(idx),
+            _ => None,
+        }
+    }
+
+    pub fn focused_thread_id(&self) -> Option<&str> {
+        match self.diff_focus.as_ref() {
+            Some(DiffFocus::Thread(id)) => Some(id.as_str()),
+            _ => None,
+        }
+    }
+
     pub fn get_hunks(&mut self) -> &[usize] {
         self.ensure_cache();
         self.hunks_ref()
+    }
+
+    pub fn get_nav_stops(&mut self) -> Vec<DiffNavStop> {
+        self.ensure_cache();
+        self.nav_stops_ref()
+    }
+
+    fn displayed_open_threads<'a>(
+        &'a self,
+        filename: &str,
+    ) -> Vec<(usize, &'a Thread, Option<usize>)> {
+        let rows = self.side_by_side_ref();
+        self.threads
+            .iter()
+            .enumerate()
+            .filter(|(_, thread)| thread.filename == filename && !thread.resolved)
+            .filter_map(|(thread_idx, thread)| match &thread.target {
+                AnnotationTarget::File => Some((thread_idx, thread, None)),
+                AnnotationTarget::LineRange { .. } => thread_row_span(rows, &thread.target)
+                    .map(|(start, _)| (thread_idx, thread, Some(start))),
+            })
+            .collect()
+    }
+
+    pub fn thread_order_key(&self, thread_id: &str) -> Option<(u8, usize, u8, usize)> {
+        let filename = self.file_diffs.get(self.current_file)?.filename.as_str();
+        let (thread_idx, thread) = self
+            .threads
+            .iter()
+            .enumerate()
+            .find(|(_, t)| t.id == thread_id && t.filename == filename)?;
+        match &thread.target {
+            AnnotationTarget::File => Some((0, 0, 0, thread_idx)),
+            AnnotationTarget::LineRange { .. } => {
+                let (start_row, _) = thread_row_span(self.side_by_side_ref(), &thread.target)?;
+                Some((1, start_row, 1, thread_idx))
+            }
+        }
+    }
+
+    fn has_displayed_open_threads(&self, filename: &str) -> bool {
+        let rows = self.side_by_side_ref();
+        self.threads.iter().any(|thread| {
+            thread.filename == filename
+                && !thread.resolved
+                && match &thread.target {
+                    AnnotationTarget::File => true,
+                    AnnotationTarget::LineRange { .. } => {
+                        find_thread_anchor_row(rows, &thread.target).is_some()
+                    }
+                }
+        })
+    }
+
+    pub fn nav_stops_ref(&self) -> Vec<DiffNavStop> {
+        let Some(diff) = self
+            .file_diffs
+            .get(self.current_file)
+            .filter(|d| !d.is_binary)
+        else {
+            return Vec::new();
+        };
+        let rows = self.side_by_side_ref();
+        let hunks = self.hunks_ref();
+        let open_threads = self.displayed_open_threads(&diff.filename);
+        if open_threads.is_empty() {
+            return hunks
+                .iter()
+                .enumerate()
+                .map(|(idx, &start)| DiffNavStop {
+                    focus: DiffFocus::Hunk(idx),
+                    anchor_row: Some(start),
+                    order_key: (1, start, 0, idx),
+                })
+                .collect();
+        }
+
+        let whole_file_single_hunk = diff.is_new_file() || diff.is_deleted_file();
+        let hunk_thread_counts: Vec<usize> = if whole_file_single_hunk {
+            Vec::new()
+        } else {
+            hunks
+                .iter()
+                .map(|&hunk_start| {
+                    open_threads
+                        .iter()
+                        .filter(|(_, thread, _)| {
+                            thread_overlaps_hunk(rows, hunk_start, &diff.filename, thread)
+                        })
+                        .count()
+                })
+                .collect()
+        };
+
+        let mut stops: Vec<DiffNavStop> = Vec::new();
+        if !whole_file_single_hunk {
+            for (h_idx, &hunk_start) in hunks.iter().enumerate() {
+                stops.push(DiffNavStop {
+                    focus: DiffFocus::Hunk(h_idx),
+                    anchor_row: Some(hunk_start),
+                    order_key: (1, hunk_start, 0, h_idx),
+                });
+            }
+        }
+
+        for (thread_idx, thread, start_row) in open_threads {
+            let linked_to_hunk = !whole_file_single_hunk
+                && hunks.iter().enumerate().any(|(h_idx, &hunk_start)| {
+                    hunk_thread_counts[h_idx] == 1
+                        && thread_overlaps_hunk(rows, hunk_start, &diff.filename, thread)
+                });
+            if linked_to_hunk {
+                continue;
+            }
+            let order_key = match start_row {
+                None => (0, 0, 0, thread_idx),
+                Some(row) => (1, row, 1, thread_idx),
+            };
+            stops.push(DiffNavStop {
+                focus: DiffFocus::Thread(thread.id.clone()),
+                anchor_row: start_row,
+                order_key,
+            });
+        }
+
+        stops.sort_by_key(DiffNavStop::order_key);
+        stops
+    }
+
+    pub fn hunk_threads(&self, hunk_idx: usize) -> HunkThreads<'_> {
+        let Some(diff) = self
+            .file_diffs
+            .get(self.current_file)
+            .filter(|d| !d.is_binary && !d.is_new_file() && !d.is_deleted_file())
+        else {
+            return HunkThreads::None;
+        };
+        let Some(&hunk_start) = self.hunks_ref().get(hunk_idx) else {
+            return HunkThreads::None;
+        };
+        let rows = self.side_by_side_ref();
+        let mut matches = self.threads.iter().filter(|thread| {
+            thread.filename == diff.filename
+                && !thread.resolved
+                && matches!(thread.target, AnnotationTarget::LineRange { .. })
+                && find_thread_anchor_row(rows, &thread.target).is_some()
+                && thread_overlaps_hunk(rows, hunk_start, &diff.filename, thread)
+        });
+        let Some(first) = matches.next() else {
+            return HunkThreads::None;
+        };
+        if matches.next().is_some() {
+            HunkThreads::Multiple
+        } else {
+            HunkThreads::Linked(first)
+        }
+    }
+
+    pub fn linked_thread_for_hunk(&self, hunk_idx: usize) -> Option<&Thread> {
+        match self.hunk_threads(hunk_idx) {
+            HunkThreads::Linked(thread) => Some(thread),
+            HunkThreads::None | HunkThreads::Multiple => None,
+        }
+    }
+
+    pub fn focus_for_thread(&self, thread_id: &str) -> Option<DiffFocus> {
+        let diff = self
+            .file_diffs
+            .get(self.current_file)
+            .filter(|d| !d.is_binary)?;
+        let thread = self
+            .thread_by_id(thread_id)
+            .filter(|t| t.filename == diff.filename)?;
+        let rows = self.side_by_side_ref();
+        let displayed = match &thread.target {
+            AnnotationTarget::File => true,
+            AnnotationTarget::LineRange { .. } => {
+                find_thread_anchor_row(rows, &thread.target).is_some()
+            }
+        };
+        if !displayed {
+            return None;
+        }
+        if !thread.resolved {
+            if let Some(hunk_idx) = (0..self.hunks_ref().len()).find(|&h_idx| {
+                self.linked_thread_for_hunk(h_idx)
+                    .is_some_and(|t| t.id == thread.id)
+            }) {
+                return Some(DiffFocus::Hunk(hunk_idx));
+            }
+        }
+        Some(DiffFocus::Thread(thread.id.clone()))
+    }
+
+    pub fn reconcile_diff_focus(&mut self) {
+        let Some(diff) = self.file_diffs.get(self.current_file) else {
+            self.diff_focus = None;
+            return;
+        };
+        if !diff.loaded || diff.is_binary {
+            self.diff_focus = None;
+            return;
+        }
+        self.ensure_cache();
+        let whole_file_single_hunk = self
+            .file_diffs
+            .get(self.current_file)
+            .is_some_and(|d| d.is_new_file() || d.is_deleted_file());
+        let has_open_threads = self
+            .file_diffs
+            .get(self.current_file)
+            .is_some_and(|d| self.has_displayed_open_threads(&d.filename));
+
+        match self.diff_focus.clone() {
+            Some(DiffFocus::Thread(id)) => {
+                if let Some(focus) = self.focus_for_thread(&id) {
+                    self.diff_focus = Some(focus);
+                } else {
+                    let hunk_count = self.hunks_ref().len();
+                    self.diff_focus = if whole_file_single_hunk && has_open_threads {
+                        None
+                    } else if hunk_count > 0 {
+                        Some(DiffFocus::Hunk(0))
+                    } else {
+                        self.nav_stops_ref().into_iter().next().map(|s| s.focus)
+                    };
+                }
+            }
+            Some(DiffFocus::Hunk(idx)) => {
+                let hunk_count = self.hunks_ref().len();
+                self.diff_focus = if hunk_count == 0 || (whole_file_single_hunk && has_open_threads)
+                {
+                    None
+                } else {
+                    Some(DiffFocus::Hunk(idx.min(hunk_count - 1)))
+                };
+            }
+            None => {}
+        }
     }
 
     pub fn ensure_cache(&mut self) {
@@ -117,11 +444,16 @@ impl AppState {
             return;
         }
         let scroll = self.scroll as usize;
-        let focused_hunk_row = self
-            .focused_hunk
-            .and_then(|hunk| self.hunks_ref().get(hunk).copied())
-            .filter(|row| (scroll..scroll + visible_rows).contains(row));
-        self.rebuild_rows_keeping_in_place(focused_hunk_row.unwrap_or(scroll));
+        let focused_row = match self.diff_focus.as_ref() {
+            Some(DiffFocus::Hunk(hunk)) => self.hunks_ref().get(*hunk).copied(),
+            Some(DiffFocus::Thread(id)) => self
+                .thread_by_id(id)
+                .and_then(|t| thread_row_span(self.side_by_side_ref(), &t.target))
+                .map(|(start, _)| start),
+            None => None,
+        }
+        .filter(|row| (scroll..scroll + visible_rows).contains(row));
+        self.rebuild_rows_keeping_in_place(focused_row.unwrap_or(scroll));
     }
 
     fn parse_syntax_trees(&mut self) {
@@ -304,13 +636,28 @@ impl AppState {
         self.clear_selection();
         self.invalidate_cache();
 
-        let hunks = self.get_hunks().to_vec();
-        self.scroll = hunks
-            .first()
-            .map(|&h| (h as u16).saturating_sub(5))
-            .unwrap_or(0);
+        self.ensure_cache();
+        let hunks = self.hunks_ref().to_vec();
+        let whole_file_single_hunk = self
+            .file_diffs
+            .get(file_index)
+            .is_some_and(|d| d.is_new_file() || d.is_deleted_file());
+        let has_open_threads = self
+            .file_diffs
+            .get(file_index)
+            .is_some_and(|d| self.has_displayed_open_threads(&d.filename));
+
         self.h_scroll = 0;
-        self.focused_hunk = (!hunks.is_empty()).then_some(0);
+        if whole_file_single_hunk && has_open_threads {
+            self.scroll = 0;
+            self.diff_focus = None;
+        } else if let Some(&first_hunk) = hunks.first() {
+            self.scroll = (first_hunk as u16).saturating_sub(5);
+            self.diff_focus = Some(DiffFocus::Hunk(0));
+        } else {
+            self.scroll = 0;
+            self.diff_focus = self.nav_stops_ref().into_iter().next().map(|s| s.focus);
+        }
     }
 }
 

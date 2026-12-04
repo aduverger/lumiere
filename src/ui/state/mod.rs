@@ -17,7 +17,10 @@ use crate::search::SearchState;
 use crate::ui::coordinates::{Selection, ThreadHitRect};
 use crate::vcs::{StackedCommitInfo, VcsBackend};
 
-pub use diff::{adjust_scroll_for_hunk, adjust_scroll_to_line, TreeCache};
+pub use diff::{
+    adjust_scroll_for_hunk, adjust_scroll_to_line, find_thread_anchor_row, thread_row_span,
+    DiffNavStop, HunkThreads, TreeCache,
+};
 pub use sidebar::{build_file_tree, is_child_path, SidebarItem};
 
 use sidebar::build_sidebar_visible_indices;
@@ -27,6 +30,12 @@ pub enum FocusedPanel {
     Sidebar,
     #[default]
     DiffView,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DiffFocus {
+    Hunk(usize),
+    Thread(String),
 }
 
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
@@ -58,7 +67,7 @@ pub struct AppState {
     pub pending_key: PendingKey,
     pub needs_reload: bool,
     pub watching: bool,
-    pub focused_hunk: Option<usize>,
+    pub diff_focus: Option<DiffFocus>,
     pub threads: Vec<Thread>,
     review_store: Option<ReviewStore>,
     review_store_stamp: Option<StoreStamp>,
@@ -178,7 +187,7 @@ impl AppState {
             pending_key: PendingKey::default(),
             needs_reload: false,
             watching: false,
-            focused_hunk: None,
+            diff_focus: None,
             threads: Vec::new(),
             review_store: None,
             review_store_stamp: None,
@@ -485,21 +494,16 @@ impl AppState {
         self.cached_trees.new_file_trees.clear();
         self.invalidate_cache();
 
+        self.refresh_thread_anchors();
+
         if !self.file_diffs.is_empty() {
             let total = self.total_lines();
             let max_scroll = total.saturating_sub(10).min(u16::MAX as usize) as u16;
             self.scroll = old_scroll.min(max_scroll);
             self.h_scroll = old_h_scroll;
-            let hunk_count = self.hunks_ref().len();
-            self.focused_hunk = if hunk_count == 0 {
-                None
-            } else {
-                self.focused_hunk.map(|idx| idx.min(hunk_count - 1))
-            };
+            self.reconcile_diff_focus();
         } else {
-            self.focused_hunk = None;
+            self.diff_focus = None;
         }
-
-        self.refresh_thread_anchors();
     }
 }
