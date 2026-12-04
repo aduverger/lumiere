@@ -10,9 +10,9 @@ When you press <kbd>i</kbd>, Lumiere chooses the target automatically:
 2. **Focused hunk.** If nothing is selected, the thread attaches to the focused hunk. It targets the `New` side by default, or the `Old` side for deleted blocks and when viewing only the Old panel (<kbd>0</kbd>).
 3. **Whole file.** If neither lines nor a hunk are focused, the thread attaches to the top of the file.
 
-If an open thread already covers those lines, pressing <kbd>i</kbd> continues it. If you already have an unsent draft there, Lumiere opens that draft for editing. Clicking an inline thread opens it in the focused Thread View modal.
+If an open thread already covers those lines, pressing <kbd>i</kbd> continues it. If you already have a draft or queued comment there, Lumiere opens it for editing. Clicking an inline thread opens it in the focused Thread View modal.
 
-## Writing, sending, and queueing comments
+## Writing, drafting, queueing, and sending comments
 
 Inside the comment box:
 
@@ -20,12 +20,14 @@ Inside the comment box:
 |---|---|
 | <kbd>Enter</kbd> | Save the comment and send it right away to the attached agent |
 | <kbd>Alt+Enter</kbd> or <kbd>Ctrl+S</kbd> | Save the comment as **queued** (send later in a batch) |
+| <kbd>Esc</kbd> | Save non-empty text as a **draft** (delete if you cleared an existing draft), or cancel & revert when editing a queued comment |
+| <kbd>Ctrl+C</kbd> | Discard / revert without saving |
 | <kbd>Shift+Enter</kbd> or <kbd>Ctrl+J</kbd> | Insert a new line |
 | <kbd>Ctrl+U</kbd> / <kbd>Cmd+Backspace</kbd> | Delete back to the start of the line |
-| <kbd>Esc</kbd> or <kbd>Ctrl+C</kbd> | Cancel without saving |
 
-- Clicking outside the comment box saves any non-empty text as a queued draft, or removes a draft if you cleared it.
-- Queued comments show `· queued` inside the thread box and a total in the footer (`· 3 queued`). They stay private from your agent until you send them with <kbd>s</kbd>.
+- Clicking outside the comment box matches <kbd>Esc</kbd>: it saves non-empty new or draft text as a **draft** (deleting an emptied draft), and cancels without changing an already-queued comment.
+- **Drafts** show `· draft` inside the thread box, `[draft]` in the Threads list (<kbd>I</kbd>), and a count in the footer (`· 1 draft`). They are persisted on disk across restarts, stay private from your agent, and are never sent by <kbd>s</kbd> or prompted on <kbd>q</kbd>. Press <kbd>i</kbd> (or <kbd>Enter</kbd> on a draft-only thread) to resume a draft, <kbd>d</kbd> to discard it, <kbd>Enter</kbd> inside the box to send, or <kbd>Alt+Enter</kbd> / <kbd>Ctrl+S</kbd> to promote it to queued.
+- **Queued comments** show `· queued` inside the thread box and a total in the footer (`· 3 queued`). They stay private from your agent until you send them with <kbd>s</kbd>.
 - When no agent is attached, <kbd>Enter</kbd> queues the comment instead. Pressing <kbd>s</kbd> then asks whether to exit and print all queued comments to stdout in Markdown, which is useful for piping or running `/lumiere` without a split pane.
 - Pressing <kbd>q</kbd> while queued comments remain asks whether to send or export them, quit while keeping them saved for later, or cancel.
 

@@ -27,6 +27,14 @@ pub enum Author {
     Agent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommentState {
+    Draft,
+    Queued,
+    Sent,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub id: String,
@@ -34,19 +42,18 @@ pub struct Comment {
     pub author_name: String,
     pub body: String,
     pub created_at: u64,
-    #[serde(default)]
-    pub queued: bool,
+    pub state: CommentState,
 }
 
 impl Comment {
-    pub fn human(body: String, queued: bool) -> Self {
+    pub fn human(body: String, state: CommentState) -> Self {
         Self {
             id: new_id(),
             author: Author::Human,
             author_name: "you".to_string(),
             body,
             created_at: now_seconds(),
-            queued,
+            state,
         }
     }
 
@@ -57,8 +64,20 @@ impl Comment {
             author_name,
             body,
             created_at: now_seconds(),
-            queued: false,
+            state: CommentState::Sent,
         }
+    }
+
+    pub fn is_draft(&self) -> bool {
+        self.state == CommentState::Draft
+    }
+
+    pub fn is_queued(&self) -> bool {
+        self.state == CommentState::Queued
+    }
+
+    pub fn is_sent(&self) -> bool {
+        self.state == CommentState::Sent
     }
 
     #[cfg(feature = "jj")]
@@ -135,7 +154,7 @@ impl Thread {
     }
 
     pub fn sent_comments(&self) -> impl Iterator<Item = &Comment> {
-        self.comments.iter().filter(|comment| !comment.queued)
+        self.comments.iter().filter(|comment| comment.is_sent())
     }
 
     pub fn awaiting_agent(&self) -> bool {
@@ -146,22 +165,37 @@ impl Thread {
                 .is_some_and(|comment| comment.author == Author::Human)
     }
 
-    pub fn draft(&self) -> Option<&Comment> {
-        self.comments.last().filter(|comment| comment.queued)
+    pub fn editable_comment(&self) -> Option<&Comment> {
+        self.comments.last().filter(|comment| !comment.is_sent())
+    }
+
+    pub fn draft_comment(&self) -> Option<&Comment> {
+        self.comments.last().filter(|comment| comment.is_draft())
+    }
+
+    pub fn is_draft_only(&self) -> bool {
+        !self.comments.is_empty() && self.comments.iter().all(Comment::is_draft)
+    }
+
+    pub fn draft_count(&self) -> usize {
+        self.comments
+            .iter()
+            .filter(|comment| comment.is_draft())
+            .count()
     }
 
     pub fn queued_count(&self) -> usize {
         self.comments
             .iter()
-            .filter(|comment| comment.queued)
+            .filter(|comment| comment.is_queued())
             .count()
     }
 
     pub fn mark_sent(&mut self, only: Option<&str>) -> usize {
         let mut sent = 0;
         for comment in &mut self.comments {
-            if comment.queued && only.is_none_or(|id| id == comment.id) {
-                comment.queued = false;
+            if comment.is_queued() && only.is_none_or(|id| id == comment.id) {
+                comment.state = CommentState::Sent;
                 sent += 1;
             }
         }
@@ -493,7 +527,7 @@ mod tests {
             "a.rs".to_string(),
             target,
             anchor_text,
-            Comment::human("check this".to_string(), false),
+            Comment::human("check this".to_string(), CommentState::Sent),
         )
     }
 
@@ -563,14 +597,18 @@ mod tests {
         let mut thread = thread_on(ORIGINAL, 2, 2);
         assert!(thread.awaiting_agent());
 
-        thread
-            .comments
-            .push(Comment::human("follow-up".to_string(), true));
+        thread.comments.push(Comment::human(
+            "follow-up".to_string(),
+            CommentState::Queued,
+        ));
         thread.add_agent_reply(Comment::agent("reply".to_string(), "pi".to_string()));
 
         let bodies: Vec<&str> = thread.comments.iter().map(|c| c.body.as_str()).collect();
         assert_eq!(bodies, vec!["check this", "reply", "follow-up"]);
-        assert_eq!(thread.draft().map(|c| c.body.as_str()), Some("follow-up"));
+        assert_eq!(
+            thread.editable_comment().map(|c| c.body.as_str()),
+            Some("follow-up")
+        );
         assert!(!thread.awaiting_agent());
 
         thread.mark_sent(None);
@@ -604,7 +642,7 @@ fn beta() -> Option<i32> {
             anchor_text,
             context_before,
             context_after,
-            Comment::human("handle beta".to_string(), false),
+            Comment::human("handle beta".to_string(), CommentState::Sent),
         );
 
         let shifted = format!("// header 1\n// header 2\n{initial}");
@@ -629,5 +667,40 @@ fn delta() -> Option<i32> {
             &[file_diff("a.rs", context_rewritten)],
         );
         assert_eq!(lines_and_outdated(&thread), (7, 7, true));
+    }
+
+    #[test]
+    fn test_comment_state_serialization_and_draft_isolation() {
+        let draft = Comment::human("wip".to_string(), CommentState::Draft);
+        let queued = Comment::human("ready".to_string(), CommentState::Queued);
+        let sent = Comment::human("done".to_string(), CommentState::Sent);
+
+        let draft_json = serde_json::to_string(&draft).unwrap();
+        let queued_json = serde_json::to_string(&queued).unwrap();
+        let sent_json = serde_json::to_string(&sent).unwrap();
+        assert!(draft_json.contains("\"state\":\"draft\""));
+        assert!(queued_json.contains("\"state\":\"queued\""));
+        assert!(sent_json.contains("\"state\":\"sent\""));
+
+        assert_eq!(serde_json::from_str::<Comment>(&draft_json).unwrap(), draft);
+        assert_eq!(
+            serde_json::from_str::<Comment>(&queued_json).unwrap(),
+            queued
+        );
+        assert_eq!(serde_json::from_str::<Comment>(&sent_json).unwrap(), sent);
+
+        // Drafts stay last across agent replies and are never marked sent.
+        let mut thread = Thread::new("a.rs".to_string(), AnnotationTarget::File, None, sent);
+        thread.comments.push(draft);
+        thread.add_agent_reply(Comment::agent("reply".to_string(), "pi".to_string()));
+        assert_eq!(thread.draft_count(), 1);
+        assert_eq!(thread.queued_count(), 0);
+        assert_eq!(thread.mark_sent(None), 0);
+        assert_eq!(
+            thread
+                .editable_comment()
+                .map(|c| (c.body.as_str(), c.state)),
+            Some(("wip", CommentState::Draft))
+        );
     }
 }

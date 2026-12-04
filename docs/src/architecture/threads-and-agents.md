@@ -13,14 +13,14 @@ Each review session is stored as a `Review` record scoped to `(repository_common
   - **`target`:** Either `AnnotationTarget::File` or `AnnotationTarget::LineRange { panel: Old | New, start_line, end_line }` (1-indexed inclusive).
   - **`anchor_text` / `context_before` / `context_after`:** Exact text of the anchored lines plus up to 2 surrounding lines on the same side, used to relocate threads across edits (including disambiguating duplicate lines) and provide context to agents.
   - **`outdated` / `resolved`:** Lifecycle flags.
-  - **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, queued }`.
+  - **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, state: Draft | Queued | Sent }`.
 - **`ViewedState`:**
   - **`files` (`BTreeMap<path, ViewedFileState>`):** Stores a length-prefixed SHA-256 `fingerprint` of `(old_content, new_content)`, a `viewed` boolean, and a `BTreeSet<HunkFingerprint>` (`{ change, context }` text-only hashes without line numbers).
   - **`commits`:** Per-commit map used by `--stacked` so each commit SHA tracks its own viewed files and hunks independently inside the branch's review.
 
 ### Visibility, turn-taking, and staleness rules
 
-- **Queued drafts (`queued: true`):** New reviewer comments start queued until sent with `Enter` or `s`. All `lumiere thread` subcommands filter out queued comments, and a thread containing only queued comments is invisible to agents.
+- **Drafts and queued comments (`state: "draft" | "queued"`):** Pressing `Esc` (or clicking outside) while composing saves a persisted `draft` that stays out of `s` and quit prompts; `Alt+Enter` / `Ctrl+S` saves as `queued` for batch sending with `s`; `Enter` sends immediately. All `lumiere thread` subcommands filter out unsent (`draft` and `queued`) comments, and a thread containing no `sent` comments is invisible to agents.
 - **Awaiting agent (`thread.awaiting_agent()`):** True when a thread is open (`!resolved`) and its most recent sent comment was written by `Author::Human`.
 - **Outdated anchor refresh (`refresh_anchors`):** On every diff reload:
   - File-level threads become outdated only if the file leaves the diff.
@@ -39,11 +39,11 @@ Reviews are saved outside the repository working tree so `git status` stays clea
 
 `<state_dir>` is `$XDG_STATE_HOME` (default `~/.local/state`) on Linux and `~/Library/Application Support` on macOS. Hashing the shared VCS common directory (`git --git-common-dir` or `.jj/repo`) lets linked `git worktree` checkouts and Jujutsu workspaces share reviews. Empty reviews (zero threads and zero viewed marks) are never written, and are removed if cleared, so untouched branches leave no files on disk.
 
-### Review file schema (v1)
+### Review file schema (v2)
 
 ```json
 {
-  "version": 1,
+  "version": 2,
   "repository": "/path/to/repo/.git",
   "target": {
     "kind": "branch",
@@ -74,7 +74,7 @@ Reviews are saved outside the repository working tree so `git status` stays clea
           "author_name": "you",
           "body": "Should this restore flags on panic?",
           "created_at": 1764000000,
-          "queued": false
+          "state": "sent"
         }
       ]
     }
@@ -99,7 +99,7 @@ Every mutation goes through `ReviewStore::update`:
 
 1. Acquire an exclusive OS advisory lock (`File::lock`, Rust 1.89+) on a sibling `<target-hash>.lock` file.
 2. Re-read `<target-hash>.json` from disk inside the lock so concurrent replies from an agent or viewed marks from another window are never lost.
-3. Reject files whose `version != 1` without overwriting them.
+3. Reject files whose `version != 2` without overwriting them.
 4. Run the mutation closure. If neither `threads` nor `viewed` changed, skip writing.
 5. If the review is now empty, delete `<target-hash>.json`. Otherwise serialize to a sibling temp file (`<target-hash>.json.<pid>.tmp`) and atomically `fs::rename` it over `<target-hash>.json`.
 

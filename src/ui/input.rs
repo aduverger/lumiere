@@ -12,7 +12,7 @@ use crate::diff::{
     DiffPanelFocus,
 };
 use crate::review::agent::{AgentLink, AgentRequest, AgentTarget};
-use crate::review::{AnnotationTarget, Thread};
+use crate::review::{AnnotationTarget, CommentState, Thread};
 use crate::search::global::GlobalSearchState;
 use crate::search::MatchPanel;
 use crate::ui::coordinates::{
@@ -161,6 +161,7 @@ fn format_annotation_preview(thread: &Thread) -> String {
     let states = [
         (thread.resolved, "resolved"),
         (thread.outdated, "outdated"),
+        (thread.draft_count() > 0, "draft"),
         (thread.queued_count() > 0, "queued"),
         (thread.awaiting_agent(), "awaiting agent"),
     ];
@@ -387,17 +388,26 @@ pub fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
     true
 }
 
-fn save_comment(state: &mut AppState, editor: &AnnotationEditor) -> Option<(String, String)> {
+fn save_comment(
+    state: &mut AppState,
+    editor: &AnnotationEditor,
+    comment_state: CommentState,
+) -> Option<(String, String)> {
     let body = editor.content();
     match (&editor.thread_id, &editor.comment_id) {
         (Some(thread_id), Some(comment_id)) => {
-            state.update_comment(thread_id, comment_id, body);
+            state.update_comment(thread_id, comment_id, body, comment_state);
             Some((thread_id.clone(), comment_id.clone()))
         }
         (Some(thread_id), None) => state
-            .add_reply(thread_id, body)
+            .add_reply_with_state(thread_id, body, comment_state)
             .map(|comment_id| (thread_id.clone(), comment_id)),
-        (None, _) => Some(state.add_thread(editor.filename.clone(), editor.target.clone(), body)),
+        (None, _) => Some(state.add_thread_with_state(
+            editor.filename.clone(),
+            editor.target.clone(),
+            body,
+            comment_state,
+        )),
     }
 }
 
@@ -450,40 +460,78 @@ pub fn dismiss_modal(
         reopen_selected.map(|id| threads_modal(&state.threads, Some(&id), show_resolved_threads));
 }
 
-fn dismiss_editor_on_outside_click(
-    state: &mut AppState,
-    annotation_editor: &mut Option<AnnotationEditor>,
-    active_modal: &mut Option<Modal>,
-    column: u16,
-    row: u16,
-) {
-    let inside = state
-        .editor_rect
-        .is_some_and(|r| rect_contains(r, column, row));
-    if !inside {
-        if let Some(editor) = annotation_editor.as_ref() {
-            if editor.is_empty() {
-                remove_edited_comment(state, editor);
-            } else {
+impl<'a> App<'a> {
+    fn dismiss_editor_on_outside_click(&mut self, column: u16, row: u16, term_size: Rect) {
+        let inside = self
+            .state
+            .editor_rect
+            .is_some_and(|r| rect_contains(r, column, row));
+        if !inside {
+            if let Some(result) = self
+                .annotation_editor
+                .as_ref()
+                .map(AnnotationEditor::dismiss)
+            {
+                self.apply_editor_result(result, term_size);
+            }
+        }
+    }
+
+    fn apply_editor_result(&mut self, result: AnnotationEditorResult, term_size: Rect) {
+        match result {
+            AnnotationEditorResult::Continue => {
+                self.ensure_editor_visible(term_size);
+            }
+            result @ (AnnotationEditorResult::Send
+            | AnnotationEditorResult::Queue
+            | AnnotationEditorResult::Draft) => {
+                let Some(editor) = self.annotation_editor.take() else {
+                    return;
+                };
+                let comment_state = if matches!(result, AnnotationEditorResult::Draft) {
+                    CommentState::Draft
+                } else {
+                    CommentState::Queued
+                };
                 let is_new_thread = editor.thread_id.is_none();
-                let saved = save_comment(state, editor);
-                if let Some(modal) = active_modal.as_mut() {
+                let saved = save_comment(&mut self.state, &editor, comment_state);
+                if let Some(ref mut modal) = self.active_modal {
                     modal.pin_thread_to_bottom();
                 } else if is_new_thread {
                     if let Some((ref thread_id, _)) = saved {
-                        state.ensure_cache();
-                        if let Some(focus) = state.focus_for_thread(thread_id) {
-                            state.diff_focus = Some(focus);
+                        self.state.ensure_cache();
+                        if let Some(focus) = self.state.focus_for_thread(thread_id) {
+                            self.state.diff_focus = Some(focus);
                         }
                     }
                 }
+                let message = match saved {
+                    None => "the thread no longer exists".to_string(),
+                    Some(_) if matches!(result, AnnotationEditorResult::Draft) => {
+                        "draft saved".to_string()
+                    }
+                    Some(_) if matches!(result, AnnotationEditorResult::Queue) => {
+                        "comment queued".to_string()
+                    }
+                    Some(_) if !self.agent.is_attached() => {
+                        "no agent attached: comment queued".to_string()
+                    }
+                    Some((thread_id, comment_id)) => self
+                        .send_queued(Some((&thread_id, &comment_id)))
+                        .unwrap_or_else(|error| error),
+                };
+                self.set_notice(message);
+            }
+            AnnotationEditorResult::Delete => {
+                if let Some(editor) = self.annotation_editor.take() {
+                    remove_edited_comment(&mut self.state, &editor);
+                }
+            }
+            AnnotationEditorResult::Cancel => {
+                self.annotation_editor = None;
             }
         }
-        *annotation_editor = None;
     }
-}
-
-impl<'a> App<'a> {
     fn inline_editor(&self) -> Option<&AnnotationEditor<'static>> {
         let thread_modal_open = self
             .active_modal
@@ -609,53 +657,7 @@ impl<'a> App<'a> {
         else {
             return;
         };
-        match result {
-            AnnotationEditorResult::Continue => {
-                self.ensure_editor_visible(term_size);
-            }
-            result @ (AnnotationEditorResult::Send | AnnotationEditorResult::Queue) => {
-                let is_new_thread = self
-                    .annotation_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.thread_id.is_none());
-                let saved = self
-                    .annotation_editor
-                    .as_ref()
-                    .and_then(|editor| save_comment(&mut self.state, editor));
-                let send_now = matches!(result, AnnotationEditorResult::Send);
-                self.annotation_editor = None;
-                if let Some(ref mut modal) = self.active_modal {
-                    modal.pin_thread_to_bottom();
-                } else if is_new_thread {
-                    if let Some((ref thread_id, _)) = saved {
-                        self.state.ensure_cache();
-                        if let Some(focus) = self.state.focus_for_thread(thread_id) {
-                            self.state.diff_focus = Some(focus);
-                        }
-                    }
-                }
-                let message = match saved {
-                    None => "the thread no longer exists".to_string(),
-                    Some(_) if !send_now => "comment queued".to_string(),
-                    Some(_) if !self.agent.is_attached() => {
-                        "no agent attached: comment queued".to_string()
-                    }
-                    Some((thread_id, comment_id)) => self
-                        .send_queued(Some((&thread_id, &comment_id)))
-                        .unwrap_or_else(|error| error),
-                };
-                self.set_notice(message);
-            }
-            AnnotationEditorResult::Delete => {
-                if let Some(editor) = self.annotation_editor.as_ref() {
-                    remove_edited_comment(&mut self.state, editor);
-                }
-                self.annotation_editor = None;
-            }
-            AnnotationEditorResult::Cancel => {
-                self.annotation_editor = None;
-            }
-        }
+        self.apply_editor_result(result, term_size);
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
@@ -853,13 +855,7 @@ impl<'a> App<'a> {
         if self.active_modal.is_some() {
             if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
                 if self.annotation_editor.is_some() {
-                    dismiss_editor_on_outside_click(
-                        &mut self.state,
-                        &mut self.annotation_editor,
-                        &mut self.active_modal,
-                        mouse.column,
-                        mouse.row,
-                    );
+                    self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
                     return;
                 }
                 if let Some(thread_id) = self
@@ -897,13 +893,7 @@ impl<'a> App<'a> {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 if self.annotation_editor.is_some() {
-                    dismiss_editor_on_outside_click(
-                        &mut self.state,
-                        &mut self.annotation_editor,
-                        &mut self.active_modal,
-                        mouse.column,
-                        mouse.row,
-                    );
+                    self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
                     return;
                 }
 
@@ -1414,11 +1404,23 @@ impl<'a> App<'a> {
                         }
                     }
                 } else if let Some(thread_id) = thread_id_at_cursor(&mut self.state) {
-                    self.active_modal = Some(Modal::thread_view(
-                        thread_id,
-                        self.state.settings.tab_width,
-                        false,
-                    ));
+                    if let Some(thread) = self
+                        .state
+                        .thread_by_id(&thread_id)
+                        .filter(|thread| !thread.resolved && thread.is_draft_only())
+                    {
+                        self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
+                        if lines_are_selected(&self.state) {
+                            self.state.clear_selection();
+                        }
+                        self.ensure_editor_visible(term_size);
+                    } else {
+                        self.active_modal = Some(Modal::thread_view(
+                            thread_id,
+                            self.state.settings.tab_width,
+                            false,
+                        ));
+                    }
                 }
             }
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
@@ -1446,6 +1448,21 @@ impl<'a> App<'a> {
                     self.state.clear_selection();
                 }
                 self.ensure_editor_visible(term_size);
+            }
+            KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
+                let draft_target = thread_id_at_cursor(&mut self.state).and_then(|thread_id| {
+                    let thread = self.state.thread_by_id(&thread_id)?;
+                    (!thread.resolved)
+                        .then(|| thread.draft_comment().map(|c| (thread_id, c.id.clone())))
+                        .flatten()
+                });
+                match draft_target {
+                    Some((thread_id, comment_id)) => {
+                        self.state.remove_comment(&thread_id, &comment_id);
+                        self.set_notice("draft discarded");
+                    }
+                    None => self.set_notice("no draft here"),
+                }
             }
             KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
                 Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
@@ -1483,7 +1500,15 @@ impl<'a> App<'a> {
             KeyCode::Char('s') => {
                 let queued = self.queued_total();
                 if queued == 0 {
-                    self.set_notice("no queued comments");
+                    let drafts = self.draft_total();
+                    if drafts > 0 {
+                        self.set_notice(format!(
+                            "no queued comments ({})",
+                            count_of(drafts, "draft")
+                        ));
+                    } else {
+                        self.set_notice("no queued comments");
+                    }
                 } else if self.agent.is_attached() {
                     let message = self.send_queued(None).unwrap_or_else(|error| error);
                     self.set_notice(message);

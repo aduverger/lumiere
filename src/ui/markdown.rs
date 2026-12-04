@@ -2,7 +2,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::prelude::*;
 
 use crate::diff::highlight::highlight_code_lines;
-use crate::review::{Author, Comment};
+use crate::review::{Author, Comment, CommentState};
 use crate::ui::theme;
 
 enum Container {
@@ -133,18 +133,20 @@ pub fn render_comment_rows(
     let body_color = t.ui.text_primary;
     let muted = Style::default().fg(t.ui.text_muted);
     let time_suffix = format!(" · {}", comment.format_time());
-    let queued_suffix = if comment.queued { " · queued" } else { "" };
-    let suffix_width = str_width(&time_suffix) + str_width(queued_suffix);
+    let state_suffix = match comment.state {
+        CommentState::Draft => Some((" · draft", Style::default().fg(t.ui.text_muted).italic())),
+        CommentState::Queued => Some((" · queued", Style::default().fg(t.ui.modified))),
+        CommentState::Sent => None,
+    };
+    let suffix_width =
+        str_width(&time_suffix) + state_suffix.map_or(0, |(label, _)| str_width(label));
     let name = truncate_with_ellipsis(&comment.author_name, width.saturating_sub(suffix_width));
     let mut header = vec![
         Span::styled(name, Style::default().fg(name_color).bold()),
         Span::styled(time_suffix, muted),
     ];
-    if comment.queued {
-        header.push(Span::styled(
-            queued_suffix,
-            Style::default().fg(t.ui.modified),
-        ));
+    if let Some((label, style)) = state_suffix {
+        header.push(Span::styled(label, style));
     }
 
     let mut rows = vec![truncate_spans(&header, width)];

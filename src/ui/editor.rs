@@ -12,6 +12,7 @@ pub enum AnnotationEditorResult {
     Continue,
     Send,
     Queue,
+    Draft,
     Cancel,
     Delete,
 }
@@ -26,6 +27,7 @@ pub struct AnnotationEditor<'a> {
     pub target: AnnotationTarget,
     pub thread_id: Option<String>,
     pub comment_id: Option<String>,
+    editing_queued: bool,
 }
 
 fn cursor_style_for_theme(t: &theme::Theme) -> Style {
@@ -55,6 +57,7 @@ impl<'a> AnnotationEditor<'a> {
             target,
             thread_id: None,
             comment_id: None,
+            editing_queued: false,
         }
     }
 
@@ -65,8 +68,8 @@ impl<'a> AnnotationEditor<'a> {
     }
 
     pub fn for_thread(thread: &Thread) -> Self {
-        match thread.draft() {
-            Some(draft) => Self::edit_comment(thread, draft),
+        match thread.editable_comment() {
+            Some(comment) => Self::edit_comment(thread, comment),
             None => Self::reply_to(thread),
         }
     }
@@ -74,6 +77,7 @@ impl<'a> AnnotationEditor<'a> {
     fn edit_comment(thread: &Thread, comment: &Comment) -> Self {
         let mut editor = Self::reply_to(thread);
         editor.comment_id = Some(comment.id.clone());
+        editor.editing_queued = comment.is_queued();
         editor.textarea = TextArea::new(comment.body.lines().map(String::from).collect());
         configure_textarea_theme(&mut editor.textarea);
 
@@ -105,6 +109,14 @@ impl<'a> AnnotationEditor<'a> {
         }
     }
 
+    pub fn dismiss(&self) -> AnnotationEditorResult {
+        if self.editing_queued {
+            AnnotationEditorResult::Cancel
+        } else {
+            self.finish(AnnotationEditorResult::Draft)
+        }
+    }
+
     pub fn desired_height(&self) -> usize {
         let content_lines = self.textarea.lines().len().max(1);
         content_lines.max(MIN_INNER_LINES) + 2 + 1
@@ -112,7 +124,7 @@ impl<'a> AnnotationEditor<'a> {
 
     pub fn handle_input(&mut self, key: KeyEvent) -> AnnotationEditorResult {
         match key.code {
-            KeyCode::Esc => AnnotationEditorResult::Cancel,
+            KeyCode::Esc => self.dismiss(),
 
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 AnnotationEditorResult::Cancel
@@ -228,18 +240,29 @@ impl<'a> AnnotationEditor<'a> {
 
         let key_style = Style::default().fg(t.ui.text_secondary);
         let label_style = Style::default().fg(t.ui.text_muted);
-        let hint = Line::from(vec![
+        let dismiss_result = self.dismiss();
+        let esc_label = match dismiss_result {
+            AnnotationEditorResult::Draft => " draft",
+            AnnotationEditorResult::Delete => " delete",
+            _ => " cancel",
+        };
+        let mut hint_spans = vec![
             Span::styled("Enter", key_style),
             Span::styled(" send", label_style),
-            Span::styled(" . ", label_style),
+            Span::styled(" · ", label_style),
             Span::styled("Alt+Enter", key_style),
             Span::styled(" queue", label_style),
-            Span::styled(" . ", label_style),
+            Span::styled(" · ", label_style),
             Span::styled("Esc", key_style),
-            Span::styled(" cancel", label_style),
-            Span::styled(" ", row_bg),
-        ])
-        .alignment(Alignment::Right);
+            Span::styled(esc_label, label_style),
+        ];
+        if matches!(dismiss_result, AnnotationEditorResult::Draft) && area.width >= 56 {
+            hint_spans.push(Span::styled(" · ", label_style));
+            hint_spans.push(Span::styled("^C", key_style));
+            hint_spans.push(Span::styled(" discard", label_style));
+        }
+        hint_spans.push(Span::styled(" ", row_bg));
+        let hint = Line::from(hint_spans).alignment(Alignment::Right);
         frame.render_widget(
             Paragraph::new(hint).style(row_bg),
             Rect::new(area.x, area.y + area.height - 1, area.width, 1),
@@ -268,6 +291,7 @@ mod tests {
             AnnotationEditorResult::Continue => "continue",
             AnnotationEditorResult::Send => "send",
             AnnotationEditorResult::Queue => "queue",
+            AnnotationEditorResult::Draft => "draft",
             AnnotationEditorResult::Cancel => "cancel",
             AnnotationEditorResult::Delete => "delete",
         }
@@ -365,5 +389,90 @@ mod tests {
             assert_eq!(cursor.bg, Some(lumiere_theme.ui.text_primary));
             assert_eq!(cursor.fg, Some(lumiere_theme.canvas_color()));
         }
+    }
+
+    #[test]
+    fn test_esc_saves_draft_for_new_and_draft_comments_but_reverts_queued_edits() {
+        use crate::review::CommentState;
+        use ratatui::backend::TestBackend;
+        use ratatui::Terminal;
+
+        let mut new_empty = editor_with("   ");
+        assert_eq!(
+            press(&mut new_empty, KeyCode::Esc, KeyModifiers::NONE),
+            "cancel"
+        );
+
+        let mut new_text = editor_with("half thought");
+        assert_eq!(
+            press(&mut new_text, KeyCode::Esc, KeyModifiers::NONE),
+            "draft"
+        );
+        assert_eq!(
+            press(&mut new_text, KeyCode::Char('c'), KeyModifiers::CONTROL),
+            "cancel"
+        );
+
+        let draft_thread = Thread::new(
+            "a.rs".to_string(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("wip".to_string(), CommentState::Draft),
+        );
+        let mut editing_draft = AnnotationEditor::for_thread(&draft_thread);
+        assert_eq!(
+            press(&mut editing_draft, KeyCode::Esc, KeyModifiers::NONE),
+            "draft"
+        );
+        assert_eq!(
+            press(
+                &mut editing_draft,
+                KeyCode::Char('c'),
+                KeyModifiers::CONTROL
+            ),
+            "cancel"
+        );
+        editing_draft.handle_input(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        assert_eq!(
+            press(&mut editing_draft, KeyCode::Esc, KeyModifiers::NONE),
+            "delete"
+        );
+
+        let queued_thread = Thread::new(
+            "a.rs".to_string(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("queued body".to_string(), CommentState::Queued),
+        );
+        let mut editing_queued = AnnotationEditor::for_thread(&queued_thread);
+        editing_queued.handle_input(KeyEvent::new(KeyCode::Char('!'), KeyModifiers::NONE));
+        assert_eq!(
+            press(&mut editing_queued, KeyCode::Esc, KeyModifiers::NONE),
+            "cancel"
+        );
+        assert_eq!(
+            press(&mut editing_queued, KeyCode::Enter, KeyModifiers::ALT),
+            "queue"
+        );
+
+        let render_hint = |editor: &AnnotationEditor, width: u16| -> String {
+            let t = theme::get();
+            let mut terminal = Terminal::new(TestBackend::new(width, 6)).unwrap();
+            terminal
+                .draw(|frame| {
+                    editor.render_inline(frame, frame.area(), t.ui.border_focused, t.ui.bg, false);
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        assert!(render_hint(&new_text, 60).contains("Esc draft · ^C discard"));
+        assert!(render_hint(&editing_draft, 60).contains("Esc delete"));
+        assert!(render_hint(&editing_queued, 60).contains("Esc cancel"));
     }
 }

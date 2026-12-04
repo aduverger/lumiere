@@ -432,7 +432,7 @@ pub fn render_overlay_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::review::Comment;
+    use crate::review::{Comment, CommentState};
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
@@ -473,15 +473,16 @@ mod tests {
             "src/app.rs".to_string(),
             AnnotationTarget::File,
             None,
-            Comment::human("first comment".to_string(), false),
+            Comment::human("first comment".to_string(), CommentState::Sent),
         );
         thread.comments.push(Comment::agent(
             "second comment".to_string(),
             "pi".to_string(),
         ));
-        thread
-            .comments
-            .push(Comment::human("third comment".to_string(), false));
+        thread.comments.push(Comment::human(
+            "third comment".to_string(),
+            CommentState::Sent,
+        ));
         thread.comments.push(Comment::agent(
             "fourth comment".to_string(),
             "pi".to_string(),
@@ -528,9 +529,10 @@ mod tests {
         assert!(single_texts[5].contains("line 04"));
         assert!(single_texts[6].contains("⋯ 11 more lines (enter to view)"));
 
-        thread
-            .comments
-            .insert(0, Comment::human("short opener".to_string(), false));
+        thread.comments.insert(
+            0,
+            Comment::human("short opener".to_string(), CommentState::Sent),
+        );
         let multi = thread_rows(&thread, None, width, 8, 4, false, t);
         assert_eq!(multi.len(), 8);
         let multi_texts: Vec<String> = multi.iter().map(line_text).collect();
@@ -549,7 +551,7 @@ mod tests {
         );
         thread
             .comments
-            .push(Comment::human("follow up".to_string(), false));
+            .push(Comment::human("follow up".to_string(), CommentState::Sent));
 
         let width_for = |_: &AnnotationTarget| 50u16;
         let visible_height = 30;

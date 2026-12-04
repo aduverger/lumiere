@@ -10,6 +10,6 @@ pub use store::{
 };
 pub use thread::{
     anchor_context_for, anchor_text_for, refresh_anchors, AnnotationTarget, Author, Comment,
-    Thread, EARLIER_COMMENTS_LABEL,
+    CommentState, Thread, EARLIER_COMMENTS_LABEL,
 };
 pub use workspace::Workspace;

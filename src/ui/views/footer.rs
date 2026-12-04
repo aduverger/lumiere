@@ -10,6 +10,7 @@ use crate::ui::theme;
 pub struct ReviewStatus<'a> {
     pub agent: &'a str,
     pub queued_comments: usize,
+    pub draft_comments: usize,
     pub notice: Option<&'a str>,
 }
 
@@ -257,6 +258,17 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                 Style::default().fg(t.ui.modified).bg(bg),
             ));
         }
+        if data.review.draft_comments > 0 {
+            let noun = if data.review.draft_comments == 1 {
+                "draft"
+            } else {
+                "drafts"
+            };
+            spans.push(Span::styled(
+                format!(" · {} {noun}", data.review.draft_comments),
+                Style::default().fg(t.ui.text_secondary).bg(bg),
+            ));
+        }
         spans
     };
 
@@ -377,6 +389,7 @@ mod tests {
         let review = ReviewStatus {
             agent: "no agent",
             queued_comments: 0,
+            draft_comments: 0,
             notice: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
@@ -419,6 +432,7 @@ mod tests {
         let review = ReviewStatus {
             agent: "pi idle",
             queued_comments: 0,
+            draft_comments: 0,
             notice: Some("saved"),
         };
 

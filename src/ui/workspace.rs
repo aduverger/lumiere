@@ -40,6 +40,13 @@ impl<'a> WorkspaceSession<'a> {
         }
     }
 
+    pub fn draft_count(&self, active_state: &AppState) -> usize {
+        (0..self.parked_states.len())
+            .filter_map(|index| self.state_of(index, active_state))
+            .map(AppState::draft_count)
+            .sum()
+    }
+
     pub fn queued_count(&self, active_state: &AppState) -> usize {
         (0..self.parked_states.len())
             .filter_map(|index| self.state_of(index, active_state))
@@ -261,6 +268,12 @@ mod tests {
         let (mut session, mut state) = open_session(&workspace, &options);
         state.set_unviewed_only(true);
         annotate(&mut state, "api.txt", "check this");
+        state.add_thread_with_state(
+            "api.txt".to_string(),
+            AnnotationTarget::File,
+            "api draft".to_string(),
+            crate::review::CommentState::Draft,
+        );
 
         let web_backend = session.switch_to(1, &options, &mut state).expect("switch");
         assert!(state.unviewed_only);
@@ -269,16 +282,18 @@ mod tests {
         assert!(state.threads.is_empty());
         assert!(web_backend.working_tree_root().ends_with("web"));
         assert_eq!(session.queued_count(&state), 1);
+        assert_eq!(session.draft_count(&state), 1);
         let text_for_agent = session.queued_text_for_agent(&state, None);
         assert!(text_for_agent.starts_with("# Repository: api ("));
         assert!(text_for_agent.ends_with("you: check this"));
+        assert!(!text_for_agent.contains("api draft"));
 
         session
             .switch_to(0, &options, &mut state)
             .expect("switch back");
         assert_eq!(session.active_name(), "api");
         assert_eq!(filenames(&state), vec!["api.txt"]);
-        assert_eq!(state.threads.len(), 1);
+        assert_eq!(state.threads.len(), 2);
         assert_eq!(state.threads[0].comments[0].body, "check this");
     }
 

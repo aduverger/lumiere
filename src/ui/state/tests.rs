@@ -65,20 +65,23 @@ fn test_new_comments_are_queued_until_marked_sent() {
         AnnotationTarget::File,
         "second".to_string(),
     );
+    state.add_thread_with_state(
+        "a.rs".to_string(),
+        AnnotationTarget::File,
+        "unfinished draft".to_string(),
+        crate::review::CommentState::Draft,
+    );
 
     assert_eq!(state.queued_count(), 2);
+    assert_eq!(state.draft_count(), 1);
     assert!(!state.threads[0].awaiting_agent());
     assert_eq!(
         state.queued_text_for_agent(Some((&thread_id, &comment_id))),
         format!("## Thread {thread_id} · a.rs line 1 (RIGHT)\n\n```\ncontent\n```\n\nyou: first")
     );
-    assert_eq!(
-        state
-            .queued_text_for_agent(None)
-            .matches("## Thread ")
-            .count(),
-        2
-    );
+    let all_queued = state.queued_text_for_agent(None);
+    assert_eq!(all_queued.matches("## Thread ").count(), 2);
+    assert!(!all_queued.contains("unfinished draft"));
 
     assert_eq!(state.mark_sent(Some((&thread_id, &comment_id))), 1);
     assert_eq!(state.queued_count(), 1);
@@ -95,9 +98,13 @@ fn test_new_comments_are_queued_until_marked_sent() {
     assert_eq!(state.mark_sent(Some((&thread_id, &follow_up_id))), 1);
     assert!(state.threads[0].awaiting_agent());
     assert_eq!(state.format_threads_for_export(true), "**a.rs**\n\nsecond");
+    assert!(!state
+        .format_threads_for_export(false)
+        .contains("unfinished draft"));
 
     assert_eq!(state.mark_sent(None), 1);
     assert_eq!(state.mark_sent(None), 0);
+    assert_eq!(state.draft_count(), 1);
 }
 
 #[test]
@@ -408,7 +415,7 @@ fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store()
         .unwrap();
     let newer = std::fs::read_to_string(&review_json)
         .unwrap()
-        .replace("\"version\": 1", "\"version\": 99");
+        .replace("\"version\": 2", "\"version\": 99");
     std::fs::write(&review_json, &newer).unwrap();
 
     let mut bad_state = AppState::new(vec![diff_a("v1\n")], None);

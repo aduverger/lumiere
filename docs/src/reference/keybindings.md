@@ -65,11 +65,14 @@ Press <kbd>?</kbd> anywhere inside Lumiere to open the interactive shortcut shee
 
 | Key | Action |
 |---|---|
-| <kbd>i</kbd> | Comment on selection, hunk, or file, or reply / edit an unsent draft |
-| <kbd>Enter</kbd> | Open thread at cursor in focused Thread View modal (press <kbd>i</kbd>, <kbd>Enter</kbd>, or click the reply box to reply) |
+| <kbd>i</kbd> | Comment on selection, hunk, or file, or reply / edit a draft or queued comment |
+| <kbd>Enter</kbd> | Open thread at cursor in focused Thread View modal, or resume a draft-only thread inline |
+| <kbd>d</kbd> | Discard the draft on the focused thread |
 | <kbd>Enter</kbd> *(in editor)* | Save comment and send right away to the attached agent |
 | <kbd>Alt+Enter</kbd> / <kbd>Ctrl+S</kbd> *(in editor)* | Save comment as queued |
+| <kbd>Esc</kbd> *(in editor)* | Save draft (or delete cleared draft), or cancel edit on a queued comment |
+| <kbd>Ctrl+C</kbd> *(in editor)* | Discard / revert comment changes |
 | <kbd>Shift+Enter</kbd> / <kbd>Ctrl+J</kbd> *(in editor)* | Insert a new line |
 | <kbd>x</kbd> | Resolve or reopen the thread at cursor |
 | <kbd>I</kbd> | Open Threads list (<kbd>Enter</kbd> opens, <kbd>g</kbd> jumps, <kbd>e</kbd> edits or replies, <kbd>x</kbd> resolves, <kbd>r</kbd> toggles resolved, <kbd>d</kbd> deletes) |
-| <kbd>s</kbd> | Send all queued comments (or export to stdout when no agent is attached) |
+| <kbd>s</kbd> | Send all queued comments (excludes drafts; exports to stdout when no agent is attached) |
