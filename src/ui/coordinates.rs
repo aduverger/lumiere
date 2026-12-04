@@ -52,6 +52,10 @@ impl Selection {
     pub fn is_active(&self) -> bool {
         self.mode != SelectionMode::None && self.panel != DiffPanelFocus::None
     }
+
+    pub fn has_visible_selection(&self) -> bool {
+        self.is_active() && (self.mode == SelectionMode::Line || self.anchor != self.head)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -289,5 +293,30 @@ mod tests {
             extract_selected_text(&line_mode, &rows).as_deref(),
             Some("café → 世界\nsecond résumé line")
         );
+    }
+
+    #[test]
+    fn test_has_visible_selection_ignores_zero_width_character_clicks() {
+        let pos = CursorPosition { line: 2, column: 4 };
+        let empty_click = Selection {
+            panel: DiffPanelFocus::New,
+            anchor: pos,
+            head: pos,
+            mode: SelectionMode::Character,
+        };
+        assert!(!empty_click.has_visible_selection());
+
+        let dragged = Selection {
+            head: CursorPosition { line: 2, column: 8 },
+            ..empty_click.clone()
+        };
+        assert!(dragged.has_visible_selection());
+
+        let gutter_click = Selection {
+            mode: SelectionMode::Line,
+            ..empty_click
+        };
+        assert!(gutter_click.has_visible_selection());
+        assert!(!Selection::default().has_visible_selection());
     }
 }

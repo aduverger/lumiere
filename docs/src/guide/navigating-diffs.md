@@ -53,5 +53,5 @@ In **Global fuzzy search**:
 
 - **Select characters:** Click and drag inside the code area of either panel.
 - **Select whole lines:** Click and drag inside the line-number gutter.
-- **Copy or comment on a selection:** Release the mouse to see the action hint (`i annotate  y copy  esc`). Press <kbd>y</kbd> to copy the selected text, or the current filename when nothing is selected.
+- **Copy or comment on a selection:** Select lines or text to see the actions in the status bar (`i comment · y copy · esc clear`). Press <kbd>y</kbd> to copy the selected text, or the current filename when nothing is selected.
 - **Open in `$EDITOR`:** Press <kbd>e</kbd> to open the current file in `$EDITOR` (default `vim`), jumping to the focused hunk's line number. `$EDITOR` supports arguments such as `code --wait`.

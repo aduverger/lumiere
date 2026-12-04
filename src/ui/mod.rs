@@ -47,8 +47,7 @@ use crate::ui::input::{
 use crate::ui::spinner::Spinner;
 use crate::ui::state::AppState;
 use crate::ui::views::{
-    render_diff, render_empty_state, render_selection_tooltip, DiffRenderInput, Modal,
-    ModalContent, ReviewStatus,
+    render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, ReviewStatus,
 };
 use crate::ui::workspace::WorkspaceSession;
 use crate::vcs::{CommitReference, StackedCommitInfo, VcsBackend};
@@ -632,20 +631,6 @@ impl<'a> App<'a> {
                     review: &review_status,
                 },
             );
-
-            if self.state.show_selection_tooltip
-                && self.state.selection.is_active()
-                && !self.state.is_dragging
-                && self.annotation_editor.is_none()
-                && self.active_modal.is_none()
-            {
-                render_selection_tooltip(
-                    frame,
-                    &self.state,
-                    render_output.content_row_offset,
-                    &render_output.overlay_gaps,
-                );
-            }
 
             if let Some(ref modal) = self.active_modal {
                 modal.render(frame, &self.state.threads, self.annotation_editor.as_ref());

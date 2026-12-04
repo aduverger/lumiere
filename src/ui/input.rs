@@ -1073,7 +1073,6 @@ impl<'a> App<'a> {
         if key.code != KeyCode::Char('g') {
             self.state.pending_key = PendingKey::None;
         }
-        self.state.show_selection_tooltip = false;
 
         match key.code {
             KeyCode::Esc | KeyCode::Char('c')
