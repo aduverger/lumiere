@@ -223,24 +223,22 @@ impl<'a> DiffViewport<'a> {
                             .position(|dl| dl.line_number(*panel) == Some(*end_line))
                         {
                             let slot_h = slot.height();
-                            let existing_height = row_overlay_heights
-                                .iter()
-                                .find(|&&(r, _)| r == row_idx)
-                                .map_or(0, |&(_, h)| h);
+                            let entry = if let Some(entry) =
+                                row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
+                            {
+                                entry
+                            } else {
+                                row_overlay_heights.push((row_idx, 0));
+                                row_overlay_heights.last_mut().unwrap()
+                            };
                             if matches!(slot, OverlaySlot::Editor(_)) {
                                 editor_anchor = Some(EditorAnchor {
                                     end_row: row_idx,
-                                    slots_before_editor: existing_height,
+                                    slots_before_editor: entry.1,
                                     editor_height: slot_h,
                                 });
                             }
-                            if let Some((_, height)) =
-                                row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
-                            {
-                                *height += slot_h;
-                            } else {
-                                row_overlay_heights.push((row_idx, slot_h));
-                            }
+                            entry.1 += slot_h;
                         }
                     }
                 }
@@ -286,20 +284,19 @@ impl<'a> DiffViewport<'a> {
         );
         let budget = self.viewport_height.saturating_sub(bottom_padding);
 
-        if current_scroll <= anchor.end_row {
+        let min_scroll = if current_scroll <= anchor.end_row {
             if self.editor_fits_at(current_scroll, anchor, anchor_height, budget) {
                 return None;
             }
-            let target =
-                self.fit_scroll_before(anchor.end_row, anchor_height, current_scroll, budget);
-            let clamped = target.min(self.max_scroll());
-            return (clamped != current_scroll).then_some(clamped);
-        }
+            current_scroll
+        } else {
+            anchor.end_row.saturating_sub(EDITOR_TOP_CONTEXT)
+        };
 
-        let min_scroll = anchor.end_row.saturating_sub(EDITOR_TOP_CONTEXT);
-        let target = self.fit_scroll_before(anchor.end_row, anchor_height, min_scroll, budget);
-        let clamped = target.min(self.max_scroll());
-        (clamped != current_scroll).then_some(clamped)
+        let target = self
+            .fit_scroll_before(anchor.end_row, anchor_height, min_scroll, budget)
+            .min(self.max_scroll());
+        (target != current_scroll).then_some(target)
     }
 
     fn overlay_height_after(&self, row_idx: usize) -> usize {
@@ -370,46 +367,41 @@ impl<'a> DiffViewport<'a> {
         let rows = self.state.side_by_side_ref();
         let tab_width = self.state.settings.tab_width;
         let ctx_cfg = &self.state.settings.context;
+        let panel_context = |panel, source, trees| {
+            compute_context_lines(
+                source,
+                &diff.filename,
+                trees,
+                top_line_position(rows, scroll, panel),
+                ctx_cfg,
+                tab_width,
+            )
+            .len()
+        };
 
         if diff.is_new_file() {
-            compute_context_lines(
+            panel_context(
+                DiffPanelFocus::New,
                 &diff.new_content,
-                &diff.filename,
                 &self.state.cached_trees.new_file_trees,
-                top_line_position(rows, scroll, DiffPanelFocus::New),
-                ctx_cfg,
-                tab_width,
             )
-            .len()
         } else if diff.is_deleted_file() {
-            compute_context_lines(
+            panel_context(
+                DiffPanelFocus::Old,
                 &diff.old_content,
-                &diff.filename,
                 &self.state.cached_trees.old_file_trees,
-                top_line_position(rows, scroll, DiffPanelFocus::Old),
-                ctx_cfg,
-                tab_width,
             )
-            .len()
         } else {
-            let old_len = compute_context_lines(
+            let old_len = panel_context(
+                DiffPanelFocus::Old,
                 &diff.old_content,
-                &diff.filename,
                 &self.state.cached_trees.old_file_trees,
-                top_line_position(rows, scroll, DiffPanelFocus::Old),
-                ctx_cfg,
-                tab_width,
-            )
-            .len();
-            let new_len = compute_context_lines(
+            );
+            let new_len = panel_context(
+                DiffPanelFocus::New,
                 &diff.new_content,
-                &diff.filename,
                 &self.state.cached_trees.new_file_trees,
-                top_line_position(rows, scroll, DiffPanelFocus::New),
-                ctx_cfg,
-                tab_width,
-            )
-            .len();
+            );
             old_len.max(new_len)
         }
     }
