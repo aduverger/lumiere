@@ -2,7 +2,7 @@ use std::collections::HashSet;
 
 use ratatui::{
     prelude::*,
-    widgets::{Block, Borders, Clear, Paragraph},
+    widgets::{Block, Borders, Paragraph},
 };
 
 use crate::diff::context::compute_context_lines;
@@ -12,7 +12,7 @@ use crate::diff::{
 };
 use crate::review::AnnotationTarget;
 use crate::search::MatchPanel;
-use crate::ui::coordinates::{PanelLayout, ThreadHitRect};
+use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::state::{AppState, FocusedPanel};
 use crate::ui::theme;
@@ -69,81 +69,6 @@ pub fn render_empty_state(frame: &mut Frame, watching: bool, repository_name: Op
                 .style(Style::default().bg(t.ui.bg)),
         );
     frame.render_widget(msg, frame.area());
-}
-
-pub fn render_selection_tooltip(
-    frame: &mut Frame,
-    state: &AppState,
-    content_row_offset: usize,
-    gaps: &[(usize, usize)],
-) {
-    let t = theme::get();
-    let term = frame.area();
-    let header_h: u16 = u16::from(state.stacked_mode);
-    let sidebar_w: u16 = if state.show_sidebar {
-        (term.width / 4).clamp(20, 35)
-    } else {
-        0
-    };
-    let effective_fullscreen = state
-        .file_diffs
-        .get(state.current_file)
-        .map_or(state.diff_fullscreen, |d| {
-            d.effective_fullscreen(state.diff_fullscreen)
-        });
-    let layout = PanelLayout::calculate(
-        term.width,
-        sidebar_w,
-        state.show_sidebar,
-        effective_fullscreen,
-    );
-
-    let sel = &state.selection;
-    let (_, sel_end) = sel.normalized_range();
-    let scroll_usize = state.scroll as usize;
-    if sel_end.line < scroll_usize {
-        return;
-    }
-
-    let content_y = sel_end.line - scroll_usize;
-    let cum_gaps: u16 = gaps
-        .iter()
-        .filter(|&&(after_line, _)| after_line < content_y)
-        .map(|&(_, gap_h)| gap_h as u16)
-        .sum();
-    let screen_y = header_h + 1 + content_row_offset as u16 + content_y as u16 + cum_gaps + 1;
-
-    let (panel_x, panel_w) = match sel.panel {
-        DiffPanelFocus::Old => (layout.old_panel_x, layout.old_panel_width),
-        DiffPanelFocus::New => (layout.new_panel_x, layout.new_panel_width),
-        DiffPanelFocus::None => (0, 0),
-    };
-    if panel_w == 0 || screen_y >= term.height.saturating_sub(1) {
-        return;
-    }
-
-    let tip_w: u16 = 27;
-    let cx = layout.content_x_offset(sel.panel);
-    let tip_x = (panel_x + cx).min(panel_x + panel_w.saturating_sub(tip_w + 1));
-    let tip_area = Rect::new(tip_x, screen_y, tip_w.min(panel_w), 1);
-
-    let bg = t.ui.surface_raised;
-    let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
-    let desc_style = Style::default().fg(t.ui.text_muted).bg(bg);
-    let tip_line = Line::from(vec![
-        Span::styled(" i", key_style),
-        Span::styled(" annotate ", desc_style),
-        Span::styled("y", key_style),
-        Span::styled(" copy ", desc_style),
-        Span::styled("esc", key_style),
-        Span::styled("   ", desc_style),
-    ]);
-
-    frame.render_widget(Clear, tip_area);
-    frame.render_widget(
-        Paragraph::new(tip_line).style(Style::default().bg(bg)),
-        tip_area,
-    );
 }
 
 pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRenderOutput {
@@ -297,6 +222,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
                 state.focused_hunk
             },
             search_state: &state.search_state,
+            has_selection: state.selection.has_visible_selection() && input.editor.is_none(),
             area_width: area.width,
             review: input.review,
         },
@@ -1434,5 +1360,31 @@ mod tests {
             t.ui.border_focused
         );
         assert_eq!(sidebar_buf.cell((right_x, 5)).unwrap().fg, t.ui.border);
+    }
+
+    #[test]
+    fn test_render_diff_shows_selection_hint_in_footer_only_for_visible_selection() {
+        use crate::ui::coordinates::{CursorPosition, SelectionMode};
+
+        let mut state = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/lib.rs".into(),
+                "fn old() {}\nfn keep() {}\n".into(),
+                "fn new() {}\nfn keep() {}\n".into(),
+            )],
+            None,
+        );
+
+        let pos = CursorPosition { line: 0, column: 2 };
+        state.start_selection(DiffPanelFocus::New, pos, SelectionMode::Character);
+        state.end_drag();
+        let (click_screen, _) = render_state(&mut state, 120, 12);
+        assert!(!click_screen.contains("i comment · y copy · esc clear"));
+
+        state.start_selection(DiffPanelFocus::New, pos, SelectionMode::Line);
+        state.end_drag();
+        let (line_screen, _) = render_state(&mut state, 120, 12);
+        assert!(line_screen.contains("i comment · y copy · esc clear"));
+        assert!(line_screen.contains("fn keep() {}"));
     }
 }

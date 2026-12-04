@@ -270,7 +270,6 @@ impl AppState {
         self.diff_panel_focus = DiffPanelFocus::None;
         self.selection = Selection::default();
         self.is_dragging = false;
-        self.show_selection_tooltip = false;
     }
 
     pub fn start_selection(
@@ -297,9 +296,6 @@ impl AppState {
 
     pub fn end_drag(&mut self) {
         self.is_dragging = false;
-        if self.selection.is_active() && self.selection.anchor != self.selection.head {
-            self.show_selection_tooltip = true;
-        }
     }
 
     pub fn select_file(&mut self, file_index: usize) {

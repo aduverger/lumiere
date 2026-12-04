@@ -25,6 +25,7 @@ pub struct FooterData<'a> {
     pub hunk_count: usize,
     pub focused_hunk: Option<usize>,
     pub search_state: &'a SearchState,
+    pub has_selection: bool,
     pub area_width: u16,
     pub review: &'a ReviewStatus<'a>,
 }
@@ -115,6 +116,8 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     let watch_indicator = if data.watching { " watching" } else { "" };
     let max_filename_len = if data.search_state.has_query() {
         (data.area_width as usize).saturating_sub(80).min(40)
+    } else if data.has_selection {
+        (data.area_width as usize).saturating_sub(72).min(45)
     } else {
         (data.area_width as usize).saturating_sub(60).min(50)
     };
@@ -216,7 +219,21 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         spans
     };
 
-    let right_spans: Vec<Span> = if data.search_state.has_query() {
+    let right_spans: Vec<Span> = if data.has_selection {
+        let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
+        let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
+        let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
+        vec![
+            Span::styled("i", key_style),
+            Span::styled(" comment", primary_style),
+            Span::styled(" · ", muted_style),
+            Span::styled("y", key_style),
+            Span::styled(" copy", muted_style),
+            Span::styled(" · ", muted_style),
+            Span::styled("esc", key_style),
+            Span::styled(" clear ", muted_style),
+        ]
+    } else if data.search_state.has_query() {
         let match_count = data.search_state.match_count();
         let current_idx = data
             .search_state
@@ -324,11 +341,69 @@ mod tests {
                         hunk_count: 0,
                         focused_hunk: None,
                         search_state: &search,
+                        has_selection: false,
                         area_width: 20,
                         review: &review,
                     },
                 );
             })
             .unwrap();
+    }
+
+    #[test]
+    fn test_footer_shows_selection_actions_while_selection_is_active() {
+        let search = SearchState {
+            query: "needle".to_string(),
+            ..Default::default()
+        };
+        let viewed = HashSet::new();
+        let review = ReviewStatus {
+            agent: "pi idle",
+            queued_comments: 0,
+            notice: Some("saved"),
+        };
+
+        let render_text = |has_selection: bool| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_footer(
+                        frame,
+                        frame.area(),
+                        FooterData {
+                            filename: "src/lib.rs",
+                            commit_ref: "main",
+                            pr_info: None,
+                            watching: false,
+                            current_file: 0,
+                            viewed_files: &viewed,
+                            line_stats_added: 3,
+                            line_stats_removed: 1,
+                            hunk_count: 2,
+                            focused_hunk: Some(0),
+                            search_state: &search,
+                            has_selection,
+                            area_width: 100,
+                            review: &review,
+                        },
+                    );
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+
+        let selected = render_text(true);
+        assert!(selected.contains("i comment · y copy · esc clear"));
+        assert!(!selected.contains("n/N navigate"));
+
+        let unselected = render_text(false);
+        assert!(!unselected.contains("i comment · y copy · esc clear"));
+        assert!(unselected.contains("n/N navigate"));
     }
 }
