@@ -8,7 +8,7 @@ use ratatui::{
 use crate::diff::context::compute_context_lines;
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_comment_lines, ChangeType, DiffFullscreen, DiffPanelFocus, FileDiff, InlineSegment, PrInfo,
+    hunk_comment_lines, ChangeType, DiffPanelFocus, FileDiff, InlineSegment, PrInfo,
 };
 use crate::review::AnnotationTarget;
 use crate::search::MatchPanel;
@@ -26,9 +26,10 @@ use crate::ui::views::footer::{render_footer, FooterData, ReviewStatus};
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::overlays::{
     build_slots, compute_target_index_ranges, file_slots_height, is_in_ann_range,
-    render_overlay_slot, OverlayRenderTarget, OverlaySlot, SlotBuildCtx,
+    render_overlay_slot, OverlaySlot, SlotBuildCtx,
 };
 use crate::ui::views::sidebar::render_sidebar;
+use crate::ui::views::viewport::DiffPaneGeometry;
 
 pub struct DiffRenderInput<'a> {
     pub state: &'a AppState,
@@ -82,43 +83,27 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         state.h_scroll
     };
 
-    let (content_area, footer_area) = if state.stacked_mode {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Min(0),
-                Constraint::Length(1),
-            ])
-            .split(area);
+    let geometry = DiffPaneGeometry::calculate(
+        area,
+        state.stacked_mode,
+        state.show_sidebar,
+        diff.effective_fullscreen(state.diff_fullscreen),
+    );
+    if let Some(header_area) = geometry.header_area {
         render_stacked_header(
             frame,
-            chunks[0],
+            header_area,
             state.current_commit(),
             state.current_commit_index,
             state.stacked_commits.len(),
             state.vcs_name,
         );
-        (chunks[1], chunks[2])
-    } else {
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([Constraint::Min(0), Constraint::Length(1)])
-            .split(area);
-        (chunks[0], chunks[1])
-    };
-
-    let main_area = if state.show_sidebar {
-        let sidebar_width = (area.width / 4).clamp(20, 35);
-        let main_chunks = Layout::default()
-            .direction(Direction::Horizontal)
-            .constraints([Constraint::Length(sidebar_width), Constraint::Min(0)])
-            .split(content_area);
-        render_sidebar(frame, main_chunks[0], state);
-        main_chunks[1]
-    } else {
-        content_area
-    };
+    }
+    if let Some(sidebar_area) = geometry.sidebar_area {
+        render_sidebar(frame, sidebar_area, state);
+    }
+    let main_area = geometry.main_area;
+    let footer_area = geometry.footer_area;
 
     let is_focused = state.focused_panel == FocusedPanel::DiffView;
     let border_style = Style::default().fg(if is_focused {
@@ -158,7 +143,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     } else if diff.is_new_file() {
         render_single_panel(
             frame,
-            main_area,
+            &geometry,
             input,
             diff,
             SinglePanelKind::Added,
@@ -169,7 +154,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     } else if diff.is_deleted_file() {
         render_single_panel(
             frame,
-            main_area,
+            &geometry,
             input,
             diff,
             SinglePanelKind::Deleted,
@@ -180,7 +165,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     } else {
         render_side_by_side(
             frame,
-            main_area,
+            &geometry,
             input,
             diff,
             viewed_hunks,
@@ -269,7 +254,7 @@ enum SinglePanelKind {
 #[allow(clippy::too_many_arguments)]
 fn render_single_panel(
     frame: &mut Frame,
-    main_area: Rect,
+    geometry: &DiffPaneGeometry,
     input: &DiffRenderInput<'_>,
     diff: &FileDiff,
     kind: SinglePanelKind,
@@ -277,6 +262,7 @@ fn render_single_panel(
     title_style: Style,
     border_style: Style,
 ) -> DiffRenderOutput {
+    let main_area = geometry.main_area;
     let state = input.state;
     let t = theme::get();
     let bg = t.ui.bg;
@@ -306,7 +292,7 @@ fn render_single_panel(
             ),
         };
 
-    let visible_height = main_area.height.saturating_sub(2) as usize;
+    let visible_height = geometry.viewport_height();
     let scroll_usize = state.scroll as usize;
     let context = compute_context_lines(
         source,
@@ -318,7 +304,7 @@ fn render_single_panel(
     );
     let context_count = context.len();
 
-    let slot_width = |_: &AnnotationTarget| main_area.width.saturating_sub(2);
+    let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
     let file_ctx = SlotBuildCtx {
         filename: &diff.filename,
         file_level: true,
@@ -456,14 +442,8 @@ fn render_single_panel(
 
     let mut annotation_rects = Vec::new();
     let mut editor_rect = None;
-    let target = OverlayRenderTarget {
-        x: main_area.x + 1,
-        start_y: main_area.y + 1,
-        width: main_area.width.saturating_sub(2),
-        max_area: main_area,
-        suppress_gutter: false,
-    };
     for &(line_pos, slot) in &slot_overlays {
+        let target = geometry.overlay_target(slot.target());
         render_overlay_slot(
             frame,
             line_pos,
@@ -600,7 +580,7 @@ fn render_panel_row(
 #[allow(clippy::too_many_arguments)]
 fn render_side_by_side(
     frame: &mut Frame,
-    main_area: Rect,
+    geometry: &DiffPaneGeometry,
     input: &DiffRenderInput<'_>,
     diff: &FileDiff,
     viewed_hunks: &HashSet<usize>,
@@ -613,18 +593,7 @@ fn render_side_by_side(
     let bg = t.ui.bg;
     let side_by_side = state.side_by_side_ref();
     let hunks = state.hunks_ref();
-
-    let (old_area, new_area) = match state.diff_fullscreen {
-        DiffFullscreen::OldOnly => (Some(main_area), None),
-        DiffFullscreen::NewOnly => (None, Some(main_area)),
-        DiffFullscreen::None => {
-            let content_chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                .split(main_area);
-            (Some(content_chunks[0]), Some(content_chunks[1]))
-        }
-    };
+    let (old_area, new_area) = (geometry.old_area, geometry.new_area);
 
     let scroll_usize = state.scroll as usize;
     let old_context = compute_context_lines(
@@ -645,50 +614,10 @@ fn render_side_by_side(
     );
     let context_count = old_context.len().max(new_context.len());
 
-    let reference_area = old_area.or(new_area).unwrap_or(main_area);
-    let visible_height = reference_area.height.saturating_sub(2) as usize;
+    let visible_height = geometry.viewport_height();
     let content_height = visible_height.saturating_sub(context_count);
 
-    let is_side_by_side = old_area.is_some() && new_area.is_some();
-    let slot_geometry = |target: &AnnotationTarget| -> OverlayRenderTarget {
-        match target {
-            AnnotationTarget::File => {
-                let render_area = old_area.or(new_area).unwrap_or(main_area);
-                let width = if is_side_by_side {
-                    old_area
-                        .unwrap()
-                        .width
-                        .saturating_add(new_area.unwrap().width)
-                        .saturating_sub(2)
-                } else {
-                    render_area.width.saturating_sub(2)
-                };
-                OverlayRenderTarget {
-                    x: render_area.x + 1,
-                    start_y: render_area.y + 1,
-                    width,
-                    max_area: main_area,
-                    suppress_gutter: false,
-                }
-            }
-            AnnotationTarget::LineRange { panel, .. } => {
-                let is_new_panel = matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None);
-                let panel_area = match panel {
-                    DiffPanelFocus::Old => old_area.unwrap_or(main_area),
-                    _ => new_area.unwrap_or(main_area),
-                };
-                OverlayRenderTarget {
-                    x: panel_area.x + 1,
-                    start_y: panel_area.y + 1,
-                    width: panel_area.width.saturating_sub(2),
-                    max_area: main_area,
-                    suppress_gutter: is_new_panel && is_side_by_side,
-                }
-            }
-        }
-    };
-
-    let slot_width = |target: &AnnotationTarget| slot_geometry(target).width;
+    let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
     let file_ctx = SlotBuildCtx {
         filename: &diff.filename,
         file_level: true,
@@ -755,17 +684,8 @@ fn render_side_by_side(
     let mut border_marker_rows: Vec<usize> = Vec::new();
     let mut border_focus_rows: Vec<usize> = Vec::new();
 
-    let old_row_target_width = old_area
-        .map(|a| (a.width as usize).saturating_sub(2))
-        .unwrap_or(0)
-        + h_scroll as usize;
-    let new_row_target_width = new_area
-        .map(|a| {
-            let borders = if old_area.is_some() { 1 } else { 2 };
-            (a.width as usize).saturating_sub(borders)
-        })
-        .unwrap_or(0)
-        + h_scroll as usize;
+    let old_row_target_width = geometry.old_row_target_width() + h_scroll as usize;
+    let new_row_target_width = geometry.new_row_target_width() + h_scroll as usize;
 
     let is_in_focused_hunk = |line_idx: usize, change_type: ChangeType| -> bool {
         if matches!(change_type, ChangeType::Equal) {
@@ -1013,7 +933,7 @@ fn render_side_by_side(
     let mut annotation_rects = Vec::new();
     let mut editor_rect = None;
     for &(line_pos, slot) in &slot_overlays {
-        let target = slot_geometry(slot.target());
+        let target = geometry.overlay_target(slot.target());
         render_overlay_slot(
             frame,
             line_pos,

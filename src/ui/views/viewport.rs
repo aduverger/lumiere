@@ -1,0 +1,691 @@
+use ratatui::prelude::*;
+
+use crate::diff::context::count_context_lines;
+use crate::diff::{DiffFullscreen, DiffPanelFocus};
+use crate::review::AnnotationTarget;
+use crate::ui::editor::AnnotationEditor;
+use crate::ui::state::AppState;
+use crate::ui::theme;
+use crate::ui::views::diff_lines::{top_line_position, wrapped_line_row_count};
+use crate::ui::views::overlays::{
+    build_slots, file_slots_height, OverlayRenderTarget, OverlaySlot, SlotBuildCtx,
+};
+
+pub const BOTTOM_OVERSCROLL: usize = 5;
+pub const EDITOR_BOTTOM_PADDING: usize = 4;
+pub const EDITOR_TOP_CONTEXT: usize = 5;
+
+const GUTTER_WIDTH: usize = 5;
+const INDICATOR_WIDTH: usize = 1;
+
+#[derive(Clone, Copy, Debug)]
+pub struct DiffPaneGeometry {
+    pub header_area: Option<Rect>,
+    pub sidebar_area: Option<Rect>,
+    pub main_area: Rect,
+    pub footer_area: Rect,
+    pub old_area: Option<Rect>,
+    pub new_area: Option<Rect>,
+}
+
+impl DiffPaneGeometry {
+    pub fn calculate(
+        area: Rect,
+        stacked_mode: bool,
+        show_sidebar: bool,
+        diff_fullscreen: DiffFullscreen,
+    ) -> Self {
+        let (header_area, content_area, footer_area) = if stacked_mode {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([
+                    Constraint::Length(1),
+                    Constraint::Min(0),
+                    Constraint::Length(1),
+                ])
+                .split(area);
+            (Some(chunks[0]), chunks[1], chunks[2])
+        } else {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Min(0), Constraint::Length(1)])
+                .split(area);
+            (None, chunks[0], chunks[1])
+        };
+
+        let (sidebar_area, main_area) = if show_sidebar {
+            let sidebar_width = (area.width / 4).clamp(20, 35);
+            let main_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Length(sidebar_width), Constraint::Min(0)])
+                .split(content_area);
+            (Some(main_chunks[0]), main_chunks[1])
+        } else {
+            (None, content_area)
+        };
+
+        let (old_area, new_area) = match diff_fullscreen {
+            DiffFullscreen::OldOnly => (Some(main_area), None),
+            DiffFullscreen::NewOnly => (None, Some(main_area)),
+            DiffFullscreen::None => {
+                let content_chunks = Layout::default()
+                    .direction(Direction::Horizontal)
+                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                    .split(main_area);
+                (Some(content_chunks[0]), Some(content_chunks[1]))
+            }
+        };
+
+        Self {
+            header_area,
+            sidebar_area,
+            main_area,
+            footer_area,
+            old_area,
+            new_area,
+        }
+    }
+
+    pub fn viewport_height_for(term_height: u16, stacked_mode: bool) -> usize {
+        term_height.saturating_sub(3 + u16::from(stacked_mode)) as usize
+    }
+
+    pub fn viewport_height(&self) -> usize {
+        self.main_area.height.saturating_sub(2) as usize
+    }
+
+    pub fn is_side_by_side(&self) -> bool {
+        self.old_area.is_some() && self.new_area.is_some()
+    }
+
+    pub fn overlay_target(&self, target: &AnnotationTarget) -> OverlayRenderTarget {
+        let is_side_by_side = self.is_side_by_side();
+        match target {
+            AnnotationTarget::File => {
+                let render_area = self.old_area.or(self.new_area).unwrap_or(self.main_area);
+                let width = if is_side_by_side {
+                    self.old_area
+                        .unwrap()
+                        .width
+                        .saturating_add(self.new_area.unwrap().width)
+                        .saturating_sub(2)
+                } else {
+                    render_area.width.saturating_sub(2)
+                };
+                OverlayRenderTarget {
+                    x: render_area.x + 1,
+                    start_y: render_area.y + 1,
+                    width,
+                    max_area: self.main_area,
+                    suppress_gutter: false,
+                }
+            }
+            AnnotationTarget::LineRange { panel, .. } => {
+                let is_new_panel = matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None);
+                let panel_area = match panel {
+                    DiffPanelFocus::Old => self.old_area.unwrap_or(self.main_area),
+                    _ => self.new_area.unwrap_or(self.main_area),
+                };
+                OverlayRenderTarget {
+                    x: panel_area.x + 1,
+                    start_y: panel_area.y + 1,
+                    width: panel_area.width.saturating_sub(2),
+                    max_area: self.main_area,
+                    suppress_gutter: is_new_panel && is_side_by_side,
+                }
+            }
+        }
+    }
+
+    pub fn slot_width(&self, target: &AnnotationTarget) -> u16 {
+        self.overlay_target(target).width
+    }
+
+    pub fn old_row_target_width(&self) -> usize {
+        self.old_area
+            .map(|a| (a.width as usize).saturating_sub(2))
+            .unwrap_or(0)
+    }
+
+    pub fn new_row_target_width(&self) -> usize {
+        self.new_area
+            .map(|a| {
+                let borders = if self.old_area.is_some() { 1 } else { 2 };
+                (a.width as usize).saturating_sub(borders)
+            })
+            .unwrap_or(0)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct EditorAnchor {
+    end_row: usize,
+    slots_before_editor: usize,
+    editor_height: usize,
+}
+
+pub struct DiffViewport<'a> {
+    state: &'a AppState,
+    geometry: DiffPaneGeometry,
+    viewport_height: usize,
+    file_slots_height: usize,
+    row_overlay_heights: Vec<(usize, usize)>,
+    editor_anchor: Option<EditorAnchor>,
+}
+
+impl<'a> DiffViewport<'a> {
+    pub fn new(
+        state: &'a AppState,
+        editor: Option<&AnnotationEditor<'_>>,
+        term_size: Rect,
+    ) -> Self {
+        let diff = state.file_diffs.get(state.current_file);
+        let effective_fullscreen = diff.map_or(state.diff_fullscreen, |d| {
+            d.effective_fullscreen(state.diff_fullscreen)
+        });
+        let geometry = DiffPaneGeometry::calculate(
+            term_size,
+            state.stacked_mode,
+            state.show_sidebar,
+            effective_fullscreen,
+        );
+        let viewport_height = geometry.viewport_height();
+
+        let mut file_slots_height_total = 0;
+        let mut row_overlay_heights: Vec<(usize, usize)> = Vec::new();
+        let mut editor_anchor = None;
+
+        if let Some(diff) = diff.filter(|d| !d.is_binary) {
+            let rows = state.side_by_side_ref();
+            let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
+                || state.threads.iter().any(|t| t.filename == diff.filename);
+            if has_overlays && !rows.is_empty() {
+                let t = theme::get();
+                let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
+                let file_ctx = SlotBuildCtx {
+                    filename: &diff.filename,
+                    file_level: true,
+                    visible_height: viewport_height,
+                    tab_width: state.settings.tab_width,
+                    theme: t,
+                };
+                let line_ctx = SlotBuildCtx {
+                    file_level: false,
+                    ..file_ctx
+                };
+                let file_slots = build_slots(&state.threads, editor, &file_ctx, &slot_width);
+                let line_slots = build_slots(&state.threads, editor, &line_ctx, &slot_width);
+                file_slots_height_total = file_slots_height(&file_slots);
+
+                for slot in &line_slots {
+                    if let AnnotationTarget::LineRange {
+                        panel, end_line, ..
+                    } = slot.target()
+                    {
+                        if let Some(row_idx) = rows
+                            .iter()
+                            .position(|dl| dl.line_number(*panel) == Some(*end_line))
+                        {
+                            let slot_h = slot.height();
+                            let entry = if let Some(entry) =
+                                row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
+                            {
+                                entry
+                            } else {
+                                row_overlay_heights.push((row_idx, 0));
+                                row_overlay_heights.last_mut().unwrap()
+                            };
+                            if matches!(slot, OverlaySlot::Editor(_)) {
+                                editor_anchor = Some(EditorAnchor {
+                                    end_row: row_idx,
+                                    slots_before_editor: entry.1,
+                                    editor_height: slot_h,
+                                });
+                            }
+                            entry.1 += slot_h;
+                        }
+                    }
+                }
+            }
+        }
+
+        Self {
+            state,
+            geometry,
+            viewport_height,
+            file_slots_height: file_slots_height_total,
+            row_overlay_heights,
+            editor_anchor,
+        }
+    }
+
+    pub fn base_max_scroll(total_rows: usize, viewport_height: usize) -> usize {
+        if total_rows == 0 || viewport_height == 0 {
+            return 0;
+        }
+        total_rows
+            .saturating_sub(viewport_height.saturating_sub(BOTTOM_OVERSCROLL))
+            .min(total_rows - 1)
+    }
+
+    pub fn height(&self) -> usize {
+        self.viewport_height
+    }
+
+    pub fn max_scroll(&self) -> usize {
+        let total_rows = self.state.side_by_side_ref().len();
+        if total_rows == 0 || self.viewport_height == 0 {
+            return 0;
+        }
+        let last_row = total_rows - 1;
+        let budget = self.viewport_height.saturating_sub(BOTTOM_OVERSCROLL);
+        self.fit_scroll_before(last_row, self.row_total_height(last_row), 0, budget)
+    }
+
+    pub fn scroll_to_editor(&self, current_scroll: usize) -> Option<usize> {
+        let anchor = self.editor_anchor?;
+        if self.viewport_height == 0 {
+            return None;
+        }
+
+        let anchor_height = self.row_base_height(anchor.end_row)
+            + anchor.slots_before_editor
+            + anchor.editor_height;
+        let bottom_padding = EDITOR_BOTTOM_PADDING.min(
+            self.viewport_height
+                .saturating_sub(self.file_slots_height + anchor_height),
+        );
+        let budget = self.viewport_height.saturating_sub(bottom_padding);
+
+        let min_scroll = if current_scroll <= anchor.end_row {
+            if self.editor_fits_at(current_scroll, anchor, anchor_height, budget) {
+                return None;
+            }
+            current_scroll
+        } else {
+            anchor.end_row.saturating_sub(EDITOR_TOP_CONTEXT)
+        };
+
+        let target = self
+            .fit_scroll_before(anchor.end_row, anchor_height, min_scroll, budget)
+            .min(self.max_scroll());
+        (target != current_scroll).then_some(target)
+    }
+
+    fn overlay_height_after(&self, row_idx: usize) -> usize {
+        self.row_overlay_heights
+            .iter()
+            .find(|&&(r, _)| r == row_idx)
+            .map_or(0, |&(_, h)| h)
+    }
+
+    fn row_base_height(&self, row_idx: usize) -> usize {
+        if !self.state.settings.wrap {
+            return 1;
+        }
+        let Some(diff_line) = self.state.side_by_side_ref().get(row_idx) else {
+            return 1;
+        };
+        if diff_line.hidden_lines > 0 {
+            return 1;
+        }
+
+        let tab_width = self.state.settings.tab_width;
+        let old_rows = self
+            .geometry
+            .old_area
+            .and(diff_line.old_line.as_ref())
+            .map_or(1, |(_, text)| {
+                wrapped_line_row_count(
+                    text,
+                    tab_width,
+                    INDICATOR_WIDTH + GUTTER_WIDTH,
+                    self.geometry.old_row_target_width(),
+                )
+            });
+        let new_prefix = if self.geometry.old_area.is_some() {
+            GUTTER_WIDTH
+        } else {
+            INDICATOR_WIDTH + GUTTER_WIDTH
+        };
+        let new_rows = self
+            .geometry
+            .new_area
+            .and(diff_line.new_line.as_ref())
+            .map_or(1, |(_, text)| {
+                wrapped_line_row_count(
+                    text,
+                    tab_width,
+                    new_prefix,
+                    self.geometry.new_row_target_width(),
+                )
+            });
+        old_rows.max(new_rows)
+    }
+
+    fn row_total_height(&self, row_idx: usize) -> usize {
+        self.row_base_height(row_idx) + self.overlay_height_after(row_idx)
+    }
+
+    fn context_count_at(&self, scroll: usize) -> usize {
+        if !self.state.settings.context.enabled {
+            return 0;
+        }
+        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+            return 0;
+        };
+        if diff.is_binary {
+            return 0;
+        }
+        let rows = self.state.side_by_side_ref();
+        let ctx_cfg = &self.state.settings.context;
+        let panel_context = |panel, source, trees| {
+            count_context_lines(
+                source,
+                &diff.filename,
+                trees,
+                top_line_position(rows, scroll, panel),
+                ctx_cfg,
+            )
+        };
+
+        if diff.is_new_file() {
+            panel_context(
+                DiffPanelFocus::New,
+                &diff.new_content,
+                &self.state.cached_trees.new_file_trees,
+            )
+        } else if diff.is_deleted_file() {
+            panel_context(
+                DiffPanelFocus::Old,
+                &diff.old_content,
+                &self.state.cached_trees.old_file_trees,
+            )
+        } else {
+            let old_len = panel_context(
+                DiffPanelFocus::Old,
+                &diff.old_content,
+                &self.state.cached_trees.old_file_trees,
+            );
+            let new_len = panel_context(
+                DiffPanelFocus::New,
+                &diff.new_content,
+                &self.state.cached_trees.new_file_trees,
+            );
+            old_len.max(new_len)
+        }
+    }
+
+    fn editor_fits_at(
+        &self,
+        scroll: usize,
+        anchor: EditorAnchor,
+        anchor_height: usize,
+        budget: usize,
+    ) -> bool {
+        if anchor.end_row.saturating_sub(scroll) >= budget {
+            return false;
+        }
+        let mut used = self.file_slots_height + anchor_height;
+        if used > budget {
+            return false;
+        }
+        for row in scroll..anchor.end_row {
+            used += self.row_total_height(row);
+            if used > budget {
+                return false;
+            }
+        }
+        used + self.context_count_at(scroll) <= budget
+    }
+
+    fn fit_scroll_before(
+        &self,
+        anchor_row: usize,
+        anchor_height: usize,
+        min_scroll: usize,
+        budget: usize,
+    ) -> usize {
+        let min_scroll = min_scroll.min(anchor_row);
+        let mut scroll = anchor_row;
+        let mut used = self.file_slots_height + anchor_height;
+
+        while scroll > min_scroll {
+            let prev_height = self.row_total_height(scroll - 1);
+            if used + prev_height > budget {
+                break;
+            }
+            used += prev_height;
+            scroll -= 1;
+        }
+
+        while scroll < anchor_row && used + self.context_count_at(scroll) > budget {
+            used -= self.row_total_height(scroll);
+            scroll += 1;
+        }
+
+        scroll
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::FileDiff;
+    use crate::review::Comment;
+
+    fn state_with_lines(old: &str, new: &str) -> AppState {
+        let mut state = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/lib.rs".to_string(),
+                old.to_string(),
+                new.to_string(),
+            )],
+            None,
+        );
+        state.settings.hunks_only = false;
+        state.invalidate_cache();
+        state.ensure_cache();
+        state
+    }
+
+    #[test]
+    fn test_max_scroll_accounts_for_viewport_overlays_near_eof_wrapping_and_stacked_mode() {
+        // 10-line file fits completely in a 30-row terminal (viewport height 27).
+        let short_text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        let short_state = state_with_lines(&short_text, &short_text);
+        let screen = Rect::new(0, 0, 120, 30);
+        let short_vp = DiffViewport::new(&short_state, None, screen);
+        assert_eq!(short_vp.height(), 27);
+        assert_eq!(short_vp.max_scroll(), 0);
+
+        // 100-line file without overlays leaves BOTTOM_OVERSCROLL (5) rows at EOF.
+        let long_text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let mut state = state_with_lines(&long_text, &long_text);
+        let base_max = DiffViewport::new(&state, None, screen).max_scroll();
+        assert_eq!(base_max, 100 - (27 - BOTTOM_OVERSCROLL));
+
+        // Stacked mode consumes 1 row for the header -> viewport height drops by 1 -> max_scroll rises by 1.
+        state.stacked_mode = true;
+        let stacked_vp = DiffViewport::new(&state, None, screen);
+        assert_eq!(stacked_vp.height(), 26);
+        assert_eq!(stacked_vp.max_scroll(), base_max + 1);
+        state.stacked_mode = false;
+
+        // A thread near the top of the file does not artificially inflate max_scroll at EOF.
+        state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 3,
+            },
+            "top comment".to_string(),
+        );
+        assert_eq!(
+            DiffViewport::new(&state, None, screen).max_scroll(),
+            base_max
+        );
+
+        // Opening an inline editor on the last line (even with no EOF saved thread) grows max_scroll
+        // by exactly editor.desired_height().
+        let editor = AnnotationEditor::new(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 100,
+                end_line: 100,
+            },
+        );
+        let with_eof_editor = DiffViewport::new(&state, Some(&editor), screen).max_scroll();
+        assert_eq!(with_eof_editor, base_max + editor.desired_height());
+
+        // Wrapped long lines near EOF expand max_scroll by their exact wrapped row count.
+        let long_wrapped = format!("\t{}", "word ".repeat(40));
+        let mut wrapped_lines: Vec<String> = (1..=99).map(|n| format!("line {n}")).collect();
+        wrapped_lines.push(long_wrapped.clone());
+        let wrapped_text = format!("{}\n", wrapped_lines.join("\n"));
+        let mut wrapped_state = state_with_lines(&wrapped_text, &wrapped_text);
+        let unwrapped_max = DiffViewport::new(&wrapped_state, None, screen).max_scroll();
+        wrapped_state.settings.wrap = true;
+        let wrapped_vp = DiffViewport::new(&wrapped_state, None, screen);
+        let expected_rows = {
+            let mut rendered = Vec::new();
+            let expanded =
+                crate::diff::expand_tabs(&long_wrapped, wrapped_state.settings.tab_width);
+            crate::ui::views::diff_lines::push_wrapped_diff_line(
+                &mut rendered,
+                vec![Span::raw(" "), Span::raw(" 100 ")],
+                vec![Span::raw(expanded)],
+                wrapped_vp.geometry.old_row_target_width(),
+                Color::Reset,
+                true,
+            );
+            rendered.len()
+        };
+        assert!(expected_rows > 1);
+        assert_eq!(wrapped_vp.max_scroll(), unwrapped_max + expected_rows - 1);
+    }
+
+    #[test]
+    fn test_scroll_to_editor_handles_below_above_visible_reply_sticky_context_and_tiny_screen() {
+        let mut lines = vec!["fn big() {".to_string()];
+        for n in 2..=80 {
+            lines.push(format!("    let v{n} = {n};"));
+        }
+        lines.push("}".to_string());
+        let old_src = format!("{}\n", lines.join("\n"));
+        let mut new_lines = lines.clone();
+        for n in 2..=60 {
+            new_lines[n - 1] = format!("    let v{n} = {};", n * 2);
+        }
+        let new_src = format!("{}\n", new_lines.join("\n"));
+        let mut state = state_with_lines(&old_src, &new_src);
+        let screen = Rect::new(0, 0, 120, 26); // viewport_height = 23
+
+        // 1. Large hunk extending past viewport -> scrolls so editor + padding + sticky context fit.
+        let editor = AnnotationEditor::new(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 2,
+                end_line: 60,
+            },
+        );
+        let vp = DiffViewport::new(&state, Some(&editor), screen);
+        let target = vp
+            .scroll_to_editor(0)
+            .expect("should scroll down to editor");
+        // end_row = 59, viewport_height = 23, budget = 23 - 4 = 19,
+        // context_count at target = 1 (`fn big() {`), editor = 6, end_row = 1 -> 11 rows before end_row.
+        assert_eq!(target, 59 - 11);
+        // Once at target, calling again is a no-op.
+        assert_eq!(vp.scroll_to_editor(target), None);
+
+        // 2. Editor already comfortably visible -> no scroll jump.
+        let near_top = AnnotationEditor::new(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 5,
+            },
+        );
+        assert_eq!(
+            DiffViewport::new(&state, Some(&near_top), screen).scroll_to_editor(0),
+            None
+        );
+
+        // 3. end_row above current scroll -> scrolls back up showing EDITOR_TOP_CONTEXT lines above it.
+        let scrolled_up = DiffViewport::new(&state, Some(&near_top), screen)
+            .scroll_to_editor(40)
+            .expect("should scroll up to editor");
+        assert_eq!(scrolled_up, 0);
+
+        // 4. File-level editor sits at top of panel -> never scrolls.
+        let file_editor = AnnotationEditor::new("src/lib.rs".to_string(), AnnotationTarget::File);
+        assert_eq!(
+            DiffViewport::new(&state, Some(&file_editor), screen).scroll_to_editor(30),
+            None
+        );
+
+        // 5. Replying to an existing saved thread accounts for saved thread height above the editor.
+        let (thread_id, _) = state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 20,
+                end_line: 20,
+            },
+            "line 1\nline 2\nline 3\nline 4".to_string(),
+        );
+        state.threads[0]
+            .comments
+            .push(Comment::agent("agent reply".to_string(), "pi".to_string()));
+        state.threads[0].comments[0].queued = false;
+        let reply_editor = AnnotationEditor::for_thread(state.thread_by_id(&thread_id).unwrap());
+        let reply_vp = DiffViewport::new(&state, Some(&reply_editor), screen);
+        // At scroll = 12, row 19 + tall saved thread + 6-row editor overflows budget=19 -> scrolls down.
+        let reply_target = reply_vp
+            .scroll_to_editor(12)
+            .expect("reply below saved thread should scroll into view");
+        assert!(reply_target > 12);
+        assert!(reply_target <= 19);
+
+        // 6. Tiny terminal still returns a valid scroll <= end_row without underflowing.
+        let tiny = Rect::new(0, 0, 80, 10); // viewport_height = 7
+        let tiny_target = DiffViewport::new(&state, Some(&editor), tiny)
+            .scroll_to_editor(0)
+            .expect("tiny screen scrolls");
+        assert_eq!(tiny_target, 59);
+
+        // 7. In default hunks_only mode, scroll == 0 can start with a folded separator followed by
+        // lines nested inside AST scopes; context_count_at(0) must include those sticky context rows.
+        let mut hunks_state = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/lib.rs".to_string(),
+                old_src.clone(),
+                old_src.replace("    let v50 = 50;", "    let v50 = 500;"),
+            )],
+            None,
+        );
+        hunks_state.ensure_cache();
+        assert!(hunks_state.side_by_side_ref()[0].hidden_lines > 0);
+        let nested_editor = AnnotationEditor::new(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 50,
+                end_line: 50,
+            },
+        );
+        // rows: [sep, L47, L48, L49, L50, L51, L52, L53] -> end_row = 4 (5 rows through L50).
+        // Editor height = 6 -> 11 rows without context; with 1 sticky context row (`fn big() {`),
+        // total = 12 rows. With viewport_height = 15 (term height 18), budget = 15 - 4 = 11,
+        // so scroll == 0 overflows by the 1 sticky context line and must scroll to 1.
+        let tight_screen = Rect::new(0, 0, 120, 18);
+        let hunks_vp = DiffViewport::new(&hunks_state, Some(&nested_editor), tight_screen);
+        assert_eq!(hunks_vp.context_count_at(0), 1);
+        assert_eq!(hunks_vp.scroll_to_editor(0), Some(1));
+    }
+}

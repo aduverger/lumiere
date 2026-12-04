@@ -2,7 +2,7 @@ use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line_spans, FileHighlighter};
-use crate::diff::{ChangeType, DiffLine, DiffPanelFocus, InlineSegment};
+use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffPanelFocus, InlineSegment};
 use crate::ui::coordinates::{Selection, SelectionMode};
 use crate::ui::markdown::expand_tabs_in_spans;
 use crate::ui::theme;
@@ -456,36 +456,81 @@ fn chars_to_spans(chars: &[(char, Style)]) -> Vec<Span<'static>> {
     spans
 }
 
-fn wrap_break_len(chars: &[(char, Style)], max_width: usize) -> (usize, usize) {
-    if chars.len() <= max_width {
-        return (chars.len(), chars.len());
+fn wrap_break_step(
+    len: usize,
+    is_whitespace: impl Fn(usize) -> bool,
+    max_width: usize,
+) -> (usize, usize) {
+    if len <= max_width {
+        return (len, len);
     }
 
     let mut break_at = max_width;
-    for (idx, (ch, _)) in chars
-        .iter()
-        .enumerate()
-        .take(max_width.min(chars.len().saturating_sub(1)) + 1)
-        .skip(1)
-    {
-        if ch.is_whitespace() {
+    for idx in 1..=max_width.min(len.saturating_sub(1)) {
+        if is_whitespace(idx) {
             break_at = idx;
         }
     }
 
-    if break_at <= max_width
-        && chars
-            .get(break_at)
-            .is_some_and(|(ch, _)| ch.is_whitespace())
-    {
+    if break_at <= max_width && break_at < len && is_whitespace(break_at) {
         let mut next_start = break_at;
-        while next_start < chars.len() && chars[next_start].0.is_whitespace() {
+        while next_start < len && is_whitespace(next_start) {
             next_start += 1;
         }
         (break_at, next_start)
     } else {
         (max_width, max_width)
     }
+}
+
+fn wrap_break_len(chars: &[(char, Style)], max_width: usize) -> (usize, usize) {
+    wrap_break_step(chars.len(), |idx| chars[idx].0.is_whitespace(), max_width)
+}
+
+pub fn wrapped_line_row_count(
+    text: &str,
+    tab_width: usize,
+    prefix_width: usize,
+    target_width: usize,
+) -> usize {
+    let content_width = target_width
+        .saturating_sub(prefix_width)
+        .saturating_sub(1)
+        .max(1);
+    let expanded = expand_tabs(text, tab_width);
+    let chars: Vec<char> = expanded.chars().collect();
+    if chars.len() <= content_width {
+        return 1;
+    }
+
+    let indent = chars
+        .iter()
+        .take_while(|&&ch| ch == ' ')
+        .count()
+        .min(content_width.saturating_sub(1));
+    let mut start = 0;
+    let mut rows = 0;
+    let mut first = true;
+    while start < chars.len() {
+        let available = if first {
+            content_width
+        } else {
+            content_width.saturating_sub(indent).max(1)
+        };
+        let remaining = &chars[start..];
+        let (_, next_start_delta) = wrap_break_step(
+            remaining.len(),
+            |idx| remaining[idx].is_whitespace(),
+            available,
+        );
+        rows += 1;
+        if next_start_delta == 0 {
+            break;
+        }
+        start += next_start_delta;
+        first = false;
+    }
+    rows.max(1)
 }
 
 pub fn push_wrapped_diff_line(
