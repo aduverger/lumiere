@@ -897,3 +897,144 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     );
     assert_eq!(app.state.sidebar_visible.len(), 6);
 }
+
+#[test]
+fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    // One large hunk spanning lines 2..=45 (44 lines > viewport height of 21).
+    let updated: String = (1..=60)
+        .map(|n| {
+            if (2..=45).contains(&n) {
+                format!("changed {n}\n")
+            } else {
+                format!("line {n}\n")
+            }
+        })
+        .collect();
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 24); // diff inner rows: y = 1..22 (height 21)
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    let diff_inner_bottom = screen.height - 2; // row 22 is bottom border, row 23 is footer
+
+    let buffer_text = |terminal: &Terminal<TestBackend>| -> String {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.height)
+            .map(|y| {
+                (0..buf.area.width)
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Pressing `i` on the oversized hunk scrolls down so the full editor + 4-row padding fit.
+    assert_eq!(app.state.scroll, 0);
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    let initial_height = app.annotation_editor.as_ref().unwrap().desired_height() as u16;
+    assert!(app.state.scroll > 0);
+    app.draw(&mut terminal).unwrap();
+    let rect = app.state.editor_rect.expect("editor must be visible");
+    assert_eq!(rect.height, initial_height);
+    assert!(
+        diff_inner_bottom.saturating_sub(rect.y + rect.height) >= 4,
+        "expected >= 4 rows padding below editor, got rect={rect:?}, inner_bottom={diff_inner_bottom}"
+    );
+    let rendered = buffer_text(&terminal);
+    assert!(rendered.contains("changed 45"), "{rendered}");
+    assert!(rendered.contains("Enter send"), "{rendered}");
+
+    // 2. Typing newlines past 3 lines grows the editor and scrolls incrementally so it stays unclipped.
+    let scroll_before_grow = app.state.scroll;
+    for line_idx in 1..=5 {
+        for ch in format!("note {line_idx}").chars() {
+            app.handle_event(key(KeyCode::Char(ch), KeyModifiers::NONE), screen);
+        }
+        if line_idx < 5 {
+            app.handle_event(key(KeyCode::Enter, KeyModifiers::SHIFT), screen);
+        }
+    }
+    let grown_height = app.annotation_editor.as_ref().unwrap().desired_height() as u16;
+    assert_eq!(grown_height, initial_height + 2);
+    assert_eq!(app.state.scroll, scroll_before_grow + 2);
+    app.draw(&mut terminal).unwrap();
+    let grown_rect = app.state.editor_rect.expect("grown editor visible");
+    assert_eq!(grown_rect.height, grown_height);
+    assert!(diff_inner_bottom.saturating_sub(grown_rect.y + grown_rect.height) >= 4);
+
+    // 3. Save thread, scroll back to top, then edit via Threads modal (`I` -> `e`): scrolls editor into view.
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
+    assert!(app.annotation_editor.is_none());
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+    app.draw(&mut terminal).unwrap();
+    let edit_rect = app
+        .state
+        .editor_rect
+        .expect("editor opened via I->e must be visible");
+    assert_eq!(edit_rect.height, grown_height);
+
+    // Cancel edit and clear thread so we can test EOF selection with zero saved threads.
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    app.state.threads.clear();
+
+    // 4. Switch to full file, select the very last line (line 60) with no saved threads, press `i`.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.state.scroll = 0;
+    let last_idx = app.state.side_by_side_ref().len() - 1;
+    app.state.start_selection(
+        crate::diff::DiffPanelFocus::New,
+        crate::ui::coordinates::CursorPosition {
+            line: last_idx,
+            column: 0,
+        },
+        crate::ui::coordinates::SelectionMode::Line,
+    );
+    app.state.end_drag();
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let eof_rect = app
+        .state
+        .editor_rect
+        .expect("EOF editor must be visible even with no prior threads");
+    assert_eq!(eof_rect.height, initial_height);
+    assert!(diff_inner_bottom.saturating_sub(eof_rect.y + eof_rect.height) >= 4);
+
+    // 5. Select lines 5..=8, scroll down past them, press `i`: scrolls back up to show editor.
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    app.state.start_selection(
+        crate::diff::DiffPanelFocus::New,
+        crate::ui::coordinates::CursorPosition { line: 4, column: 0 },
+        crate::ui::coordinates::SelectionMode::Line,
+    );
+    app.state
+        .extend_selection(crate::ui::coordinates::CursorPosition { line: 7, column: 0 });
+    app.state.end_drag();
+    app.state.scroll = 30;
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app.state.scroll <= 7);
+    app.draw(&mut terminal).unwrap();
+    let up_rect = app
+        .state
+        .editor_rect
+        .expect("scrolled-up editor must be visible");
+    assert_eq!(up_rect.height, initial_height);
+}

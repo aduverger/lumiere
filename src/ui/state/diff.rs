@@ -322,13 +322,12 @@ pub fn adjust_scroll_to_line(
 ) -> u16 {
     let margin = 10usize;
     let scroll_usize = scroll as usize;
-    let content_height = visible_height.saturating_sub(2);
     let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
 
     let new_scroll = if line < scroll_usize + margin {
         line.saturating_sub(margin).min(u16::MAX as usize) as u16
-    } else if line >= scroll_usize + content_height.saturating_sub(margin) {
-        line.saturating_sub(content_height.saturating_sub(margin).saturating_sub(1))
+    } else if line >= scroll_usize + visible_height.saturating_sub(margin) {
+        line.saturating_sub(visible_height.saturating_sub(margin).saturating_sub(1))
             .min(u16::MAX as usize) as u16
     } else {
         scroll
@@ -345,7 +344,6 @@ pub fn adjust_scroll_for_hunk(
     let top_margin = 5usize;
     let bottom_margin = 25usize;
     let scroll_usize = scroll as usize;
-    let content_height = visible_height.saturating_sub(2);
     let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
 
     if hunk_line < scroll_usize + top_margin {
@@ -353,10 +351,10 @@ pub fn adjust_scroll_for_hunk(
             .min(max_scroll);
     }
 
-    if hunk_line >= scroll_usize + content_height.saturating_sub(bottom_margin) {
+    if hunk_line >= scroll_usize + visible_height.saturating_sub(bottom_margin) {
         return (hunk_line
             .saturating_sub(
-                content_height
+                visible_height
                     .saturating_sub(bottom_margin)
                     .saturating_sub(1),
             )

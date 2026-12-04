@@ -5,7 +5,9 @@ pub mod header;
 pub mod modal;
 pub mod overlays;
 pub mod sidebar;
+pub mod viewport;
 
 pub use diff::{render_diff, render_empty_state, DiffRenderInput, DiffRenderOutput};
 pub use footer::{truncate_path, ReviewStatus};
 pub use modal::{FilePickerItem, Modal, ModalContent, ModalResult};
+pub use viewport::{DiffPaneGeometry, DiffViewport};
