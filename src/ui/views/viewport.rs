@@ -1,6 +1,6 @@
 use ratatui::prelude::*;
 
-use crate::diff::context::compute_context_lines;
+use crate::diff::context::count_context_lines;
 use crate::diff::{DiffFullscreen, DiffPanelFocus};
 use crate::review::AnnotationTarget;
 use crate::ui::editor::AnnotationEditor;
@@ -259,6 +259,15 @@ impl<'a> DiffViewport<'a> {
         }
     }
 
+    pub fn base_max_scroll(total_rows: usize, viewport_height: usize) -> usize {
+        if total_rows == 0 || viewport_height == 0 {
+            return 0;
+        }
+        total_rows
+            .saturating_sub(viewport_height.saturating_sub(BOTTOM_OVERSCROLL))
+            .min(total_rows - 1)
+    }
+
     pub fn height(&self) -> usize {
         self.viewport_height
     }
@@ -369,18 +378,15 @@ impl<'a> DiffViewport<'a> {
             return 0;
         }
         let rows = self.state.side_by_side_ref();
-        let tab_width = self.state.settings.tab_width;
         let ctx_cfg = &self.state.settings.context;
         let panel_context = |panel, source, trees| {
-            compute_context_lines(
+            count_context_lines(
                 source,
                 &diff.filename,
                 trees,
                 top_line_position(rows, scroll, panel),
                 ctx_cfg,
-                tab_width,
             )
-            .len()
         };
 
         if diff.is_new_file() {

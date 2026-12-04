@@ -469,6 +469,18 @@ impl<'a> App<'a> {
         self.diff_viewport(term_size).max_scroll()
     }
 
+    fn clamp_scroll(&mut self, target: usize, term_size: Rect) -> u16 {
+        let total_rows = self.state.total_lines();
+        let viewport_height =
+            DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
+        if target <= DiffViewport::base_max_scroll(total_rows, viewport_height) {
+            return target.min(u16::MAX as usize) as u16;
+        }
+        target
+            .min(self.max_scroll(term_size))
+            .min(u16::MAX as usize) as u16
+    }
+
     fn ensure_editor_visible(&mut self, term_size: Rect) {
         if self.inline_editor().is_none() {
             return;
@@ -689,9 +701,7 @@ impl<'a> App<'a> {
                     row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
                     self.set_notice("full file: the match is outside the hunks");
                 }
-                let max_scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                self.state.scroll =
-                    (row.unwrap_or(0).min(u16::MAX as usize) as u16).min(max_scroll);
+                self.state.scroll = self.clamp_scroll(row.unwrap_or(0), term_size);
                 self.active_modal = None;
             }
             ModalResult::Selected(selected_index, _) => {
@@ -1015,12 +1025,9 @@ impl<'a> App<'a> {
                     }
                 } else if in_diff {
                     if scroll_delta > 0 {
-                        let max_scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                        self.state.scroll = self
-                            .state
-                            .scroll
-                            .saturating_add(scroll_delta as u16)
-                            .min(max_scroll);
+                        let target =
+                            (self.state.scroll as usize).saturating_add(scroll_delta as usize);
+                        self.state.scroll = self.clamp_scroll(target, term_size);
                     } else {
                         self.state.scroll =
                             self.state.scroll.saturating_sub((-scroll_delta) as u16);
@@ -1187,16 +1194,12 @@ impl<'a> App<'a> {
                 }
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half_screen = (visible_height / 2) as u16;
-                let max_scroll_u16 = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                self.state.scroll = self
-                    .state
-                    .scroll
-                    .saturating_add(half_screen)
-                    .min(max_scroll_u16);
+                let half_screen = visible_height.div_ceil(2);
+                let target = (self.state.scroll as usize).saturating_add(half_screen);
+                self.state.scroll = self.clamp_scroll(target, term_size);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half_screen = (visible_height / 2) as u16;
+                let half_screen = visible_height.div_ceil(2) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(half_screen);
             }
             KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -1247,9 +1250,9 @@ impl<'a> App<'a> {
                     && self.state.focused_panel == FocusedPanel::DiffView =>
             {
                 if let Some(line) = self.state.search_state.find_next() {
-                    let max_scroll = self.max_scroll(term_size);
-                    self.state.scroll =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, max_scroll);
+                    let target =
+                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
+                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
                 }
             }
             KeyCode::Up
@@ -1257,9 +1260,9 @@ impl<'a> App<'a> {
                     && self.state.focused_panel == FocusedPanel::DiffView =>
             {
                 if let Some(line) = self.state.search_state.find_prev() {
-                    let max_scroll = self.max_scroll(term_size);
-                    self.state.scroll =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, max_scroll);
+                    let target =
+                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
+                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
                 }
             }
             KeyCode::Down | KeyCode::Char('k') => {
@@ -1272,8 +1275,8 @@ impl<'a> App<'a> {
                         term_size.height.saturating_sub(5) as usize,
                     );
                 } else {
-                    let max_scroll_u16 = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                    self.state.scroll = self.state.scroll.saturating_add(1).min(max_scroll_u16);
+                    let target = (self.state.scroll as usize).saturating_add(1);
+                    self.state.scroll = self.clamp_scroll(target, term_size);
                 }
             }
             KeyCode::Up | KeyCode::Char('j') => {
@@ -1374,24 +1377,15 @@ impl<'a> App<'a> {
             }
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
             KeyCode::PageDown => {
-                let max_scroll_u16 = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                self.state.scroll = self.state.scroll.saturating_add(20).min(max_scroll_u16);
+                let target = (self.state.scroll as usize).saturating_add(20);
+                self.state.scroll = self.clamp_scroll(target, term_size);
             }
             KeyCode::PageUp => {
                 self.state.scroll = self.state.scroll.saturating_sub(20);
             }
-            KeyCode::Char(']') => {
-                let max_scroll = self.max_scroll(term_size);
-                self.step_hunk(true, visible_height, max_scroll);
-            }
-            KeyCode::Char('[') => {
-                let max_scroll = self.max_scroll(term_size);
-                self.step_hunk(false, visible_height, max_scroll);
-            }
-            KeyCode::Char('m') => {
-                let max_scroll = self.max_scroll(term_size);
-                self.toggle_hunk_viewed(visible_height, max_scroll);
-            }
+            KeyCode::Char(']') => self.step_hunk(true, visible_height, term_size),
+            KeyCode::Char('[') => self.step_hunk(false, visible_height, term_size),
+            KeyCode::Char('m') => self.toggle_hunk_viewed(visible_height, term_size),
             KeyCode::Char('i') => {
                 let had_selection = lines_are_selected(&self.state);
                 if let Some((filename, target)) = target_at_cursor(&mut self.state) {
@@ -1516,16 +1510,16 @@ impl<'a> App<'a> {
             }
             KeyCode::Char('n') if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_next() {
-                    let max_scroll = self.max_scroll(term_size);
-                    self.state.scroll =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, max_scroll);
+                    let target =
+                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
+                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
                 }
             }
             KeyCode::Char('N') if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_prev() {
-                    let max_scroll = self.max_scroll(term_size);
-                    self.state.scroll =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, max_scroll);
+                    let target =
+                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
+                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
                 }
             }
             KeyCode::Char('?') => {
@@ -1695,7 +1689,7 @@ impl<'a> App<'a> {
         }
     }
 
-    fn step_hunk(&mut self, forward: bool, visible_height: usize, max_scroll: usize) {
+    fn step_hunk(&mut self, forward: bool, visible_height: usize, term_size: Rect) {
         if self.state.file_diffs.is_empty() {
             return;
         }
@@ -1722,11 +1716,12 @@ impl<'a> App<'a> {
             }
         };
         self.state.focused_hunk = Some(target);
-        self.state.scroll =
-            adjust_scroll_for_hunk(hunks[target], self.state.scroll, visible_height, max_scroll);
+        let next_scroll =
+            adjust_scroll_for_hunk(hunks[target], self.state.scroll, visible_height, usize::MAX);
+        self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
     }
 
-    fn toggle_hunk_viewed(&mut self, visible_height: usize, max_scroll: usize) {
+    fn toggle_hunk_viewed(&mut self, visible_height: usize, term_size: Rect) {
         if self.state.focused_panel != FocusedPanel::DiffView || self.state.file_diffs.is_empty() {
             return;
         }
@@ -1740,8 +1735,9 @@ impl<'a> App<'a> {
         if now_viewed && hunk_idx + 1 < hunks.len() {
             let next = hunk_idx + 1;
             self.state.focused_hunk = Some(next);
-            self.state.scroll =
-                adjust_scroll_for_hunk(hunks[next], self.state.scroll, visible_height, max_scroll);
+            let next_scroll =
+                adjust_scroll_for_hunk(hunks[next], self.state.scroll, visible_height, usize::MAX);
+            self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
         }
     }
 
