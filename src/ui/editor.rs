@@ -240,16 +240,11 @@ impl<'a> AnnotationEditor<'a> {
 
         let key_style = Style::default().fg(t.ui.text_secondary);
         let label_style = Style::default().fg(t.ui.text_muted);
-        let esc_label = if self.editing_queued {
-            " cancel"
-        } else if self.is_empty() {
-            if self.comment_id.is_some() {
-                " delete"
-            } else {
-                " cancel"
-            }
-        } else {
-            " draft"
+        let dismiss_result = self.dismiss();
+        let esc_label = match dismiss_result {
+            AnnotationEditorResult::Draft => " draft",
+            AnnotationEditorResult::Delete => " delete",
+            _ => " cancel",
         };
         let mut hint_spans = vec![
             Span::styled("Enter", key_style),
@@ -261,7 +256,7 @@ impl<'a> AnnotationEditor<'a> {
             Span::styled("Esc", key_style),
             Span::styled(esc_label, label_style),
         ];
-        if esc_label == " draft" && area.width >= 56 {
+        if matches!(dismiss_result, AnnotationEditorResult::Draft) && area.width >= 56 {
             hint_spans.push(Span::styled(" · ", label_style));
             hint_spans.push(Span::styled("^C", key_style));
             hint_spans.push(Span::styled(" discard", label_style));

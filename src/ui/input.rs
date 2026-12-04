@@ -485,20 +485,16 @@ impl<'a> App<'a> {
             result @ (AnnotationEditorResult::Send
             | AnnotationEditorResult::Queue
             | AnnotationEditorResult::Draft) => {
+                let Some(editor) = self.annotation_editor.take() else {
+                    return;
+                };
                 let comment_state = if matches!(result, AnnotationEditorResult::Draft) {
                     CommentState::Draft
                 } else {
                     CommentState::Queued
                 };
-                let is_new_thread = self
-                    .annotation_editor
-                    .as_ref()
-                    .is_some_and(|editor| editor.thread_id.is_none());
-                let saved = self
-                    .annotation_editor
-                    .as_ref()
-                    .and_then(|editor| save_comment(&mut self.state, editor, comment_state));
-                self.annotation_editor = None;
+                let is_new_thread = editor.thread_id.is_none();
+                let saved = save_comment(&mut self.state, &editor, comment_state);
                 if let Some(ref mut modal) = self.active_modal {
                     modal.pin_thread_to_bottom();
                 } else if is_new_thread {
@@ -527,10 +523,9 @@ impl<'a> App<'a> {
                 self.set_notice(message);
             }
             AnnotationEditorResult::Delete => {
-                if let Some(editor) = self.annotation_editor.as_ref() {
-                    remove_edited_comment(&mut self.state, editor);
+                if let Some(editor) = self.annotation_editor.take() {
+                    remove_edited_comment(&mut self.state, &editor);
                 }
-                self.annotation_editor = None;
             }
             AnnotationEditorResult::Cancel => {
                 self.annotation_editor = None;
