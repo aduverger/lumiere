@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.4](https://github.com/aduverger/lumiere/compare/v0.2.3...v0.2.4) - 2026-12-04
+
+### Added
+
+- *(ui)* add persisted draft state for annotations ([#123](https://github.com/aduverger/lumiere/pull/123))
+- *(ui)* navigate hunks and displayed threads with unified diff focus ([#122](https://github.com/aduverger/lumiere/pull/122))
+- *(ui)* move selection actions from floating tooltip to footer ([#120](https://github.com/aduverger/lumiere/pull/120))
+- add unviewed-only file tree filter (u) and shorten Threads help label ([#116](https://github.com/aduverger/lumiere/pull/116))
+
+### Fixed
+
+- *(ui)* scroll inline annotation editor into view via unified diff viewport ([#121](https://github.com/aduverger/lumiere/pull/121))
+
+### Other
+
+- drop inline code background box and soften dark inline code tone ([#119](https://github.com/aduverger/lumiere/pull/119))
+- extract tests.rs modules and split ui::state into submodules ([#118](https://github.com/aduverger/lumiere/pull/118))
+
 ## [0.2.3](https://github.com/aduverger/lumiere/compare/v0.2.2...v0.2.3) - 2026-12-03
 
 ### Added
