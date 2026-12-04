@@ -1118,7 +1118,24 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     assert!(app.state.thread_by_id(&outdated_tid).unwrap().outdated);
 
     // Focus starts on Hunk(0): `[` goes up to file-level thread, then `]` visits every stop in order.
+    // On a multi-thread hunk, `Hunk(0)` is hunk-only (`Enter`/`x` do not grab `h0_t1`, `i` starts a new comment).
     assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(0)));
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    assert!(!app.state.thread_by_id(&h0_t1).unwrap().resolved);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("no thread here")
+    );
+    app.notice = None;
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app
+        .annotation_editor
+        .as_ref()
+        .is_some_and(|e| e.thread_id.is_none()));
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
     app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.diff_focus,

@@ -20,6 +20,12 @@ pub struct DiffNavStop {
     pub end_row: Option<usize>,
 }
 
+pub enum HunkThreads<'a> {
+    None,
+    Linked(&'a Thread),
+    Multiple,
+}
+
 pub fn find_thread_anchor_row(rows: &[DiffLine], target: &AnnotationTarget) -> Option<usize> {
     let AnnotationTarget::LineRange {
         panel, end_line, ..
@@ -202,12 +208,17 @@ impl AppState {
         ordered.into_iter().map(|(_, stop)| stop).collect()
     }
 
-    pub fn linked_thread_for_hunk(&self, hunk_idx: usize) -> Option<&Thread> {
-        let diff = self
+    pub fn hunk_threads(&self, hunk_idx: usize) -> HunkThreads<'_> {
+        let Some(diff) = self
             .file_diffs
             .get(self.current_file)
-            .filter(|d| !d.is_binary && !d.is_new_file() && !d.is_deleted_file())?;
-        let hunk_start = *self.hunks_ref().get(hunk_idx)?;
+            .filter(|d| !d.is_binary && !d.is_new_file() && !d.is_deleted_file())
+        else {
+            return HunkThreads::None;
+        };
+        let Some(&hunk_start) = self.hunks_ref().get(hunk_idx) else {
+            return HunkThreads::None;
+        };
         let rows = self.side_by_side_ref();
         let mut matches = self.threads.iter().filter(|thread| {
             thread.filename == diff.filename
@@ -216,8 +227,21 @@ impl AppState {
                 && find_thread_anchor_row(rows, &thread.target).is_some()
                 && thread_overlaps_hunk(rows, hunk_start, &diff.filename, thread)
         });
-        let first = matches.next()?;
-        matches.next().is_none().then_some(first)
+        let Some(first) = matches.next() else {
+            return HunkThreads::None;
+        };
+        if matches.next().is_some() {
+            HunkThreads::Multiple
+        } else {
+            HunkThreads::Linked(first)
+        }
+    }
+
+    pub fn linked_thread_for_hunk(&self, hunk_idx: usize) -> Option<&Thread> {
+        match self.hunk_threads(hunk_idx) {
+            HunkThreads::Linked(thread) => Some(thread),
+            HunkThreads::None | HunkThreads::Multiple => None,
+        }
     }
 
     pub fn focus_for_thread(&self, thread_id: &str) -> Option<DiffFocus> {

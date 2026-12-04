@@ -22,7 +22,7 @@ use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::help_sections;
 use crate::ui::state::{
     adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, thread_row_span, AppState,
-    DiffFocus, DiffNavStop, FocusedPanel, PendingKey, SidebarItem,
+    DiffFocus, DiffNavStop, FocusedPanel, HunkThreads, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
@@ -309,37 +309,44 @@ pub fn thread_at_cursor<'a>(
     target: &AnnotationTarget,
     or_resolved: bool,
 ) -> Option<&'a Thread> {
-    if !lines_are_selected(state) {
-        if let Some(thread_id) = state.focused_thread_id() {
-            if let Some(thread) = state
-                .thread_by_id(thread_id)
-                .filter(|t| t.filename == filename)
-            {
-                return Some(thread);
-            }
-        }
-    }
-    if let Some(thread) = state.thread_at(filename, target, or_resolved) {
-        return Some(thread);
-    }
-    let AnnotationTarget::LineRange { panel, .. } = target else {
-        return None;
-    };
     if lines_are_selected(state) {
-        return None;
+        return state.thread_at(filename, target, or_resolved);
     }
-    let hunk_start = *state.hunks_ref().get(state.focused_hunk()?)?;
-    let other_side = match panel {
-        DiffPanelFocus::Old => DiffPanelFocus::New,
-        _ => DiffPanelFocus::Old,
-    };
-    let (start_line, end_line) = hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
-    let other_side_of_hunk = AnnotationTarget::LineRange {
-        panel: other_side,
-        start_line,
-        end_line,
-    };
-    state.thread_at(filename, &other_side_of_hunk, or_resolved)
+
+    match state.diff_focus.as_ref() {
+        Some(DiffFocus::Thread(thread_id)) => state
+            .thread_by_id(thread_id)
+            .filter(|t| t.filename == filename),
+        Some(DiffFocus::Hunk(hunk_idx)) => match state.hunk_threads(*hunk_idx) {
+            HunkThreads::Linked(thread) => Some(thread),
+            HunkThreads::Multiple => None,
+            HunkThreads::None => {
+                if !or_resolved {
+                    return None;
+                }
+                if let Some(thread) = state.thread_at(filename, target, true) {
+                    return Some(thread);
+                }
+                let AnnotationTarget::LineRange { panel, .. } = target else {
+                    return None;
+                };
+                let hunk_start = *state.hunks_ref().get(*hunk_idx)?;
+                let other_side = match panel {
+                    DiffPanelFocus::Old => DiffPanelFocus::New,
+                    _ => DiffPanelFocus::Old,
+                };
+                let (start_line, end_line) =
+                    hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
+                let other_side_of_hunk = AnnotationTarget::LineRange {
+                    panel: other_side,
+                    start_line,
+                    end_line,
+                };
+                state.thread_at(filename, &other_side_of_hunk, true)
+            }
+        },
+        None => None,
+    }
 }
 
 pub fn thread_id_at_cursor(state: &mut AppState) -> Option<String> {

@@ -19,7 +19,7 @@ use crate::vcs::{StackedCommitInfo, VcsBackend};
 
 pub use diff::{
     adjust_scroll_for_hunk, adjust_scroll_to_line, find_thread_anchor_row, thread_row_span,
-    DiffNavStop, TreeCache,
+    DiffNavStop, HunkThreads, TreeCache,
 };
 pub use sidebar::{build_file_tree, is_child_path, SidebarItem};
 
