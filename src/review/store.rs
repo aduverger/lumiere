@@ -14,7 +14,7 @@ use super::thread::Thread;
 use crate::diff::{DiffOptions, HunkFingerprint, PrInfo};
 use crate::vcs::{CommitReference, VcsBackend};
 
-const SCHEMA_VERSION: u64 = 1;
+const SCHEMA_VERSION: u64 = 2;
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -706,7 +706,7 @@ mod tests {
             .unwrap();
         let newer = fs::read_to_string(store.file_path())
             .unwrap()
-            .replace("\"version\": 1", "\"version\": 2");
+            .replace("\"version\": 2", "\"version\": 3");
         fs::write(store.file_path(), &newer).unwrap();
 
         let load_error = store.load().unwrap_err();
@@ -714,7 +714,7 @@ mod tests {
             .update(None, |review| review.threads.clear())
             .unwrap_err();
 
-        assert!(load_error.contains("has schema version 2, but this lumiere reads version 1"));
+        assert!(load_error.contains("has schema version 3, but this lumiere reads version 2"));
         assert_eq!(update_error, load_error);
         assert_eq!(fs::read_to_string(store.file_path()).unwrap(), newer);
     }

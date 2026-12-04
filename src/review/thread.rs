@@ -27,14 +27,15 @@ pub enum Author {
     Agent,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum CommentState {
     Draft,
     Queued,
     Sent,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Comment {
     pub id: String,
     pub author: Author,
@@ -42,69 +43,6 @@ pub struct Comment {
     pub body: String,
     pub created_at: u64,
     pub state: CommentState,
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-impl Serialize for Comment {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        #[derive(Serialize)]
-        struct Wire<'a> {
-            id: &'a str,
-            author: Author,
-            author_name: &'a str,
-            body: &'a str,
-            created_at: u64,
-            queued: bool,
-            #[serde(skip_serializing_if = "is_false")]
-            draft: bool,
-        }
-        Wire {
-            id: &self.id,
-            author: self.author,
-            author_name: &self.author_name,
-            body: &self.body,
-            created_at: self.created_at,
-            queued: self.state == CommentState::Queued,
-            draft: self.state == CommentState::Draft,
-        }
-        .serialize(serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for Comment {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        #[derive(Deserialize)]
-        struct Wire {
-            id: String,
-            author: Author,
-            author_name: String,
-            body: String,
-            created_at: u64,
-            #[serde(default)]
-            queued: bool,
-            #[serde(default)]
-            draft: bool,
-        }
-        let wire = Wire::deserialize(deserializer)?;
-        let state = if wire.draft {
-            CommentState::Draft
-        } else if wire.queued {
-            CommentState::Queued
-        } else {
-            CommentState::Sent
-        };
-        Ok(Self {
-            id: wire.id,
-            author: wire.author,
-            author_name: wire.author_name,
-            body: wire.body,
-            created_at: wire.created_at,
-            state,
-        })
-    }
 }
 
 impl Comment {
@@ -732,12 +670,9 @@ fn delta() -> Option<i32> {
         let draft_json = serde_json::to_string(&draft).unwrap();
         let queued_json = serde_json::to_string(&queued).unwrap();
         let sent_json = serde_json::to_string(&sent).unwrap();
-        assert!(draft_json.contains("\"queued\":false"));
-        assert!(draft_json.contains("\"draft\":true"));
-        assert!(queued_json.contains("\"queued\":true"));
-        assert!(!queued_json.contains("\"draft\""));
-        assert!(sent_json.contains("\"queued\":false"));
-        assert!(!sent_json.contains("\"draft\""));
+        assert!(draft_json.contains("\"state\":\"draft\""));
+        assert!(queued_json.contains("\"state\":\"queued\""));
+        assert!(sent_json.contains("\"state\":\"sent\""));
 
         assert_eq!(serde_json::from_str::<Comment>(&draft_json).unwrap(), draft);
         assert_eq!(
@@ -745,18 +680,6 @@ fn delta() -> Option<i32> {
             queued
         );
         assert_eq!(serde_json::from_str::<Comment>(&sent_json).unwrap(), sent);
-
-        // Legacy v1 JSON without a `draft` field still maps `queued: true/false`.
-        let legacy_queued: Comment = serde_json::from_str(
-            r#"{"id":"1","author":"human","author_name":"you","body":"old","created_at":1,"queued":true}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy_queued.state, CommentState::Queued);
-        let legacy_sent: Comment = serde_json::from_str(
-            r#"{"id":"2","author":"human","author_name":"you","body":"old","created_at":1}"#,
-        )
-        .unwrap();
-        assert_eq!(legacy_sent.state, CommentState::Sent);
 
         // Drafts stay last across agent replies and are never marked sent.
         let mut thread = Thread::new("a.rs".to_string(), AnnotationTarget::File, None, sent);

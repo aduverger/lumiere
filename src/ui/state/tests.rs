@@ -408,7 +408,7 @@ fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store()
         .unwrap();
     let newer = std::fs::read_to_string(&review_json)
         .unwrap()
-        .replace("\"version\": 1", "\"version\": 99");
+        .replace("\"version\": 2", "\"version\": 99");
     std::fs::write(&review_json, &newer).unwrap();
 
     let mut bad_state = AppState::new(vec![diff_a("v1\n")], None);
