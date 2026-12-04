@@ -22,7 +22,7 @@ use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::help_sections;
 use crate::ui::state::{
     adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, thread_row_span, AppState,
-    DiffFocus, DiffNavStop, FocusedPanel, HunkThreads, PendingKey, SidebarItem,
+    DiffFocus, FocusedPanel, HunkThreads, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
@@ -350,20 +350,6 @@ pub fn thread_at_cursor<'a>(
 }
 
 pub fn thread_id_at_cursor(state: &mut AppState) -> Option<String> {
-    if !lines_are_selected(state) {
-        if let Some(thread_id) = state.focused_thread_id() {
-            let current_filename = state
-                .file_diffs
-                .get(state.current_file)
-                .map(|d| d.filename.as_str());
-            if state
-                .thread_by_id(thread_id)
-                .is_some_and(|t| Some(t.filename.as_str()) == current_filename)
-            {
-                return Some(thread_id.to_string());
-            }
-        }
-    }
     target_at_cursor(state).and_then(|(filename, target)| {
         thread_at_cursor(state, &filename, &target, true).map(|thread| thread.id.clone())
     })
@@ -1753,11 +1739,6 @@ impl<'a> App<'a> {
             return;
         }
 
-        let stop_order = |stop: &DiffNavStop| match (&stop.focus, stop.anchor_row) {
-            (_, None) => (0u8, 0usize, 0u8),
-            (DiffFocus::Hunk(_), Some(row)) => (1u8, row, 0u8),
-            (DiffFocus::Thread(_), Some(row)) => (1u8, row, 1u8),
-        };
         let target_idx = if let Some(cur) = self
             .state
             .diff_focus
@@ -1773,12 +1754,12 @@ impl<'a> App<'a> {
             if forward {
                 stops
                     .iter()
-                    .position(|stop| stop_order(stop) > pos)
+                    .position(|stop| stop.order_key() > pos)
                     .unwrap_or(stops.len() - 1)
             } else {
                 stops
                     .iter()
-                    .rposition(|stop| stop_order(stop) < pos)
+                    .rposition(|stop| stop.order_key() < pos)
                     .unwrap_or(0)
             }
         } else if forward {

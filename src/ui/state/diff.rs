@@ -17,7 +17,16 @@ use super::{AppState, DiffFocus};
 pub struct DiffNavStop {
     pub focus: DiffFocus,
     pub anchor_row: Option<usize>,
-    pub end_row: Option<usize>,
+}
+
+impl DiffNavStop {
+    pub fn order_key(&self) -> (u8, usize, u8) {
+        match (&self.focus, self.anchor_row) {
+            (_, None) => (0, 0, 0),
+            (DiffFocus::Hunk(_), Some(row)) => (1, row, 0),
+            (DiffFocus::Thread(_), Some(row)) => (1, row, 1),
+        }
+    }
 }
 
 pub enum HunkThreads<'a> {
@@ -110,10 +119,7 @@ impl AppState {
         self.nav_stops_ref()
     }
 
-    fn displayed_open_threads<'a>(
-        &'a self,
-        filename: &str,
-    ) -> Vec<(&'a Thread, Option<(usize, usize)>)> {
+    fn displayed_open_threads<'a>(&'a self, filename: &str) -> Vec<(&'a Thread, Option<usize>)> {
         let rows = self.side_by_side_ref();
         self.threads
             .iter()
@@ -121,10 +127,24 @@ impl AppState {
             .filter_map(|thread| match &thread.target {
                 AnnotationTarget::File => Some((thread, None)),
                 AnnotationTarget::LineRange { .. } => {
-                    thread_row_span(rows, &thread.target).map(|span| (thread, Some(span)))
+                    thread_row_span(rows, &thread.target).map(|(start, _)| (thread, Some(start)))
                 }
             })
             .collect()
+    }
+
+    fn has_displayed_open_threads(&self, filename: &str) -> bool {
+        let rows = self.side_by_side_ref();
+        self.threads.iter().any(|thread| {
+            thread.filename == filename
+                && !thread.resolved
+                && match &thread.target {
+                    AnnotationTarget::File => true,
+                    AnnotationTarget::LineRange { .. } => {
+                        find_thread_anchor_row(rows, &thread.target).is_some()
+                    }
+                }
+        })
     }
 
     pub fn nav_stops_ref(&self) -> Vec<DiffNavStop> {
@@ -145,7 +165,6 @@ impl AppState {
                 .map(|(idx, &start)| DiffNavStop {
                     focus: DiffFocus::Hunk(idx),
                     anchor_row: Some(start),
-                    end_row: None,
                 })
                 .collect();
         }
@@ -167,21 +186,17 @@ impl AppState {
                 .collect()
         };
 
-        let mut ordered: Vec<((u8, usize, u8, usize), DiffNavStop)> = Vec::new();
+        let mut stops: Vec<DiffNavStop> = Vec::new();
         if !whole_file_single_hunk {
             for (h_idx, &hunk_start) in hunks.iter().enumerate() {
-                ordered.push((
-                    (1, hunk_start, 0, h_idx),
-                    DiffNavStop {
-                        focus: DiffFocus::Hunk(h_idx),
-                        anchor_row: Some(hunk_start),
-                        end_row: None,
-                    },
-                ));
+                stops.push(DiffNavStop {
+                    focus: DiffFocus::Hunk(h_idx),
+                    anchor_row: Some(hunk_start),
+                });
             }
         }
 
-        for (order_idx, (thread, span)) in open_threads.into_iter().enumerate() {
+        for (thread, start_row) in open_threads {
             let linked_to_hunk = !whole_file_single_hunk
                 && hunks.iter().enumerate().any(|(h_idx, &hunk_start)| {
                     hunk_thread_counts[h_idx] == 1
@@ -190,22 +205,14 @@ impl AppState {
             if linked_to_hunk {
                 continue;
             }
-            let key = match span {
-                None => (0, 0, 0, order_idx),
-                Some((start_row, _)) => (1, start_row, 1, order_idx),
-            };
-            ordered.push((
-                key,
-                DiffNavStop {
-                    focus: DiffFocus::Thread(thread.id.clone()),
-                    anchor_row: span.map(|(s, _)| s),
-                    end_row: span.map(|(_, e)| e),
-                },
-            ));
+            stops.push(DiffNavStop {
+                focus: DiffFocus::Thread(thread.id.clone()),
+                anchor_row: start_row,
+            });
         }
 
-        ordered.sort_by_key(|(key, _)| *key);
-        ordered.into_iter().map(|(_, stop)| stop).collect()
+        stops.sort_by_key(DiffNavStop::order_key);
+        stops
     }
 
     pub fn hunk_threads(&self, hunk_idx: usize) -> HunkThreads<'_> {
@@ -290,7 +297,7 @@ impl AppState {
         let has_open_threads = self
             .file_diffs
             .get(self.current_file)
-            .is_some_and(|d| !self.displayed_open_threads(&d.filename).is_empty());
+            .is_some_and(|d| self.has_displayed_open_threads(&d.filename));
 
         match self.diff_focus.clone() {
             Some(DiffFocus::Thread(id)) => {
@@ -615,7 +622,7 @@ impl AppState {
         let has_open_threads = self
             .file_diffs
             .get(file_index)
-            .is_some_and(|d| !self.displayed_open_threads(&d.filename).is_empty());
+            .is_some_and(|d| self.has_displayed_open_threads(&d.filename));
 
         self.h_scroll = 0;
         if whole_file_single_hunk && has_open_threads {
