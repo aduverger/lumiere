@@ -367,7 +367,6 @@ impl<'a> MarkdownRenderer<'a> {
                 let active = self.current_style();
                 let code_style = Style::default()
                     .fg(self.theme.ui.inline_code_fg)
-                    .bg(self.theme.ui.surface_inline_code)
                     .add_modifier(active.add_modifier);
                 self.inline_spans.push(Span::styled(normalized, code_style));
                 self.last_content_end = Some(range.end);
@@ -1020,14 +1019,14 @@ mod tests {
             .find(|s| s.content == "def xxx")
             .expect("def xxx");
         assert_eq!(code_span.style.fg, Some(t.ui.inline_code_fg));
-        assert_eq!(code_span.style.bg, Some(t.ui.surface_inline_code));
+        assert_eq!(code_span.style.bg, None);
 
         let bold_code = rows[0]
             .iter()
             .find(|s| s.content == "return 1")
             .expect("return 1");
         assert_eq!(bold_code.style.fg, Some(t.ui.inline_code_fg));
-        assert_eq!(bold_code.style.bg, Some(t.ui.surface_inline_code));
+        assert_eq!(bold_code.style.bg, None);
         assert!(bold_code.style.add_modifier.contains(Modifier::BOLD));
     }
 
