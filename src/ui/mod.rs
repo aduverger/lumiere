@@ -39,13 +39,13 @@ use crate::diff::{
 };
 use crate::error::LumiereError;
 use crate::review::agent::{resolve_host, AgentLink, AgentRequest, AgentResponse, AgentWorker};
-use crate::review::{resolve_review_target, Workspace};
+use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
     agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
 };
 use crate::ui::spinner::Spinner;
-use crate::ui::state::AppState;
+use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::views::{
     render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, ReviewStatus,
 };
@@ -652,20 +652,30 @@ impl<'a> App<'a> {
         let filename = diff.filename.clone();
         let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
 
-        let line_arg = if let Some(hunk_idx) = self.state.focused_hunk {
-            self.state.ensure_cache();
-            self.state
-                .hunks_ref()
-                .get(hunk_idx)
-                .and_then(|&hunk_start| self.state.side_by_side_ref().get(hunk_start))
-                .and_then(|dl| {
-                    dl.new_line
-                        .as_ref()
-                        .map(|(n, _)| *n)
-                        .or(dl.old_line.as_ref().map(|(n, _)| *n))
-                })
-        } else {
-            None
+        let line_arg = match self.state.diff_focus.as_ref() {
+            Some(DiffFocus::Hunk(hunk_idx)) => {
+                let hunk_idx = *hunk_idx;
+                self.state.ensure_cache();
+                self.state
+                    .hunks_ref()
+                    .get(hunk_idx)
+                    .and_then(|&hunk_start| self.state.side_by_side_ref().get(hunk_start))
+                    .and_then(|dl| {
+                        dl.new_line
+                            .as_ref()
+                            .map(|(n, _)| *n)
+                            .or(dl.old_line.as_ref().map(|(n, _)| *n))
+                    })
+            }
+            Some(DiffFocus::Thread(thread_id)) => {
+                self.state
+                    .thread_by_id(thread_id)
+                    .and_then(|thread| match thread.target {
+                        AnnotationTarget::LineRange { start_line, .. } => Some(start_line),
+                        AnnotationTarget::File => None,
+                    })
+            }
+            None => None,
         };
 
         let words = editor_words(&editor);

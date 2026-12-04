@@ -52,6 +52,7 @@ impl AppState {
                 }
                 self.apply_viewed_state(&review.viewed, backend, true);
                 self.refresh_thread_anchors();
+                self.reconcile_diff_focus();
             }
             Err(error) => self.review_store_error = Some(error),
         }

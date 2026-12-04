@@ -14,7 +14,7 @@ use crate::review::AnnotationTarget;
 use crate::search::MatchPanel;
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::state::{AppState, FocusedPanel};
+use crate::ui::state::{thread_row_span, AppState, DiffFocus, FocusedPanel};
 use crate::ui::theme;
 use crate::ui::views::diff_lines::{
     apply_selection_to_spans, blank_diff_line, blend_with_selection, generate_stripe_pattern,
@@ -22,7 +22,7 @@ use crate::ui::views::diff_lines::{
     pad_line_bg, push_wrapped_diff_line, render_context_lines, segments_to_emphasis_ranges,
     separator_line, top_line_position, DiffLineStyle, LineHighlightParams,
 };
-use crate::ui::views::footer::{render_footer, FooterData, ReviewStatus};
+use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, ReviewStatus};
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::overlays::{
     build_slots, compute_target_index_ranges, file_slots_height, is_in_ann_range,
@@ -70,6 +70,100 @@ pub fn render_empty_state(frame: &mut Frame, watching: bool, repository_name: Op
                 .style(Style::default().bg(t.ui.bg)),
         );
     frame.render_widget(msg, frame.area());
+}
+
+fn active_highlighted_thread_id<'a>(state: &'a AppState, filename: &str) -> Option<&'a str> {
+    if let Some(id) = state.focused_thread_id() {
+        return state
+            .thread_by_id(id)
+            .filter(|t| t.filename == filename)
+            .map(|t| t.id.as_str());
+    }
+    if !state
+        .threads
+        .iter()
+        .any(|t| t.filename == filename && !t.resolved)
+    {
+        return None;
+    }
+    state
+        .focused_hunk()
+        .and_then(|hunk_idx| state.linked_thread_for_hunk(hunk_idx))
+        .map(|t| t.id.as_str())
+}
+
+fn focused_thread_line_span(
+    state: &AppState,
+    filename: &str,
+) -> Option<(usize, usize, DiffPanelFocus)> {
+    let thread_id = state.focused_thread_id()?;
+    let thread = state
+        .thread_by_id(thread_id)
+        .filter(|t| t.filename == filename)?;
+    let AnnotationTarget::LineRange { panel, .. } = thread.target else {
+        return None;
+    };
+    let (start_row, end_row) = thread_row_span(state.side_by_side_ref(), &thread.target)?;
+    Some((start_row, end_row, panel))
+}
+
+fn footer_focus_for(state: &AppState, diff: &FileDiff) -> FooterFocus {
+    if diff.is_binary {
+        return FooterFocus::Hunks {
+            focused: None,
+            total: 0,
+        };
+    }
+    match state.diff_focus.as_ref() {
+        Some(DiffFocus::Hunk(idx)) => FooterFocus::Hunks {
+            focused: Some(*idx),
+            total: state.hunks_ref().len(),
+        },
+        Some(DiffFocus::Thread(id)) => {
+            if state.thread_by_id(id).is_some_and(|thread| thread.resolved) {
+                return FooterFocus::ResolvedThread;
+            }
+            let stops = state.nav_stops_ref();
+            let mut thread_pos = None;
+            let mut total = 0usize;
+            for stop in &stops {
+                if let DiffFocus::Thread(ref stop_id) = stop.focus {
+                    if stop_id == id {
+                        thread_pos = Some(total);
+                    }
+                    total += 1;
+                }
+            }
+            FooterFocus::Threads {
+                focused: thread_pos,
+                total,
+            }
+        }
+        None => {
+            if (diff.is_new_file() || diff.is_deleted_file())
+                && state
+                    .threads
+                    .iter()
+                    .any(|t| t.filename == diff.filename && !t.resolved)
+            {
+                let total = state
+                    .nav_stops_ref()
+                    .iter()
+                    .filter(|stop| matches!(stop.focus, DiffFocus::Thread(_)))
+                    .count();
+                if total > 0 {
+                    return FooterFocus::Threads {
+                        focused: None,
+                        total,
+                    };
+                }
+            }
+            FooterFocus::Hunks {
+                focused: None,
+                total: state.hunks_ref().len(),
+            }
+        }
+    }
 }
 
 pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRenderOutput {
@@ -196,16 +290,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
             viewed_files: &state.viewed_files,
             line_stats_added: line_stats.added,
             line_stats_removed: line_stats.removed,
-            hunk_count: if diff.is_binary {
-                0
-            } else {
-                state.hunks_ref().len()
-            },
-            focused_hunk: if diff.is_binary {
-                None
-            } else {
-                state.focused_hunk
-            },
+            focus: footer_focus_for(state, diff),
             search_state: &state.search_state,
             has_selection: state.selection.has_visible_selection() && input.editor.is_none(),
             area_width: area.width,
@@ -304,12 +389,15 @@ fn render_single_panel(
     );
     let context_count = context.len();
 
+    let highlighted_thread_id = active_highlighted_thread_id(state, &diff.filename);
+    let focused_thread_span = focused_thread_line_span(state, &diff.filename);
     let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
     let file_ctx = SlotBuildCtx {
         filename: &diff.filename,
         file_level: true,
         visible_height,
         tab_width: state.settings.tab_width,
+        focused_thread_id: highlighted_thread_id,
         theme: t,
     };
     let line_ctx = SlotBuildCtx {
@@ -349,7 +437,8 @@ fn render_single_panel(
     }
 
     let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-    let annotation_indicator_style = Style::default().fg(t.ui.accent);
+    let focus_style = Style::default().fg(t.ui.accent);
+    let annotation_indicator_style = Style::default().fg(t.ui.accent_muted);
     let row_target_width = (main_area.width as usize).saturating_sub(2) + h_scroll as usize;
 
     for (i, diff_line) in side_by_side
@@ -361,6 +450,8 @@ fn render_single_panel(
         let line_idx = scroll_usize + i;
         let selection_range = get_selection_range_for_line(line_idx, panel_focus, &state.selection);
         let in_annotation = is_in_ann_range(line_idx, None, &ann_index_ranges);
+        let in_focused_thread =
+            focused_thread_span.is_some_and(|(s, e, _)| line_idx >= s && line_idx <= e);
         let line_selected = selection_range.is_some_and(|(s, e)| s == 0 && e == usize::MAX);
 
         let side_line = match kind {
@@ -375,11 +466,11 @@ fn render_single_panel(
             };
             let prefix_spans = vec![
                 make_indicator_span(
-                    false,
+                    in_focused_thread,
                     in_annotation,
                     line_selected,
                     bg,
-                    Style::default(),
+                    focus_style,
                     annotation_indicator_style,
                 ),
                 Span::styled(
@@ -617,12 +708,15 @@ fn render_side_by_side(
     let visible_height = geometry.viewport_height();
     let content_height = visible_height.saturating_sub(context_count);
 
+    let highlighted_thread_id = active_highlighted_thread_id(state, &diff.filename);
+    let focused_thread_span = focused_thread_line_span(state, &diff.filename);
     let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
     let file_ctx = SlotBuildCtx {
         filename: &diff.filename,
         file_level: true,
         visible_height,
         tab_width: state.settings.tab_width,
+        focused_thread_id: highlighted_thread_id,
         theme: t,
     };
     let line_ctx = SlotBuildCtx {
@@ -675,8 +769,8 @@ fn render_side_by_side(
     }
 
     let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-    let commented_side = state
-        .focused_hunk
+    let focused_hunk = state.focused_hunk();
+    let commented_side = focused_hunk
         .and_then(|hunk_idx| hunks.get(hunk_idx))
         .and_then(|&hunk_start| hunk_comment_lines(side_by_side, hunk_start, state.diff_fullscreen))
         .map(|(panel, _, _)| panel);
@@ -691,7 +785,7 @@ fn render_side_by_side(
         if matches!(change_type, ChangeType::Equal) {
             return false;
         }
-        if let Some(hunk_idx) = state.focused_hunk {
+        if let Some(hunk_idx) = focused_hunk {
             if let Some(&hunk_start) = hunks.get(hunk_idx) {
                 let hunk_end = hunks.get(hunk_idx + 1).copied().unwrap_or(usize::MAX);
                 return line_idx >= hunk_start && line_idx < hunk_end;
@@ -748,16 +842,30 @@ fn render_side_by_side(
         let new_in_annotation =
             is_in_ann_range(line_idx, Some(DiffPanelFocus::New), &ann_index_ranges);
 
-        let focus_on_old = in_focused
-            && match commented_side {
-                Some(DiffPanelFocus::Old) => diff_line.old_line.is_some(),
-                _ => new_area.is_none(),
-            };
-        let focus_on_new = in_focused
-            && match commented_side {
-                Some(DiffPanelFocus::New) => diff_line.new_line.is_some(),
-                _ => old_area.is_none(),
-            };
+        let thread_focus_on_old = focused_thread_span.is_some_and(|(s, e, panel)| {
+            line_idx >= s
+                && line_idx <= e
+                && panel == DiffPanelFocus::Old
+                && diff_line.old_line.is_some()
+        });
+        let thread_focus_on_new = focused_thread_span.is_some_and(|(s, e, panel)| {
+            line_idx >= s
+                && line_idx <= e
+                && panel != DiffPanelFocus::Old
+                && diff_line.new_line.is_some()
+        });
+        let focus_on_old = thread_focus_on_old
+            || (in_focused
+                && match commented_side {
+                    Some(DiffPanelFocus::Old) => diff_line.old_line.is_some(),
+                    _ => new_area.is_none(),
+                });
+        let focus_on_new = thread_focus_on_new
+            || (in_focused
+                && match commented_side {
+                    Some(DiffPanelFocus::New) => diff_line.new_line.is_some(),
+                    _ => old_area.is_none(),
+                });
 
         let old_start_len = old_lines.len();
         let new_start_len = new_lines.len();
@@ -954,6 +1062,11 @@ fn render_side_by_side(
             for &(line_pos, slot) in &slot_overlays {
                 if let AnnotationTarget::LineRange { panel, .. } = slot.target() {
                     if matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None) {
+                        let color = if slot.is_focused() {
+                            t.ui.accent
+                        } else {
+                            t.ui.accent_muted
+                        };
                         for row_offset in 0..slot.height() {
                             let screen_row = content_start
                                 .saturating_add(line_pos as u16)
@@ -962,7 +1075,7 @@ fn render_side_by_side(
                                 if let Some(cell) =
                                     buf.cell_mut(Position::new(border_x, screen_row))
                                 {
-                                    cell.set_fg(t.ui.accent);
+                                    cell.set_fg(color);
                                     cell.set_char('▎');
                                 }
                             }
@@ -1197,7 +1310,7 @@ mod tests {
         assert_eq!(buf.cell((7, 1)).unwrap().bg, t.ui.bg);
         let thread_bar = buf.cell((1, 2)).unwrap();
         assert_eq!(thread_bar.symbol(), "▍");
-        assert_eq!(thread_bar.fg, t.ui.accent);
+        assert_eq!(thread_bar.fg, t.ui.accent_muted);
 
         let mut deleted = AppState::new(
             vec![FileDiff::from_contents(
@@ -1307,5 +1420,83 @@ mod tests {
         let (line_screen, _) = render_state(&mut state, 120, 12);
         assert!(line_screen.contains("i comment · y copy · esc clear"));
         assert!(line_screen.contains("fn keep() {}"));
+    }
+
+    #[test]
+    fn test_render_diff_highlights_focused_thread_and_updates_footer_label() {
+        let t = theme::get();
+        let old: String = (1..=20).map(|n| format!("line {n}\n")).collect();
+        let new = old.replace("line 2\n", "changed 2\n");
+        let mut state = AppState::new(
+            vec![FileDiff::from_contents("src/lib.rs".into(), old, new)],
+            None,
+        );
+        state.show_sidebar = false;
+        let (outdated_id, _) = state.add_thread(
+            "src/lib.rs".into(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 15,
+                end_line: 15,
+            },
+            "outdated check".into(),
+        );
+        state.threads[0].outdated = true;
+
+        // Focused on hunk: footer shows hunk count, outdated thread uses unfocused border.
+        let (hunk_screen, hunk_out) = render_state(&mut state, 100, 24);
+        assert!(hunk_screen.contains("(1/1 hunk)"));
+        let box_rect = hunk_out.annotation_rects[0].area;
+        let unfocused_buf = render_buffer(&mut state, 100, 24);
+        assert_eq!(
+            unfocused_buf.cell((box_rect.x + 1, box_rect.y)).unwrap().fg,
+            t.ui.border
+        );
+
+        // Focused on outdated thread: footer shows thread count, box border highlights in accent.
+        state.diff_focus = Some(DiffFocus::Thread(outdated_id.clone()));
+        let (thread_screen, _) = render_state(&mut state, 100, 24);
+        assert!(thread_screen.contains("(thread 1/1)"));
+        let focused_buf = render_buffer(&mut state, 100, 24);
+        assert_eq!(
+            focused_buf.cell((box_rect.x + 1, box_rect.y)).unwrap().fg,
+            t.ui.accent
+        );
+
+        // Resolving while focused shows `(resolved thread)` and highlights the summary row.
+        state.toggle_thread_resolved(&outdated_id);
+        let (resolved_screen, resolved_out) = render_state(&mut state, 100, 24);
+        assert!(resolved_screen.contains("(resolved thread)"));
+        let res_rect = resolved_out.annotation_rects[0].area;
+        let resolved_buf = render_buffer(&mut state, 100, 24);
+        assert_eq!(
+            resolved_buf.cell((res_rect.x + 2, res_rect.y)).unwrap().bg,
+            t.ui.selection_bg
+        );
+
+        // Single-panel new file: focusing a thread switches its line indicator from muted to accent.
+        let mut added = AppState::new(
+            vec![FileDiff::from_contents(
+                "new.rs".into(),
+                String::new(),
+                "fn hello() {}\nlet x = 1;\n".into(),
+            )],
+            None,
+        );
+        added.show_sidebar = false;
+        let (new_tid, _) = added.add_thread(
+            "new.rs".into(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 2,
+                end_line: 2,
+            },
+            "note".into(),
+        );
+        added.diff_focus = Some(DiffFocus::Thread(new_tid));
+        let added_buf = render_buffer(&mut added, 80, 12);
+        let focused_bar = added_buf.cell((1, 2)).unwrap();
+        assert_eq!(focused_bar.symbol(), "▎");
+        assert_eq!(focused_bar.fg, t.ui.accent);
     }
 }

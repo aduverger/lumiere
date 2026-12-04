@@ -4,7 +4,7 @@ use crate::diff::context::count_context_lines;
 use crate::diff::{DiffFullscreen, DiffPanelFocus};
 use crate::review::AnnotationTarget;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::state::AppState;
+use crate::ui::state::{find_thread_anchor_row, thread_row_span, AppState};
 use crate::ui::theme;
 use crate::ui::views::diff_lines::{top_line_position, wrapped_line_row_count};
 use crate::ui::views::overlays::{
@@ -207,6 +207,7 @@ impl<'a> DiffViewport<'a> {
                     file_level: true,
                     visible_height: viewport_height,
                     tab_width: state.settings.tab_width,
+                    focused_thread_id: None,
                     theme: t,
                 };
                 let line_ctx = SlotBuildCtx {
@@ -218,32 +219,24 @@ impl<'a> DiffViewport<'a> {
                 file_slots_height_total = file_slots_height(&file_slots);
 
                 for slot in &line_slots {
-                    if let AnnotationTarget::LineRange {
-                        panel, end_line, ..
-                    } = slot.target()
-                    {
-                        if let Some(row_idx) = rows
-                            .iter()
-                            .position(|dl| dl.line_number(*panel) == Some(*end_line))
+                    if let Some(row_idx) = find_thread_anchor_row(rows, slot.target()) {
+                        let slot_h = slot.height();
+                        let entry = if let Some(entry) =
+                            row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
                         {
-                            let slot_h = slot.height();
-                            let entry = if let Some(entry) =
-                                row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
-                            {
-                                entry
-                            } else {
-                                row_overlay_heights.push((row_idx, 0));
-                                row_overlay_heights.last_mut().unwrap()
-                            };
-                            if matches!(slot, OverlaySlot::Editor(_)) {
-                                editor_anchor = Some(EditorAnchor {
-                                    end_row: row_idx,
-                                    slots_before_editor: entry.1,
-                                    editor_height: slot_h,
-                                });
-                            }
-                            entry.1 += slot_h;
+                            entry
+                        } else {
+                            row_overlay_heights.push((row_idx, 0));
+                            row_overlay_heights.last_mut().unwrap()
+                        };
+                        if matches!(slot, OverlaySlot::Editor(_)) {
+                            editor_anchor = Some(EditorAnchor {
+                                end_row: row_idx,
+                                slots_before_editor: entry.1,
+                                editor_height: slot_h,
+                            });
                         }
+                        entry.1 += slot_h;
                     }
                 }
             }
@@ -298,7 +291,7 @@ impl<'a> DiffViewport<'a> {
         let budget = self.viewport_height.saturating_sub(bottom_padding);
 
         let min_scroll = if current_scroll <= anchor.end_row {
-            if self.editor_fits_at(current_scroll, anchor, anchor_height, budget) {
+            if self.range_fits_at(current_scroll, anchor.end_row, anchor_height, budget) {
                 return None;
             }
             current_scroll
@@ -308,6 +301,40 @@ impl<'a> DiffViewport<'a> {
 
         let target = self
             .fit_scroll_before(anchor.end_row, anchor_height, min_scroll, budget)
+            .min(self.max_scroll());
+        (target != current_scroll).then_some(target)
+    }
+
+    pub fn scroll_to_thread(&self, thread_id: &str, current_scroll: usize) -> Option<usize> {
+        if self.viewport_height == 0 {
+            return None;
+        }
+        let diff = self.state.file_diffs.get(self.state.current_file)?;
+        let thread = self
+            .state
+            .thread_by_id(thread_id)
+            .filter(|t| t.filename == diff.filename)?;
+
+        if matches!(thread.target, AnnotationTarget::File) {
+            return (current_scroll != 0).then_some(0);
+        }
+
+        let (start_row, end_row) = thread_row_span(self.state.side_by_side_ref(), &thread.target)?;
+        let anchor_height = self.row_total_height(end_row);
+        if current_scroll <= start_row
+            && self.range_fits_at(current_scroll, end_row, anchor_height, self.viewport_height)
+        {
+            return None;
+        }
+
+        let bottom_padding = 2usize.min(
+            self.viewport_height
+                .saturating_sub(self.file_slots_height + anchor_height),
+        );
+        let budget = self.viewport_height.saturating_sub(bottom_padding);
+        let desired = start_row.saturating_sub(EDITOR_TOP_CONTEXT);
+        let target = self
+            .fit_scroll_before(end_row, anchor_height, desired, budget)
             .min(self.max_scroll());
         (target != current_scroll).then_some(target)
     }
@@ -416,21 +443,21 @@ impl<'a> DiffViewport<'a> {
         }
     }
 
-    fn editor_fits_at(
+    fn range_fits_at(
         &self,
         scroll: usize,
-        anchor: EditorAnchor,
+        end_row: usize,
         anchor_height: usize,
         budget: usize,
     ) -> bool {
-        if anchor.end_row.saturating_sub(scroll) >= budget {
+        if end_row.saturating_sub(scroll) >= budget {
             return false;
         }
         let mut used = self.file_slots_height + anchor_height;
         if used > budget {
             return false;
         }
-        for row in scroll..anchor.end_row {
+        for row in scroll..end_row {
             used += self.row_total_height(row);
             if used > budget {
                 return false;
@@ -687,5 +714,51 @@ mod tests {
         let hunks_vp = DiffViewport::new(&hunks_state, Some(&nested_editor), tight_screen);
         assert_eq!(hunks_vp.context_count_at(0), 1);
         assert_eq!(hunks_vp.scroll_to_editor(0), Some(1));
+    }
+
+    #[test]
+    fn test_scroll_to_thread_frames_anchored_lines_and_box_or_stays_put_when_visible() {
+        let text: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+        let mut state = state_with_lines(&text, &text);
+        let screen = Rect::new(0, 0, 120, 26); // viewport_height = 23
+
+        let (file_id, _) = state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::File,
+            "file note".to_string(),
+        );
+        let (top_id, _) = state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 3,
+                end_line: 3,
+            },
+            "near top".to_string(),
+        );
+        let (far_id, _) = state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 60,
+                end_line: 60,
+            },
+            "far below\nsecond line".to_string(),
+        );
+
+        let vp = DiffViewport::new(&state, None, screen);
+        // File-level thread scrolls to 0 only when scrolled away.
+        assert_eq!(vp.scroll_to_thread(&file_id, 0), None);
+        assert_eq!(vp.scroll_to_thread(&file_id, 20), Some(0));
+
+        // Near-top thread already fits at scroll 0 -> no jump.
+        assert_eq!(vp.scroll_to_thread(&top_id, 0), None);
+
+        // Far-below thread scrolls so anchored line has context and box fits inside viewport.
+        let far_target = vp
+            .scroll_to_thread(&far_id, 0)
+            .expect("offscreen thread should scroll into view");
+        assert!(far_target <= 59);
+        assert_eq!(vp.scroll_to_thread(&far_id, far_target), None);
     }
 }

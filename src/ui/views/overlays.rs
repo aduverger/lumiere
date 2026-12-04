@@ -14,6 +14,7 @@ pub enum OverlaySlot<'a, 'e> {
     Saved {
         thread: &'a Thread,
         rows: Vec<Line<'static>>,
+        focused: bool,
     },
     Editor(&'e AnnotationEditor<'e>),
 }
@@ -32,6 +33,13 @@ impl<'a, 'e> OverlaySlot<'a, 'e> {
             Self::Editor(e) => &e.target,
         }
     }
+
+    pub fn is_focused(&self) -> bool {
+        match self {
+            Self::Saved { focused, .. } => *focused,
+            Self::Editor(_) => true,
+        }
+    }
 }
 
 pub struct SlotBuildCtx<'a> {
@@ -39,6 +47,7 @@ pub struct SlotBuildCtx<'a> {
     pub file_level: bool,
     pub visible_height: usize,
     pub tab_width: usize,
+    pub focused_thread_id: Option<&'a str>,
     pub theme: &'a theme::Theme,
 }
 
@@ -80,16 +89,22 @@ pub fn build_slots<'a, 'e>(
             open_file_threads,
             editor_in_thread.map(AnnotationEditor::desired_height),
         );
+        let focused = ctx.focused_thread_id == Some(thread.id.as_str());
         let rows = thread_rows(
             thread,
             edited_comment,
             rows_width,
             max_rows,
             ctx.tab_width,
+            focused,
             ctx.theme,
         );
         if !rows.is_empty() {
-            slots.push(OverlaySlot::Saved { thread, rows });
+            slots.push(OverlaySlot::Saved {
+                thread,
+                rows,
+                focused,
+            });
         }
         if let Some(e) = editor_in_thread {
             slots.push(OverlaySlot::Editor(e));
@@ -154,6 +169,7 @@ fn thread_rows(
     width: usize,
     max_rows: usize,
     tab_width: usize,
+    focused: bool,
     t: &theme::Theme,
 ) -> Vec<Line<'static>> {
     let comments: Vec<_> = thread
@@ -164,7 +180,13 @@ fn thread_rows(
     let Some(first_comment) = comments.first() else {
         return Vec::new();
     };
-    let muted = Style::default().fg(t.ui.text_muted);
+    let resolved_style = if focused {
+        Style::default()
+            .fg(t.ui.text_secondary)
+            .bg(t.ui.selection_bg)
+    } else {
+        Style::default().fg(t.ui.text_muted)
+    };
 
     if thread.resolved {
         let summary = format!(
@@ -176,11 +198,11 @@ fn thread_rows(
         let pad = width.saturating_sub(Span::raw(&summary).width());
         return vec![Line::from(Span::styled(
             format!("{summary}{}", " ".repeat(pad)),
-            muted,
+            resolved_style,
         ))];
     }
 
-    let border = Style::default().fg(t.ui.border_focused);
+    let border = Style::default().fg(if focused { t.ui.accent } else { t.ui.border });
     let inner_width = width.saturating_sub(2);
     let text_width = inner_width.saturating_sub(1);
     let mut rows = Vec::new();
@@ -369,14 +391,24 @@ pub fn render_overlay_slot(
         !target.suppress_gutter && matches!(slot.target(), AnnotationTarget::LineRange { .. });
 
     match slot {
-        OverlaySlot::Saved { thread, rows } => {
+        OverlaySlot::Saved {
+            thread,
+            rows,
+            focused,
+        } => {
             frame.render_widget(Clear, area);
-            let gutter = if has_gutter { "▍" } else { " " };
+            let (gutter, gutter_color) = if *focused && !target.suppress_gutter {
+                ("▎", t.ui.accent)
+            } else if has_gutter {
+                ("▍", t.ui.accent_muted)
+            } else {
+                (" ", t.ui.accent_muted)
+            };
             let lines: Vec<Line> = rows
                 .iter()
                 .take(available)
                 .map(|row| {
-                    let mut spans = vec![Span::styled(gutter, Style::default().fg(t.ui.accent))];
+                    let mut spans = vec![Span::styled(gutter, Style::default().fg(gutter_color))];
                     spans.extend(row.spans.iter().cloned());
                     Line::from(spans)
                 })
@@ -420,7 +452,7 @@ mod tests {
             ),
         );
         let width = 30;
-        let rows = thread_rows(&thread, None, width, 40, 4, t);
+        let rows = thread_rows(&thread, None, width, 40, 4, false, t);
         assert!(rows.len() >= 7);
         for (idx, row) in rows.iter().enumerate() {
             assert_eq!(row.width(), width, "row {idx} misaligned");
@@ -430,7 +462,7 @@ mod tests {
         }
 
         thread.resolved = true;
-        let resolved = thread_rows(&thread, None, width, 40, 4, t);
+        let resolved = thread_rows(&thread, None, width, 40, 4, false, t);
         assert_eq!(resolved.len(), 1);
     }
 
@@ -456,7 +488,7 @@ mod tests {
         ));
 
         let width = 46;
-        let rows = thread_rows(&thread, None, width, 7, 4, t);
+        let rows = thread_rows(&thread, None, width, 7, 4, false, t);
         assert_eq!(rows.len(), 7);
         for (idx, row) in rows.iter().enumerate() {
             assert_eq!(row.width(), width, "row {idx} misaligned");
@@ -487,7 +519,7 @@ mod tests {
         );
 
         let width = 46;
-        let single = thread_rows(&thread, None, width, 8, 4, t);
+        let single = thread_rows(&thread, None, width, 8, 4, false, t);
         assert_eq!(single.len(), 8);
         let single_texts: Vec<String> = single.iter().map(line_text).collect();
         assert!(!single_texts.join("\n").contains("earlier comment"));
@@ -499,7 +531,7 @@ mod tests {
         thread
             .comments
             .insert(0, Comment::human("short opener".to_string(), false));
-        let multi = thread_rows(&thread, None, width, 8, 4, t);
+        let multi = thread_rows(&thread, None, width, 8, 4, false, t);
         assert_eq!(multi.len(), 8);
         let multi_texts: Vec<String> = multi.iter().map(line_text).collect();
         assert!(multi_texts[1].contains("⋯ 1 earlier comment (enter to view)"));
@@ -526,6 +558,7 @@ mod tests {
             file_level: true,
             visible_height,
             tab_width: 4,
+            focused_thread_id: None,
             theme: t,
         };
 

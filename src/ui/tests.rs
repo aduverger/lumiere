@@ -740,7 +740,7 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
         let mut app = open_session(&backend);
         // Move to hunk 1 (bottom), mark it viewed (`m`), then mark the whole file viewed (`Space`).
         app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
-        assert_eq!(app.state.focused_hunk, Some(1));
+        assert_eq!(app.state.focused_hunk(), Some(1));
         app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         assert!(app.state.viewed_files.contains(&0));
@@ -1049,4 +1049,189 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
         .editor_rect
         .expect("editor must remain visible after terminal shrink");
     assert_eq!(resized_rect.height, initial_height);
+}
+
+#[test]
+fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_threads() {
+    use crate::review::AnnotationTarget;
+    use crate::ui::state::DiffFocus;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base: String = (1..=45).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(p.join("a_mod.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    // Modify lines 4..=8 (hunk 0), line 22 (will later revert to make a thread outdated), and line 40 (hunk 1).
+    let v1 = base
+        .replace(
+            "line 4\nline 5\nline 6\nline 7\nline 8\n",
+            "h0_a\nh0_b\nh0_c\nh0_d\nh0_e\n",
+        )
+        .replace("line 22\n", "temp_edit_22\n")
+        .replace("line 40\n", "h1_changed\n");
+    std::fs::write(p.join("a_mod.rs"), &v1).unwrap();
+    let new_file_src: String = (1..=70).map(|n| format!("new line {n}\n")).collect();
+    std::fs::write(p.join("b_new.rs"), &new_file_src).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    let line = |n: usize| AnnotationTarget::LineRange {
+        panel: crate::diff::DiffPanelFocus::New,
+        start_line: n,
+        end_line: n,
+    };
+
+    // Add file-level thread, 2 threads on hunk 0, and 1 thread on temp_edit_22.
+    let (file_tid, _) = app.state.add_thread(
+        "a_mod.rs".into(),
+        AnnotationTarget::File,
+        "file note".into(),
+    );
+    let (h0_t1, _) = app
+        .state
+        .add_thread("a_mod.rs".into(), line(4), "first on hunk 0".into());
+    let (h0_t2, _) = app
+        .state
+        .add_thread("a_mod.rs".into(), line(8), "second on hunk 0".into());
+    let (outdated_tid, _) =
+        app.state
+            .add_thread("a_mod.rs".into(), line(22), "will become outdated".into());
+
+    // Revert line 22 back to base and reload: thread on line 22 is now outdated & off any hunk,
+    // yet still displayed inline in the diff.
+    let v2 = v1.replace("temp_edit_22\n", "line 22\n");
+    std::fs::write(p.join("a_mod.rs"), &v2).unwrap();
+    app.state.needs_reload = true;
+    app.poll_background_updates();
+    assert!(app.state.thread_by_id(&outdated_tid).unwrap().outdated);
+
+    // Focus starts on Hunk(0): `[` goes up to file-level thread, then `]` visits every stop in order.
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(0)));
+    app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.diff_focus,
+        Some(DiffFocus::Thread(file_tid.clone()))
+    );
+
+    let expected_forward = vec![
+        DiffFocus::Hunk(0),
+        DiffFocus::Thread(h0_t1.clone()),
+        DiffFocus::Thread(h0_t2.clone()),
+        DiffFocus::Thread(outdated_tid.clone()),
+        DiffFocus::Hunk(1),
+    ];
+    for expected in expected_forward {
+        app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+        assert_eq!(app.state.diff_focus, Some(expected));
+    }
+
+    // Step back to the outdated thread and verify Enter (open modal), i (reply), and x (resolve + undo).
+    app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.diff_focus,
+        Some(DiffFocus::Thread(outdated_tid.clone()))
+    );
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::ThreadView(ref view)
+        }) if view.thread_id == outdated_tid
+    ));
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.annotation_editor
+            .as_ref()
+            .and_then(|e| e.thread_id.as_deref()),
+        Some(outdated_tid.as_str())
+    );
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_none());
+
+    // Resolve with `x`: stays focused on the resolved thread for immediate undo, then skips once moved away.
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    assert!(app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+    assert_eq!(
+        app.state.diff_focus,
+        Some(DiffFocus::Thread(outdated_tid.clone()))
+    );
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    assert!(!app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    assert!(app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(1)));
+    app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Thread(h0_t2)));
+
+    // Switch to the new file `b_new.rs` with 2 threads at lines 10 and 60.
+    let (new_t1, _) =
+        app.state
+            .add_thread("b_new.rs".into(), line(10), "first new-file note".into());
+    let (new_t2, _) =
+        app.state
+            .add_thread("b_new.rs".into(), line(60), "second new-file note".into());
+    let new_file_idx = app
+        .state
+        .file_diffs
+        .iter()
+        .position(|d| d.filename == "b_new.rs")
+        .unwrap();
+    app.state.select_file_loaded(new_file_idx, &backend);
+    assert_eq!(app.state.scroll, 0);
+    assert_eq!(app.state.diff_focus, None);
+    app.draw(&mut terminal).unwrap();
+    let initial_buf: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(initial_buf.contains("(2 threads)"), "{initial_buf}");
+
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Thread(new_t1)));
+
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.diff_focus,
+        Some(DiffFocus::Thread(new_t2.clone()))
+    );
+    assert!(app.state.scroll > 0);
+    app.draw(&mut terminal).unwrap();
+    let second_buf: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(second_buf.contains("(thread 2/2)"), "{second_buf}");
+    assert!(second_buf.contains("second new-file note"), "{second_buf}");
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::ThreadView(ref view)
+        }) if view.thread_id == new_t2
+    ));
 }

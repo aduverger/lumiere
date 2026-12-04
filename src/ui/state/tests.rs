@@ -330,11 +330,11 @@ fn test_reload_clamps_focused_hunk_when_hunks_shrink() {
 
     let mut state = AppState::new(vec![two_hunks], None);
     assert_eq!(state.get_hunks().len(), 2);
-    state.focused_hunk = Some(1);
+    state.diff_focus = Some(DiffFocus::Hunk(1));
 
     state.reload(vec![one_hunk], None);
     assert_eq!(state.get_hunks().len(), 1);
-    assert_eq!(state.focused_hunk, Some(0));
+    assert_eq!(state.focused_hunk(), Some(0));
 
     let no_hunks = FileDiff::from_contents(
         "a.rs".to_string(),
@@ -342,7 +342,7 @@ fn test_reload_clamps_focused_hunk_when_hunks_shrink() {
         "same\n".to_string(),
     );
     state.reload(vec![no_hunks], None);
-    assert_eq!(state.focused_hunk, None);
+    assert_eq!(state.diff_focus, None);
 }
 
 #[test]
@@ -499,4 +499,134 @@ fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed()
     assert!(visible_paths(&state).contains(&"tests/t2.rs".to_string()));
     assert!(visible_paths(&state).contains(&"collapsed".to_string()));
     assert!(!visible_paths(&state).contains(&"collapsed/x.rs".to_string()));
+}
+
+#[test]
+fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi_and_new_file_threads(
+) {
+    let old: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+    let new = old
+        .replace(
+            "line 5\nline 6\nline 7\n",
+            "changed 5\nchanged 6\nchanged 7\n",
+        )
+        .replace("line 35\n", "changed 35\n");
+    let new_file_content: String = (1..=30).map(|n| format!("new line {n}\n")).collect();
+
+    let mut state = AppState::new(
+        vec![
+            FileDiff::from_contents("mod.rs".to_string(), old, new),
+            FileDiff::from_contents("added.rs".to_string(), String::new(), new_file_content),
+        ],
+        Some("mod.rs"),
+    );
+
+    let stop_focuses = |state: &mut AppState| -> Vec<DiffFocus> {
+        state
+            .get_nav_stops()
+            .into_iter()
+            .map(|stop| stop.focus)
+            .collect()
+    };
+
+    // Baseline: 2 hunks, no threads.
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![DiffFocus::Hunk(0), DiffFocus::Hunk(1)]
+    );
+
+    // 1 open thread inside hunk 0 is linked -> no duplicate stop.
+    let (hunk0_t1, _) = state.add_thread("mod.rs".to_string(), line_target(5), "hunk 0 a".into());
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![DiffFocus::Hunk(0), DiffFocus::Hunk(1)]
+    );
+    assert_eq!(
+        state.linked_thread_for_hunk(0).map(|t| t.id.as_str()),
+        Some(hunk0_t1.as_str())
+    );
+
+    // Adding a 2nd open thread on hunk 0 exposes [Hunk(0), t1, t2] even when t1 starts on hunk 0's first line.
+    let (hunk0_t2, _) = state.add_thread("mod.rs".to_string(), line_target(7), "hunk 0 b".into());
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![
+            DiffFocus::Hunk(0),
+            DiffFocus::Thread(hunk0_t1.clone()),
+            DiffFocus::Thread(hunk0_t2.clone()),
+            DiffFocus::Hunk(1),
+        ]
+    );
+    assert!(state.linked_thread_for_hunk(0).is_none());
+
+    // File-level thread sorts first; unchanged-line & displayed outdated threads appear in row order;
+    // outdated thread past EOF (not displayed) is excluded.
+    let (file_t, _) = state.add_thread(
+        "mod.rs".to_string(),
+        AnnotationTarget::File,
+        "file note".into(),
+    );
+    let (outdated_shown, _) = state.add_thread(
+        "mod.rs".to_string(),
+        line_target(20),
+        "outdated shown".into(),
+    );
+    state
+        .threads
+        .iter_mut()
+        .find(|t| t.id == outdated_shown)
+        .unwrap()
+        .outdated = true;
+    let (outdated_eof, _) =
+        state.add_thread("mod.rs".to_string(), line_target(999), "past eof".into());
+    state
+        .threads
+        .iter_mut()
+        .find(|t| t.id == outdated_eof)
+        .unwrap()
+        .outdated = true;
+
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![
+            DiffFocus::Thread(file_t.clone()),
+            DiffFocus::Hunk(0),
+            DiffFocus::Thread(hunk0_t1.clone()),
+            DiffFocus::Thread(hunk0_t2.clone()),
+            DiffFocus::Thread(outdated_shown.clone()),
+            DiffFocus::Hunk(1),
+        ]
+    );
+
+    // Resolving one of hunk 0's threads hides it from stops and re-links the remaining sole thread.
+    state.toggle_thread_resolved(&hunk0_t1);
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![
+            DiffFocus::Thread(file_t),
+            DiffFocus::Hunk(0),
+            DiffFocus::Thread(outdated_shown),
+            DiffFocus::Hunk(1),
+        ]
+    );
+
+    // New file: without threads, keeps single Hunk(0); with threads, steps directly through threads.
+    let added_idx = state
+        .file_diffs
+        .iter()
+        .position(|d| d.filename == "added.rs")
+        .unwrap();
+    state.select_file(added_idx);
+    assert_eq!(state.diff_focus, Some(DiffFocus::Hunk(0)));
+    assert_eq!(stop_focuses(&mut state), vec![DiffFocus::Hunk(0)]);
+
+    let (added_t1, _) = state.add_thread("added.rs".to_string(), line_target(4), "top".into());
+    let (added_t2, _) = state.add_thread("added.rs".to_string(), line_target(25), "bottom".into());
+    state.select_file(added_idx);
+    assert_eq!(state.scroll, 0);
+    assert_eq!(state.diff_focus, None);
+    assert_eq!(
+        stop_focuses(&mut state),
+        vec![DiffFocus::Thread(added_t1), DiffFocus::Thread(added_t2)]
+    );
 }
