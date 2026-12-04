@@ -363,15 +363,15 @@ mod tests {
             notice: Some("saved"),
         };
 
-        let render_text = |has_selection: bool| -> String {
-            let mut terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let render_text = |has_selection: bool, filename: &str, width: u16| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
             terminal
                 .draw(|frame| {
                     render_footer(
                         frame,
                         frame.area(),
                         FooterData {
-                            filename: "src/lib.rs",
+                            filename,
                             commit_ref: "main",
                             pr_info: None,
                             watching: false,
@@ -383,7 +383,7 @@ mod tests {
                             focused_hunk: Some(0),
                             search_state: &search,
                             has_selection,
-                            area_width: 100,
+                            area_width: width,
                             review: &review,
                         },
                     );
@@ -398,11 +398,14 @@ mod tests {
                 .collect()
         };
 
-        let selected = render_text(true);
+        let selected = render_text(true, "src/lib.rs", 100);
         assert!(selected.contains("i comment · y copy · esc clear"));
         assert!(!selected.contains("n/N navigate"));
 
-        let unselected = render_text(false);
+        let narrow_selected = render_text(true, "alpha/beta/gamma/very_long_filename.rs", 80);
+        assert!(narrow_selected.contains("i comment · y copy · esc clear"));
+
+        let unselected = render_text(false, "src/lib.rs", 100);
         assert!(!unselected.contains("i comment · y copy · esc clear"));
         assert!(unselected.contains("n/N navigate"));
     }
