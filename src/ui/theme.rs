@@ -114,7 +114,6 @@ pub struct DiffColors {
 pub struct UiColors {
     pub bg: Color,
     pub surface_code: Color,
-    pub surface_inline_code: Color,
     pub surface_raised: Color,
     pub selection_bg: Color,
     pub selection_inactive_bg: Color,
@@ -148,7 +147,6 @@ struct Palette {
     mode: ThemeMode,
     bg: Color,
     surface_code: Color,
-    surface_inline_code: Color,
     surface_raised: Color,
     border: Color,
     border_focused: Color,
@@ -217,7 +215,6 @@ impl Theme {
         let ui = UiColors {
             bg: p.bg,
             surface_code: p.surface_code,
-            surface_inline_code: p.surface_inline_code,
             surface_raised: p.surface_raised,
             selection_bg: blend(canvas, p.accent, selection_alpha),
             selection_inactive_bg: p.surface_raised,
@@ -272,7 +269,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg,
                 surface_code: code_bg,
-                surface_inline_code: rgb(0x1D2229),
                 surface_raised: rgb(0x1F242B),
                 border: rgb(0x444C58),
                 border_focused: blend(carbon, amber, 54),
@@ -282,7 +278,7 @@ impl Theme {
                 line_number: rgb(0x686E78),
                 accent: amber,
                 accent_muted: rgb(0xB89040),
-                inline_code_fg: rgb(0xE5C178),
+                inline_code_fg: rgb(0xD4B26E),
                 added,
                 modified: amber,
                 deleted,
@@ -359,7 +355,6 @@ impl Theme {
                 mode: ThemeMode::Light,
                 bg,
                 surface_code: code_bg,
-                surface_inline_code: rgb(0xE5E0D4),
                 surface_raised: rgb(0xE9E4D8),
                 border,
                 border_focused: deep_amber,
@@ -458,7 +453,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg: mantle,
                 surface_code: base,
-                surface_inline_code: rgb(0x242437),
                 surface_raised: surface0,
                 border: surface1,
                 border_focused: blend(mantle, blue, 60),
@@ -530,7 +524,6 @@ impl Theme {
                 mode: ThemeMode::Light,
                 bg: base,
                 surface_code: mantle,
-                surface_inline_code: rgb(0xDCE0E8),
                 surface_raised: surface0,
                 border: surface1,
                 border_focused: blue,
@@ -602,7 +595,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg,
                 surface_code: base,
-                surface_inline_code: rgb(0x2E303E),
                 surface_raised: current,
                 border: current,
                 border_focused: blend(bg, purple, 60),
@@ -673,7 +665,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg: nord0,
                 surface_code: rgb(0x343B49),
-                surface_inline_code: nord1,
                 surface_raised: nord2,
                 border: nord2,
                 border_focused: blend(nord0, nord8, 60),
@@ -743,7 +734,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg,
                 surface_code: rgb(0x32302F),
-                surface_inline_code: bg1,
                 surface_raised: bg1,
                 border: bg2,
                 border_focused: blend(bg, yellow, 60),
@@ -813,7 +803,6 @@ impl Theme {
                 mode: ThemeMode::Light,
                 bg,
                 surface_code: rgb(0xF2E5BC),
-                surface_inline_code: bg1,
                 surface_raised: bg1,
                 border: bg2,
                 border_focused: yellow,
@@ -883,7 +872,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg,
                 surface_code: base,
-                surface_inline_code: rgb(0x2E333D),
                 surface_raised: gutter,
                 border: gutter,
                 border_focused: blend(bg, blue, 60),
@@ -953,7 +941,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg: base03,
                 surface_code: base02,
-                surface_inline_code: rgb(0x0B414F),
                 surface_raised: base02,
                 border: rgb(0x194B57),
                 border_focused: blend(base03, blue, 60),
@@ -1023,7 +1010,6 @@ impl Theme {
                 mode: ThemeMode::Light,
                 bg: base3,
                 surface_code: base2,
-                surface_inline_code: rgb(0xE6DFCB),
                 surface_raised: base2,
                 border: rgb(0xD3CCB8),
                 border_focused: blue,
@@ -1095,7 +1081,6 @@ impl Theme {
                 mode: ThemeMode::Dark,
                 bg,
                 surface_code: bg2,
-                surface_inline_code: rgb(0x222120),
                 surface_raised: ui2,
                 border: ui,
                 border_focused: blend(bg, cyan, 60),
@@ -1167,7 +1152,6 @@ impl Theme {
                 mode: ThemeMode::Light,
                 bg,
                 surface_code: bg2,
-                surface_inline_code: ui,
                 surface_raised: ui2,
                 border: ui,
                 border_focused: cyan,
@@ -1315,7 +1299,6 @@ mod tests {
             for color in [
                 theme.canvas_color(),
                 theme.ui.surface_code,
-                theme.ui.surface_inline_code,
                 theme.ui.selection_bg,
                 theme.ui.border,
                 theme.ui.border_focused,
@@ -1329,7 +1312,6 @@ mod tests {
             }
             let canvas = theme.canvas_color();
             assert_ne!(theme.ui.surface_code, canvas, "preset {name}");
-            assert_ne!(theme.ui.surface_inline_code, canvas, "preset {name}");
             assert_ne!(theme.ui.selection_bg, canvas, "preset {name}");
         }
         assert!("nonexistent-theme".parse::<ThemePreset>().is_err());
@@ -1338,12 +1320,10 @@ mod tests {
         assert_eq!(dark.ui.bg, rgb(0x111418));
         assert_eq!(dark.ui.text_primary, rgb(0xE9E5D8));
         assert_eq!(dark.ui.accent, rgb(0xF0B849));
-        assert_ne!(dark.ui.surface_code, dark.ui.surface_inline_code);
 
         let light = Theme::lumiere_light();
         assert_eq!(light.ui.bg, rgb(0xF5F3ED));
         assert_eq!(light.ui.text_primary, rgb(0x292D30));
         assert_eq!(light.ui.border_focused, rgb(0xB67B15));
-        assert_ne!(light.ui.surface_code, light.ui.surface_inline_code);
     }
 }
