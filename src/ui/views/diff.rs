@@ -596,6 +596,7 @@ fn render_panel_row(
     );
 }
 
+#[inline(never)]
 #[allow(clippy::too_many_arguments)]
 fn render_side_by_side(
     frame: &mut Frame,

@@ -83,6 +83,23 @@ pub fn truncate_path(path: &str, max_width: usize) -> String {
     }
 }
 
+#[cold]
+fn selection_hint_spans(t: &theme::Theme, bg: Color) -> Vec<Span<'static>> {
+    let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
+    let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
+    let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
+    vec![
+        Span::styled("i", key_style),
+        Span::styled(" comment", primary_style),
+        Span::styled(" · ", muted_style),
+        Span::styled("y", key_style),
+        Span::styled(" copy", muted_style),
+        Span::styled(" · ", muted_style),
+        Span::styled("esc", key_style),
+        Span::styled(" clear ", muted_style),
+    ]
+}
+
 pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     let t = theme::get();
     let bg = t.ui.bg;
@@ -221,19 +238,7 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     };
 
     let right_spans: Vec<Span> = if data.has_selection {
-        let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
-        let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
-        let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
-        vec![
-            Span::styled("i", key_style),
-            Span::styled(" comment", primary_style),
-            Span::styled(" · ", muted_style),
-            Span::styled("y", key_style),
-            Span::styled(" copy", muted_style),
-            Span::styled(" · ", muted_style),
-            Span::styled("esc", key_style),
-            Span::styled(" clear ", muted_style),
-        ]
+        selection_hint_spans(t, bg)
     } else if show_search_footer {
         let match_count = data.search_state.match_count();
         let current_idx = data
