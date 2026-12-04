@@ -1029,7 +1029,7 @@ mod tests {
 
     use super::*;
     use crate::diff::DiffPanelFocus;
-    use crate::review::{AnnotationTarget, Comment};
+    use crate::review::{AnnotationTarget, Comment, CommentState};
     use crate::ui::keybindings::KeyBind;
 
     fn drawn_with_editor(
@@ -1087,7 +1087,7 @@ mod tests {
                 end_line: 19,
             },
             Some(anchor),
-            Comment::human("comment-01 opening".to_string(), false),
+            Comment::human("comment-01 opening".to_string(), CommentState::Sent),
         );
         for i in 2..=8 {
             thread.comments.push(Comment::agent(
@@ -1156,13 +1156,18 @@ mod tests {
             Some(ModalResult::Dismissed)
         ));
 
-        thread
-            .comments
-            .push(Comment::human("unsent draft text".to_string(), true));
+        thread.comments.push(Comment::human(
+            "unsent draft text".to_string(),
+            CommentState::Draft,
+        ));
         modal.pin_thread_to_bottom();
         let live_reply = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
         assert!(live_reply.contains("unsent draft text"));
-        assert!(live_reply.contains("Edit queued draft... (i / enter)"));
+        assert!(live_reply.contains("Continue draft... (i / enter)"));
+
+        thread.comments.last_mut().unwrap().state = CommentState::Queued;
+        let queued_reply = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
+        assert!(queued_reply.contains("Edit queued comment... (i / enter)"));
 
         let editor = AnnotationEditor::for_thread(&thread);
         let with_editor =
@@ -1184,7 +1189,7 @@ mod tests {
             "src/app.rs".to_string(),
             AnnotationTarget::File,
             None,
-            Comment::human("hello".to_string(), false),
+            Comment::human("hello".to_string(), CommentState::Sent),
         );
         let modal = Modal::thread_view(thread.id.clone(), 4, false);
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
@@ -1227,7 +1232,7 @@ mod tests {
             "src/app.rs".to_string(),
             AnnotationTarget::File,
             None,
-            Comment::human("first turn".to_string(), false),
+            Comment::human("first turn".to_string(), CommentState::Sent),
         );
         thread.outdated = true;
         thread.resolved = true;

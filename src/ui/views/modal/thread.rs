@@ -8,7 +8,7 @@ use ratatui::{
     },
 };
 
-use crate::review::Thread;
+use crate::review::{CommentState, Thread};
 use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::markdown::{render_code_snippet, render_comment_rows, truncate_with_ellipsis};
@@ -198,7 +198,11 @@ impl ThreadViewState {
                         Constraint::Length(1),
                     ])
                     .split(inner);
-                render_reply_placeholder(frame, chunks[1], thread.draft().is_some());
+                render_reply_placeholder(
+                    frame,
+                    chunks[1],
+                    thread.editable_comment().map(|comment| comment.state),
+                );
                 self.last_reply_box_rect.set(Some(chunks[1]));
                 (chunks[0], Some(chunks[2]))
             } else {
@@ -395,7 +399,7 @@ fn build_title_line(thread: &Thread, max_width: usize, t: &theme::Theme) -> Line
     Line::from(spans)
 }
 
-fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
+fn render_reply_placeholder(frame: &mut Frame, area: Rect, editable_state: Option<CommentState>) {
     if area.height < 3 || area.width < 8 {
         return;
     }
@@ -406,10 +410,10 @@ fn render_reply_placeholder(frame: &mut Frame, area: Rect, has_draft: bool) {
     let border_width = area.width.saturating_sub(6) as usize;
     let inner_width = area.width.saturating_sub(7) as usize;
 
-    let label = if has_draft {
-        "Edit queued draft... (i / enter)"
-    } else {
-        "Reply... (i / enter)"
+    let label = match editable_state {
+        Some(CommentState::Draft) => "Continue draft... (i / enter)",
+        Some(CommentState::Queued) => "Edit queued comment... (i / enter)",
+        None | Some(CommentState::Sent) => "Reply... (i / enter)",
     };
     let placeholder = truncate_with_ellipsis(label, inner_width);
     let pad = inner_width.saturating_sub(Span::raw(&placeholder).width());

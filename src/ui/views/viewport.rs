@@ -669,7 +669,7 @@ mod tests {
         state.threads[0]
             .comments
             .push(Comment::agent("agent reply".to_string(), "pi".to_string()));
-        state.threads[0].comments[0].queued = false;
+        state.threads[0].comments[0].state = crate::review::CommentState::Sent;
         let reply_editor = AnnotationEditor::for_thread(state.thread_by_id(&thread_id).unwrap());
         let reply_vp = DiffViewport::new(&state, Some(&reply_editor), screen);
         // At scroll = 12, row 19 + tall saved thread + 6-row editor overflows budget=19 -> scrolls down.

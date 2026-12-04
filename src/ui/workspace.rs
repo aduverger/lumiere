@@ -40,6 +40,13 @@ impl<'a> WorkspaceSession<'a> {
         }
     }
 
+    pub fn draft_count(&self, active_state: &AppState) -> usize {
+        (0..self.parked_states.len())
+            .filter_map(|index| self.state_of(index, active_state))
+            .map(AppState::draft_count)
+            .sum()
+    }
+
     pub fn queued_count(&self, active_state: &AppState) -> usize {
         (0..self.parked_states.len())
             .filter_map(|index| self.state_of(index, active_state))

@@ -436,7 +436,7 @@ mod tests {
 
     use super::*;
     use crate::diff::DiffPanelFocus;
-    use crate::review::{diff_fingerprint, ViewedFileState, ViewedScope};
+    use crate::review::{diff_fingerprint, CommentState, ViewedFileState, ViewedScope};
     use crate::vcs::test_utils::git;
     use crate::vcs::{GitBackend, VcsBackend};
 
@@ -458,7 +458,7 @@ mod tests {
         ReviewStore::for_repository(backend.repository_common_dir(), target).unwrap()
     }
 
-    fn store_thread(repository_root: &Path, body: &str, queued: bool) -> String {
+    fn store_thread(repository_root: &Path, body: &str, state: CommentState) -> String {
         let thread = Thread::new(
             "src/api.rs".to_string(),
             AnnotationTarget::LineRange {
@@ -467,7 +467,7 @@ mod tests {
                 end_line: 2,
             },
             Some("    run();".to_string()),
-            Comment::human(body.to_string(), queued),
+            Comment::human(body.to_string(), state),
         );
         let thread_id = thread.id.clone();
         store_for(repository_root)
@@ -484,8 +484,9 @@ mod tests {
     fn test_list_shows_what_the_agent_needs_and_hides_unsent_comments() {
         let parent = TempDir::new().unwrap();
         let root = create_repository(parent.path(), "api");
-        let thread_id = store_thread(&root, "why not async?", false);
-        store_thread(&root, "not sent yet", true);
+        let thread_id = store_thread(&root, "why not async?", CommentState::Sent);
+        store_thread(&root, "not sent yet", CommentState::Queued);
+        store_thread(&root, "wip draft", CommentState::Draft);
         let repositories = repositories_at(&root, None).unwrap();
 
         let text = list(&repositories, true, false, false).unwrap();
@@ -521,9 +522,9 @@ mod tests {
         let parent = TempDir::new().unwrap();
         let api = create_repository(parent.path(), "api");
         let web = create_repository(parent.path(), "web");
-        store_thread(&api, "api comment", false);
-        let thread_id = store_thread(&web, "why not async?", false);
-        let unsent_id = store_thread(&web, "not sent yet", true);
+        store_thread(&api, "api comment", CommentState::Sent);
+        let thread_id = store_thread(&web, "why not async?", CommentState::Sent);
+        let unsent_id = store_thread(&web, "not sent yet", CommentState::Queued);
         let repositories = repositories_at(parent.path(), None).unwrap();
 
         let message = reply(
@@ -562,8 +563,8 @@ mod tests {
     fn test_reply_refused_for_unknown_unsent_resolved_and_empty() {
         let parent = TempDir::new().unwrap();
         let root = create_repository(parent.path(), "api");
-        let unsent_id = store_thread(&root, "not sent yet", true);
-        let resolved_id = store_thread(&root, "done", false);
+        let unsent_id = store_thread(&root, "not sent yet", CommentState::Queued);
+        let resolved_id = store_thread(&root, "done", CommentState::Sent);
         store_for(&root)
             .update(None, |review| review.threads[1].resolved = true)
             .unwrap();
@@ -589,7 +590,7 @@ mod tests {
 
         // Create a thread and viewed file on branch `feat/alpha`.
         git(&root, &["checkout", "-b", "feat/alpha"]);
-        let alpha_thread = store_thread(&root, "alpha note", false);
+        let alpha_thread = store_thread(&root, "alpha note", CommentState::Sent);
         store_for(&root)
             .update(None, |review| {
                 review.viewed.set_file_state(
@@ -606,7 +607,7 @@ mod tests {
 
         // Switch to `feat/beta` and create a separate thread.
         git(&root, &["checkout", "-b", "feat/beta"]);
-        let beta_thread = store_thread(&root, "beta note", false);
+        let beta_thread = store_thread(&root, "beta note", CommentState::Sent);
 
         let repos = repositories_at(&root, None).unwrap();
 

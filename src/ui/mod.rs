@@ -339,6 +339,13 @@ impl<'a> App<'a> {
         );
     }
 
+    pub fn draft_total(&self) -> usize {
+        match &self.workspace_session {
+            Some(session) => session.draft_count(&self.state),
+            None => self.state.draft_count(),
+        }
+    }
+
     pub fn queued_total(&self) -> usize {
         match &self.workspace_session {
             Some(session) => session.queued_count(&self.state),
@@ -604,6 +611,7 @@ impl<'a> App<'a> {
         let review_status = ReviewStatus {
             agent: &agent_label,
             queued_comments: self.queued_total(),
+            draft_comments: self.draft_total(),
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
         };
 

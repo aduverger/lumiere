@@ -562,7 +562,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::review::thread::{AnnotationTarget, Comment};
+    use crate::review::thread::{AnnotationTarget, Comment, CommentState};
 
     fn store_in(state_dir: &Path, branch: &str) -> ReviewStore {
         ReviewStore::in_state_dir(
@@ -577,7 +577,7 @@ mod tests {
             "src/api.rs".to_string(),
             AnnotationTarget::File,
             None,
-            Comment::human(body.to_string(), true),
+            Comment::human(body.to_string(), CommentState::Queued),
         )
     }
 

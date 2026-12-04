@@ -6,7 +6,8 @@ use crate::diff::{
 };
 use crate::review::{
     anchor_context_for, anchor_text_for, diff_fingerprint, refresh_anchors, AnnotationTarget,
-    Comment, ReviewStore, ReviewTarget, Thread, ViewedFileState, ViewedScope, ViewedState,
+    Comment, CommentState, ReviewStore, ReviewTarget, Thread, ViewedFileState, ViewedScope,
+    ViewedState,
 };
 use crate::vcs::VcsBackend;
 
@@ -321,10 +322,20 @@ impl AppState {
         target: AnnotationTarget,
         body: String,
     ) -> (String, String) {
+        self.add_thread_with_state(filename, target, body, CommentState::Queued)
+    }
+
+    pub fn add_thread_with_state(
+        &mut self,
+        filename: String,
+        target: AnnotationTarget,
+        body: String,
+        state: CommentState,
+    ) -> (String, String) {
         let anchor_text = anchor_text_for(&self.file_diffs, &filename, &target);
         let (context_before, context_after) =
             anchor_context_for(&self.file_diffs, &filename, &target);
-        let comment = Comment::human(body, true);
+        let comment = Comment::human(body, state);
         let thread = Thread::with_context(
             filename,
             target,
@@ -340,7 +351,16 @@ impl AppState {
     }
 
     pub fn add_reply(&mut self, thread_id: &str, body: String) -> Option<String> {
-        let comment = Comment::human(body, true);
+        self.add_reply_with_state(thread_id, body, CommentState::Queued)
+    }
+
+    pub fn add_reply_with_state(
+        &mut self,
+        thread_id: &str,
+        body: String,
+        state: CommentState,
+    ) -> Option<String> {
+        let comment = Comment::human(body, state);
         let comment_id = comment.id.clone();
         self.change_threads(|threads| {
             let thread = threads.iter_mut().find(|thread| thread.id == thread_id)?;
@@ -352,7 +372,13 @@ impl AppState {
         Some(comment_id)
     }
 
-    pub fn update_comment(&mut self, thread_id: &str, comment_id: &str, body: String) {
+    pub fn update_comment(
+        &mut self,
+        thread_id: &str,
+        comment_id: &str,
+        body: String,
+        state: CommentState,
+    ) {
         self.change_threads(|threads| {
             let comment = threads
                 .iter_mut()
@@ -361,6 +387,7 @@ impl AppState {
                 .find(|comment| comment.id == comment_id);
             if let Some(comment) = comment {
                 comment.body = body.clone();
+                comment.state = state;
             }
         });
     }
@@ -389,6 +416,10 @@ impl AppState {
         self.reconcile_diff_focus();
     }
 
+    pub fn draft_count(&self) -> usize {
+        self.threads.iter().map(Thread::draft_count).sum()
+    }
+
     pub fn queued_count(&self) -> usize {
         self.threads.iter().map(Thread::queued_count).sum()
     }
@@ -401,7 +432,7 @@ impl AppState {
                     .comments
                     .iter()
                     .filter(|comment| {
-                        comment.queued
+                        comment.is_queued()
                             && only.is_none_or(|(thread_id, comment_id)| {
                                 thread.id == thread_id && comment.id == comment_id
                             })
@@ -435,7 +466,7 @@ impl AppState {
             let comments: Vec<&Comment> = thread
                 .comments
                 .iter()
-                .filter(|comment| comment.queued || !only_queued)
+                .filter(|comment| comment.is_queued() || (!only_queued && !comment.is_draft()))
                 .collect();
             if comments.is_empty() {
                 continue;
