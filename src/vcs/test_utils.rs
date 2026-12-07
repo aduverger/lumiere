@@ -53,10 +53,15 @@ pub fn git(dir: &Path, args: &[&str]) {
         "add" if args.len() >= 2 => {
             let repo = Repository::open(dir).expect("failed to open repo");
             let mut index = repo.index().expect("failed to get index");
-            if args[1] == "." {
+            if args[1] == "." || args[1] == "-A" {
                 index
                     .add_all(["*"].iter(), git2::IndexAddOption::DEFAULT, None)
                     .expect("failed to add all files");
+                if args[1] == "-A" {
+                    index
+                        .update_all(["*"].iter(), None)
+                        .expect("failed to update index");
+                }
             } else {
                 // Add specific file(s)
                 for arg in &args[1..] {
