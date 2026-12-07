@@ -1701,6 +1701,28 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.selection.panel, DiffPanelFocus::Old);
 
+    // Hiding the selected panel clears selection cleanly.
+    app.handle_event(key(KeyCode::Char('-'), KeyModifiers::NONE), screen);
+    assert!(app.state.line_select.is_none());
+    assert!(!app.state.selection.is_active());
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+
+    // In hunks-only view with a folded separator between two hunks, `j` skips the separator row.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    let mut visited_rows = Vec::new();
+    for _ in 0..25 {
+        let row = app.state.selection.head.line;
+        assert_eq!(app.state.side_by_side_ref()[row].hidden_lines, 0);
+        assert!(app.state.side_by_side_ref()[row]
+            .line_number(DiffPanelFocus::New)
+            .is_some());
+        visited_rows.push(row);
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    }
+    assert!(visited_rows.len() > 2);
+
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert!(app.state.line_select.is_none());
     assert!(!app.state.selection.is_active());
@@ -1715,54 +1737,38 @@ fn test_help_modal_opens_on_context_tab_and_switches_categories() {
     let mut app = test_app(&backend, host, dir.path());
     let screen = Rect::new(0, 0, 120, 30);
 
-    // From DiffView: `?` opens on Diff tab (index 1).
-    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 1, .. }
-        })
-    ));
+    let active_tab_title = |app: &App<'_>| -> &'static str {
+        match &app.active_modal {
+            Some(Modal {
+                content:
+                    ModalContent::KeyBindings {
+                        sections,
+                        active_tab,
+                        ..
+                    },
+            }) => sections[*active_tab].title,
+            _ => panic!("expected keybindings modal"),
+        }
+    };
 
-    // Tab / BackTab / h / l / 1-5 switch categories; `?` closes.
+    // From DiffView: `?` opens on Diff tab.
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    assert_eq!(active_tab_title(&app), "Diff");
+
+    // Tab / BackTab / 1-5 / l switch categories; `?` closes.
     app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 2, .. }
-        })
-    ));
+    assert_eq!(active_tab_title(&app), "Sidebar");
     app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 1, .. }
-        })
-    ));
+    assert_eq!(active_tab_title(&app), "Diff");
     app.handle_event(key(KeyCode::Char('5'), KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 4, .. }
-        })
-    ));
+    assert_eq!(active_tab_title(&app), "Threads");
     app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 0, .. }
-        })
-    ));
+    assert_eq!(active_tab_title(&app), "General");
     app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
 
-    // From Sidebar: `?` opens on Sidebar tab (index 2).
+    // From Sidebar: `?` opens on Sidebar tab.
     app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::KeyBindings { active_tab: 2, .. }
-        })
-    ));
+    assert_eq!(active_tab_title(&app), "Sidebar");
 }

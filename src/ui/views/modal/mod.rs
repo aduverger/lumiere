@@ -1261,6 +1261,55 @@ mod tests {
             ModalContent::FilePicker { selected: 0, .. }
         ));
 
+        let mut list = Modal::annotations("Threads (2)", vec!["a".into(), "b".into()], vec![], 0);
+        list.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
+        assert!(matches!(
+            list.content,
+            ModalContent::Annotations { selected: 1, .. }
+        ));
+        list.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 20);
+        assert!(matches!(
+            list.content,
+            ModalContent::Annotations { selected: 0, .. }
+        ));
+
+        let gs_lines: String = (1..=40).map(|n| format!("item {n}\n")).collect();
+        let gs = GlobalSearchState::build(
+            &[crate::diff::FileDiff::from_contents(
+                "a.rs".into(),
+                String::new(),
+                gs_lines,
+            )],
+            &crate::diff::DiffViewSettings::default(),
+        );
+        let mut search = Modal::global_search("Search", gs);
+        search.handle_input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), 24);
+        search.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 24);
+        assert!(matches!(
+            &search.content,
+            ModalContent::GlobalSearch { state, .. } if state.selected == 1
+        ));
+        search.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL), 24);
+        assert!(matches!(
+            &search.content,
+            ModalContent::GlobalSearch { state, .. } if state.selected == 0
+        ));
+        search.handle_input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 24);
+        let gs_half = match &search.content {
+            ModalContent::GlobalSearch { state, .. } => state.selected,
+            _ => unreachable!(),
+        };
+        search.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
+        search.handle_input(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 24);
+        let gs_full = match &search.content {
+            ModalContent::GlobalSearch { state, .. } => state.selected,
+            _ => unreachable!(),
+        };
+        assert!(
+            gs_full > gs_half,
+            "GlobalSearch PageDown ({gs_full}) should exceed Ctrl+d ({gs_half})"
+        );
+
         let mut thread = Thread::new(
             "src/app.rs".into(),
             AnnotationTarget::File,
