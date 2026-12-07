@@ -43,12 +43,25 @@ impl WatchedTree {
         }
         Ok(())
     }
+
+    fn watch_git_metadata(&self, watcher: &mut RecommendedWatcher) {
+        let git_dir = self.repository.path();
+        let common_dir = self.repository.commondir();
+        let _ = watcher.watch(git_dir, RecursiveMode::NonRecursive);
+        if common_dir != git_dir {
+            let _ = watcher.watch(common_dir, RecursiveMode::NonRecursive);
+        }
+        let refs_dir = common_dir.join("refs");
+        if refs_dir.is_dir() {
+            let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+        }
+    }
 }
 
 /// Watch `root` and report relative changed paths.
 ///
-/// On Linux (per-folder inotify watches), gitignored folders are skipped and only
-/// the top `.git` folder is watched for commits/checkouts/staging.
+/// On Linux (per-folder inotify watches), gitignored folders are skipped and
+/// `.git` metadata plus `refs/` are watched for commits/checkouts/staging.
 pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)> {
     let (changed_path_tx, changed_path_rx) = mpsc::channel::<PathBuf>();
     let mut watcher = RecommendedWatcher::new(
@@ -74,7 +87,7 @@ pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)>
     match &tree {
         Some(tree) => {
             tree.watch(&mut watcher, root).ok()?;
-            let _ = watcher.watch(tree.repository.path(), RecursiveMode::NonRecursive);
+            tree.watch_git_metadata(&mut watcher);
         }
         None => watcher.watch(root, RecursiveMode::Recursive).ok()?,
     }
@@ -225,6 +238,21 @@ mod tests {
         assert_eq!(
             changed_files(&events),
             Some(HashSet::from([".git/index".to_string()]))
+        );
+
+        fs::write(root_path.join(".git/refs/heads/main"), "deadbeef\n").expect("write branch ref");
+        assert_eq!(
+            changed_files(&events),
+            Some(HashSet::from([".git/refs/heads/main".to_string()]))
+        );
+
+        fs::create_dir_all(root_path.join(".git/refs/heads/feat")).expect("create ref folder");
+        wait_for_path(&events, ".git/refs/heads/feat");
+        fs::write(root_path.join(".git/refs/heads/feat/topic"), "deadbeef\n")
+            .expect("write nested branch ref");
+        assert_eq!(
+            changed_files(&events),
+            Some(HashSet::from([".git/refs/heads/feat/topic".to_string()]))
         );
 
         fs::create_dir_all(root_path.join(".git/objects/ab")).expect("create an object folder");

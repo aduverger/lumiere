@@ -411,23 +411,28 @@ fn changed_files_with_status(
             let wt_files = backend
                 .get_working_tree_changed_files_with_status()
                 .unwrap_or_default();
-            let mut merged: Vec<(String, FileStatus)> = Vec::new();
+            let mut merged: Vec<Option<(String, FileStatus)>> = Vec::new();
             let mut index_by_path: HashMap<String, usize> = HashMap::new();
             for (path, status) in range_files {
                 index_by_path.insert(path.clone(), merged.len());
-                merged.push((path, status));
+                merged.push(Some((path, status)));
             }
+            let mut overlap_indices: Vec<usize> = Vec::new();
+            let mut seen_overlap: HashSet<usize> = HashSet::new();
             for (path, wt_status) in wt_files {
                 if let Some(&idx) = index_by_path.get(&path) {
-                    if wt_status == FileStatus::Deleted {
-                        merged[idx].1 = FileStatus::Deleted;
+                    if seen_overlap.insert(idx) {
+                        overlap_indices.push(idx);
                     }
                 } else {
                     index_by_path.insert(path.clone(), merged.len());
-                    merged.push((path, wt_status));
+                    merged.push(Some((path, wt_status)));
                 }
             }
-            merged
+            if !overlap_indices.is_empty() {
+                reconcile_overlap_with_workdir(from, &mut merged, &overlap_indices, backend);
+            }
+            merged.into_iter().flatten().collect()
         }
     };
 
@@ -437,6 +442,56 @@ fn changed_files_with_status(
             .filter(|(f, _)| filter.contains(f))
             .collect(),
         None => files,
+    }
+}
+
+fn reconcile_overlap_with_workdir(
+    from: &str,
+    merged: &mut [Option<(String, FileStatus)>],
+    overlap_indices: &[usize],
+    backend: &dyn VcsBackend,
+) {
+    let old_contents = {
+        let overlap_paths: Vec<&Path> = overlap_indices
+            .iter()
+            .filter_map(|&idx| merged[idx].as_ref().map(|(p, _)| Path::new(p.as_str())))
+            .collect();
+        backend.get_files_content_at_ref(from, &overlap_paths)
+    };
+    let root = backend.working_tree_root();
+    for (&idx, old_content) in overlap_indices.iter().zip(old_contents) {
+        let Some((path, _)) = merged[idx].as_ref() else {
+            continue;
+        };
+        let full_path = root.join(path);
+        let new_content = match fs::symlink_metadata(&full_path) {
+            Ok(meta) if meta.is_file() => Some(fs::read_to_string(&full_path).ok()),
+            Ok(_) => Some(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => Some(None),
+        };
+        let net_status = match (old_content, new_content) {
+            (None, None) => None,
+            (None, Some(_)) => Some(FileStatus::Added),
+            (Some(_), None) => Some(FileStatus::Deleted),
+            (Some(old), Some(Some(new))) if old == new => None,
+            (Some(_), Some(_)) => Some(FileStatus::Modified),
+        };
+        match net_status {
+            Some(status) => {
+                if let Some(entry) = merged[idx].as_mut() {
+                    entry.1 = status;
+                }
+            }
+            None => merged[idx] = None,
+        }
     }
 }
 
@@ -861,5 +916,52 @@ mod tests {
             (a + da, r + dr)
         });
         assert_eq!(git_stats, eager_stats);
+    }
+
+    #[test]
+    fn test_range_to_working_tree_omits_reverted_files_and_reconciles_net_status() {
+        let dir = init_repo();
+        let p = dir.path();
+        fs::write(p.join("reverted.txt"), "base\n").unwrap();
+        fs::write(p.join("deleted_restored.txt"), "same\n").unwrap();
+        fs::write(p.join("deleted_changed.txt"), "old\n").unwrap();
+        fs::write(p.join("kept.txt"), "before\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "base"]);
+
+        fs::write(p.join("reverted.txt"), "committed change\n").unwrap();
+        fs::write(p.join("added_removed.txt"), "temp\n").unwrap();
+        fs::remove_file(p.join("deleted_restored.txt")).unwrap();
+        fs::remove_file(p.join("deleted_changed.txt")).unwrap();
+        fs::write(p.join("kept.txt"), "after\n").unwrap();
+        git(p, &["add", "-A"]);
+        git(p, &["commit", "-m", "feature changes"]);
+
+        let backend = GitBackend::new(p).unwrap();
+        let options = options_for(Some(CommitReference::RangeToWorkingTree {
+            from: "HEAD~1".to_string(),
+        }));
+        let (initial, _) = load_lazy_file_diffs(&options, &backend);
+        assert_eq!(initial.len(), 5);
+
+        fs::write(p.join("reverted.txt"), "base\n").unwrap();
+        fs::remove_file(p.join("added_removed.txt")).unwrap();
+        fs::write(p.join("deleted_restored.txt"), "same\n").unwrap();
+        fs::write(p.join("deleted_changed.txt"), "new\n").unwrap();
+
+        let (reloaded, _) = load_lazy_file_diffs(&options, &backend);
+        let mut results: Vec<(String, FileStatus)> = reloaded
+            .into_iter()
+            .map(|diff| (diff.filename, diff.status))
+            .collect();
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            results,
+            vec![
+                ("deleted_changed.txt".to_string(), FileStatus::Modified),
+                ("kept.txt".to_string(), FileStatus::Modified),
+            ]
+        );
     }
 }

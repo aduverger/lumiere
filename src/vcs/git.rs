@@ -81,6 +81,49 @@ impl GitBackend {
             })
             .collect())
     }
+
+    fn compare_tree_blob_with_workdir(
+        &self,
+        tree: Option<&Tree<'_>>,
+        rel_path: &Path,
+    ) -> Option<FileStatus> {
+        let old_blob = tree
+            .and_then(|t| t.get_path(rel_path).ok())
+            .and_then(|entry| self.repo.find_blob(entry.id()).ok());
+        let full_path = self.working_tree_root.join(rel_path);
+        let meta = match fs::symlink_metadata(&full_path) {
+            Ok(meta) => Some(meta),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => {
+                return Some(if old_blob.is_some() {
+                    FileStatus::Modified
+                } else {
+                    FileStatus::Added
+                });
+            }
+        };
+        match (old_blob, meta) {
+            (None, None) => None,
+            (None, Some(_)) => Some(FileStatus::Added),
+            (Some(_), None) => Some(FileStatus::Deleted),
+            (Some(old), Some(meta)) => {
+                if !meta.is_file() || meta.len() != old.size() as u64 {
+                    return Some(FileStatus::Modified);
+                }
+                match fs::read(&full_path) {
+                    Ok(new) if old.content() == new.as_slice() => None,
+                    _ => Some(FileStatus::Modified),
+                }
+            }
+        }
+    }
 }
 
 pub fn compute_git_diff_stats(
@@ -311,6 +354,17 @@ impl VcsBackend for GitBackend {
     fn get_working_tree_changed_files_with_status(
         &self,
     ) -> Result<Vec<(String, FileStatus)>, VcsError> {
+        const INDEX_CHANGES: Status = Status::INDEX_NEW
+            .union(Status::INDEX_MODIFIED)
+            .union(Status::INDEX_DELETED)
+            .union(Status::INDEX_RENAMED)
+            .union(Status::INDEX_TYPECHANGE);
+        const WT_CHANGES: Status = Status::WT_NEW
+            .union(Status::WT_MODIFIED)
+            .union(Status::WT_DELETED)
+            .union(Status::WT_RENAMED)
+            .union(Status::WT_TYPECHANGE);
+
         let mut opts = StatusOptions::new();
         opts.include_untracked(true)
             .recurse_untracked_dirs(true)
@@ -322,13 +376,27 @@ impl VcsBackend for GitBackend {
             .statuses(Some(&mut opts))
             .map_err(|e| VcsError::Other(format!("failed to get status: {e}")))?;
 
+        let mut head_tree: Option<Option<Tree<'_>>> = None;
         let mut files: HashMap<String, FileStatus> = HashMap::new();
         for entry in statuses.iter() {
             let Ok(path) = entry.path() else {
                 continue;
             };
             let st = entry.status();
-            let status = if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+            let status = if !st.contains(Status::CONFLICTED)
+                && st.intersects(INDEX_CHANGES)
+                && st.intersects(WT_CHANGES)
+            {
+                let tree = head_tree.get_or_insert_with(|| {
+                    self.repo.head().ok().and_then(|h| h.peel_to_tree().ok())
+                });
+                let Some(net_status) =
+                    self.compare_tree_blob_with_workdir(tree.as_ref(), Path::new(path))
+                else {
+                    continue;
+                };
+                net_status
+            } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
                 FileStatus::Added
             } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
                 FileStatus::Deleted
@@ -521,6 +589,50 @@ mod tests {
         let files = backend.get_working_tree_changed_files().unwrap();
         assert!(files.contains(&"README.md".to_string()));
         assert!(files.contains(&"new.txt".to_string()));
+
+        fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        fs::remove_file(dir.path().join("new.txt")).unwrap();
+        assert!(backend.get_working_tree_changed_files().unwrap().is_empty());
+    }
+
+    #[test]
+    fn test_working_tree_omits_staged_changes_reverted_in_workdir() {
+        let dir = init_repo();
+        let p = dir.path();
+        fs::write(p.join("reverted.txt"), "v1\n").unwrap();
+        fs::write(p.join("deleted_restored.txt"), "keep\n").unwrap();
+        fs::write(p.join("deleted_rewritten.txt"), "old\n").unwrap();
+        fs::write(p.join("still_diff.txt"), "a\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "seed"]);
+
+        let backend = GitBackend::new(p).expect("open repo");
+
+        fs::write(p.join("reverted.txt"), "v2\n").unwrap();
+        fs::write(p.join("staged_new_deleted.txt"), "temp\n").unwrap();
+        fs::remove_file(p.join("deleted_restored.txt")).unwrap();
+        fs::remove_file(p.join("deleted_rewritten.txt")).unwrap();
+        fs::write(p.join("still_diff.txt"), "b\n").unwrap();
+        git(p, &["add", "-A"]);
+
+        fs::write(p.join("reverted.txt"), "v1\n").unwrap();
+        fs::remove_file(p.join("staged_new_deleted.txt")).unwrap();
+        fs::write(p.join("deleted_restored.txt"), "keep\n").unwrap();
+        fs::write(p.join("deleted_rewritten.txt"), "new\n").unwrap();
+        fs::write(p.join("still_diff.txt"), "c\n").unwrap();
+
+        let mut files = backend
+            .get_working_tree_changed_files_with_status()
+            .unwrap();
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+
+        assert_eq!(
+            files,
+            vec![
+                ("deleted_rewritten.txt".to_string(), FileStatus::Modified),
+                ("still_diff.txt".to_string(), FileStatus::Modified),
+            ]
+        );
     }
 
     #[test]
