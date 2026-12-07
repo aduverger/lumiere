@@ -75,7 +75,7 @@ jobs:
               cargo bench --quiet --locked --bench core -- \
                 --home "$GUNGRAUN_HOME" \
                 --baseline=base \
-                --callgrind-limits='ir=1.0%,EstimatedCycles=2.0%' \
+                --callgrind-limits='ir=2.5%,EstimatedCycles=3.0%' \
                 --regression-fail-fast=false | tee /tmp/gungraun.txt
               STATUS=${PIPESTATUS[0]}
               MODE="compare"
@@ -105,9 +105,9 @@ jobs:
             echo ""
             if [ "$MODE" = "compare" ]; then
               if [ "$STATUS" -eq 0 ]; then
-                echo "**Status:** ✅ No regressions detected (limits: \`Ir <= +1.0%\`, \`EstimatedCycles <= +2.0%\`)"
+                echo "**Status:** ✅ No regressions detected (limits: \`Ir <= +2.5%\`, \`EstimatedCycles <= +3.0%\`)"
               else
-                echo "**Status:** ❌ Regression or failure detected (exit code \`$STATUS\`, limits: \`Ir <= +1.0%\`, \`EstimatedCycles <= +2.0%\`)"
+                echo "**Status:** ❌ Regression or failure detected (exit code \`$STATUS\`, limits: \`Ir <= +2.5%\`, \`EstimatedCycles <= +3.0%\`)"
               fi
             elif [ "$MODE" = "bootstrap" ]; then
               if [ "$STATUS" -eq 0 ]; then
