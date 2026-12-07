@@ -11,8 +11,8 @@ use serde_json::Value;
 
 use super::process::{capture_process_cwds, ProcessSnapshot};
 use super::{
-    bracketed_paste, cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text,
-    AgentHost, AgentStatus, AgentTarget, EnvOverride,
+    bracketed_paste, join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentStatus,
+    AgentTarget, EnvOverride, ReviewScope,
 };
 
 const ITERM2_APP_HELPER_JXA: &str = r#"
@@ -325,7 +325,7 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
         "iterm2"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_id = self.self_session_id();
         let sessions: Vec<Iterm2Session> = self
             .transport
@@ -369,10 +369,11 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
             } else {
                 fallback_cwds.get(&pid).cloned().unwrap_or_default()
             };
-            if !cwd_in_review_roots(&cwd, review_roots) {
+            let Some(scope_match) = scope.match_cwd(&cwd) else {
                 continue;
-            }
+            };
             let rank = (
+                scope_match,
                 session.window_active,
                 session.tab_active,
                 session.session_active,
@@ -619,7 +620,7 @@ mod tests {
             FakeTransport::with(sessions, ps_output, lsof_cwds),
             Some("w0t0p0:AAAA-SELF".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -677,7 +678,7 @@ mod tests {
         // Accepts full `w0t0p1:<UUID>` env format and normalizes to bare UUID.
         link.attach(
             Some("w0t0p1:11111111-2222-3333-4444-555555555555"),
-            &[PathBuf::from("/work")],
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
         );
         assert_eq!(
             link.attached_id(),
@@ -717,7 +718,7 @@ mod tests {
         let mut link2 = AgentLink::new(host.clone(), PathBuf::from("/work"));
         link2.attach(
             Some("11111111-2222-3333-4444-555555555555"),
-            &[PathBuf::from("/work")],
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
         );
         assert!(link2.is_attached());
         *host.transport.ps_output.lock().unwrap() = "  200     1 ttys002  Ss+  /bin/zsh\n".into();
@@ -783,7 +784,7 @@ mod tests {
             None,
         );
         assert!(no_cwd_host
-            .list_agents(&[PathBuf::from("/work")])
+            .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
             .is_empty());
 
         // Empty session list (e.g. iTerm2 closed or TCC denied) skips `ps`.
@@ -792,7 +793,7 @@ mod tests {
             None,
         );
         assert!(closed_host
-            .list_agents(&[PathBuf::from("/work")])
+            .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
             .is_empty());
         assert_eq!(*closed_host.transport.ps_calls.lock().unwrap(), 0);
 
@@ -804,7 +805,10 @@ mod tests {
             None,
         ));
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
-        link.attach(Some("AAAA-1"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("AAAA-1"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert!(link.is_attached());
 
         *host.transport.send_error.lock().unwrap() =

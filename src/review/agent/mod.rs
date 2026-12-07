@@ -123,6 +123,103 @@ impl AgentTarget {
     }
 }
 
+/// How a live agent's working directory matches a review scope.
+/// Ordered by priority so `Direct` outranks `ParentWorkspace`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ScopeMatch {
+    ParentWorkspace,
+    Direct,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ReviewScope {
+    /// Directories whose subtrees (`cwd.starts_with(root)`) directly belong to this review.
+    pub roots: Vec<PathBuf>,
+    /// Immediate enclosing workspace directory for single-repo reviews, matched by exact path
+    /// (`cwd == parent`) and ranked after direct matches.
+    pub parent_workspace: Option<PathBuf>,
+}
+
+impl ReviewScope {
+    pub fn direct(roots: Vec<PathBuf>) -> Self {
+        Self {
+            roots,
+            parent_workspace: None,
+        }
+    }
+
+    pub fn for_single_repo(
+        repo_root: PathBuf,
+        launch_dir: Option<PathBuf>,
+        home_dir: Option<&Path>,
+    ) -> Self {
+        let parent_workspace = parent_workspace_for(&repo_root, home_dir);
+        let mut roots = vec![repo_root];
+        if let Some(dir) = launch_dir {
+            if !roots.contains(&dir) {
+                roots.push(dir);
+            }
+        }
+        Self {
+            roots,
+            parent_workspace,
+        }
+    }
+
+    pub fn for_workspace(mut repo_roots: Vec<PathBuf>, launch_dir: Option<PathBuf>) -> Self {
+        if let Some(dir) = launch_dir {
+            if !repo_roots.contains(&dir) {
+                repo_roots.push(dir);
+            }
+        }
+        Self {
+            roots: repo_roots,
+            parent_workspace: None,
+        }
+    }
+
+    pub fn match_cwd(&self, cwd: &Path) -> Option<ScopeMatch> {
+        if cwd.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(matched) = self.match_path(cwd) {
+            return Some(matched);
+        }
+        cwd.canonicalize()
+            .ok()
+            .and_then(|canonical| self.match_path(&canonical))
+    }
+
+    fn match_path(&self, path: &Path) -> Option<ScopeMatch> {
+        if self.roots.iter().any(|root| path.starts_with(root)) {
+            return Some(ScopeMatch::Direct);
+        }
+        if self
+            .parent_workspace
+            .as_deref()
+            .is_some_and(|parent| path == parent)
+        {
+            return Some(ScopeMatch::ParentWorkspace);
+        }
+        None
+    }
+}
+
+fn parent_workspace_for(repo_root: &Path, home_dir: Option<&Path>) -> Option<PathBuf> {
+    let parent = repo_root.parent()?;
+    parent.parent()?;
+    if let Some(home) = home_dir {
+        if parent == home
+            || home
+                .canonicalize()
+                .is_ok_and(|canonical_home| parent == canonical_home)
+        {
+            return None;
+        }
+    }
+    Some(parent.to_path_buf())
+}
+
 /// Control-plane interface implemented by a terminal or multiplexer host (e.g. Rex, Herdr).
 ///
 /// Each implementation enforces its own liveness checks (such as matching OSC 7501 status
@@ -131,9 +228,9 @@ impl AgentTarget {
 pub trait AgentHost: Send + Sync {
     fn name(&self) -> &'static str;
 
-    /// Lists live agent targets whose working directory falls within `review_roots`,
-    /// ordered most-recent or highest-priority first.
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget>;
+    /// Lists live agent targets matching `scope`, with direct matches ahead of any
+    /// parent-workspace matches and each tier ordered most-recent or highest-priority first.
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget>;
 
     /// Resolves an explicit CLI `--agent-target` / `--agent-block` hint into a live target.
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget>;
@@ -180,7 +277,7 @@ impl AgentHost for NoopHost {
         "none"
     }
 
-    fn list_agents(&self, _review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, _scope: &ReviewScope) -> Vec<AgentTarget> {
         Vec::new()
     }
 
@@ -343,17 +440,6 @@ pub(super) fn bracketed_paste(message: &str) -> String {
     format!("\x1b[200~{message}\x1b[201~")
 }
 
-pub(super) fn cwd_in_review_roots(cwd: &Path, review_roots: &[PathBuf]) -> bool {
-    if cwd.as_os_str().is_empty() {
-        return false;
-    }
-    if review_roots.iter().any(|root| cwd.starts_with(root)) {
-        return true;
-    }
-    cwd.canonicalize()
-        .is_ok_and(|canonical| review_roots.iter().any(|root| canonical.starts_with(root)))
-}
-
 pub(super) fn json_str(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().to_string()
 }
@@ -468,11 +554,11 @@ pub(super) fn run_cli_json(command: &mut Command, program_label: &str) -> Option
 fn discover_initial_candidates(
     host: &dyn AgentHost,
     target_hint: Option<&str>,
-    review_roots: &[PathBuf],
+    scope: &ReviewScope,
 ) -> Vec<AgentTarget> {
     match target_hint {
         Some(hint) => host.find_agent(hint).into_iter().collect(),
-        None => host.list_agents(review_roots),
+        None => host.list_agents(scope),
     }
 }
 
@@ -559,8 +645,8 @@ impl AgentLink {
     }
 
     #[cfg(test)]
-    pub fn attach(&mut self, target_hint: Option<&str>, review_roots: &[PathBuf]) {
-        let candidates = discover_initial_candidates(self.host.as_ref(), target_hint, review_roots);
+    pub fn attach(&mut self, target_hint: Option<&str>, scope: &ReviewScope) {
+        let candidates = discover_initial_candidates(self.host.as_ref(), target_hint, scope);
         self.apply_attached(candidates);
     }
 
@@ -659,13 +745,13 @@ impl AgentLink {
 pub enum AgentRequest {
     Attach {
         target: Option<String>,
-        review_roots: Vec<PathBuf>,
+        scope: ReviewScope,
     },
     Refresh {
         id: String,
     },
     FindCandidates {
-        review_roots: Vec<PathBuf>,
+        scope: ReviewScope,
     },
 }
 
@@ -693,20 +779,15 @@ impl AgentWorker {
         thread::spawn(move || {
             while let Ok(request) = req_rx.recv() {
                 let response = match request {
-                    AgentRequest::Attach {
-                        target,
-                        review_roots,
-                    } => AgentResponse::Attached(discover_initial_candidates(
-                        host.as_ref(),
-                        target.as_deref(),
-                        &review_roots,
-                    )),
+                    AgentRequest::Attach { target, scope } => AgentResponse::Attached(
+                        discover_initial_candidates(host.as_ref(), target.as_deref(), &scope),
+                    ),
                     AgentRequest::Refresh { id } => {
                         let status = host.inspect_agent(&id);
                         AgentResponse::Refreshed { id, status }
                     }
-                    AgentRequest::FindCandidates { review_roots } => {
-                        AgentResponse::Candidates(host.list_agents(&review_roots))
+                    AgentRequest::FindCandidates { scope } => {
+                        AgentResponse::Candidates(host.list_agents(&scope))
                     }
                 };
                 if res_tx.send(response).is_err() {

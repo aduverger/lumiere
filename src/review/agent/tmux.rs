@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::process::{canonical_agent_name, ProcessSnapshot};
-use super::{cwd_in_review_roots, run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride};
+use super::{run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride, ReviewScope};
 
 const FIELD_SEP: char = '\t';
 const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}:#{window_name}\t#{pane_current_path}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_command}\t#{pane_dead}\t#{pane_active}\t#{window_active}\t#{window_activity}";
@@ -206,16 +206,18 @@ impl<T: TmuxTransport> AgentHost for TmuxHost<T> {
         "tmux"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_id = self.current_pane_id.resolve();
-        let candidates: Vec<TmuxPane> = self
+        let candidates: Vec<_> = self
             .transport
             .list_panes()
             .into_iter()
-            .filter(|pane| {
-                !pane.dead
-                    && self_id.as_deref() != Some(pane.pane_id.as_str())
-                    && cwd_in_review_roots(&pane.cwd, review_roots)
+            .filter_map(|pane| {
+                if pane.dead || self_id.as_deref() == Some(pane.pane_id.as_str()) {
+                    return None;
+                }
+                let scope_match = scope.match_cwd(&pane.cwd)?;
+                Some((scope_match, pane))
             })
             .collect();
         if candidates.is_empty() {
@@ -223,8 +225,13 @@ impl<T: TmuxTransport> AgentHost for TmuxHost<T> {
         }
         let snapshot = self.transport.process_snapshot();
         let mut ranked = Vec::new();
-        for pane in candidates {
-            let rank = (pane.window_activity, pane.window_active, pane.pane_active);
+        for (scope_match, pane) in candidates {
+            let rank = (
+                scope_match,
+                pane.window_activity,
+                pane.window_active,
+                pane.pane_active,
+            );
             if let Some(target) = to_target(pane, &snapshot) {
                 ranked.push((rank, target));
             }
@@ -409,7 +416,7 @@ mod tests {
             FakeTransport::with(panes, ps_output),
             Some("%0".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -431,6 +438,78 @@ mod tests {
             link.known_candidates()[1].picker_label(),
             "pi · work:api · /work/api"
         );
+    }
+
+    #[test]
+    fn test_single_repo_ranks_repo_local_ahead_of_parent_workspace_in_tmux() {
+        let panes = vec![
+            parse_pane_line(&pane_line([
+                "%1",
+                "ws:api",
+                "/home/u/ws/api",
+                "200",
+                "/dev/pts/1",
+                "node",
+                "0",
+                "0",
+                "0",
+                "200",
+            ]))
+            .unwrap(),
+            parse_pane_line(&pane_line([
+                "%2",
+                "ws:root",
+                "/home/u/ws",
+                "300",
+                "/dev/pts/2",
+                "claude",
+                "0",
+                "1",
+                "1",
+                "900",
+            ]))
+            .unwrap(),
+            parse_pane_line(&pane_line([
+                "%3",
+                "ws:web",
+                "/home/u/ws/web",
+                "400",
+                "/dev/pts/3",
+                "codex",
+                "0",
+                "1",
+                "1",
+                "999",
+            ]))
+            .unwrap(),
+        ];
+        let ps_output = "\
+  200     1 pts/1    Ss   -zsh
+  210   200 pts/1    Sl+  node /usr/local/bin/pi
+  300     1 pts/2    Ss   -bash
+  310   300 pts/2    Sl+  claude --resume
+  400     1 pts/3    Ss+  codex
+";
+        let host = Arc::new(TmuxHost::with_transport(
+            FakeTransport::with(panes, ps_output),
+            None,
+        ));
+        let scope = ReviewScope::for_single_repo(
+            PathBuf::from("/home/u/ws/api"),
+            None,
+            Some(std::path::Path::new("/home/u")),
+        );
+
+        let mut link = AgentLink::new(host, PathBuf::from("/home/u/ws/api"));
+        link.attach(None, &scope);
+
+        assert_eq!(link.attached_id(), Some("%1"));
+        let ids: Vec<&str> = link
+            .known_candidates()
+            .iter()
+            .map(|target| target.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["%1", "%2"]);
     }
 
     #[test]
@@ -458,7 +537,10 @@ mod tests {
         ));
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
-        link.attach(Some("%2"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("%2"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(link.attached_id(), Some("%2"));
         assert_eq!(link.label(), "pi");
         assert_eq!(link.send_comments("you: check this"), Ok(()));
@@ -477,7 +559,9 @@ mod tests {
 
         // Empty or dead pane results short-circuit before spawning `ps`.
         let empty_host = TmuxHost::with_transport(FakeTransport::with(Vec::new(), ""), None);
-        assert!(empty_host.list_agents(&[PathBuf::from("/work")]).is_empty());
+        assert!(empty_host
+            .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
+            .is_empty());
         assert_eq!(*empty_host.transport.ps_calls.lock().unwrap(), 0);
     }
 

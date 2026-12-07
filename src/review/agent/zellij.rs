@@ -9,9 +9,8 @@ use serde_json::Value;
 
 use super::process::{agent_from_cmdline, is_interactive_shell};
 use super::{
-    any_env_set, cwd_in_review_roots, is_known_agent, join_location, json_str, run_cli_json,
-    run_cli_text, AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, SessionScope,
-    TARGET_ID_SEP,
+    any_env_set, is_known_agent, join_location, json_str, run_cli_json, run_cli_text, AgentHost,
+    AgentState, AgentStatus, AgentTarget, EnvOverride, ReviewScope, SessionScope, TARGET_ID_SEP,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -284,7 +283,7 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
         "zellij"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_pane = self.self_pane_id();
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
@@ -294,11 +293,11 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
                 {
                     continue;
                 }
-                if !cwd_in_review_roots(&pane.cwd, review_roots) {
+                let Some(scope_match) = scope.match_cwd(&pane.cwd) else {
                     continue;
-                }
+                };
                 if let Some((updated_ms, is_focused, target)) = to_target(&session, pane) {
-                    ranked.push(((updated_ms, is_focused), target));
+                    ranked.push(((scope_match, updated_ms, is_focused), target));
                 }
             }
         }
@@ -450,7 +449,7 @@ mod tests {
             ]),
             Some("0".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -493,7 +492,10 @@ mod tests {
             host.find_agent("terminal_2").map(|target| target.id),
             Some("terminal_2".to_string())
         );
-        link.attach(Some("2"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("2"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(link.attached_id(), Some("terminal_2"));
         assert_eq!(link.label(), "pi blocked");
         assert_eq!(
@@ -539,7 +541,10 @@ mod tests {
         };
         let named_host = Arc::new(ZellijHost::with_transport(named_transport, None));
         let mut named_link = AgentLink::new(named_host.clone(), PathBuf::from("/work"));
-        named_link.attach(Some("terminal_7"), &[PathBuf::from("/work")]);
+        named_link.attach(
+            Some("terminal_7"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(
             named_link.known_candidates()[0].picker_label(),
             "claude-code · work / backend · /work"

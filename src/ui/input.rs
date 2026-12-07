@@ -1494,7 +1494,7 @@ impl<'a> App<'a> {
                 self.active_modal = Some(agent_picker(&self.agent));
                 self.open_picker = Some(Picker::Agent);
                 self.agent_worker.request(AgentRequest::FindCandidates {
-                    review_roots: self.review_roots.clone(),
+                    scope: self.review_scope.clone(),
                 });
             }
             KeyCode::Char('s') => {

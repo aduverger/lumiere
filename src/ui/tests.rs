@@ -5,7 +5,7 @@ use ratatui::backend::TestBackend;
 use tempfile::TempDir;
 
 use super::*;
-use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget};
+use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope};
 use crate::vcs::test_utils::git;
 use crate::vcs::GitBackend;
 
@@ -29,7 +29,7 @@ impl AgentHost for StubHost {
         "stub"
     }
 
-    fn list_agents(&self, _review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, _scope: &ReviewScope) -> Vec<AgentTarget> {
         vec![self.target("b1")]
     }
 
@@ -73,7 +73,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
     };
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
     let state = AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
-    let review_roots = vec![root.to_path_buf()];
+    let review_scope = ReviewScope::direct(vec![root.to_path_buf()]);
     let agent = AgentLink::new(Arc::clone(&host), root.to_path_buf());
     let agent_worker = AgentWorker::spawn(host);
     let (stats_tx, stats_rx) = mpsc::channel();
@@ -95,7 +95,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         stats_tx,
         stats_rx,
         stats_generation: 0,
-        review_roots,
+        review_scope,
         agent,
         agent_worker,
         agent_refreshed_at: Instant::now(),

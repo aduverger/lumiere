@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::process::{agent_from_argv, canonical_agent_name, is_interactive_shell};
 use super::{
-    bracketed_paste, cwd_in_review_roots, is_known_agent, join_location, json_str, run_cli_json,
-    run_cli_text, AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride,
+    bracketed_paste, is_known_agent, join_location, json_str, run_cli_json, run_cli_text,
+    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -339,7 +339,7 @@ impl<T: KittyTransport> AgentHost for KittyHost<T> {
         "kitty"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_id = self.self_window_id();
         let mut ranked = Vec::new();
         for window in self.transport.list_windows(None) {
@@ -347,10 +347,11 @@ impl<T: KittyTransport> AgentHost for KittyHost<T> {
                 continue;
             }
             let cwd = effective_cwd(&window);
-            if !cwd_in_review_roots(&cwd, review_roots) {
+            let Some(scope_match) = scope.match_cwd(&cwd) else {
                 continue;
-            }
+            };
             let rank = (
+                scope_match,
                 window.os_window_focused || window.os_window_active,
                 window.tab_focused || window.tab_active,
                 window.is_focused,
@@ -558,7 +559,7 @@ mod tests {
             FakeTransport::with(windows),
             Some(1),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -619,7 +620,10 @@ mod tests {
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
         // Accepts `id:42` prefix and normalizes to `"42"`.
-        link.attach(Some("id:42"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("id:42"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(link.attached_id(), Some("42"));
         assert_eq!(link.label(), "pi blocked");
 
@@ -719,7 +723,7 @@ mod tests {
         ];
 
         let host = KittyHost::with_transport(FakeTransport::with(windows), Some(7));
-        let found = host.list_agents(&[PathBuf::from("/work")]);
+        let found = host.list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "8");
         assert_eq!(found[0].status.app, "claude-code");
@@ -847,7 +851,7 @@ mod tests {
             None,
         );
         let ids: Vec<String> = host
-            .list_agents(&[PathBuf::from("/work")])
+            .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
             .into_iter()
             .map(|target| target.id)
             .collect();

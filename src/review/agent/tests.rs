@@ -22,14 +22,16 @@ impl AgentHost for FakeHost {
         "fake"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
-        self.targets
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
+        let mut matched: Vec<(ScopeMatch, AgentTarget)> = self
+            .targets
             .lock()
             .unwrap()
             .iter()
-            .filter(|target| review_roots.iter().any(|root| target.cwd.starts_with(root)))
-            .cloned()
-            .collect()
+            .filter_map(|target| Some((scope.match_cwd(&target.cwd)?, target.clone())))
+            .collect();
+        matched.sort_by_key(|item| std::cmp::Reverse(item.0));
+        matched.into_iter().map(|(_, target)| target).collect()
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -89,7 +91,7 @@ fn test_agent_state_roundtrip_and_unknown_label_omission() {
 
     let host = FakeHost::with(vec![target]);
     let mut link = AgentLink::new(host, PathBuf::from("/work"));
-    link.attach(None, &[PathBuf::from("/work")]);
+    link.attach(None, &ReviewScope::direct(vec![PathBuf::from("/work")]));
     assert_eq!(link.host_name(), "fake");
     assert_eq!(link.label(), "codex");
 }
@@ -106,7 +108,7 @@ fn test_label_lifecycle_and_send_safety() {
     assert!(!link.has_searched());
     assert_eq!(link.label(), "finding agent");
 
-    link.attach(None, &[PathBuf::from("/work")]);
+    link.attach(None, &ReviewScope::direct(vec![PathBuf::from("/work")]));
     assert_eq!(link.label(), "codex idle");
 
     // Blocked agent refuses send without typing.
@@ -177,7 +179,7 @@ fn test_agent_worker_handles_attach_refresh_and_ignores_stale_target_refresh() {
 
     worker.request(AgentRequest::Attach {
         target: None,
-        review_roots: vec![PathBuf::from("/work")],
+        scope: ReviewScope::direct(vec![PathBuf::from("/work")]),
     });
 
     let AgentResponse::Attached(candidates) =
@@ -454,40 +456,109 @@ fn test_host_detection_precedence_and_noop_host() {
 
     let noop = resolve_host(Some(AgentHostKind::None));
     assert_eq!(noop.name(), "none");
-    assert!(noop.list_agents(&[PathBuf::from("/work")]).is_empty());
+    assert!(noop
+        .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
+        .is_empty());
     assert!(noop.find_agent("w1:p1").is_none());
     assert!(noop.inspect_agent("w1:p1").is_none());
     assert!(noop.send_message("w1:p1", "hi").is_err());
 }
 
 #[test]
-fn test_cwd_in_review_roots_and_cli_timeout() {
-    let dir = tempfile::tempdir().unwrap();
-    let canonical_root = dir.path().canonicalize().unwrap();
-    let sub = dir.path().join("sub");
-    std::fs::create_dir(&sub).unwrap();
+fn test_review_scope_matching_and_cli_timeout() {
+    let workspace_dir = tempfile::tempdir().unwrap();
+    let canonical_ws = workspace_dir.path().canonicalize().unwrap();
+    let api_dir = canonical_ws.join("api");
+    let api_sub = api_dir.join("sub");
+    let web_dir = canonical_ws.join("web");
+    std::fs::create_dir_all(&api_sub).unwrap();
+    std::fs::create_dir_all(&web_dir).unwrap();
+
     let alias_dir = tempfile::tempdir().unwrap();
     let symlinked_sub = alias_dir.path().join("sub-link");
+    let symlinked_ws = alias_dir.path().join("ws-link");
     #[cfg(unix)]
-    std::os::unix::fs::symlink(&sub, &symlinked_sub).unwrap();
+    {
+        std::os::unix::fs::symlink(&api_sub, &symlinked_sub).unwrap();
+        std::os::unix::fs::symlink(&canonical_ws, &symlinked_ws).unwrap();
+    }
 
-    assert!(!cwd_in_review_roots(
-        Path::new(""),
-        std::slice::from_ref(&canonical_root)
-    ));
-    assert!(cwd_in_review_roots(
-        &sub,
-        std::slice::from_ref(&canonical_root)
-    ));
+    // Single-repo mode: direct subtree matches outrank exact immediate-parent workspace matches,
+    // while sibling repos and ancestors above the parent are rejected.
+    let single_scope = ReviewScope::for_single_repo(
+        api_dir.clone(),
+        Some(api_sub.clone()),
+        Some(Path::new("/home/alice")),
+    );
+    assert_eq!(single_scope.match_cwd(Path::new("")), None);
+    assert_eq!(single_scope.match_cwd(&api_dir), Some(ScopeMatch::Direct));
+    assert_eq!(single_scope.match_cwd(&api_sub), Some(ScopeMatch::Direct));
+    assert_eq!(
+        single_scope.match_cwd(&canonical_ws),
+        Some(ScopeMatch::ParentWorkspace)
+    );
+    assert_eq!(
+        single_scope.match_cwd(&PathBuf::from(format!("{}/", canonical_ws.display()))),
+        Some(ScopeMatch::ParentWorkspace)
+    );
+    assert_eq!(single_scope.match_cwd(&web_dir), None);
+    assert_eq!(single_scope.match_cwd(canonical_ws.parent().unwrap()), None);
+    assert_eq!(single_scope.match_cwd(Path::new("/elsewhere")), None);
     #[cfg(unix)]
-    assert!(cwd_in_review_roots(
-        &symlinked_sub,
-        std::slice::from_ref(&canonical_root)
-    ));
-    assert!(!cwd_in_review_roots(
-        Path::new("/elsewhere"),
-        &[canonical_root]
-    ));
+    {
+        assert_eq!(
+            single_scope.match_cwd(&symlinked_sub),
+            Some(ScopeMatch::Direct)
+        );
+        assert_eq!(
+            single_scope.match_cwd(&symlinked_ws),
+            Some(ScopeMatch::ParentWorkspace)
+        );
+    }
+
+    // Repos directly under `$HOME` (including symlinked `$HOME`) or `/` must never treat them
+    // as a workspace.
+    let under_home = ReviewScope::for_single_repo(
+        PathBuf::from("/home/alice/my-repo"),
+        None,
+        Some(Path::new("/home/alice")),
+    );
+    assert_eq!(under_home.match_cwd(Path::new("/home/alice")), None);
+    #[cfg(unix)]
+    {
+        let under_symlinked_home =
+            ReviewScope::for_single_repo(api_dir.clone(), None, Some(&symlinked_ws));
+        assert_eq!(under_symlinked_home.match_cwd(&canonical_ws), None);
+    }
+
+    let under_root = ReviewScope::for_single_repo(
+        PathBuf::from("/my-repo"),
+        None,
+        Some(Path::new("/home/alice")),
+    );
+    assert_eq!(under_root.match_cwd(Path::new("/")), None);
+
+    // Workspace mode: matches workspace root and child repos directly, never its own parent.
+    let workspace_scope = ReviewScope::for_workspace(
+        vec![api_dir.clone(), web_dir.clone()],
+        Some(canonical_ws.clone()),
+    );
+    assert_eq!(
+        workspace_scope.match_cwd(&canonical_ws),
+        Some(ScopeMatch::Direct)
+    );
+    assert_eq!(
+        workspace_scope.match_cwd(&api_dir),
+        Some(ScopeMatch::Direct)
+    );
+    assert_eq!(
+        workspace_scope.match_cwd(&api_sub),
+        Some(ScopeMatch::Direct)
+    );
+    assert_eq!(
+        workspace_scope.match_cwd(canonical_ws.parent().unwrap()),
+        None
+    );
 
     let mut ok_cmd = Command::new("cat");
     let output = run_cli_output(&mut ok_cmd, "cat", Some("hello"), Duration::from_secs(2))

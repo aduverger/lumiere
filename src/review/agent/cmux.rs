@@ -10,8 +10,8 @@ use serde_json::Value;
 
 use super::process::ProcessSnapshot;
 use super::{
-    cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text, AgentHost,
-    AgentStatus, AgentTarget, EnvOverride,
+    join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentStatus, AgentTarget,
+    EnvOverride, ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -254,19 +254,23 @@ impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
         "cmux"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_id = self.current_surface_id.resolve();
-        let candidates: Vec<CmuxSurface> = self
+        let candidates: Vec<_> = self
             .transport
             .list_surfaces(true)
             .into_iter()
-            .filter(|surface| {
-                surface.surface_type == "terminal"
-                    && surface.tty.is_some()
-                    && !self_id
+            .filter_map(|surface| {
+                if surface.surface_type != "terminal"
+                    || surface.tty.is_none()
+                    || self_id
                         .as_deref()
                         .is_some_and(|current| surface.matches_hint(current))
-                    && cwd_in_review_roots(&surface.cwd, review_roots)
+                {
+                    return None;
+                }
+                let scope_match = scope.match_cwd(&surface.cwd)?;
+                Some((scope_match, surface))
             })
             .collect();
         if candidates.is_empty() {
@@ -274,8 +278,9 @@ impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
         }
         let snapshot = self.transport.process_snapshot();
         let mut ranked = Vec::new();
-        for surface in candidates {
+        for (scope_match, surface) in candidates {
             let rank = (
+                scope_match,
                 surface.workspace_selected,
                 surface.focused,
                 surface.selected,
@@ -505,7 +510,7 @@ mod tests {
             FakeTransport::with(surfaces, ps_output),
             Some("surf-self".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -556,7 +561,10 @@ mod tests {
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
         // Attach via ref ("surface:2") -> resolves to canonical UUID.
-        link.attach(Some("surface:2"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("surface:2"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(
             link.attached_id(),
             Some("11111111-2222-3333-4444-555555555555")
@@ -596,7 +604,9 @@ mod tests {
 
         // Missing or non-terminal surfaces skip spawning `ps`.
         let empty_host = CmuxHost::with_transport(FakeTransport::with(Vec::new(), ""), None);
-        assert!(empty_host.list_agents(&[PathBuf::from("/work")]).is_empty());
+        assert!(empty_host
+            .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
+            .is_empty());
         assert!(empty_host.inspect_agent("surface:9").is_none());
         assert_eq!(*empty_host.transport.ps_calls.lock().unwrap(), 0);
     }
