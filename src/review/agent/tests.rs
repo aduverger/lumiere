@@ -490,10 +490,6 @@ fn test_review_scope_matching_and_cli_timeout() {
         Some(api_sub.clone()),
         Some(Path::new("/home/alice")),
     );
-    assert_eq!(
-        single_scope.parent_workspace.as_deref(),
-        Some(canonical_ws.as_path())
-    );
     assert_eq!(single_scope.match_cwd(Path::new("")), None);
     assert_eq!(single_scope.match_cwd(&api_dir), Some(ScopeMatch::Direct));
     assert_eq!(single_scope.match_cwd(&api_sub), Some(ScopeMatch::Direct));
@@ -520,21 +516,26 @@ fn test_review_scope_matching_and_cli_timeout() {
         );
     }
 
-    // Repos directly under `$HOME` or `/` must never treat `$HOME` or `/` as a workspace.
+    // Repos directly under `$HOME` (including symlinked `$HOME`) or `/` must never treat them
+    // as a workspace.
     let under_home = ReviewScope::for_single_repo(
         PathBuf::from("/home/alice/my-repo"),
         None,
         Some(Path::new("/home/alice")),
     );
-    assert_eq!(under_home.parent_workspace, None);
     assert_eq!(under_home.match_cwd(Path::new("/home/alice")), None);
+    #[cfg(unix)]
+    {
+        let under_symlinked_home =
+            ReviewScope::for_single_repo(api_dir.clone(), None, Some(&symlinked_ws));
+        assert_eq!(under_symlinked_home.match_cwd(&canonical_ws), None);
+    }
 
     let under_root = ReviewScope::for_single_repo(
         PathBuf::from("/my-repo"),
         None,
         Some(Path::new("/home/alice")),
     );
-    assert_eq!(under_root.parent_workspace, None);
     assert_eq!(under_root.match_cwd(Path::new("/")), None);
 
     // Workspace mode: matches workspace root and child repos directly, never its own parent.
@@ -542,7 +543,6 @@ fn test_review_scope_matching_and_cli_timeout() {
         vec![api_dir.clone(), web_dir.clone()],
         Some(canonical_ws.clone()),
     );
-    assert_eq!(workspace_scope.parent_workspace, None);
     assert_eq!(
         workspace_scope.match_cwd(&canonical_ws),
         Some(ScopeMatch::Direct)
