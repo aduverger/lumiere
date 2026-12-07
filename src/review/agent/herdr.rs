@@ -9,8 +9,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    any_env_set, cwd_in_review_roots, join_location, json_str, run_cli_json, run_cli_text,
-    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, SessionScope, TARGET_ID_SEP,
+    any_env_set, join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentState,
+    AgentStatus, AgentTarget, EnvOverride, ReviewScope, SessionScope, TARGET_ID_SEP,
 };
 
 #[derive(Clone, Debug)]
@@ -243,7 +243,7 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
         "herdr"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_pane = self.current_pane_id.resolve();
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
@@ -254,10 +254,15 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
                 if self_pane.as_deref() == Some(agent.pane_id.as_str()) {
                     continue;
                 }
-                if !cwd_in_review_roots(&agent.cwd, review_roots) {
+                let Some(scope_match) = scope.match_cwd(&agent.cwd) else {
                     continue;
-                }
-                let rank = (agent.state_change_seq, agent.revision, agent.focused);
+                };
+                let rank = (
+                    scope_match,
+                    agent.state_change_seq,
+                    agent.revision,
+                    agent.focused,
+                );
                 let workspace_label = snapshot
                     .workspace_labels
                     .get(&agent.workspace_id)
@@ -409,7 +414,7 @@ mod tests {
             FakeTransport::current(snapshot),
             Some("w1:p1".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -446,7 +451,10 @@ mod tests {
         let host = Arc::new(HerdrHost::with_transport(transport, None));
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
-        link.attach(Some("reviewer"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("reviewer"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(link.attached_id(), Some("w1:p1"));
         assert_eq!(link.label(), "claude blocked");
         assert_eq!(
@@ -497,7 +505,7 @@ mod tests {
         };
         let named_host = Arc::new(HerdrHost::with_transport(named_transport, None));
         let mut named_link = AgentLink::new(named_host.clone(), PathBuf::from("/work"));
-        named_link.attach(None, &[PathBuf::from("/work")]);
+        named_link.attach(None, &ReviewScope::direct(vec![PathBuf::from("/work")]));
         assert_eq!(
             named_link.known_candidates()[0].picker_label(),
             "pi · work / repo · idle · /work"

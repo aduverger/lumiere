@@ -8,8 +8,8 @@ use serde_json::Value;
 
 use super::process::is_interactive_shell;
 use super::{
-    cwd_in_review_roots, is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost,
-    AgentState, AgentStatus, AgentTarget, EnvOverride,
+    is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost, AgentState, AgentStatus,
+    AgentTarget, EnvOverride, ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -176,7 +176,7 @@ impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
         "herdr-core"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let self_id = self.current_terminal_id.resolve();
         let mut ranked = Vec::new();
         for summary in self.transport.list_terminals() {
@@ -190,12 +190,12 @@ impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
             let Some(terminal) = self.transport.get_terminal(&summary.address) else {
                 continue;
             };
-            if !cwd_in_review_roots(&terminal.cwd, review_roots) {
+            let Some(scope_match) = scope.match_cwd(&terminal.cwd) else {
                 continue;
-            }
+            };
             let status_ms = terminal.status_ms;
             if let Some(target) = to_target(terminal) {
-                ranked.push((status_ms, target));
+                ranked.push(((scope_match, status_ms), target));
             }
         }
         ranked.sort_by_key(|item| Reverse(item.0));
@@ -314,7 +314,7 @@ mod tests {
             ]),
             Some("t1".to_string()),
         ));
-        let roots = vec![PathBuf::from("/work/api"), PathBuf::from("/work")];
+        let roots = ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")]);
 
         let mut link = AgentLink::new(host, PathBuf::from("/work"));
         link.attach(None, &roots);
@@ -348,7 +348,10 @@ mod tests {
         ));
         let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
 
-        link.attach(Some("reviewer"), &[PathBuf::from("/work")]);
+        link.attach(
+            Some("reviewer"),
+            &ReviewScope::direct(vec![PathBuf::from("/work")]),
+        );
         assert_eq!(link.attached_id(), Some("t2"));
         assert_eq!(
             link.send_comments("you: check?").unwrap_err(),

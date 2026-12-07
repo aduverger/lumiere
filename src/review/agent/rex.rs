@@ -6,8 +6,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    bracketed_paste, cwd_in_review_roots, is_known_agent, json_str, run_cli_json, run_cli_text,
-    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, TARGET_ID_SEP,
+    bracketed_paste, is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost, AgentState,
+    AgentStatus, AgentTarget, EnvOverride, ReviewScope, TARGET_ID_SEP,
 };
 
 const PANES_SCRIPT: &str = r#"
@@ -227,13 +227,13 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
         "rex"
     }
 
-    fn list_agents(&self, review_roots: &[PathBuf]) -> Vec<AgentTarget> {
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
             for pane in self.transport.terminal_panes(&session.id) {
                 if let Some((updated_at, target)) = to_target(&session, pane) {
-                    if cwd_in_review_roots(&target.cwd, review_roots) {
-                        ranked.push((updated_at, target));
+                    if let Some(scope_match) = scope.match_cwd(&target.cwd) {
+                        ranked.push(((scope_match, updated_at), target));
                     }
                 }
             }
@@ -387,8 +387,8 @@ mod tests {
         }
     }
 
-    fn roots() -> Vec<PathBuf> {
-        vec![PathBuf::from("/work/api"), PathBuf::from("/work")]
+    fn roots() -> ReviewScope {
+        ReviewScope::direct(vec![PathBuf::from("/work/api"), PathBuf::from("/work")])
     }
 
     fn blocks(targets: &[AgentTarget]) -> Vec<&str> {
@@ -442,6 +442,82 @@ mod tests {
             link.known_candidates()[1].picker_label(),
             "claude-code · label of s2 · idle · /work"
         );
+    }
+
+    #[test]
+    fn test_single_repo_ranks_repo_local_ahead_of_parent_workspace_and_excludes_siblings() {
+        let scope = ReviewScope::for_single_repo(
+            PathBuf::from("/home/u/ws/api"),
+            None,
+            Some(std::path::Path::new("/home/u")),
+        );
+
+        let host = Arc::new(RexHost::with_transport(
+            FakeTransport::with(vec![
+                pane(
+                    "s1",
+                    "local-older",
+                    "pi",
+                    "/home/u/ws/api",
+                    "2026-11-18T10:00:00Z",
+                ),
+                pane(
+                    "s1",
+                    "parent-newer",
+                    "claude-code",
+                    "/home/u/ws",
+                    "2026-11-18T13:00:00Z",
+                ),
+                pane(
+                    "s1",
+                    "sibling",
+                    "codex",
+                    "/home/u/ws/web",
+                    "2026-11-18T14:00:00Z",
+                ),
+                pane("s1", "home", "pi", "/home/u", "2026-11-18T15:00:00Z"),
+            ]),
+            Some("s1".to_string()),
+        ));
+
+        let mut link = AgentLink::new(host, PathBuf::from("/home/u/ws/api"));
+        link.attach(None, &scope);
+        assert_eq!(
+            link.attached_id().and_then(decode_target_id),
+            Some(("s1", "local-older"))
+        );
+        assert_eq!(
+            blocks(link.known_candidates()),
+            vec!["local-older", "parent-newer"]
+        );
+
+        // When no repo-local agent exists, auto-attaches to the parent-workspace agent.
+        let parent_only_host = Arc::new(RexHost::with_transport(
+            FakeTransport::with(vec![
+                pane(
+                    "s1",
+                    "parent",
+                    "claude-code",
+                    "/home/u/ws",
+                    "2026-11-18T13:00:00Z",
+                ),
+                pane(
+                    "s1",
+                    "sibling",
+                    "codex",
+                    "/home/u/ws/web",
+                    "2026-11-18T14:00:00Z",
+                ),
+            ]),
+            Some("s1".to_string()),
+        ));
+        let mut parent_link = AgentLink::new(parent_only_host, PathBuf::from("/home/u/ws/api"));
+        parent_link.attach(None, &scope);
+        assert_eq!(
+            parent_link.attached_id().and_then(decode_target_id),
+            Some(("s1", "parent"))
+        );
+        assert_eq!(blocks(parent_link.known_candidates()), vec!["parent"]);
     }
 
     #[test]

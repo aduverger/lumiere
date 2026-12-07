@@ -38,7 +38,9 @@ use crate::diff::{
     DiffOptions, DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
-use crate::review::agent::{resolve_host, AgentLink, AgentRequest, AgentResponse, AgentWorker};
+use crate::review::agent::{
+    resolve_host, AgentLink, AgentRequest, AgentResponse, AgentWorker, ReviewScope,
+};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
@@ -208,7 +210,7 @@ pub struct App<'a> {
     pub stats_tx: Sender<StatsUpdate>,
     pub stats_rx: Receiver<StatsUpdate>,
     pub stats_generation: u64,
-    pub review_roots: Vec<PathBuf>,
+    pub review_scope: ReviewScope,
     pub agent: AgentLink,
     pub agent_worker: AgentWorker,
     pub agent_refreshed_at: Instant,
@@ -272,25 +274,36 @@ impl<'a> App<'a> {
 
         let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
         let launch_dir = std::env::current_dir().ok().map(canonical);
-        let mut review_roots: Vec<PathBuf> = match &workspace_session {
-            Some(session) => session.repository_roots(),
-            None => vec![backend.working_tree_root().to_path_buf()],
-        }
-        .into_iter()
-        .map(canonical)
-        .collect();
-        let review_path = match (&workspace_session, &launch_dir) {
-            (Some(_), Some(dir)) => dir.clone(),
-            _ => review_roots[0].clone(),
+        let (review_scope, review_path) = match &workspace_session {
+            Some(session) => {
+                let repo_roots: Vec<PathBuf> = session
+                    .repository_roots()
+                    .into_iter()
+                    .map(canonical)
+                    .collect();
+                let review_path = launch_dir.clone().unwrap_or_else(|| repo_roots[0].clone());
+                (
+                    ReviewScope::for_workspace(repo_roots, launch_dir),
+                    review_path,
+                )
+            }
+            None => {
+                let repo_root = canonical(backend.working_tree_root().to_path_buf());
+                let home_dir = dirs::home_dir();
+                let review_path = repo_root.clone();
+                (
+                    ReviewScope::for_single_repo(repo_root, launch_dir, home_dir.as_deref()),
+                    review_path,
+                )
+            }
         };
-        review_roots.extend(launch_dir);
 
         let host = resolve_host(options.agent_host);
         let agent = AgentLink::new(Arc::clone(&host), review_path);
         let agent_worker = AgentWorker::spawn(host);
         agent_worker.request(AgentRequest::Attach {
             target: options.agent_target.clone(),
-            review_roots: review_roots.clone(),
+            scope: review_scope.clone(),
         });
 
         let (stats_tx, stats_rx) = mpsc::channel();
@@ -312,7 +325,7 @@ impl<'a> App<'a> {
             stats_tx,
             stats_rx,
             stats_generation: 0,
-            review_roots,
+            review_scope,
             agent,
             agent_worker,
             agent_refreshed_at: Instant::now(),
