@@ -465,8 +465,16 @@ fn reconcile_overlap_with_workdir(
         };
         let full_path = root.join(path);
         let new_content = match fs::symlink_metadata(&full_path) {
-            Ok(_) => Some(fs::read_to_string(&full_path).ok()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Ok(meta) if meta.is_file() => Some(fs::read_to_string(&full_path).ok()),
+            Ok(_) => Some(None),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
             Err(_) => Some(None),
         };
         let net_status = match (old_content, new_content) {

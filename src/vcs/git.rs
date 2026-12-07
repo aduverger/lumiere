@@ -91,21 +91,37 @@ impl GitBackend {
             .and_then(|t| t.get_path(rel_path).ok())
             .and_then(|entry| self.repo.find_blob(entry.id()).ok());
         let full_path = self.working_tree_root.join(rel_path);
-        let new_bytes = match fs::symlink_metadata(&full_path) {
-            Ok(meta) if meta.is_file() => match fs::read(&full_path) {
-                Ok(bytes) => Some(bytes),
-                Err(_) => return Some(FileStatus::Modified),
-            },
-            Ok(_) => return Some(FileStatus::Modified),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(_) => return Some(FileStatus::Modified),
+        let meta = match fs::symlink_metadata(&full_path) {
+            Ok(meta) => Some(meta),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
+            {
+                None
+            }
+            Err(_) => {
+                return Some(if old_blob.is_some() {
+                    FileStatus::Modified
+                } else {
+                    FileStatus::Added
+                });
+            }
         };
-        match (old_blob, new_bytes) {
+        match (old_blob, meta) {
             (None, None) => None,
             (None, Some(_)) => Some(FileStatus::Added),
             (Some(_), None) => Some(FileStatus::Deleted),
-            (Some(old), Some(new)) if old.content() == new.as_slice() => None,
-            (Some(_), Some(_)) => Some(FileStatus::Modified),
+            (Some(old), Some(meta)) => {
+                if !meta.is_file() || meta.len() != old.size() as u64 {
+                    return Some(FileStatus::Modified);
+                }
+                match fs::read(&full_path) {
+                    Ok(new) if old.content() == new.as_slice() => None,
+                    _ => Some(FileStatus::Modified),
+                }
+            }
         }
     }
 }
