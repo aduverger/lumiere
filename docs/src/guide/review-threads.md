@@ -6,7 +6,7 @@ Review threads let you discuss changes right where they happen instead of copyin
 
 When you press <kbd>i</kbd>, Lumiere chooses the target automatically:
 
-1. **Selected lines.** If you selected lines with the mouse, the thread attaches to that line range on the panel you selected (`Old` or `New`).
+1. **Selected lines.** If you selected lines with <kbd>v</kbd> or the mouse, the thread attaches to that line range on the panel you selected (`Old` or `New`).
 2. **Focused hunk.** If nothing is selected, the thread attaches to the focused hunk. It targets the `New` side by default, or the `Old` side for deleted blocks and when viewing only the Old panel (<kbd>0</kbd>).
 3. **Whole file.** If neither lines nor a hunk are focused, the thread attaches to the top of the file.
 

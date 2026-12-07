@@ -1,3 +1,5 @@
+use crate::ui::state::FocusedPanel;
+
 #[derive(Clone)]
 pub struct KeyBind {
     pub key: &'static str,
@@ -14,52 +16,64 @@ const fn bind(key: &'static str, description: &'static str) -> KeyBind {
     KeyBind { key, description }
 }
 
+pub const HELP_TAB_DIFF: usize = 1;
+pub const HELP_TAB_SIDEBAR: usize = 2;
+
+pub fn help_initial_tab(focused_panel: FocusedPanel) -> usize {
+    match focused_panel {
+        FocusedPanel::Sidebar => HELP_TAB_SIDEBAR,
+        FocusedPanel::DiffView => HELP_TAB_DIFF,
+    }
+}
+
 pub fn help_sections() -> Vec<KeyBindSection> {
     vec![
         KeyBindSection {
-            title: "Global",
+            title: "General",
             bindings: vec![
-                bind("q", "Quit"),
+                bind("q / ctrl+c", "Quit"),
                 bind("tab", "Toggle sidebar"),
+                bind("1 / 2", "Focus sidebar / diff"),
+                bind("{ / } or opt+up/down", "Previous / next file"),
+                bind("ctrl+p", "Open file picker"),
+                bind("u", "Unviewed files only / all files"),
+                bind("r", "Refresh diff / PR"),
                 bind("R", "Switch repository (workspace folder)"),
                 bind("A", "Choose the agent that answers comments"),
-                bind("1 / 2", "Focus sidebar / diff"),
-                bind("opt+down/k, opt+up/j", "Next / previous file"),
-                bind("ctrl+d / ctrl+u", "Scroll half page down / up"),
-                bind("ctrl+p", "Open file picker"),
-                bind("r", "Refresh diff / PR"),
-                bind("y", "Copy current filename"),
                 bind("e", "Edit file (at hunk line if focused)"),
                 bind("o", "Open file in browser (PR mode)"),
-                bind("ctrl+l / ctrl+h", "Next / prev commit (stacked)"),
+                bind("ctrl+h / ctrl+l", "Prev / next commit (stacked)"),
                 bind("?", "Show keybindings"),
+            ],
+        },
+        KeyBindSection {
+            title: "Diff",
+            bindings: vec![
+                bind("j/k or down/up", "Scroll vertically"),
+                bind("h/l or left/right", "Scroll horizontally"),
+                bind("ctrl+d / ctrl+u", "Scroll half page down / up"),
+                bind("pgdn / pgup", "Scroll full page down / up"),
+                bind("gg / G or home/end", "Jump to top / bottom"),
+                bind("[ / ]", "Focus prev / next hunk or thread"),
+                bind("v", "Select lines (v or J/K for range, tab side)"),
+                bind("y", "Copy selection (or filename)"),
+                bind("m", "Mark hunk viewed & next hunk"),
+                bind("space", "Mark file viewed & next file"),
+                bind("z", "Hunks only / full file"),
+                bind("w", "Toggle watch mode"),
+                bind("0 / - / =", "Old only / new only / side-by-side"),
+                bind("esc", "Clear selection or search"),
             ],
         },
         KeyBindSection {
             title: "Sidebar",
             bindings: vec![
-                bind("j/k or up/down", "Navigate files"),
+                bind("j/k or down/up", "Navigate files"),
                 bind("h/l or left/right", "Scroll horizontally"),
+                bind("gg / G or home/end", "Jump to top / bottom"),
                 bind("enter", "Open file in diff view / toggle directory"),
-                bind("space", "Toggle file as viewed"),
+                bind("space", "Toggle file or folder as viewed"),
                 bind("u", "Unviewed files only / all files"),
-            ],
-        },
-        KeyBindSection {
-            title: "Diff View",
-            bindings: vec![
-                bind("j/k or up/down", "Scroll vertically"),
-                bind("h/l or left/right", "Scroll horizontally"),
-                bind("w", "Toggle watch mode"),
-                bind("z", "Hunks only / full file"),
-                bind("gg / G", "Scroll to top / bottom"),
-                bind("[ / ]", "Focus prev / next hunk or thread"),
-                bind("pageup / pagedown", "Scroll by page"),
-                bind("space", "Mark viewed & next file"),
-                bind("m", "Mark hunk viewed & next hunk"),
-                bind("0", "Toggle old panel"),
-                bind("-", "Toggle new panel"),
-                bind("=", "Reset fullscreen to side-by-side"),
             ],
         },
         KeyBindSection {
@@ -67,27 +81,25 @@ pub fn help_sections() -> Vec<KeyBindSection> {
             bindings: vec![
                 bind("/", "In-file incremental search"),
                 bind("ctrl+f", "Global fuzzy search (all files, with preview)"),
-                bind("n or down", "Next match (in-file)"),
-                bind("N or up", "Previous match (in-file)"),
-                bind("ctrl+c or esc", "Cancel search"),
+                bind("n / N", "Next / previous match (in-file)"),
+                bind("esc / ctrl+c", "Cancel or clear search"),
             ],
         },
         KeyBindSection {
             title: "Threads",
             bindings: vec![
-                bind("y", "Copy selection (or filename)"),
                 bind("i", "Comment on selection / hunk / file, or reply"),
                 bind("enter", "Open thread (or resume draft; send when typing)"),
                 bind("d", "Discard draft on focused thread"),
+                bind("x", "Resolve / reopen the thread here"),
+                bind("I", "List threads"),
+                bind("s", "Send queued comments (exports if no agent)"),
                 bind("alt+enter / ctrl+s", "In a comment: save and queue"),
+                bind("shift+enter / ctrl+j", "In a comment: new line"),
                 bind(
                     "esc / ctrl+c",
                     "In a comment: save draft (or cancel) / discard",
                 ),
-                bind("shift+enter / ctrl+j", "In a comment: new line"),
-                bind("x", "Resolve / reopen the thread here"),
-                bind("I", "List threads"),
-                bind("s", "Send queued comments (exits if no agent)"),
             ],
         },
     ]

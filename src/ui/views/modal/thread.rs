@@ -70,23 +70,24 @@ impl ThreadViewState {
         let max_scroll = self.last_max_scroll.get();
         let visible_height = self.last_visible_height.get().max(1);
         let half_page = (visible_height / 2).max(1) as isize;
+        let full_page = visible_height.saturating_sub(2).max(1) as isize;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
         match key.code {
-            KeyCode::Down | KeyCode::Char('k') => {
+            KeyCode::Down | KeyCode::Char('j') => {
                 self.scroll_by(1);
                 None
             }
-            KeyCode::Up | KeyCode::Char('j') => {
+            KeyCode::Up | KeyCode::Char('k') => {
                 self.scroll_by(-1);
                 None
             }
             KeyCode::PageDown => {
-                self.scroll_by(half_page);
+                self.scroll_by(full_page);
                 None
             }
             KeyCode::PageUp => {
-                self.scroll_by(-half_page);
+                self.scroll_by(-full_page);
                 None
             }
             KeyCode::Char('d') if ctrl => {

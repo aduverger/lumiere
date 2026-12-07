@@ -8,13 +8,13 @@ use ratatui::{
 use crate::diff::context::compute_context_lines;
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_comment_lines, ChangeType, DiffPanelFocus, FileDiff, InlineSegment, PrInfo,
+    hunk_comment_lines, ChangeType, DiffFullscreen, DiffPanelFocus, FileDiff, InlineSegment, PrInfo,
 };
 use crate::review::AnnotationTarget;
 use crate::search::MatchPanel;
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::state::{thread_row_span, AppState, DiffFocus, FocusedPanel};
+use crate::ui::state::{thread_row_span, AppState, DiffFocus, FocusedPanel, LineSelectMode};
 use crate::ui::theme;
 use crate::ui::views::diff_lines::{
     apply_selection_to_spans, blank_diff_line, blend_with_selection, generate_stripe_pattern,
@@ -22,7 +22,9 @@ use crate::ui::views::diff_lines::{
     pad_line_bg, push_wrapped_diff_line, render_context_lines, segments_to_emphasis_ranges,
     separator_line, top_line_position, DiffLineStyle, LineHighlightParams,
 };
-use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, ReviewStatus, StopKind};
+use crate::ui::views::footer::{
+    render_footer, FooterData, FooterFocus, ReviewStatus, SelectionFooter, StopKind,
+};
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::overlays::{
     build_slots, compute_target_index_ranges, file_slots_height, is_in_ann_range,
@@ -281,6 +283,16 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
     } else {
         state.line_stats()
     };
+    let can_switch_side = diff.effective_fullscreen(state.diff_fullscreen) == DiffFullscreen::None;
+    let selection = if input.editor.is_none() && state.selection.has_visible_selection() {
+        match state.line_select {
+            Some(LineSelectMode::Cursor) => SelectionFooter::KeyboardCursor { can_switch_side },
+            Some(LineSelectMode::Range) => SelectionFooter::KeyboardRange { can_switch_side },
+            None => SelectionFooter::Mouse,
+        }
+    } else {
+        SelectionFooter::None
+    };
     render_footer(
         frame,
         footer_area,
@@ -295,7 +307,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
             line_stats_removed: line_stats.removed,
             focus: footer_focus_for(state, diff),
             search_state: &state.search_state,
-            has_selection: state.selection.has_visible_selection() && input.editor.is_none(),
+            selection,
             area_width: area.width,
             review: input.review,
         },
@@ -495,12 +507,17 @@ fn render_single_panel(
                 tab_width: state.settings.tab_width,
             });
             let content_spans = apply_selection_to_spans(content_spans, selection_range, bg);
+            let row_bg = if line_selected {
+                blend_with_selection(bg)
+            } else {
+                bg
+            };
             push_wrapped_diff_line(
                 &mut lines,
                 prefix_spans,
                 content_spans,
                 row_target_width,
-                bg,
+                row_bg,
                 state.settings.wrap,
             );
         }
@@ -655,17 +672,19 @@ fn render_panel_row(
         line_number: Some(*num),
         tab_width: state.settings.tab_width,
     });
-    let content_spans = apply_selection_to_spans(
-        content_spans,
-        params.selection_range,
-        params.line_bg.unwrap_or(bg),
-    );
+    let base_bg = params.line_bg.unwrap_or(bg);
+    let content_spans = apply_selection_to_spans(content_spans, params.selection_range, base_bg);
+    let row_bg = if params.line_selected {
+        blend_with_selection(base_bg)
+    } else {
+        base_bg
+    };
     push_wrapped_diff_line(
         out,
         prefix_spans,
         content_spans,
         params.row_target_width,
-        params.line_bg.unwrap_or(bg),
+        row_bg,
         state.settings.wrap,
     );
 }

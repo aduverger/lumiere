@@ -38,6 +38,25 @@ pub enum FooterFocus {
     ResolvedThread,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SelectionFooter {
+    #[default]
+    None,
+    Mouse,
+    KeyboardCursor {
+        can_switch_side: bool,
+    },
+    KeyboardRange {
+        can_switch_side: bool,
+    },
+}
+
+impl SelectionFooter {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 pub struct FooterData<'a> {
     pub filename: &'a str,
     pub commit_ref: &'a str,
@@ -49,7 +68,7 @@ pub struct FooterData<'a> {
     pub line_stats_removed: usize,
     pub focus: FooterFocus,
     pub search_state: &'a SearchState,
-    pub has_selection: bool,
+    pub selection: SelectionFooter,
     pub area_width: u16,
     pub review: &'a ReviewStatus<'a>,
 }
@@ -108,11 +127,40 @@ pub fn truncate_path(path: &str, max_width: usize) -> String {
 }
 
 #[cold]
-fn selection_hint_spans(t: &theme::Theme, bg: Color) -> Vec<Span<'static>> {
+fn selection_hint_spans(
+    selection: SelectionFooter,
+    t: &theme::Theme,
+    bg: Color,
+) -> Vec<Span<'static>> {
     let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
     let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
     let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
-    vec![
+    let mut spans = Vec::new();
+    match selection {
+        SelectionFooter::None => return spans,
+        SelectionFooter::Mouse => {}
+        SelectionFooter::KeyboardCursor { can_switch_side } => {
+            spans.push(Span::styled("v", key_style));
+            spans.push(Span::styled(" range", muted_style));
+            spans.push(Span::styled(" · ", muted_style));
+            if can_switch_side {
+                spans.push(Span::styled("tab", key_style));
+                spans.push(Span::styled(" side", muted_style));
+                spans.push(Span::styled(" · ", muted_style));
+            }
+        }
+        SelectionFooter::KeyboardRange { can_switch_side } => {
+            spans.push(Span::styled("v", key_style));
+            spans.push(Span::styled(" single", muted_style));
+            spans.push(Span::styled(" · ", muted_style));
+            if can_switch_side {
+                spans.push(Span::styled("tab", key_style));
+                spans.push(Span::styled(" side", muted_style));
+                spans.push(Span::styled(" · ", muted_style));
+            }
+        }
+    }
+    spans.extend([
         Span::styled("i", key_style),
         Span::styled(" comment", primary_style),
         Span::styled(" · ", muted_style),
@@ -121,7 +169,8 @@ fn selection_hint_spans(t: &theme::Theme, bg: Color) -> Vec<Span<'static>> {
         Span::styled(" · ", muted_style),
         Span::styled("esc", key_style),
         Span::styled(" clear ", muted_style),
-    ]
+    ]);
+    spans
 }
 
 pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
@@ -154,9 +203,10 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         return;
     }
 
-    let show_search_footer = !data.has_selection && data.search_state.has_query();
+    let has_selection = data.selection.is_active();
+    let show_search_footer = !has_selection && data.search_state.has_query();
     let watch_indicator = if data.watching { " watching" } else { "" };
-    let max_filename_len = if data.has_selection {
+    let max_filename_len = if has_selection {
         (data.area_width as usize).saturating_sub(72).min(45)
     } else if show_search_footer {
         (data.area_width as usize).saturating_sub(80).min(40)
@@ -272,8 +322,8 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         spans
     };
 
-    let right_spans: Vec<Span> = if data.has_selection {
-        selection_hint_spans(t, bg)
+    let right_spans: Vec<Span> = if has_selection {
+        selection_hint_spans(data.selection, t, bg)
     } else if show_search_footer {
         let match_count = data.search_state.match_count();
         let current_idx = data
@@ -412,7 +462,7 @@ mod tests {
                             total: 0,
                         },
                         search_state: &search,
-                        has_selection: false,
+                        selection: SelectionFooter::None,
                         area_width: 20,
                         review: &review,
                     },
@@ -436,7 +486,7 @@ mod tests {
             notice: Some("saved"),
         };
 
-        let render_text = |has_selection: bool,
+        let render_text = |selection: SelectionFooter,
                            search_state: &SearchState,
                            commit_ref: &str,
                            filename: &str,
@@ -462,7 +512,7 @@ mod tests {
                                 total: 2,
                             },
                             search_state,
-                            has_selection,
+                            selection,
                             area_width: width,
                             review: &review,
                         },
@@ -478,14 +528,20 @@ mod tests {
                 .collect()
         };
 
-        let selected = render_text(true, &active_search, "main", "src/lib.rs", 100);
+        let selected = render_text(
+            SelectionFooter::Mouse,
+            &active_search,
+            "main",
+            "src/lib.rs",
+            100,
+        );
         assert!(selected.contains("i comment · y copy · esc clear"));
         assert!(selected.contains("src/lib.rs"));
         assert!(selected.contains("+3 -1"));
         assert!(!selected.contains("n/N navigate"));
 
         let narrow_selected = render_text(
-            true,
+            SelectionFooter::Mouse,
             &empty_search,
             "origin/main",
             "alpha/beta/gamma/very_long_filename.rs",
@@ -495,7 +551,36 @@ mod tests {
         assert!(narrow_selected.contains("a/b/g/"));
         assert!(narrow_selected.contains("+3 -1"));
 
-        let unselected = render_text(false, &active_search, "main", "src/lib.rs", 100);
+        let kb_cursor = render_text(
+            SelectionFooter::KeyboardCursor {
+                can_switch_side: true,
+            },
+            &empty_search,
+            "main",
+            "src/lib.rs",
+            120,
+        );
+        assert!(kb_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+
+        let kb_range = render_text(
+            SelectionFooter::KeyboardRange {
+                can_switch_side: false,
+            },
+            &empty_search,
+            "main",
+            "src/lib.rs",
+            120,
+        );
+        assert!(kb_range.contains("v single · i comment · y copy · esc clear"));
+        assert!(!kb_range.contains("tab side"));
+
+        let unselected = render_text(
+            SelectionFooter::None,
+            &active_search,
+            "main",
+            "src/lib.rs",
+            100,
+        );
         assert!(!unselected.contains("i comment · y copy · esc clear"));
         assert!(unselected.contains("n/N navigate"));
     }

@@ -46,8 +46,8 @@ pub enum ModalContent {
     KeyBindings {
         title: String,
         sections: Vec<KeyBindSection>,
+        active_tab: usize,
         scroll: u16,
-        content_height: u16,
     },
     FilePicker {
         title: String,
@@ -111,6 +111,7 @@ pub enum ModalResult {
 }
 
 const KEYBINDINGS_GAP: &str = "   ";
+const KEYBINDINGS_CHROME_ROWS: u16 = 4;
 
 fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
     sections
@@ -119,6 +120,23 @@ fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
         .map(|bind| bind.key.len())
         .max()
         .unwrap_or(0)
+}
+
+fn keybindings_max_rows(sections: &[KeyBindSection]) -> u16 {
+    sections
+        .iter()
+        .map(|section| section.bindings.len() as u16)
+        .max()
+        .unwrap_or(0)
+}
+
+fn keybindings_tab_bar_width(sections: &[KeyBindSection]) -> usize {
+    let tabs_width: usize = sections
+        .iter()
+        .map(|section| section.title.chars().count() + 2)
+        .sum();
+    let gaps = sections.len().saturating_sub(1);
+    tabs_width + gaps + 2
 }
 
 fn rounded_block(title: &str, focused_border: bool) -> Block<'static> {
@@ -183,14 +201,18 @@ impl Modal {
         }
     }
 
-    pub fn keybindings(title: impl Into<String>, sections: Vec<KeyBindSection>) -> Self {
-        let content_height: u16 = sections.iter().map(|s| s.bindings.len() as u16 + 2).sum();
+    pub fn keybindings(
+        title: impl Into<String>,
+        sections: Vec<KeyBindSection>,
+        initial_tab: usize,
+    ) -> Self {
+        let active_tab = initial_tab.min(sections.len().saturating_sub(1));
         Self {
             content: ModalContent::KeyBindings {
                 title: title.into(),
                 sections,
+                active_tab,
                 scroll: 0,
-                content_height,
             },
         }
     }
@@ -304,10 +326,12 @@ impl Modal {
                     .max()
                     .unwrap_or(0)
                     + keybindings_key_width(sections)
-                    + KEYBINDINGS_GAP.len();
-                let width = (widest_row as u16 + 4).min(area.width.saturating_sub(4));
-                let total_lines: usize = sections.iter().map(|s| s.bindings.len() + 2).sum();
-                let height = (total_lines as u16 + 4).min(area.height * 80 / 100).max(5);
+                    + KEYBINDINGS_GAP.len()
+                    + 2;
+                let min_chrome_width = keybindings_tab_bar_width(sections).max(48);
+                let width =
+                    (widest_row.max(min_chrome_width) as u16 + 4).min(area.width.saturating_sub(4));
+                let height = keybindings_modal_height(area.height, sections);
                 (width, height)
             }
             ModalContent::FilePicker {
@@ -360,10 +384,10 @@ impl Modal {
             ModalContent::KeyBindings {
                 title,
                 sections,
+                active_tab,
                 scroll,
-                content_height,
             } => {
-                render_keybindings(frame, modal_area, title, sections, *scroll, *content_height);
+                render_keybindings(frame, modal_area, title, sections, *active_tab, *scroll);
             }
             ModalContent::FilePicker {
                 title,
@@ -412,13 +436,17 @@ impl Modal {
     ) -> bool {
         match &mut self.content {
             ModalContent::KeyBindings {
+                sections,
+                active_tab,
                 scroll,
-                content_height,
                 ..
             } => {
+                let active_height = sections
+                    .get(*active_tab)
+                    .map_or(0, |section| section.bindings.len() as u16);
                 let visible_height =
-                    calculate_keybindings_visible_height(terminal_height, *content_height);
-                let max_scroll = content_height.saturating_sub(visible_height);
+                    calculate_keybindings_visible_height(terminal_height, sections);
+                let max_scroll = active_height.saturating_sub(visible_height);
                 match mouse.kind {
                     MouseEventKind::ScrollDown => {
                         *scroll = (*scroll + 3).min(max_scroll);
@@ -463,13 +491,13 @@ impl Modal {
             ModalContent::Select {
                 items, selected, ..
             } => match key.code {
-                KeyCode::Down | KeyCode::Char('k') => {
+                KeyCode::Down | KeyCode::Char('j') => {
                     if *selected < items.len().saturating_sub(1) {
                         *selected += 1;
                     }
                     None
                 }
-                KeyCode::Up | KeyCode::Char('j') => {
+                KeyCode::Up | KeyCode::Char('k') => {
                     *selected = selected.saturating_sub(1);
                     None
                 }
@@ -481,37 +509,70 @@ impl Modal {
                 _ => None,
             },
             ModalContent::KeyBindings {
+                sections,
+                active_tab,
                 scroll,
-                content_height,
                 ..
             } => {
+                let tab_count = sections.len();
+                let active_height = sections
+                    .get(*active_tab)
+                    .map_or(0, |section| section.bindings.len() as u16);
                 let visible_height =
-                    calculate_keybindings_visible_height(terminal_height, *content_height);
-                let max_scroll = content_height.saturating_sub(visible_height);
+                    calculate_keybindings_visible_height(terminal_height, sections);
+                let max_scroll = active_height.saturating_sub(visible_height);
+                let half_page = (visible_height / 2).max(1);
+                let full_page = visible_height.saturating_sub(2).max(1);
 
                 match key.code {
-                    KeyCode::Enter => Some(ModalResult::Dismissed),
-                    KeyCode::Down | KeyCode::Char('k') => {
+                    KeyCode::Enter | KeyCode::Char('?') => Some(ModalResult::Dismissed),
+                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if tab_count > 0 => {
+                        *active_tab = (*active_tab + 1) % tab_count;
+                        *scroll = 0;
+                        None
+                    }
+                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if tab_count > 0 => {
+                        *active_tab = (*active_tab + tab_count - 1) % tab_count;
+                        *scroll = 0;
+                        None
+                    }
+                    KeyCode::Char(c @ '1'..='9') => {
+                        let idx = (c as usize) - ('1' as usize);
+                        if idx < tab_count {
+                            *active_tab = idx;
+                            *scroll = 0;
+                        }
+                        None
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
                         *scroll = (*scroll + 1).min(max_scroll);
                         None
                     }
-                    KeyCode::Up | KeyCode::Char('j') => {
+                    KeyCode::Up | KeyCode::Char('k') => {
                         *scroll = scroll.saturating_sub(1);
                         None
                     }
                     KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *scroll = (*scroll + visible_height / 2).min(max_scroll);
+                        *scroll = (*scroll + half_page).min(max_scroll);
                         None
                     }
                     KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *scroll = scroll.saturating_sub(visible_height / 2);
+                        *scroll = scroll.saturating_sub(half_page);
                         None
                     }
-                    KeyCode::Char('g') => {
+                    KeyCode::PageDown => {
+                        *scroll = (*scroll + full_page).min(max_scroll);
+                        None
+                    }
+                    KeyCode::PageUp => {
+                        *scroll = scroll.saturating_sub(full_page);
+                        None
+                    }
+                    KeyCode::Home | KeyCode::Char('g') => {
                         *scroll = 0;
                         None
                     }
-                    KeyCode::Char('G') => {
+                    KeyCode::End | KeyCode::Char('G') => {
                         *scroll = max_scroll;
                         None
                     }
@@ -529,7 +590,7 @@ impl Modal {
                 KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                     Some(ModalResult::Dismissed)
                 }
-                KeyCode::Down | KeyCode::Char('k')
+                KeyCode::Down | KeyCode::Char('j')
                     if key.modifiers.contains(KeyModifiers::CONTROL)
                         || key.code == KeyCode::Down =>
                 {
@@ -538,7 +599,7 @@ impl Modal {
                     }
                     None
                 }
-                KeyCode::Up | KeyCode::Char('j')
+                KeyCode::Up | KeyCode::Char('k')
                     if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::Up =>
                 {
                     *selected = selected.saturating_sub(1);
@@ -593,13 +654,13 @@ impl Modal {
                 ..
             } => {
                 match key.code {
-                    KeyCode::Down | KeyCode::Char('k') => {
+                    KeyCode::Down | KeyCode::Char('j') => {
                         if *selected < items.len().saturating_sub(1) {
                             *selected += 1;
                         }
                         None
                     }
-                    KeyCode::Up | KeyCode::Char('j') => {
+                    KeyCode::Up | KeyCode::Char('k') => {
                         *selected = selected.saturating_sub(1);
                         None
                     }
@@ -717,46 +778,87 @@ fn render_keybindings(
     area: Rect,
     title: &str,
     sections: &[KeyBindSection],
+    active_tab: usize,
     scroll: u16,
-    content_height: u16,
 ) {
     let t = theme::get();
     let block = rounded_block(title, false);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    let key_width = keybindings_key_width(sections);
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, section) in sections.iter().enumerate() {
-        if i > 0 {
-            lines.push(Line::from(""));
-        }
-        let section_label = format!("[{}]", section.title);
-        lines.push(Line::from(Span::styled(
-            format!("{section_label:>key_width$}"),
-            Style::default().fg(t.ui.accent).bold(),
-        )));
-        for bind in &section.bindings {
-            lines.push(Line::from(vec![
-                Span::styled(
-                    format!("{:>key_width$}", bind.key),
-                    Style::default().fg(t.ui.accent_muted),
-                ),
-                Span::styled(KEYBINDINGS_GAP, Style::default()),
-                Span::styled(bind.description, Style::default().fg(t.ui.text_primary)),
-            ]));
-        }
+    if inner.height < 3 || inner.width == 0 {
+        return;
     }
 
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
+        .split(inner);
+    let (tab_area, top_rule, body_area, bottom_rule, footer_area) =
+        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+
+    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    for (i, section) in sections.iter().enumerate() {
+        if i > 0 {
+            tab_spans.push(Span::raw(" "));
+        }
+        let style = if i == active_tab {
+            Style::default()
+                .fg(t.ui.accent)
+                .bg(t.ui.selection_bg)
+                .bold()
+        } else {
+            Style::default().fg(t.ui.text_muted)
+        };
+        tab_spans.push(Span::styled(format!(" {} ", section.title), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
+
+    let rule = Paragraph::new(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(t.ui.border),
+    ));
+    frame.render_widget(rule.clone(), top_rule);
+    frame.render_widget(rule, bottom_rule);
+
+    let key_width = keybindings_key_width(sections);
+    let lines: Vec<Line> = sections
+        .get(active_tab)
+        .map(|section| {
+            section
+                .bindings
+                .iter()
+                .map(|bind| {
+                    Line::from(vec![
+                        Span::raw(" "),
+                        Span::styled(
+                            format!("{:>key_width$}", bind.key),
+                            Style::default().fg(t.ui.accent_muted),
+                        ),
+                        Span::styled(KEYBINDINGS_GAP, Style::default()),
+                        Span::styled(bind.description, Style::default().fg(t.ui.text_primary)),
+                    ])
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let content_height = lines.len() as u16;
     let content_area = Rect::new(
-        inner.x,
-        inner.y,
-        inner.width.saturating_sub(1),
-        inner.height,
+        body_area.x,
+        body_area.y,
+        body_area.width.saturating_sub(1),
+        body_area.height,
     );
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content_area);
 
-    let visible_height = inner.height;
+    let visible_height = body_area.height;
     if content_height > visible_height {
         let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
             .begin_symbol(None)
@@ -768,8 +870,27 @@ fn render_keybindings(
         let mut scrollbar_state =
             ScrollbarState::new(content_height.saturating_sub(visible_height) as usize)
                 .position(scroll as usize);
-        frame.render_stateful_widget(scrollbar, inner, &mut scrollbar_state);
+        frame.render_stateful_widget(scrollbar, body_area, &mut scrollbar_state);
     }
+
+    let muted = Style::default().fg(t.ui.text_muted);
+    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
+    let mut footer_spans = vec![
+        Span::styled("tab / h / l", muted),
+        Span::styled(" switch  ", muted),
+    ];
+    if sections.len() > 1 {
+        footer_spans.push(sep.clone());
+        footer_spans.push(Span::styled(format!("1-{}", sections.len()), muted));
+        footer_spans.push(Span::styled(" jump  ", muted));
+    }
+    footer_spans.push(sep);
+    footer_spans.push(Span::styled("esc", muted));
+    footer_spans.push(Span::styled(" close", muted));
+    frame.render_widget(
+        Paragraph::new(Line::from(footer_spans)).alignment(Alignment::Center),
+        footer_area,
+    );
 }
 
 fn render_file_picker(
@@ -1017,9 +1138,15 @@ fn fuzzy_match(text: &str, pattern: &str) -> bool {
     pattern_chars.peek().is_none()
 }
 
-fn calculate_keybindings_visible_height(terminal_height: u16, content_height: u16) -> u16 {
-    let modal_height = (content_height + 4).min(terminal_height * 80 / 100).max(5);
-    modal_height.saturating_sub(2)
+fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
+    let max_rows = keybindings_max_rows(sections);
+    (max_rows + KEYBINDINGS_CHROME_ROWS + 2)
+        .min(terminal_height * 80 / 100)
+        .max(8)
+}
+
+fn calculate_keybindings_visible_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
+    keybindings_modal_height(terminal_height, sections).saturating_sub(KEYBINDINGS_CHROME_ROWS + 2)
 }
 
 #[cfg(test)]
@@ -1056,21 +1183,123 @@ mod tests {
     #[test]
     fn test_the_help_shows_its_longest_row_in_full_when_the_terminal_has_room() {
         let description = "Comment on the selection, the hunk or the file, or reply to a thread";
-        let sections = vec![KeyBindSection {
-            title: "Threads",
-            bindings: vec![
-                KeyBind {
-                    key: "opt+down/k, opt+up/j",
-                    description,
-                },
-                KeyBind {
+        let sections = vec![
+            KeyBindSection {
+                title: "General",
+                bindings: vec![KeyBind {
                     key: "q",
                     description: "Quit",
+                }],
+            },
+            KeyBindSection {
+                title: "Threads",
+                bindings: vec![
+                    KeyBind {
+                        key: "{ / } or opt+up/down",
+                        description,
+                    },
+                    KeyBind {
+                        key: "i",
+                        description: "Reply",
+                    },
+                ],
+            },
+        ];
+        let mut help = Modal::keybindings("Keybindings", sections, 0);
+        let general_screen = drawn_with_editor(&help, &[], None, 120, 20);
+        assert!(general_screen.contains("General"));
+        assert!(general_screen.contains("Threads"));
+        assert!(general_screen.contains("Quit"));
+        assert!(!general_screen.contains(description));
+
+        help.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
+        let threads_screen = drawn_with_editor(&help, &[], None, 120, 20);
+        assert!(threads_screen.contains(description));
+        assert!(!threads_screen.contains("Quit"));
+    }
+
+    #[test]
+    fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
+        let mut select = Modal::select("Pick", vec!["a".into(), "b".into(), "c".into()], 0);
+        select.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
+        assert!(matches!(
+            select.content,
+            ModalContent::Select { selected: 1, .. }
+        ));
+        select.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 20);
+        assert!(matches!(
+            select.content,
+            ModalContent::Select { selected: 0, .. }
+        ));
+
+        let mut picker = Modal::file_picker(
+            "Find File",
+            vec![
+                FilePickerItem {
+                    name: "a.rs".into(),
+                    file_index: 0,
+                    status: FileStatus::Modified,
+                    viewed: false,
+                },
+                FilePickerItem {
+                    name: "b.rs".into(),
+                    file_index: 1,
+                    status: FileStatus::Modified,
+                    viewed: false,
                 },
             ],
-        }];
-        let help = Modal::keybindings("Keybindings", sections);
-        assert!(drawn_with_editor(&help, &[], None, 120, 20).contains(description));
+        );
+        picker.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 20);
+        assert!(matches!(
+            picker.content,
+            ModalContent::FilePicker { selected: 1, .. }
+        ));
+        picker.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL), 20);
+        assert!(matches!(
+            picker.content,
+            ModalContent::FilePicker { selected: 0, .. }
+        ));
+
+        let mut thread = Thread::new(
+            "src/app.rs".into(),
+            AnnotationTarget::File,
+            None,
+            Comment::human(
+                (1..=40)
+                    .map(|n| format!("row {n}"))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                CommentState::Sent,
+            ),
+        );
+        thread
+            .comments
+            .push(Comment::agent("end".into(), "pi".into()));
+        let mut modal = Modal::thread_view(thread.id.clone(), 4, false);
+        drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
+        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
+        modal.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 24);
+        let after_j = match &modal.content {
+            ModalContent::ThreadView(v) => v.scroll,
+            _ => unreachable!(),
+        };
+        assert_eq!(after_j, 1);
+        modal.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 24);
+        modal.handle_input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 24);
+        let after_half = match &modal.content {
+            ModalContent::ThreadView(v) => v.scroll,
+            _ => unreachable!(),
+        };
+        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
+        modal.handle_input(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 24);
+        let after_full = match &modal.content {
+            ModalContent::ThreadView(v) => v.scroll,
+            _ => unreachable!(),
+        };
+        assert!(
+            after_full > after_half,
+            "PageDown ({after_full}) should exceed Ctrl+d ({after_half})"
+        );
     }
 
     #[test]

@@ -829,7 +829,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
     assert_eq!(current_name(&app), "dir/y.rs");
 
-    // Jump via file picker to viewed `dir/x.rs` while filter stays on; `Alt+k` goes to `dir/y.rs`, `Alt+j` does nothing (`a.rs` is viewed).
+    // Jump via file picker to viewed `dir/x.rs` while filter stays on; `}` goes to `dir/y.rs`, `{` does nothing (`a.rs` is viewed).
     let x_idx = app
         .state
         .file_diffs
@@ -838,9 +838,11 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
         .unwrap();
     app.state.select_file_loaded(x_idx, &backend);
     assert!(app.state.unviewed_only);
-    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::ALT), screen);
+    app.handle_event(key(KeyCode::Char('{'), KeyModifiers::NONE), screen);
     assert_eq!(current_name(&app), "dir/x.rs");
-    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+    app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "dir/y.rs");
+    app.handle_event(key(KeyCode::Up, KeyModifiers::ALT), screen);
     assert_eq!(current_name(&app), "dir/y.rs");
 
     // Focus sidebar, mark `dir/y.rs` viewed: `dir` disappears and cursor lands on `m.rs` (does not skip to `z.rs`).
@@ -869,7 +871,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
     assert!(app.state.sidebar_visible.is_empty());
     assert_eq!(app.state.sidebar_h_scroll, 0);
-    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+    app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     let empty_rendered = buffer_text(&terminal);
@@ -1476,4 +1478,291 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("draft discarded")
     );
+}
+
+#[test]
+fn test_standard_navigation_bindings_jk_paging_files_and_search() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    std::fs::write(p.join("b.rs"), "b old\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let updated = base
+        .replace("line 5\n", "needle 5\n")
+        .replace("line 70\n", "needle 70\n");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+    std::fs::write(p.join("b.rs"), "b new\n").unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 24); // diff viewport height = 21
+
+    // Full-file view: `j` scrolls down, `k` scrolls up.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, 1);
+    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, 0);
+
+    // Ctrl+d/u scroll half page (11 rows), while PageDown/PageUp scroll full page (19 rows).
+    app.handle_event(key(KeyCode::Char('d'), KeyModifiers::CONTROL), screen);
+    assert_eq!(app.state.scroll, 11);
+    app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL), screen);
+    assert_eq!(app.state.scroll, 0);
+    app.handle_event(key(KeyCode::PageDown, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, 19);
+    app.handle_event(key(KeyCode::PageUp, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, 0);
+
+    // End / Home jump to bottom / top in diff view.
+    app.handle_event(key(KeyCode::End, KeyModifiers::NONE), screen);
+    assert!(app.state.scroll > 30);
+    app.handle_event(key(KeyCode::Home, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, 0);
+
+    // Active `/` search: `n`/`N` step matches, while Down/Up scroll normally without hijacking.
+    app.handle_event(key(KeyCode::Char('/'), KeyModifiers::NONE), screen);
+    for c in "needle".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.state.update_search_matches();
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    let after_confirm = app.state.scroll;
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, after_confirm + 1);
+    app.handle_event(key(KeyCode::Up, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.scroll, after_confirm);
+    app.handle_event(key(KeyCode::Char('n'), KeyModifiers::NONE), screen);
+    assert!(app.state.scroll > 40);
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(!app.state.search_state.has_query());
+
+    // File switching: `{`/`}` and Alt+Up/Down switch files; Alt+j/k and Ctrl+j/k do not.
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "a.rs"
+    );
+    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::CONTROL), screen);
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "a.rs"
+    );
+    app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "b.rs"
+    );
+    app.handle_event(key(KeyCode::Char('{'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "a.rs"
+    );
+    app.handle_event(key(KeyCode::Down, KeyModifiers::ALT), screen);
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "b.rs"
+    );
+    app.handle_event(key(KeyCode::Up, KeyModifiers::ALT), screen);
+    assert_eq!(
+        app.state.file_diffs[app.state.current_file].filename,
+        "a.rs"
+    );
+
+    // Sidebar: `j` moves down, `k` moves up, `End`/`Home` jump to last/first item.
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_selected, 0);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_selected, 1);
+    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_selected, 0);
+    app.handle_event(key(KeyCode::End, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_selected, 1);
+    app.handle_event(key(KeyCode::Home, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.sidebar_selected, 0);
+}
+
+#[test]
+fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
+    use crate::diff::DiffPanelFocus;
+    use crate::review::AnnotationTarget;
+    use crate::ui::state::LineSelectMode;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    // Modify line 5, delete line 12 (Old-only row), and leave lines 15..=30 unchanged.
+    let updated = base
+        .replace("line 5\n", "line 5 edited\n")
+        .replace("line 12\n", "");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    // Switch to full-file view and enter `v` line-select mode on the focused hunk (line 5).
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    assert_eq!(app.state.selection.panel, DiffPanelFocus::New);
+    assert_eq!(app.state.selection.anchor.line, 4);
+    assert_eq!(app.state.selection.head.line, 4);
+
+    app.draw(&mut terminal).unwrap();
+    let footer_cursor: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(footer_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+
+    // Move down to unchanged line 18 (skipping the Old-only deleted line 12 row on the New panel).
+    for _ in 0..13 {
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    }
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    let selected_row = app.state.selection.head.line;
+    assert_eq!(app.state.selection.anchor.line, selected_row);
+    let selected_new_line = app.state.side_by_side_ref()[selected_row]
+        .line_number(DiffPanelFocus::New)
+        .unwrap();
+    assert_eq!(selected_new_line, 18);
+
+    // Extend range with Shift+J (`J`) across lines 18..=20 and verify footer shows `v single`.
+    app.handle_event(key(KeyCode::Char('J'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Range));
+    app.draw(&mut terminal).unwrap();
+    let footer_range: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(footer_range.contains("v single · tab side · i comment · y copy · esc clear"));
+
+    // Pressing `i` opens comment editor targeting unchanged lines 18..=20 on New and clears selection.
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app.state.line_select.is_none());
+    let editor = app.annotation_editor.as_ref().expect("editor open");
+    assert_eq!(
+        editor.target,
+        AnnotationTarget::LineRange {
+            panel: DiffPanelFocus::New,
+            start_line: 18,
+            end_line: 20,
+        }
+    );
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
+    // Re-enter with `V`, toggle range with `v`, collapse back with `v`, switch to Old with `Tab`, cancel with `Esc`.
+    app.handle_event(key(KeyCode::Char('V'), KeyModifiers::SHIFT), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Range));
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    let head_after_extend = app.state.selection.head.line;
+    assert_ne!(app.state.selection.anchor.line, head_after_extend);
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    assert_eq!(app.state.selection.anchor.line, head_after_extend);
+
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.selection.panel, DiffPanelFocus::Old);
+    app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.selection.panel, DiffPanelFocus::New);
+    app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.selection.panel, DiffPanelFocus::Old);
+
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.state.line_select.is_none());
+    assert!(!app.state.selection.is_active());
+}
+
+#[test]
+fn test_help_modal_opens_on_context_tab_and_switches_categories() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    // From DiffView: `?` opens on Diff tab (index 1).
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 1, .. }
+        })
+    ));
+
+    // Tab / BackTab / h / l / 1-5 switch categories; `?` closes.
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 2, .. }
+        })
+    ));
+    app.handle_event(key(KeyCode::BackTab, KeyModifiers::SHIFT), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 1, .. }
+        })
+    ));
+    app.handle_event(key(KeyCode::Char('5'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 4, .. }
+        })
+    ));
+    app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 0, .. }
+        })
+    ));
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    // From Sidebar: `?` opens on Sidebar tab (index 2).
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { active_tab: 2, .. }
+        })
+    ));
 }

@@ -11,7 +11,7 @@ use crate::diff::{
 use crate::review::{AnnotationTarget, Thread};
 use crate::ui::coordinates::{CursorPosition, Selection, SelectionMode};
 
-use super::{AppState, DiffFocus};
+use super::{AppState, DiffFocus, LineSelectMode};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffNavStop {
@@ -601,6 +601,7 @@ impl AppState {
     pub fn clear_selection(&mut self) {
         self.diff_panel_focus = DiffPanelFocus::None;
         self.selection = Selection::default();
+        self.line_select = None;
         self.is_dragging = false;
     }
 
@@ -617,7 +618,21 @@ impl AppState {
             head: pos,
             mode,
         };
+        self.line_select = None;
         self.is_dragging = true;
+    }
+
+    pub fn start_keyboard_line_select(&mut self, panel: DiffPanelFocus, line: usize) {
+        self.diff_panel_focus = panel;
+        let pos = CursorPosition { line, column: 0 };
+        self.selection = Selection {
+            panel,
+            anchor: pos,
+            head: pos,
+            mode: SelectionMode::Line,
+        };
+        self.line_select = Some(LineSelectMode::Cursor);
+        self.is_dragging = false;
     }
 
     pub fn extend_selection(&mut self, pos: CursorPosition) {
@@ -659,6 +674,28 @@ impl AppState {
             self.diff_focus = self.nav_stops_ref().into_iter().next().map(|s| s.focus);
         }
     }
+}
+
+pub fn adjust_scroll_for_cursor(
+    line: usize,
+    scroll: u16,
+    visible_height: usize,
+    max_scroll: usize,
+) -> u16 {
+    if visible_height == 0 {
+        return scroll;
+    }
+    let margin = 3usize.min(visible_height / 4);
+    let scroll_usize = scroll as usize;
+    let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
+    let new_scroll = if line < scroll_usize + margin {
+        line.saturating_sub(margin)
+    } else if line >= scroll_usize + visible_height.saturating_sub(margin) {
+        line.saturating_sub(visible_height.saturating_sub(margin).saturating_sub(1))
+    } else {
+        scroll_usize
+    };
+    (new_scroll.min(u16::MAX as usize) as u16).min(max_scroll)
 }
 
 pub fn adjust_scroll_to_line(
