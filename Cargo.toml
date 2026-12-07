@@ -46,7 +46,7 @@ dirs = "7.0.0"
 ratatui = "0.30"
 crossterm = "0.29"
 similar = { version = "3.2", features = ["inline", "unicode"] }
-notify = "8.2"
+notify = "9.0"
 tree-sitter = "0.27"
 streaming-iterator = "0.1"
 tree-sitter-highlight = "0.27"
