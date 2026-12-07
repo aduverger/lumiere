@@ -7,7 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use git2::Repository;
-use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
+use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 const GATHERING_TIME: Duration = Duration::from_millis(500);
 
@@ -51,18 +51,18 @@ impl WatchedTree {
 /// the top `.git` folder is watched for commits/checkouts/staging.
 pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)> {
     let (changed_path_tx, changed_path_rx) = mpsc::channel::<PathBuf>();
-    let mut watcher = notify::recommended_watcher(move |result: notify::Result<notify::Event>| {
-        let Ok(event) = result else {
-            return;
-        };
-        // Reloading reads files; ignore access events so reloads do not loop.
-        if matches!(event.kind, EventKind::Access(_)) {
-            return;
-        }
-        for path in event.paths {
-            let _ = changed_path_tx.send(path);
-        }
-    })
+    let mut watcher = RecommendedWatcher::new(
+        move |result: notify::Result<notify::Event>| {
+            let Ok(event) = result else {
+                return;
+            };
+            for path in event.paths {
+                let _ = changed_path_tx.send(path);
+            }
+        },
+        // Exclude access events at the watcher layer so reload reads do not wake or loop.
+        Config::default().with_event_kinds(EventKindMask::CORE),
+    )
     .ok()?;
     let repository = cfg!(target_os = "linux")
         .then(|| Repository::open(root).ok())
