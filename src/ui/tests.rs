@@ -1554,13 +1554,19 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
         "a.rs"
     );
     let scroll_before_dropped = app.state.scroll;
-    app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
-    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::CONTROL), screen);
-    assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
-        "a.rs"
-    );
-    assert_eq!(app.state.scroll, scroll_before_dropped);
+    for (ch, modifier) in [
+        ('k', KeyModifiers::ALT),
+        ('j', KeyModifiers::ALT),
+        ('k', KeyModifiers::CONTROL),
+        ('j', KeyModifiers::CONTROL),
+    ] {
+        app.handle_event(key(KeyCode::Char(ch), modifier), screen);
+        assert_eq!(
+            app.state.file_diffs[app.state.current_file].filename,
+            "a.rs"
+        );
+        assert_eq!(app.state.scroll, scroll_before_dropped);
+    }
     app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.file_diffs[app.state.current_file].filename,
