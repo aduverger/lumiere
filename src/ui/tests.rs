@@ -1548,17 +1548,19 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert!(!app.state.search_state.has_query());
 
-    // File switching: `{`/`}` and Alt+Up/Down switch files; Alt+j/k and Ctrl+j/k do not.
+    // File switching: `{`/`}` and Alt+Up/Down switch files; Alt+j/k and Ctrl+j/k neither switch nor scroll.
     assert_eq!(
         app.state.file_diffs[app.state.current_file].filename,
         "a.rs"
     );
+    let scroll_before_dropped = app.state.scroll;
     app.handle_event(key(KeyCode::Char('k'), KeyModifiers::ALT), screen);
     app.handle_event(key(KeyCode::Char('j'), KeyModifiers::CONTROL), screen);
     assert_eq!(
         app.state.file_diffs[app.state.current_file].filename,
         "a.rs"
     );
+    assert_eq!(app.state.scroll, scroll_before_dropped);
     app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.file_diffs[app.state.current_file].filename,
@@ -1726,6 +1728,39 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert!(app.state.line_select.is_none());
     assert!(!app.state.selection.is_active());
+
+    // With a file-level thread reducing available viewport rows, stepping down in `v` mode keeps the selected line on screen.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.state.add_thread(
+        "a.rs".to_string(),
+        AnnotationTarget::File,
+        "top note 1\ntop note 2\ntop note 3".to_string(),
+    );
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    for _ in 0..16 {
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    }
+    let cursor_row = app.state.selection.head.line;
+    let cursor_text = app.state.side_by_side_ref()[cursor_row]
+        .new_line
+        .as_ref()
+        .unwrap()
+        .1
+        .clone();
+    app.draw(&mut terminal).unwrap();
+    let with_overlay: String = terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(|c| c.symbol())
+        .collect();
+    assert!(
+        with_overlay.contains(&cursor_text),
+        "expected selected line {cursor_text:?} visible below file overlay"
+    );
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
 }
 
 #[test]

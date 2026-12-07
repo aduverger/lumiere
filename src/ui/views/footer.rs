@@ -199,14 +199,6 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
     let has_selection = data.selection.is_active();
     let show_search_footer = !has_selection && data.search_state.has_query();
     let watch_indicator = if data.watching { " watching" } else { "" };
-    let max_filename_len = if has_selection {
-        (data.area_width as usize).saturating_sub(72).min(45)
-    } else if show_search_footer {
-        (data.area_width as usize).saturating_sub(80).min(40)
-    } else {
-        (data.area_width as usize).saturating_sub(60).min(50)
-    };
-    let truncated_filename = truncate_path(data.filename, max_filename_len);
     let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
         " ✓"
     } else {
@@ -228,91 +220,6 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
                 Style::default().fg(t.ui.deleted).bg(bg),
             ),
         ]
-    };
-
-    let left_spans = if let Some(pr) = data.pr_info {
-        let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
-        let base_label = if is_fork {
-            format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
-        } else {
-            format!(" {} ", pr.base_ref)
-        };
-        let head_label = if is_fork {
-            match &pr.head_repo_owner {
-                Some(owner) => format!(" {owner}:{} ", pr.head_ref),
-                None => format!(" {} ", pr.head_ref),
-            }
-        } else {
-            format!(" {} ", pr.head_ref)
-        };
-
-        let mut spans = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                base_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
-            Span::styled(
-                head_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                truncated_filename,
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
-        ];
-        spans.extend(stats_spans);
-        spans
-    } else {
-        let mut spans = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                format!(" {} ", data.commit_ref),
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                truncated_filename,
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
-        ];
-        spans.extend(stats_spans);
-        spans.push(Span::styled(
-            watch_indicator,
-            Style::default().fg(t.ui.modified).bg(bg),
-        ));
-        spans.push(Span::styled(
-            format!(" · {}", data.review.agent),
-            Style::default().fg(t.ui.text_muted).bg(bg),
-        ));
-        if data.review.queued_comments > 0 {
-            spans.push(Span::styled(
-                format!(" · {} queued", data.review.queued_comments),
-                Style::default().fg(t.ui.modified).bg(bg),
-            ));
-        }
-        if data.review.draft_comments > 0 {
-            let noun = if data.review.draft_comments == 1 {
-                "draft"
-            } else {
-                "drafts"
-            };
-            spans.push(Span::styled(
-                format!(" · {} {noun}", data.review.draft_comments),
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ));
-        }
-        spans
     };
 
     let right_spans: Vec<Span> = if has_selection {
@@ -387,9 +294,115 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         ]
     };
 
-    let left_line = Line::from(left_spans);
+    let (left_prefix, left_suffix) = if let Some(pr) = data.pr_info {
+        let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
+        let base_label = if is_fork {
+            format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
+        } else {
+            format!(" {} ", pr.base_ref)
+        };
+        let head_label = if is_fork {
+            match &pr.head_repo_owner {
+                Some(owner) => format!(" {owner}:{} ", pr.head_ref),
+                None => format!(" {} ", pr.head_ref),
+            }
+        } else {
+            format!(" {} ", pr.head_ref)
+        };
+
+        let prefix = vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                base_label,
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
+            Span::styled(
+                head_label,
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+        ];
+        let mut suffix = vec![Span::styled(
+            viewed_indicator,
+            Style::default().fg(t.ui.added).bg(bg),
+        )];
+        suffix.extend(stats_spans);
+        (prefix, suffix)
+    } else {
+        let prefix = vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                format!(" {} ", data.commit_ref),
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+        ];
+        let mut suffix = vec![Span::styled(
+            viewed_indicator,
+            Style::default().fg(t.ui.added).bg(bg),
+        )];
+        suffix.extend(stats_spans);
+        suffix.push(Span::styled(
+            watch_indicator,
+            Style::default().fg(t.ui.modified).bg(bg),
+        ));
+        suffix.push(Span::styled(
+            format!(" · {}", data.review.agent),
+            Style::default().fg(t.ui.text_muted).bg(bg),
+        ));
+        if data.review.queued_comments > 0 {
+            suffix.push(Span::styled(
+                format!(" · {} queued", data.review.queued_comments),
+                Style::default().fg(t.ui.modified).bg(bg),
+            ));
+        }
+        if data.review.draft_comments > 0 {
+            let noun = if data.review.draft_comments == 1 {
+                "draft"
+            } else {
+                "drafts"
+            };
+            suffix.push(Span::styled(
+                format!(" · {} {noun}", data.review.draft_comments),
+                Style::default().fg(t.ui.text_secondary).bg(bg),
+            ));
+        }
+        (prefix, suffix)
+    };
+
     let right_line = Line::from(right_spans);
     let footer_width = footer_area.width as usize;
+    let max_filename_len = if has_selection {
+        let chrome_width: usize = left_prefix
+            .iter()
+            .chain(left_suffix.iter())
+            .map(Span::width)
+            .sum();
+        footer_width
+            .saturating_sub(chrome_width + right_line.width() + 1)
+            .min(45)
+    } else if show_search_footer {
+        (data.area_width as usize).saturating_sub(80).min(40)
+    } else {
+        (data.area_width as usize).saturating_sub(60).min(50)
+    };
+    let truncated_filename = truncate_path(data.filename, max_filename_len);
+
+    let mut left_spans = left_prefix;
+    left_spans.push(Span::styled(
+        truncated_filename,
+        Style::default().fg(t.ui.text_secondary).bg(bg),
+    ));
+    left_spans.extend(left_suffix);
+
+    let left_line = Line::from(left_spans);
     let padding = footer_width
         .saturating_sub(left_line.width() + right_line.width())
         .max(1);
@@ -554,6 +567,17 @@ mod tests {
             120,
         );
         assert!(kb_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+
+        let kb_range_narrow = render_text(
+            SelectionFooter::KeyboardRange {
+                can_switch_side: true,
+            },
+            &empty_search,
+            "origin/main",
+            "alpha/beta/gamma/very_long_filename.rs",
+            100,
+        );
+        assert!(kb_range_narrow.contains("v single · tab side · i comment · y copy · esc clear"));
 
         let kb_range = render_text(
             SelectionFooter::KeyboardRange {

@@ -676,28 +676,6 @@ impl AppState {
     }
 }
 
-pub fn adjust_scroll_for_cursor(
-    line: usize,
-    scroll: u16,
-    visible_height: usize,
-    max_scroll: usize,
-) -> u16 {
-    if visible_height == 0 {
-        return scroll;
-    }
-    let margin = 3usize.min(visible_height / 4);
-    let scroll_usize = scroll as usize;
-    let max_scroll = max_scroll.min(u16::MAX as usize) as u16;
-    let new_scroll = if line < scroll_usize + margin {
-        line.saturating_sub(margin)
-    } else if line >= scroll_usize + visible_height.saturating_sub(margin) {
-        line.saturating_sub(visible_height.saturating_sub(margin).saturating_sub(1))
-    } else {
-        scroll_usize
-    };
-    (new_scroll.min(u16::MAX as usize) as u16).min(max_scroll)
-}
-
 pub fn adjust_scroll_to_line(
     line: usize,
     scroll: u16,

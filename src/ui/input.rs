@@ -21,9 +21,8 @@ use crate::ui::coordinates::{
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::{help_initial_tab, help_sections};
 use crate::ui::state::{
-    adjust_scroll_for_cursor, adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path,
-    thread_row_span, AppState, DiffFocus, FocusedPanel, HunkThreads, LineSelectMode, PendingKey,
-    SidebarItem,
+    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, thread_row_span, AppState,
+    DiffFocus, FocusedPanel, HunkThreads, LineSelectMode, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
@@ -1365,7 +1364,11 @@ impl<'a> App<'a> {
                 self.state.diff_fullscreen = DiffFullscreen::None;
                 self.state.mark_search_dirty();
             }
-            KeyCode::Down | KeyCode::Char('j') => {
+            KeyCode::Down | KeyCode::Char('j')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if self.state.focused_panel == FocusedPanel::Sidebar {
                     if self.state.sidebar_selected + 1 < self.state.sidebar_visible_len() {
                         self.state.sidebar_selected += 1;
@@ -1379,7 +1382,11 @@ impl<'a> App<'a> {
                     self.state.scroll = self.clamp_scroll(target, term_size);
                 }
             }
-            KeyCode::Up | KeyCode::Char('k') => {
+            KeyCode::Up | KeyCode::Char('k')
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
                 if self.state.focused_panel == FocusedPanel::Sidebar {
                     self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
                     ensure_sidebar_visible(
@@ -1687,6 +1694,13 @@ impl<'a> App<'a> {
         LoopAction::Continue
     }
 
+    fn scroll_to_line_select_row(&mut self, row: usize, term_size: Rect) {
+        let current = self.state.scroll as usize;
+        if let Some(target) = self.diff_viewport(term_size).scroll_to_row(row, current) {
+            self.state.scroll = target.min(u16::MAX as usize) as u16;
+        }
+    }
+
     fn enter_line_select(&mut self, visible_height: usize, term_size: Rect) {
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
             return;
@@ -1755,19 +1769,11 @@ impl<'a> App<'a> {
 
         if let Some((panel, row)) = picked {
             self.state.start_keyboard_line_select(panel, row);
-            let next_scroll =
-                adjust_scroll_for_cursor(row, self.state.scroll, visible_height, usize::MAX);
-            self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+            self.scroll_to_line_select_row(row, term_size);
         }
     }
 
-    fn move_line_select(
-        &mut self,
-        target_row: usize,
-        extend_range: bool,
-        visible_height: usize,
-        term_size: Rect,
-    ) {
+    fn move_line_select(&mut self, target_row: usize, extend_range: bool, term_size: Rect) {
         if extend_range {
             self.state.line_select = Some(LineSelectMode::Range);
         }
@@ -1783,17 +1789,10 @@ impl<'a> App<'a> {
             }
             None => return,
         }
-        let next_scroll =
-            adjust_scroll_for_cursor(target_row, self.state.scroll, visible_height, usize::MAX);
-        self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+        self.scroll_to_line_select_row(target_row, term_size);
     }
 
-    fn switch_line_select_panel(
-        &mut self,
-        target_panel: DiffPanelFocus,
-        visible_height: usize,
-        term_size: Rect,
-    ) -> bool {
+    fn switch_line_select_panel(&mut self, target_panel: DiffPanelFocus, term_size: Rect) -> bool {
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
             return false;
         };
@@ -1811,25 +1810,17 @@ impl<'a> App<'a> {
             return false;
         };
         self.state.start_keyboard_line_select(target_panel, row);
-        let next_scroll =
-            adjust_scroll_for_cursor(row, self.state.scroll, visible_height, usize::MAX);
-        self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+        self.scroll_to_line_select_row(row, term_size);
         true
     }
 
-    fn step_line_select(
-        &mut self,
-        delta: isize,
-        extend_range: bool,
-        visible_height: usize,
-        term_size: Rect,
-    ) {
+    fn step_line_select(&mut self, delta: isize, extend_range: bool, term_size: Rect) {
         let panel = self.state.selection.panel;
         let head = self.state.selection.head.line;
         self.state.ensure_cache();
         if let Some(target) = step_selectable_row(self.state.side_by_side_ref(), panel, head, delta)
         {
-            self.move_line_select(target, extend_range, visible_height, term_size);
+            self.move_line_select(target, extend_range, term_size);
         }
     }
 
@@ -1842,7 +1833,7 @@ impl<'a> App<'a> {
         }
     }
 
-    fn jump_line_select_to_edge(&mut self, to_start: bool, visible_height: usize, term_size: Rect) {
+    fn jump_line_select_to_edge(&mut self, to_start: bool, term_size: Rect) {
         let panel = self.state.selection.panel;
         self.state.ensure_cache();
         let rows = self.state.side_by_side_ref();
@@ -1852,7 +1843,7 @@ impl<'a> App<'a> {
             rows.iter().rposition(|row| is_selectable_row(row, panel))
         };
         if let Some(row) = target {
-            self.move_line_select(row, false, visible_height, term_size);
+            self.move_line_select(row, false, term_size);
         }
     }
 
@@ -1883,53 +1874,53 @@ impl<'a> App<'a> {
                 true
             }
             KeyCode::Down | KeyCode::Char('j') if !alt && !ctrl => {
-                self.step_line_select(1, shift, visible_height, term_size);
+                self.step_line_select(1, shift, term_size);
                 true
             }
             KeyCode::Up | KeyCode::Char('k') if !alt && !ctrl => {
-                self.step_line_select(-1, shift, visible_height, term_size);
+                self.step_line_select(-1, shift, term_size);
                 true
             }
             KeyCode::Char('J') if !alt && !ctrl => {
-                self.step_line_select(1, true, visible_height, term_size);
+                self.step_line_select(1, true, term_size);
                 true
             }
             KeyCode::Char('K') if !alt && !ctrl => {
-                self.step_line_select(-1, true, visible_height, term_size);
+                self.step_line_select(-1, true, term_size);
                 true
             }
             KeyCode::Char('d') if ctrl => {
                 let step = visible_height.div_ceil(2) as isize;
-                self.step_line_select(step, false, visible_height, term_size);
+                self.step_line_select(step, false, term_size);
                 true
             }
             KeyCode::Char('u') if ctrl => {
                 let step = -(visible_height.div_ceil(2) as isize);
-                self.step_line_select(step, false, visible_height, term_size);
+                self.step_line_select(step, false, term_size);
                 true
             }
             KeyCode::PageDown => {
                 let step = visible_height.saturating_sub(2).max(1) as isize;
-                self.step_line_select(step, false, visible_height, term_size);
+                self.step_line_select(step, false, term_size);
                 true
             }
             KeyCode::PageUp => {
                 let step = -(visible_height.saturating_sub(2).max(1) as isize);
-                self.step_line_select(step, false, visible_height, term_size);
+                self.step_line_select(step, false, term_size);
                 true
             }
             KeyCode::Home => {
-                self.jump_line_select_to_edge(true, visible_height, term_size);
+                self.jump_line_select_to_edge(true, term_size);
                 true
             }
             KeyCode::End | KeyCode::Char('G') => {
-                self.jump_line_select_to_edge(false, visible_height, term_size);
+                self.jump_line_select_to_edge(false, term_size);
                 true
             }
             KeyCode::Char('g') => {
                 if self.state.pending_key == PendingKey::G {
                     self.state.pending_key = PendingKey::None;
-                    self.jump_line_select_to_edge(true, visible_height, term_size);
+                    self.jump_line_select_to_edge(true, term_size);
                 } else {
                     self.state.pending_key = PendingKey::G;
                 }
@@ -1937,13 +1928,13 @@ impl<'a> App<'a> {
             }
             KeyCode::Tab => {
                 let other = other_diff_panel(panel);
-                self.switch_line_select_panel(other, visible_height, term_size)
+                self.switch_line_select_panel(other, term_size)
             }
             KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
-                self.switch_line_select_panel(DiffPanelFocus::Old, visible_height, term_size)
+                self.switch_line_select_panel(DiffPanelFocus::Old, term_size)
             }
             KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
-                self.switch_line_select_panel(DiffPanelFocus::New, visible_height, term_size)
+                self.switch_line_select_panel(DiffPanelFocus::New, term_size)
             }
             _ => false,
         }
