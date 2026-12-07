@@ -136,28 +136,21 @@ fn selection_hint_spans(
     let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
     let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
     let mut spans = Vec::new();
-    match selection {
-        SelectionFooter::None => return spans,
-        SelectionFooter::Mouse => {}
-        SelectionFooter::KeyboardCursor { can_switch_side } => {
-            spans.push(Span::styled("v", key_style));
-            spans.push(Span::styled(" range", muted_style));
+    if matches!(selection, SelectionFooter::None) {
+        return spans;
+    }
+    if let Some((toggle_label, can_switch_side)) = match selection {
+        SelectionFooter::KeyboardCursor { can_switch_side } => Some((" range", can_switch_side)),
+        SelectionFooter::KeyboardRange { can_switch_side } => Some((" single", can_switch_side)),
+        SelectionFooter::None | SelectionFooter::Mouse => None,
+    } {
+        spans.push(Span::styled("v", key_style));
+        spans.push(Span::styled(toggle_label, muted_style));
+        spans.push(Span::styled(" · ", muted_style));
+        if can_switch_side {
+            spans.push(Span::styled("tab", key_style));
+            spans.push(Span::styled(" side", muted_style));
             spans.push(Span::styled(" · ", muted_style));
-            if can_switch_side {
-                spans.push(Span::styled("tab", key_style));
-                spans.push(Span::styled(" side", muted_style));
-                spans.push(Span::styled(" · ", muted_style));
-            }
-        }
-        SelectionFooter::KeyboardRange { can_switch_side } => {
-            spans.push(Span::styled("v", key_style));
-            spans.push(Span::styled(" single", muted_style));
-            spans.push(Span::styled(" · ", muted_style));
-            if can_switch_side {
-                spans.push(Span::styled("tab", key_style));
-                spans.push(Span::styled(" side", muted_style));
-                spans.push(Span::styled(" · ", muted_style));
-            }
         }
     }
     spans.extend([

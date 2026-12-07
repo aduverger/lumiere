@@ -396,10 +396,7 @@ pub fn thread_at_cursor<'a>(
                     return None;
                 };
                 let hunk_start = *state.hunks_ref().get(*hunk_idx)?;
-                let other_side = match panel {
-                    DiffPanelFocus::Old => DiffPanelFocus::New,
-                    _ => DiffPanelFocus::Old,
-                };
+                let other_side = other_diff_panel(*panel);
                 let (start_line, end_line) =
                     hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
                 let other_side_of_hunk = AnnotationTarget::LineRange {
@@ -1633,28 +1630,10 @@ impl<'a> App<'a> {
                     }
                 }
             }
-            KeyCode::Home => {
-                if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_selected = 0;
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
-                } else {
-                    self.state.scroll = 0;
-                }
-            }
+            KeyCode::Home => self.jump_to_top(term_size.height),
             KeyCode::Char('g') => {
                 if self.state.pending_key == PendingKey::G {
-                    if self.state.focused_panel == FocusedPanel::Sidebar {
-                        self.state.sidebar_selected = 0;
-                        ensure_sidebar_visible(
-                            &mut self.state,
-                            term_size.height.saturating_sub(5) as usize,
-                        );
-                    } else {
-                        self.state.scroll = 0;
-                    }
+                    self.jump_to_top(term_size.height);
                     self.state.pending_key = PendingKey::None;
                 } else {
                     self.state.pending_key = PendingKey::G;
@@ -1854,6 +1833,29 @@ impl<'a> App<'a> {
         }
     }
 
+    fn jump_to_top(&mut self, term_height: u16) {
+        if self.state.focused_panel == FocusedPanel::Sidebar {
+            self.state.sidebar_selected = 0;
+            ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+        } else {
+            self.state.scroll = 0;
+        }
+    }
+
+    fn jump_line_select_to_edge(&mut self, to_start: bool, visible_height: usize, term_size: Rect) {
+        let panel = self.state.selection.panel;
+        self.state.ensure_cache();
+        let rows = self.state.side_by_side_ref();
+        let target = if to_start {
+            rows.iter().position(|row| is_selectable_row(row, panel))
+        } else {
+            rows.iter().rposition(|row| is_selectable_row(row, panel))
+        };
+        if let Some(row) = target {
+            self.move_line_select(row, false, visible_height, term_size);
+        }
+    }
+
     fn handle_line_select_key(
         &mut self,
         key: KeyEvent,
@@ -1917,41 +1919,17 @@ impl<'a> App<'a> {
                 true
             }
             KeyCode::Home => {
-                self.state.ensure_cache();
-                if let Some(first) = self
-                    .state
-                    .side_by_side_ref()
-                    .iter()
-                    .position(|row| is_selectable_row(row, panel))
-                {
-                    self.move_line_select(first, false, visible_height, term_size);
-                }
+                self.jump_line_select_to_edge(true, visible_height, term_size);
                 true
             }
             KeyCode::End | KeyCode::Char('G') => {
-                self.state.ensure_cache();
-                if let Some(last) = self
-                    .state
-                    .side_by_side_ref()
-                    .iter()
-                    .rposition(|row| is_selectable_row(row, panel))
-                {
-                    self.move_line_select(last, false, visible_height, term_size);
-                }
+                self.jump_line_select_to_edge(false, visible_height, term_size);
                 true
             }
             KeyCode::Char('g') => {
                 if self.state.pending_key == PendingKey::G {
                     self.state.pending_key = PendingKey::None;
-                    self.state.ensure_cache();
-                    if let Some(first) = self
-                        .state
-                        .side_by_side_ref()
-                        .iter()
-                        .position(|row| is_selectable_row(row, panel))
-                    {
-                        self.move_line_select(first, false, visible_height, term_size);
-                    }
+                    self.jump_line_select_to_edge(true, visible_height, term_size);
                 } else {
                     self.state.pending_key = PendingKey::G;
                 }

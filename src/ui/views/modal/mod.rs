@@ -1143,6 +1143,7 @@ fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -
     (max_rows + KEYBINDINGS_CHROME_ROWS + 2)
         .min(terminal_height * 80 / 100)
         .max(8)
+        .min(terminal_height)
 }
 
 fn calculate_keybindings_visible_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
