@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.5](https://github.com/aduverger/lumiere/compare/v0.2.4...v0.2.5) - 2026-12-07
+
+### Other
+
+- *(watcher)* filter out access events with notify EventKindMask::CORE ([#127](https://github.com/aduverger/lumiere/pull/127))
+- *(deps)* bump notify from 8.2.2 to 9.0.0 ([#126](https://github.com/aduverger/lumiere/pull/126))
+- *(deps)* bump the minor-and-patch group with 2 updates ([#125](https://github.com/aduverger/lumiere/pull/125))
+- Fix Rust version badge link in README
+
 ## [0.2.4](https://github.com/aduverger/lumiere/compare/v0.2.3...v0.2.4) - 2026-12-04
 
 ### Added
