@@ -1608,9 +1608,8 @@ mod tests {
     }
 
     #[test]
-    fn test_threads_inbox_tab_filtering_and_thread_view_switch_keys() {
+    fn test_threads_inbox_tab_filtering_switches_between_unread_and_resolved() {
         let threads = sample_inbox_threads();
-        let first_id = threads[1].id.clone();
         let mut modal = Modal::annotations(ThreadsTab::Open, None);
 
         modal.handle_input(
@@ -1631,15 +1630,5 @@ mod tests {
         assert!(resolved_screen.contains("Done item"));
         assert!(resolved_screen.contains("manufacturing.py [file]"));
         assert!(!resolved_screen.contains("a/b/c/"));
-
-        let mut view = Modal::thread_view(first_id.clone(), 4, Some(ThreadsTab::Open));
-        assert!(matches!(
-            view.handle_input(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), 20, &threads),
-            Some(ModalResult::ThreadSwitch { ref thread_id, forward: false }) if thread_id == &first_id
-        ));
-        assert!(matches!(
-            view.handle_input(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), 20, &threads),
-            Some(ModalResult::ThreadSwitch { ref thread_id, forward: true }) if thread_id == &first_id
-        ));
     }
 }

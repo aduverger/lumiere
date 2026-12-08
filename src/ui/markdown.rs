@@ -1133,4 +1133,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn test_comment_header_uses_harness_color_for_agent_replies() {
+        let t = theme::Theme::lumiere_dark();
+        let comment = Comment::agent("looks good".to_string(), "antigravity".to_string());
+        let rows = render_comment_rows(&comment, "src/a.rs", 40, 4, &t);
+        assert_eq!(rows[0][0].content, "antigravity");
+        assert_eq!(rows[0][0].style.fg, Some(t.agent_color("antigravity")));
+        assert_ne!(rows[0][0].style.fg, Some(t.ui.added));
+    }
 }
