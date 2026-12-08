@@ -791,7 +791,7 @@ impl App<'_> {
                 .collect();
             (ids, Vec::new())
         };
-        if listed.len() <= 1 {
+        if listed.is_empty() || (listed.len() == 1 && listed[0] == current_id) {
             return;
         }
         let next_idx = match listed.iter().position(|id| id == current_id) {

@@ -2001,4 +2001,12 @@ fn test_thread_view_from_unread_tab_switches_only_within_unread_batch() {
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(open_id(&app), read_thread);
     assert_eq!(app.state.unread_thread_count(), 0);
+
+    // Resolving one of two remaining open threads still allows `]` to advance to the last one.
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_b);
+    app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_a);
 }

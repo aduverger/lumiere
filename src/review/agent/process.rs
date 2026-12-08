@@ -288,7 +288,7 @@ impl ProcessSnapshot {
         let mut visited = HashSet::from([start_pid]);
         let mut current = by_pid.get(&start_pid).map(|entry| entry.ppid)?;
 
-        while current > 1 && visited.insert(current) {
+        while current > 0 && visited.insert(current) {
             let entry = by_pid.get(&current)?;
             if let Some(agent) = agent_from_cmdline(&entry.args) {
                 return Some(agent);
@@ -494,13 +494,16 @@ mod tests {
 
         let nested = ProcessSnapshot::parse(
             "\
-  10      1 pts/0    Ss   -zsh
+   1      0 pts/0    Ss+  claude --resume
+  10      1 pts/0    S+   /bin/bash -c lumiere thread reply
+  11     10 pts/0    R+   lumiere thread reply 1a2b --body ok
   20     10 pts/0    Sl+  agy --session test
   30     20 pts/0    S+   /bin/bash -c lumiere thread reply
   40     30 pts/0    R+   lumiere thread reply 1a2b --body ok
   50     50 pts/1    S    self-cycle
 ",
         );
+        assert_eq!(nested.ancestor_agent(11), Some("claude-code"));
         assert_eq!(nested.ancestor_agent(40), Some("antigravity"));
         assert_eq!(nested.ancestor_agent(50), None);
     }

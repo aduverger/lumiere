@@ -180,12 +180,15 @@ impl Thread {
             .any(|comment| comment.author == Author::Agent)
     }
 
-    pub fn last_activity_at(&self) -> u64 {
+    pub fn latest_comment(&self) -> Option<&Comment> {
         self.comments
             .iter()
-            .map(|comment| comment.created_at)
-            .max()
-            .unwrap_or(self.created_at)
+            .max_by_key(|comment| comment.created_at)
+    }
+
+    pub fn last_activity_at(&self) -> u64 {
+        self.latest_comment()
+            .map_or(self.created_at, |comment| comment.created_at)
     }
 
     pub fn mark_read(&mut self) -> bool {

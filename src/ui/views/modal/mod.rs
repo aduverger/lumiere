@@ -1631,4 +1631,58 @@ mod tests {
         assert!(resolved_screen.contains("manufacturing.py [file]"));
         assert!(!resolved_screen.contains("a/b/c/"));
     }
+
+    #[test]
+    fn test_threads_inbox_mouse_scroll_persists_and_draft_does_not_mask_newer_reply() {
+        let mut threads: Vec<Thread> = (0..6)
+            .map(|i| {
+                let mut t = Thread::new(
+                    format!("src/f{i}.rs"),
+                    AnnotationTarget::File,
+                    None,
+                    Comment::human(format!("Topic {i:02}"), CommentState::Sent),
+                );
+                t.created_at = 100 + i as u64;
+                t.comments[0].created_at = 100 + i as u64;
+                t
+            })
+            .collect();
+
+        // Thread 5 has an older trailing draft and a newer unread agent reply inserted before it.
+        let mut draft = Comment::human("wip draft".to_string(), CommentState::Draft);
+        draft.created_at = 200;
+        threads[5].comments.push(draft);
+        let mut reply = Comment::agent("fresh answer".to_string(), "pi".to_string());
+        reply.created_at = 500;
+        threads[5].add_agent_reply(reply);
+
+        let mut modal = Modal::annotations(ThreadsTab::Open, None);
+        let initial = drawn_with_editor(&modal, &threads, None, 100, 14);
+        assert!(initial.contains("Topic 05"));
+        assert!(initial.contains("pi: fresh answer"));
+        assert!(!initial.contains("you: wip draft"));
+        assert!(!initial.contains("Topic 00"));
+
+        let wheel = |kind| MouseEvent {
+            kind,
+            column: 50,
+            row: 7,
+            modifiers: KeyModifiers::NONE,
+        };
+        for _ in 0..4 {
+            assert!(modal.handle_mouse(wheel(MouseEventKind::ScrollDown), 100, 14));
+        }
+        let scrolled = drawn_with_editor(&modal, &threads, None, 100, 14);
+        assert!(scrolled.contains("Topic 00"));
+        assert!(!scrolled.contains("Topic 05"));
+
+        // Keyboard navigation resumes following selection back into view.
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            14,
+            &threads,
+        );
+        let after_key = drawn_with_editor(&modal, &threads, None, 100, 14);
+        assert!(after_key.contains("Topic 04"));
+    }
 }

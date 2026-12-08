@@ -101,6 +101,7 @@ pub struct ThreadsListState {
     pub selected_id: Option<String>,
     pub fallback_index: usize,
     pub scroll: Cell<usize>,
+    pub follow_selection: Cell<bool>,
     pub last_visible_cards: Cell<usize>,
     pub last_max_scroll: Cell<usize>,
 }
@@ -112,6 +113,7 @@ impl ThreadsListState {
             selected_id,
             fallback_index: 0,
             scroll: Cell::new(0),
+            follow_selection: Cell::new(true),
             last_visible_cards: Cell::new(MAX_DEFAULT_CARDS),
             last_max_scroll: Cell::new(0),
         }
@@ -149,6 +151,7 @@ impl ThreadsListState {
         if let Some(thread) = listed.get(index) {
             self.selected_id = Some(thread.id.clone());
             self.fallback_index = index;
+            self.follow_selection.set(true);
         }
     }
 
@@ -157,6 +160,7 @@ impl ThreadsListState {
         self.selected_id = None;
         self.fallback_index = 0;
         self.scroll.set(0);
+        self.follow_selection.set(true);
     }
 
     pub fn handle_input(&mut self, key: KeyEvent, threads: &[Thread]) -> Option<ModalResult> {
@@ -263,10 +267,12 @@ impl ThreadsListState {
         match mouse.kind {
             MouseEventKind::ScrollDown => {
                 self.scroll.set((self.scroll.get() + 1).min(max_scroll));
+                self.follow_selection.set(false);
                 true
             }
             MouseEventKind::ScrollUp => {
                 self.scroll.set(self.scroll.get().saturating_sub(1));
+                self.follow_selection.set(false);
                 true
             }
             _ => false,
@@ -339,11 +345,13 @@ impl ThreadsListState {
         let visible_cards = ((body_area.height as usize + 1) / CARD_STRIDE).max(1);
         let max_scroll = listed.len().saturating_sub(visible_cards);
         let mut scroll = self.scroll.get().min(max_scroll);
-        if let Some(sel) = selected_idx {
-            if sel < scroll {
-                scroll = sel;
-            } else if sel >= scroll + visible_cards {
-                scroll = sel + 1 - visible_cards;
+        if self.follow_selection.get() {
+            if let Some(sel) = selected_idx {
+                if sel < scroll {
+                    scroll = sel;
+                } else if sel >= scroll + visible_cards {
+                    scroll = sel + 1 - visible_cards;
+                }
             }
         }
         self.scroll.set(scroll);
@@ -605,9 +613,9 @@ fn build_top_line(thread: &Thread, ctx: &CardCtx<'_>) -> Line<'static> {
     for (label, style) in right_status_tags(thread, t) {
         right_spans.push(Span::styled(format!(" {label} "), ctx.style(style)));
     }
-    if let Some(last) = thread.comments.last() {
+    if let Some(latest) = thread.latest_comment() {
         right_spans.push(Span::styled(
-            format!(" {} ", last.format_time()),
+            format!(" {} ", latest.format_time()),
             ctx.style(Style::default().fg(t.ui.text_muted)),
         ));
     }
@@ -663,8 +671,8 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
             spans.push(Span::styled(count_text, muted));
             used += count_w;
         }
-        if let Some(last) = thread.comments.last() {
-            append_latest_reply(&mut spans, &mut used, last, ctx);
+        if let Some(latest) = thread.latest_comment() {
+            append_latest_reply(&mut spans, &mut used, latest, ctx);
         }
     } else if let Some(anchor) = thread
         .anchor_text
