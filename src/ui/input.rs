@@ -219,10 +219,6 @@ fn find_sbs_index_for_line(
         .position(|dl| dl.line_number(panel) == Some(line_num))
 }
 
-pub fn threads_modal(active_tab: ThreadsTab, selected_thread: Option<&str>) -> Modal {
-    Modal::annotations(active_tab, selected_thread.map(ToString::to_string))
-}
-
 pub fn agent_picker(agent: &AgentLink) -> Modal {
     agent_picker_with_selection(agent, None)
 }
@@ -428,7 +424,7 @@ pub fn close_deleted_thread_modal(
     }
     let closed_id = view.thread_id.clone();
     let reopen_tab = view.return_to_tab.filter(|_| !state.threads.is_empty());
-    *active_modal = reopen_tab.map(|tab| threads_modal(tab, None));
+    *active_modal = reopen_tab.map(|tab| Modal::annotations(tab, None));
     if annotation_editor
         .as_ref()
         .and_then(|e| e.thread_id.as_deref())
@@ -448,7 +444,7 @@ pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
         }
         _ => None,
     };
-    *active_modal = reopen.map(|(tab, id)| threads_modal(tab, Some(&id)));
+    *active_modal = reopen.map(|(tab, id)| Modal::annotations(tab, Some(id)));
 }
 
 impl App<'_> {
@@ -1752,7 +1748,7 @@ impl App<'_> {
                 None => self.set_notice("no thread here"),
             },
             KeyCode::Char('I') if !self.state.threads.is_empty() => {
-                self.active_modal = Some(threads_modal(ThreadsTab::Open, None));
+                self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
             }
             KeyCode::Char('r') => self.state.needs_reload = true,
             KeyCode::Char('R') => {
@@ -2438,7 +2434,7 @@ mod tests {
             AnnotationTarget::File,
             "second".to_string(),
         );
-        let mut list = threads_modal(ThreadsTab::Open, Some(&second_id));
+        let mut list = Modal::annotations(ThreadsTab::Open, Some(second_id.clone()));
 
         let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         let Some(ModalResult::AnnotationToggleResolved { annotation_id }) =
@@ -2458,7 +2454,7 @@ mod tests {
         assert_eq!(resolved[0].id, second_id);
 
         // Enter opens thread view with current tab, g jumps, m toggles read, y/o are unbound.
-        let mut open_modal = threads_modal(ThreadsTab::Open, None);
+        let mut open_modal = Modal::annotations(ThreadsTab::Open, None);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
             open_modal.handle_input(enter, 40, &state.threads),

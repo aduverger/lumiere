@@ -208,17 +208,18 @@ impl Theme {
 
     pub fn agent_color(&self, author_name: &str) -> Color {
         let trimmed = author_name.trim();
-        let canonical = crate::review::agent::canonical_agent_name(trimmed);
-        let lowered = canonical.map_or_else(|| trimmed.to_ascii_lowercase(), str::to_string);
-        match lowered.as_str() {
-            "" | "agent" | "pi" => self.ui.added,
-            "antigravity" => self.syntax.function,
-            "claude-code" => self.syntax.label,
-            "codex" => self.syntax.function_macro,
-            "opencode" => self.syntax.string,
-            "hermes" => self.syntax.keyword,
-            "grok" | "grok-build" => self.syntax.number,
-            other => {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("agent") {
+            return self.ui.added;
+        }
+        match crate::review::agent::canonical_agent_name(trimmed) {
+            Some("pi") => self.ui.added,
+            Some("antigravity") => self.syntax.function,
+            Some("claude-code") => self.syntax.label,
+            Some("codex") => self.syntax.function_macro,
+            Some("opencode") => self.syntax.string,
+            Some("hermes") => self.syntax.keyword,
+            Some("grok" | "grok-build") => self.syntax.number,
+            _ => {
                 let palette = [
                     self.ui.added,
                     self.syntax.function,
@@ -228,8 +229,9 @@ impl Theme {
                     self.syntax.keyword,
                     self.syntax.number,
                 ];
-                let hash = other.bytes().fold(0usize, |acc, byte| {
-                    acc.wrapping_mul(31).wrapping_add(usize::from(byte))
+                let hash = trimmed.bytes().fold(0usize, |acc, byte| {
+                    acc.wrapping_mul(31)
+                        .wrapping_add(usize::from(byte.to_ascii_lowercase()))
                 });
                 palette[hash % palette.len()]
             }

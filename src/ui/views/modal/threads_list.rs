@@ -428,10 +428,12 @@ fn render_footer_hints(
 ) {
     let muted = Style::default().fg(t.ui.text_muted);
     let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
-    let read_action = match selected_thread {
-        Some(thread) if thread.has_unread() => " read  ",
-        Some(thread) if !thread.resolved && thread.has_agent_reply() => " unread  ",
-        _ => " read  ",
+    let read_action = if selected_thread
+        .is_some_and(|thread| !thread.has_unread() && !thread.resolved && thread.has_agent_reply())
+    {
+        " unread  "
+    } else {
+        " read  "
     };
     let footer_text = Line::from(vec![
         Span::styled("enter", muted),
@@ -472,34 +474,32 @@ fn first_non_empty_line(text: &str) -> &str {
         .unwrap_or("")
 }
 
-fn trailing_segments(path: &str, count: usize) -> String {
-    let parts: Vec<&str> = path.split('/').collect();
-    let start = parts.len().saturating_sub(count);
-    parts[start..].join("/")
+fn suffix<'a>(parts: &'a [&'a str], take: usize) -> &'a [&'a str] {
+    &parts[parts.len().saturating_sub(take)..]
 }
 
 fn disambiguated_paths(threads: &[Thread]) -> HashMap<String, String> {
-    let unique: Vec<&str> = threads
+    let unique: Vec<(&str, Vec<&str>)> = threads
         .iter()
         .map(|thread| thread.filename.as_str())
         .collect::<HashSet<_>>()
         .into_iter()
+        .map(|path| (path, path.split('/').collect()))
         .collect();
     let mut resolved = HashMap::with_capacity(unique.len());
-    for &path in &unique {
-        let segments = path.split('/').count();
-        let mut chosen = path.to_string();
-        for take in 1..=segments {
-            let candidate = trailing_segments(path, take);
-            let collides = unique
-                .iter()
-                .any(|&other| other != path && trailing_segments(other, take) == candidate);
+    for (path, parts) in &unique {
+        let mut chosen = (*path).to_string();
+        for take in 1..=parts.len() {
+            let candidate = suffix(parts, take);
+            let collides = unique.iter().any(|(other, other_parts)| {
+                other != path && suffix(other_parts, take) == candidate
+            });
             if !collides {
-                chosen = candidate;
+                chosen = candidate.join("/");
                 break;
             }
         }
-        resolved.insert(path.to_string(), chosen);
+        resolved.insert((*path).to_string(), chosen);
     }
     resolved
 }
@@ -537,6 +537,30 @@ fn right_status_tags(thread: &Thread, t: &Theme) -> Vec<(&'static str, Style)> {
     tags
 }
 
+struct CardCtx<'a> {
+    width: usize,
+    is_selected: bool,
+    theme: &'a Theme,
+}
+
+impl CardCtx<'_> {
+    fn style(&self, base: Style) -> Style {
+        if self.is_selected {
+            base.bg(self.theme.ui.selection_bg)
+        } else {
+            base
+        }
+    }
+
+    fn gutter(&self) -> Span<'static> {
+        if self.is_selected {
+            Span::styled("▌", self.style(Style::default().fg(self.theme.ui.accent)))
+        } else {
+            Span::raw(" ")
+        }
+    }
+}
+
 fn build_card_lines(
     thread: &Thread,
     short_file: &str,
@@ -544,60 +568,55 @@ fn build_card_lines(
     is_selected: bool,
     t: &Theme,
 ) -> [Line<'static>; CARD_HEIGHT] {
-    let row_bg = is_selected.then_some(t.ui.selection_bg);
-    let with_bg = |style: Style| row_bg.map_or(style, |bg| style.bg(bg));
-    let gutter = if is_selected {
-        Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
-    } else {
-        Span::raw(" ")
+    let ctx = CardCtx {
+        width,
+        is_selected,
+        theme: t,
     };
-
-    let top = build_top_line(thread, width, is_selected, &gutter, with_bg, t);
-    let bottom = build_bottom_line(thread, short_file, width, is_selected, &gutter, with_bg, t);
-    [top, bottom]
+    [
+        build_top_line(thread, &ctx),
+        build_bottom_line(thread, short_file, &ctx),
+    ]
 }
 
-fn build_top_line(
-    thread: &Thread,
-    width: usize,
-    is_selected: bool,
-    gutter: &Span<'static>,
-    with_bg: impl Fn(Style) -> Style,
-    t: &Theme,
-) -> Line<'static> {
+fn build_top_line(thread: &Thread, ctx: &CardCtx<'_>) -> Line<'static> {
+    let t = ctx.theme;
+    let gutter = ctx.gutter();
     let unread = thread.has_unread();
     let (glyph, glyph_style) = if unread {
-        ("● ", with_bg(Style::default().fg(t.ui.accent).bold()))
+        ("● ", ctx.style(Style::default().fg(t.ui.accent).bold()))
     } else if thread.resolved {
-        ("✓ ", with_bg(Style::default().fg(t.ui.added)))
+        ("✓ ", ctx.style(Style::default().fg(t.ui.added)))
     } else if thread.awaiting_agent() {
-        ("◷ ", with_bg(Style::default().fg(t.ui.modified)))
+        ("◷ ", ctx.style(Style::default().fg(t.ui.modified)))
     } else {
-        ("○ ", with_bg(Style::default().fg(t.ui.text_muted)))
+        ("○ ", ctx.style(Style::default().fg(t.ui.text_muted)))
     };
 
-    let subject_style = if unread || is_selected {
-        with_bg(Style::default().fg(t.ui.text_primary).bold())
+    let subject_style = if unread || ctx.is_selected {
+        ctx.style(Style::default().fg(t.ui.text_primary).bold())
     } else if thread.resolved {
-        with_bg(Style::default().fg(t.ui.text_muted))
+        ctx.style(Style::default().fg(t.ui.text_muted))
     } else {
-        with_bg(Style::default().fg(t.ui.text_secondary))
+        ctx.style(Style::default().fg(t.ui.text_secondary))
     };
 
     let mut right_spans: Vec<Span<'static>> = Vec::new();
     for (label, style) in right_status_tags(thread, t) {
-        right_spans.push(Span::styled(format!(" {label} "), with_bg(style)));
+        right_spans.push(Span::styled(format!(" {label} "), ctx.style(style)));
     }
     if let Some(last) = thread.comments.last() {
         right_spans.push(Span::styled(
             format!(" {} ", last.format_time()),
-            with_bg(Style::default().fg(t.ui.text_muted)),
+            ctx.style(Style::default().fg(t.ui.text_muted)),
         ));
     }
     let right_width: usize = right_spans.iter().map(Span::width).sum();
 
     let left_prefix_width = gutter.width() + Span::raw(glyph).width();
-    let subject_budget = width.saturating_sub(left_prefix_width + right_width + 1);
+    let subject_budget = ctx
+        .width
+        .saturating_sub(left_prefix_width + right_width + 1);
     let raw_subject = thread
         .comments
         .first()
@@ -605,40 +624,34 @@ fn build_top_line(
     let subject = truncate_with_ellipsis(raw_subject, subject_budget);
 
     let used = left_prefix_width + Span::raw(&subject).width() + right_width;
-    let pad = width.saturating_sub(used);
+    let pad = ctx.width.saturating_sub(used);
 
     let mut spans = vec![
-        gutter.clone(),
+        gutter,
         Span::styled(glyph, glyph_style),
         Span::styled(subject, subject_style),
-        Span::styled(" ".repeat(pad), with_bg(Style::default())),
+        Span::styled(" ".repeat(pad), ctx.style(Style::default())),
     ];
     spans.extend(right_spans);
     Line::from(spans)
 }
 
-fn build_bottom_line(
-    thread: &Thread,
-    short_file: &str,
-    width: usize,
-    is_selected: bool,
-    gutter: &Span<'static>,
-    with_bg: impl Fn(Style) -> Style,
-    t: &Theme,
-) -> Line<'static> {
-    let muted = with_bg(Style::default().fg(t.ui.text_muted));
-    let loc_style = if is_selected {
-        with_bg(Style::default().fg(t.ui.text_secondary))
+fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Line<'static> {
+    let t = ctx.theme;
+    let gutter = ctx.gutter();
+    let muted = ctx.style(Style::default().fg(t.ui.text_muted));
+    let loc_style = if ctx.is_selected {
+        ctx.style(Style::default().fg(t.ui.text_secondary))
     } else {
         muted
     };
 
-    let mut spans: Vec<Span<'static>> = vec![gutter.clone(), Span::styled("  ", muted)];
     let mut used = gutter.width() + 2;
-    let remaining = |used: usize| width.saturating_sub(used + 1);
+    let mut spans: Vec<Span<'static>> = vec![gutter, Span::styled("  ", muted)];
+    let remaining = |used: usize| ctx.width.saturating_sub(used + 1);
 
     let raw_loc = format_thread_location(thread, short_file);
-    let loc_cap = (width * 45 / 100).max(16).min(remaining(used));
+    let loc_cap = (ctx.width * 45 / 100).max(16).min(remaining(used));
     let loc = truncate_with_ellipsis(&raw_loc, loc_cap);
     used += Span::raw(&loc).width();
     spans.push(Span::styled(loc, loc_style));
@@ -651,7 +664,7 @@ fn build_bottom_line(
             used += count_w;
         }
         if let Some(last) = thread.comments.last() {
-            append_latest_reply(&mut spans, &mut used, width, last, is_selected, &with_bg, t);
+            append_latest_reply(&mut spans, &mut used, last, ctx);
         }
     } else if let Some(anchor) = thread
         .anchor_text
@@ -670,9 +683,9 @@ fn build_bottom_line(
         }
     }
 
-    let pad = width.saturating_sub(used);
+    let pad = ctx.width.saturating_sub(used);
     if pad > 0 {
-        spans.push(Span::styled(" ".repeat(pad), with_bg(Style::default())));
+        spans.push(Span::styled(" ".repeat(pad), ctx.style(Style::default())));
     }
     Line::from(spans)
 }
@@ -680,14 +693,12 @@ fn build_bottom_line(
 fn append_latest_reply(
     spans: &mut Vec<Span<'static>>,
     used: &mut usize,
-    width: usize,
     last: &crate::review::Comment,
-    is_selected: bool,
-    with_bg: &impl Fn(Style) -> Style,
-    t: &Theme,
+    ctx: &CardCtx<'_>,
 ) {
-    let muted = with_bg(Style::default().fg(t.ui.text_muted));
-    let avail = width.saturating_sub(*used + 1);
+    let t = ctx.theme;
+    let muted = ctx.style(Style::default().fg(t.ui.text_muted));
+    let avail = ctx.width.saturating_sub(*used + 1);
     let sep = " · ";
     let sep_w = Span::raw(sep).width();
     if avail <= sep_w + 3 {
@@ -709,15 +720,15 @@ fn append_latest_reply(
     spans.push(Span::styled(sep, muted));
     spans.push(Span::styled(
         author_label,
-        with_bg(Style::default().fg(author_color)),
+        ctx.style(Style::default().fg(author_color)),
     ));
     *used += sep_w + author_w;
 
-    let body_avail = width.saturating_sub(*used + 1);
+    let body_avail = ctx.width.saturating_sub(*used + 1);
     if body_avail > 0 {
         let preview = truncate_with_ellipsis(first_non_empty_line(&last.body), body_avail);
-        let preview_style = if is_selected {
-            with_bg(Style::default().fg(t.ui.text_secondary))
+        let preview_style = if ctx.is_selected {
+            ctx.style(Style::default().fg(t.ui.text_secondary))
         } else {
             muted
         };
