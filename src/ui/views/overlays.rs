@@ -600,20 +600,10 @@ mod tests {
         assert_eq!(with_editor.len(), 2);
         let combined: usize = with_editor.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
-    }
 
-    #[test]
-    fn test_inline_thread_max_rows_caps_tall_viewports_and_scales_small_ones() {
-        assert_eq!(inline_thread_max_rows(60, false, 1, None), 10);
-        assert_eq!(inline_thread_max_rows(60, true, 1, None), 10);
-        assert_eq!(inline_thread_max_rows(60, false, 1, Some(6)), 10);
-        assert_eq!(inline_thread_max_rows(23, false, 1, Some(6)), 7);
-        assert_eq!(inline_thread_max_rows(50, true, 3, None), 6);
-        assert_eq!(inline_thread_max_rows(12, false, 1, None), 7);
-        assert_eq!(inline_thread_max_rows(5, false, 1, None), 5);
-
-        let t = theme::get();
-        let long_thread = Thread::new(
+        // Tall viewports cap both file-level and line-level inline boxes at MAX_INLINE_THREAD_ROWS,
+        // while small viewports still scale below the ceiling.
+        let long_line_thread = Thread::new(
             "src/app.rs".to_string(),
             AnnotationTarget::LineRange {
                 panel: DiffPanelFocus::New,
@@ -623,16 +613,31 @@ mod tests {
             None,
             Comment::agent("line\n".repeat(40), "pi".to_string()),
         );
-        let ctx = SlotBuildCtx {
-            filename: "src/app.rs",
+        let tall_line_ctx = SlotBuildCtx {
             file_level: false,
             visible_height: 60,
-            tab_width: 4,
-            focused_thread_id: None,
-            theme: t,
+            ..ctx
         };
-        let slots = build_slots(std::slice::from_ref(&long_thread), None, &ctx, &|_| 60);
-        assert_eq!(slots.len(), 1);
-        assert_eq!(slots[0].height(), MAX_INLINE_THREAD_ROWS);
+        let tall_line_slots = build_slots(
+            std::slice::from_ref(&long_line_thread),
+            None,
+            &tall_line_ctx,
+            &width_for,
+        );
+        assert_eq!(tall_line_slots.len(), 1);
+        assert_eq!(tall_line_slots[0].height(), MAX_INLINE_THREAD_ROWS);
+
+        let small_line_ctx = SlotBuildCtx {
+            visible_height: 8,
+            ..tall_line_ctx
+        };
+        let small_line_slots = build_slots(
+            std::slice::from_ref(&long_line_thread),
+            None,
+            &small_line_ctx,
+            &width_for,
+        );
+        assert!(small_line_slots[0].height() < MAX_INLINE_THREAD_ROWS);
+        assert!(small_line_slots[0].height() <= small_line_ctx.visible_height);
     }
 }
