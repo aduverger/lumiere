@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Review diffs in the terminal and discuss them live with your coding agent.</strong>
+  <strong>A diff-native interface to your coding agent session. Continue the discussion directly on the lines that changed.</strong>
 </p>
 
 <p align="center">
