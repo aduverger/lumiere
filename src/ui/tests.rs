@@ -2098,3 +2098,82 @@ fn test_hunk_and_search_navigation_scroll_past_annotations() {
         "`n` must scroll match onto screen despite annotations"
     );
 }
+
+#[test]
+fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
+    use crate::review::{Comment, CommentState, ReviewStore, ReviewTarget};
+
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let state_dir = TempDir::new().unwrap();
+    let store = ReviewStore::in_state_dir(
+        state_dir.path(),
+        backend.repository_common_dir(),
+        ReviewTarget::branch("main"),
+    );
+    app.state.open_review_store(store.clone(), Some(&backend));
+    let screen = Rect::new(0, 0, 110, 28);
+
+    let (thread_id, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::File,
+        "Check this".into(),
+        CommentState::Sent,
+    );
+
+    let mut tracker = ProgramStatusTracker::new();
+    let mut tty = Vec::new();
+
+    // Starts idle with no unread replies.
+    tracker.sync(&mut tty, app.program_status()).unwrap();
+    assert_eq!(tty, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+
+    // Agent reply persisted out-of-band flips status to done after background reload.
+    let add_reply = |body: &str| {
+        store
+            .update(None, |review| {
+                review
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == thread_id)
+                    .unwrap()
+                    .add_agent_reply(Comment::agent(body.into(), "pi".into()));
+            })
+            .unwrap();
+    };
+    add_reply("Looks good");
+    app.poll_background_updates();
+    tty.clear();
+    tracker.sync(&mut tty, app.program_status()).unwrap();
+    assert_eq!(
+        String::from_utf8(tty.clone()).unwrap(),
+        ProgramStatus::UnreadReplies(1).format_osc_7501()
+    );
+
+    // Opening the thread via `I` -> Enter marks it read and transitions back to idle.
+    app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    tty.clear();
+    tracker.sync(&mut tty, app.program_status()).unwrap();
+    assert_eq!(tty, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+
+    // A follow-up reply while the ThreadView modal is open stays idle (auto-read).
+    add_reply("Follow-up note");
+    app.poll_background_updates();
+    tty.clear();
+    tracker.sync(&mut tty, app.program_status()).unwrap();
+    assert!(tty.is_empty());
+
+    // Terminal restoration emits OSC 7501 clear.
+    let mut restored = Vec::new();
+    restore_writer(&mut restored);
+    assert!(
+        restored
+            .windows(b"\x1b]7501;state=clear\x1b\\".len())
+            .any(|window| window == b"\x1b]7501;state=clear\x1b\\"),
+        "expected OSC 7501 clear sequence during terminal restore"
+    );
+}
