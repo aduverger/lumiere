@@ -61,7 +61,7 @@ pub fn generate_stripe_pattern(width: usize) -> String {
     "╱".repeat(width)
 }
 
-pub fn pad_line_bg<'a>(mut spans: Vec<Span<'a>>, target_width: usize, bg: Color) -> Vec<Span<'a>> {
+pub fn pad_line_bg(mut spans: Vec<Span<'_>>, target_width: usize, bg: Color) -> Vec<Span<'_>> {
     let current: usize = spans.iter().map(|s| s.content.chars().count()).sum();
     if current < target_width {
         spans.push(Span::styled(
@@ -156,13 +156,13 @@ pub fn segments_to_emphasis_ranges(segments: &[InlineSegment]) -> Vec<(usize, us
 fn is_muted_color(color: Color) -> bool {
     match color {
         Color::Rgb(r, g, b) => {
-            let luminance = (r as u32 * 299 + g as u32 * 587 + b as u32 * 114) / 1000;
+            let luminance = (u32::from(r) * 299 + u32::from(g) * 587 + u32::from(b) * 114) / 1000;
             let max = r.max(g).max(b);
             let min = r.min(g).min(b);
             let saturation = if max == 0 {
                 0
             } else {
-                (max - min) as u32 * 100 / max as u32
+                u32::from(max - min) * 100 / u32::from(max)
             };
             luminance < 140 || (luminance < 180 && saturation < 30)
         }
@@ -292,9 +292,12 @@ pub fn blend_with_selection(base: Color) -> Color {
     let tint = t.diff.selection_tint;
     match (base, tint) {
         (Color::Rgb(br, bg, bb), Color::Rgb(sr, sg, sb)) => {
-            let r = ((br as f32) * (1.0 - SELECTION_ALPHA) + (sr as f32) * SELECTION_ALPHA) as u8;
-            let g = ((bg as f32) * (1.0 - SELECTION_ALPHA) + (sg as f32) * SELECTION_ALPHA) as u8;
-            let b = ((bb as f32) * (1.0 - SELECTION_ALPHA) + (sb as f32) * SELECTION_ALPHA) as u8;
+            let r =
+                (f32::from(br) * (1.0 - SELECTION_ALPHA) + f32::from(sr) * SELECTION_ALPHA) as u8;
+            let g =
+                (f32::from(bg) * (1.0 - SELECTION_ALPHA) + f32::from(sg) * SELECTION_ALPHA) as u8;
+            let b =
+                (f32::from(bb) * (1.0 - SELECTION_ALPHA) + f32::from(sb) * SELECTION_ALPHA) as u8;
             Color::Rgb(r, g, b)
         }
         _ => tint,
@@ -332,11 +335,11 @@ pub fn get_selection_range_for_line(
 }
 
 #[inline]
-pub fn apply_selection_to_spans<'a>(
-    spans: Vec<Span<'a>>,
+pub fn apply_selection_to_spans(
+    spans: Vec<Span<'_>>,
     selection_range: Option<(usize, usize)>,
     default_bg: Color,
-) -> Vec<Span<'a>> {
+) -> Vec<Span<'_>> {
     let Some((sel_start, sel_end)) = selection_range else {
         return spans;
     };

@@ -103,14 +103,9 @@ impl DiffPaneGeometry {
         match target {
             AnnotationTarget::File => {
                 let render_area = self.old_area.or(self.new_area).unwrap_or(self.main_area);
-                let width = if is_side_by_side {
-                    self.old_area
-                        .unwrap()
-                        .width
-                        .saturating_add(self.new_area.unwrap().width)
-                        .saturating_sub(2)
-                } else {
-                    render_area.width.saturating_sub(2)
+                let width = match (self.old_area, self.new_area) {
+                    (Some(old), Some(new)) => old.width.saturating_add(new.width).saturating_sub(2),
+                    _ => render_area.width.saturating_sub(2),
                 };
                 OverlayRenderTarget {
                     x: render_area.x + 1,
@@ -143,17 +138,14 @@ impl DiffPaneGeometry {
 
     pub fn old_row_target_width(&self) -> usize {
         self.old_area
-            .map(|a| (a.width as usize).saturating_sub(2))
-            .unwrap_or(0)
+            .map_or(0, |a| (a.width as usize).saturating_sub(2))
     }
 
     pub fn new_row_target_width(&self) -> usize {
-        self.new_area
-            .map(|a| {
-                let borders = if self.old_area.is_some() { 1 } else { 2 };
-                (a.width as usize).saturating_sub(borders)
-            })
-            .unwrap_or(0)
+        self.new_area.map_or(0, |a| {
+            let borders = if self.old_area.is_some() { 1 } else { 2 };
+            (a.width as usize).saturating_sub(borders)
+        })
     }
 }
 
@@ -162,6 +154,68 @@ struct EditorAnchor {
     end_row: usize,
     slots_before_editor: usize,
     editor_height: usize,
+}
+
+fn collect_viewport_overlays(
+    state: &AppState,
+    editor: Option<&AnnotationEditor<'_>>,
+    diff: Option<&crate::diff::FileDiff>,
+    geometry: &DiffPaneGeometry,
+    viewport_height: usize,
+) -> (usize, Vec<(usize, usize)>, Option<EditorAnchor>) {
+    let Some(diff) = diff.filter(|d| !d.is_binary) else {
+        return (0, Vec::new(), None);
+    };
+    let rows = state.side_by_side_ref();
+    let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
+        || state.threads.iter().any(|t| t.filename == diff.filename);
+    if !has_overlays || rows.is_empty() {
+        return (0, Vec::new(), None);
+    }
+
+    let t = theme::get();
+    let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
+    let file_ctx = SlotBuildCtx {
+        filename: &diff.filename,
+        file_level: true,
+        visible_height: viewport_height,
+        tab_width: state.settings.tab_width,
+        focused_thread_id: None,
+        theme: t,
+    };
+    let line_ctx = SlotBuildCtx {
+        file_level: false,
+        ..file_ctx
+    };
+    let file_slots = build_slots(&state.threads, editor, &file_ctx, &slot_width);
+    let line_slots = build_slots(&state.threads, editor, &line_ctx, &slot_width);
+    let file_slots_height_total = file_slots_height(&file_slots);
+
+    let mut row_overlay_heights: Vec<(usize, usize)> = Vec::new();
+    let mut editor_anchor = None;
+    for slot in &line_slots {
+        let Some(row_idx) = find_thread_anchor_row(rows, slot.target()) else {
+            continue;
+        };
+        let slot_h = slot.height();
+        let entry_pos = row_overlay_heights
+            .iter()
+            .position(|(r, _)| *r == row_idx)
+            .unwrap_or_else(|| {
+                row_overlay_heights.push((row_idx, 0));
+                row_overlay_heights.len() - 1
+            });
+        if matches!(slot, OverlaySlot::Editor(_)) {
+            editor_anchor = Some(EditorAnchor {
+                end_row: row_idx,
+                slots_before_editor: row_overlay_heights[entry_pos].1,
+                editor_height: slot_h,
+            });
+        }
+        row_overlay_heights[entry_pos].1 += slot_h;
+    }
+
+    (file_slots_height_total, row_overlay_heights, editor_anchor)
 }
 
 pub struct DiffViewport<'a> {
@@ -191,56 +245,8 @@ impl<'a> DiffViewport<'a> {
         );
         let viewport_height = geometry.viewport_height();
 
-        let mut file_slots_height_total = 0;
-        let mut row_overlay_heights: Vec<(usize, usize)> = Vec::new();
-        let mut editor_anchor = None;
-
-        if let Some(diff) = diff.filter(|d| !d.is_binary) {
-            let rows = state.side_by_side_ref();
-            let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
-                || state.threads.iter().any(|t| t.filename == diff.filename);
-            if has_overlays && !rows.is_empty() {
-                let t = theme::get();
-                let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
-                let file_ctx = SlotBuildCtx {
-                    filename: &diff.filename,
-                    file_level: true,
-                    visible_height: viewport_height,
-                    tab_width: state.settings.tab_width,
-                    focused_thread_id: None,
-                    theme: t,
-                };
-                let line_ctx = SlotBuildCtx {
-                    file_level: false,
-                    ..file_ctx
-                };
-                let file_slots = build_slots(&state.threads, editor, &file_ctx, &slot_width);
-                let line_slots = build_slots(&state.threads, editor, &line_ctx, &slot_width);
-                file_slots_height_total = file_slots_height(&file_slots);
-
-                for slot in &line_slots {
-                    if let Some(row_idx) = find_thread_anchor_row(rows, slot.target()) {
-                        let slot_h = slot.height();
-                        let entry = if let Some(entry) =
-                            row_overlay_heights.iter_mut().find(|(r, _)| *r == row_idx)
-                        {
-                            entry
-                        } else {
-                            row_overlay_heights.push((row_idx, 0));
-                            row_overlay_heights.last_mut().unwrap()
-                        };
-                        if matches!(slot, OverlaySlot::Editor(_)) {
-                            editor_anchor = Some(EditorAnchor {
-                                end_row: row_idx,
-                                slots_before_editor: entry.1,
-                                editor_height: slot_h,
-                            });
-                        }
-                        entry.1 += slot_h;
-                    }
-                }
-            }
-        }
+        let (file_slots_height_total, row_overlay_heights, editor_anchor) =
+            collect_viewport_overlays(state, editor, diff, &geometry, viewport_height);
 
         Self {
             state,
@@ -539,10 +545,19 @@ mod tests {
         state
     }
 
+    fn numbered_lines(count: usize) -> String {
+        use std::fmt::Write;
+        let mut out = String::new();
+        for n in 1..=count {
+            let _ = writeln!(out, "line {n}");
+        }
+        out
+    }
+
     #[test]
     fn test_max_scroll_accounts_for_viewport_overlays_near_eof_wrapping_and_stacked_mode() {
         // 10-line file fits completely in a 30-row terminal (viewport height 27).
-        let short_text: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        let short_text = numbered_lines(10);
         let short_state = state_with_lines(&short_text, &short_text);
         let screen = Rect::new(0, 0, 120, 30);
         let short_vp = DiffViewport::new(&short_state, None, screen);
@@ -550,7 +565,7 @@ mod tests {
         assert_eq!(short_vp.max_scroll(), 0);
 
         // 100-line file without overlays leaves BOTTOM_OVERSCROLL (5) rows at EOF.
-        let long_text: String = (1..=100).map(|n| format!("line {n}\n")).collect();
+        let long_text = numbered_lines(100);
         let mut state = state_with_lines(&long_text, &long_text);
         let base_max = DiffViewport::new(&state, None, screen).max_scroll();
         assert_eq!(base_max, 100 - (27 - BOTTOM_OVERSCROLL));
@@ -741,7 +756,7 @@ mod tests {
 
     #[test]
     fn test_scroll_to_thread_frames_anchored_lines_and_box_or_stays_put_when_visible() {
-        let text: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+        let text = numbered_lines(80);
         let mut state = state_with_lines(&text, &text);
         let screen = Rect::new(0, 0, 120, 26); // viewport_height = 23
 

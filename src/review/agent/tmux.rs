@@ -321,6 +321,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-pane tmux fixture table covering ordering and filtering"
+    )]
     fn test_lists_orders_and_filters_tmux_panes_rejecting_shells_dead_and_self() {
         let panes = vec![
             parse_pane_line(&pane_line([

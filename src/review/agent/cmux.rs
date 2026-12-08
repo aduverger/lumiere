@@ -3,7 +3,7 @@
 
 use std::cmp::Reverse;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
@@ -131,6 +131,40 @@ fn collect_workspace_cwds(value: &Value, cwds: &mut HashMap<String, PathBuf>) {
     }
 }
 
+fn parse_surface(
+    surface: &Value,
+    workspace_title: &str,
+    workspace_selected: bool,
+    workspace_cwd: &Path,
+) -> Option<CmuxSurface> {
+    let id = json_str(surface, "id");
+    let surface_ref = json_str(surface, "ref");
+    if id.is_empty() && surface_ref.is_empty() {
+        return None;
+    }
+    let cwd = [
+        json_str(surface, "cwd"),
+        json_str(surface, "current_directory"),
+    ]
+    .into_iter()
+    .find(|dir| !dir.is_empty())
+    .map_or_else(|| workspace_cwd.to_path_buf(), PathBuf::from);
+    let raw_tty = json_str(surface, "tty");
+    let tty = (!raw_tty.is_empty()).then_some(raw_tty);
+    Some(CmuxSurface {
+        id,
+        surface_ref,
+        surface_type: json_str(surface, "type"),
+        title: json_str(surface, "title"),
+        workspace_title: workspace_title.to_string(),
+        workspace_selected,
+        cwd,
+        tty,
+        focused: surface["focused"].as_bool().unwrap_or(false),
+        selected: surface["selected"].as_bool().unwrap_or(false),
+    })
+}
+
 fn surfaces_from_tree(tree: &Value, workspace_cwds: &HashMap<String, PathBuf>) -> Vec<CmuxSurface> {
     let mut surfaces = Vec::new();
     for window in tree["windows"].as_array().into_iter().flatten() {
@@ -149,37 +183,19 @@ fn surfaces_from_tree(tree: &Value, workspace_cwds: &HashMap<String, PathBuf>) -
                 })
                 .unwrap_or_default();
 
-            for pane in workspace["panes"].as_array().into_iter().flatten() {
-                for surface in pane["surfaces"].as_array().into_iter().flatten() {
-                    let id = json_str(surface, "id");
-                    let surface_ref = json_str(surface, "ref");
-                    if id.is_empty() && surface_ref.is_empty() {
-                        continue;
-                    }
-                    let surface_cwd = [
-                        json_str(surface, "cwd"),
-                        json_str(surface, "current_directory"),
-                    ]
-                    .into_iter()
-                    .find(|dir| !dir.is_empty())
-                    .map(PathBuf::from)
-                    .unwrap_or_else(|| workspace_cwd.clone());
-                    let tty = {
-                        let raw = json_str(surface, "tty");
-                        (!raw.is_empty()).then_some(raw)
-                    };
-                    surfaces.push(CmuxSurface {
-                        id,
-                        surface_ref,
-                        surface_type: json_str(surface, "type"),
-                        title: json_str(surface, "title"),
-                        workspace_title: workspace_title.clone(),
-                        workspace_selected,
-                        cwd: surface_cwd,
-                        tty,
-                        focused: surface["focused"].as_bool().unwrap_or(false),
-                        selected: surface["selected"].as_bool().unwrap_or(false),
-                    });
+            let pane_surfaces = workspace["panes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|pane| pane["surfaces"].as_array().into_iter().flatten());
+            for surface in pane_surfaces {
+                if let Some(parsed) = parse_surface(
+                    surface,
+                    &workspace_title,
+                    workspace_selected,
+                    &workspace_cwd,
+                ) {
+                    surfaces.push(parsed);
                 }
             }
         }
@@ -377,6 +393,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "JSON fixture table covering cmux tree parsing and filtering"
+    )]
     fn test_parses_cmux_tree_and_workspace_cwds_and_filters_agents() {
         let tree_json = serde_json::json!({
             "windows": [

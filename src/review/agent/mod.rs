@@ -262,7 +262,7 @@ pub enum AgentHostKind {
     Zellij,
     /// cmux multiplexer (macOS)
     Cmux,
-    /// Kitty terminal emulator (requires listen_on and allow_remote_control)
+    /// Kitty terminal emulator (requires `listen_on` and `allow_remote_control`)
     Kitty,
     /// iTerm2 terminal emulator (macOS)
     Iterm2,

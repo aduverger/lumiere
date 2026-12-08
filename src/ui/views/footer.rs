@@ -166,71 +166,88 @@ fn selection_hint_spans(
     spans
 }
 
-pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
-    let t = theme::get();
+fn render_search_input_footer(
+    frame: &mut Frame,
+    footer_area: Rect,
+    search_state: &SearchState,
+    t: &theme::Theme,
+) {
     let bg = t.ui.bg;
-
-    if data.search_state.is_active() {
-        let prefix = match data.search_state.mode {
-            SearchMode::InputForward => "/",
-            SearchMode::Inactive => "",
-        };
-        let mut spans = vec![
-            Span::styled(prefix, Style::default().fg(t.ui.accent).bg(bg)),
-            Span::styled(
-                &data.search_state.query,
-                Style::default().fg(t.ui.text_primary).bg(bg),
-            ),
-            Span::styled("_", Style::default().fg(t.ui.text_muted).bg(bg)),
-        ];
-        let used_width: usize = spans.iter().map(Span::width).sum();
-        let remaining_width = (footer_area.width as usize).saturating_sub(used_width);
-        if remaining_width > 0 {
-            spans.push(Span::styled(
-                " ".repeat(remaining_width),
-                Style::default().bg(bg),
-            ));
-        }
-        let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(bg));
-        frame.render_widget(footer, footer_area);
-        return;
+    let prefix = match search_state.mode {
+        SearchMode::InputForward => "/",
+        SearchMode::Inactive => "",
+    };
+    let mut spans = vec![
+        Span::styled(prefix, Style::default().fg(t.ui.accent).bg(bg)),
+        Span::styled(
+            &search_state.query,
+            Style::default().fg(t.ui.text_primary).bg(bg),
+        ),
+        Span::styled("_", Style::default().fg(t.ui.text_muted).bg(bg)),
+    ];
+    let used_width: usize = spans.iter().map(Span::width).sum();
+    let remaining_width = (footer_area.width as usize).saturating_sub(used_width);
+    if remaining_width > 0 {
+        spans.push(Span::styled(
+            " ".repeat(remaining_width),
+            Style::default().bg(bg),
+        ));
     }
+    let footer = Paragraph::new(Line::from(spans)).style(Style::default().bg(bg));
+    frame.render_widget(footer, footer_area);
+}
 
-    let has_selection = data.selection.is_active();
-    let show_search_footer = !has_selection && data.search_state.has_query();
-    let watch_indicator = if data.watching { " watching" } else { "" };
-    let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
-        " ✓"
-    } else {
-        ""
-    };
+fn footer_focus_label(focus: FooterFocus) -> String {
+    match focus {
+        FooterFocus::Hunks { focused, total } => {
+            let noun = if total == 1 { "hunk" } else { "hunks" };
+            match focused {
+                Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
+                None => format!("({total} {noun}) "),
+            }
+        }
+        FooterFocus::Threads { focused, total } => {
+            let noun = if total == 1 { "thread" } else { "threads" };
+            match focused {
+                Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
+                None => format!("({total} {noun}) "),
+            }
+        }
+        FooterFocus::Mixed {
+            focused,
+            hunks,
+            threads,
+        } => match focused {
+            Some((idx, kind)) => {
+                let total = hunks + threads;
+                let kind_label = match kind {
+                    StopKind::Hunk => "hunk",
+                    StopKind::Thread => "thread",
+                };
+                format!("({}/{total} · {kind_label}) ", idx + 1)
+            }
+            None => {
+                let h_noun = if hunks == 1 { "hunk" } else { "hunks" };
+                let t_noun = if threads == 1 { "thread" } else { "threads" };
+                format!("({hunks} {h_noun} · {threads} {t_noun}) ")
+            }
+        },
+        FooterFocus::ResolvedThread => "(resolved thread) ".to_string(),
+    }
+}
 
-    let stats_spans: Vec<Span> = if show_search_footer {
-        vec![]
-    } else {
-        vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                format!("+{}", data.line_stats_added),
-                Style::default().fg(t.ui.added).bg(bg),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                format!("-{}", data.line_stats_removed),
-                Style::default().fg(t.ui.deleted).bg(bg),
-            ),
-        ]
-    };
-
-    let right_spans: Vec<Span> = if has_selection {
+fn footer_right_spans<'a>(
+    data: &'a FooterData<'a>,
+    has_selection: bool,
+    show_search_footer: bool,
+    t: &theme::Theme,
+) -> Vec<Span<'a>> {
+    let bg = t.ui.bg;
+    if has_selection {
         selection_hint_spans(data.selection, t, bg)
     } else if show_search_footer {
         let match_count = data.search_state.match_count();
-        let current_idx = data
-            .search_state
-            .current_match_index()
-            .map(|i| i + 1)
-            .unwrap_or(0);
+        let current_idx = data.search_state.current_match_index().map_or(0, |i| i + 1);
         let search_info = if match_count > 0 {
             format!(
                 "[{current_idx}/{match_count}] /{} ",
@@ -252,49 +269,28 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Style::default().fg(t.ui.accent).bg(bg),
         )]
     } else {
-        let focus_label = match data.focus {
-            FooterFocus::Hunks { focused, total } => {
-                let noun = if total == 1 { "hunk" } else { "hunks" };
-                match focused {
-                    Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
-                    None => format!("({total} {noun}) "),
-                }
-            }
-            FooterFocus::Threads { focused, total } => {
-                let noun = if total == 1 { "thread" } else { "threads" };
-                match focused {
-                    Some(idx) => format!("({}/{total} {noun}) ", idx + 1),
-                    None => format!("({total} {noun}) "),
-                }
-            }
-            FooterFocus::Mixed {
-                focused,
-                hunks,
-                threads,
-            } => match focused {
-                Some((idx, kind)) => {
-                    let total = hunks + threads;
-                    let kind_label = match kind {
-                        StopKind::Hunk => "hunk",
-                        StopKind::Thread => "thread",
-                    };
-                    format!("({}/{total} · {kind_label}) ", idx + 1)
-                }
-                None => {
-                    let h_noun = if hunks == 1 { "hunk" } else { "hunks" };
-                    let t_noun = if threads == 1 { "thread" } else { "threads" };
-                    format!("({hunks} {h_noun} · {threads} {t_noun}) ")
-                }
-            },
-            FooterFocus::ResolvedThread => "(resolved thread) ".to_string(),
-        };
         vec![
-            Span::styled(focus_label, Style::default().fg(t.ui.text_muted).bg(bg)),
+            Span::styled(
+                footer_focus_label(data.focus),
+                Style::default().fg(t.ui.text_muted).bg(bg),
+            ),
             Span::styled(" ? help ", Style::default().fg(t.ui.text_muted).bg(bg)),
         ]
-    };
+    }
+}
 
-    let (left_prefix, left_suffix) = if let Some(pr) = data.pr_info {
+fn footer_left_chrome<'a>(
+    data: &'a FooterData<'a>,
+    stats_spans: Vec<Span<'a>>,
+    t: &theme::Theme,
+) -> (Vec<Span<'a>>, Vec<Span<'a>>) {
+    let bg = t.ui.bg;
+    let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
+        " ✓"
+    } else {
+        ""
+    };
+    if let Some(pr) = data.pr_info {
         let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
         let base_label = if is_fork {
             format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
@@ -332,50 +328,84 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
             Style::default().fg(t.ui.added).bg(bg),
         )];
         suffix.extend(stats_spans);
-        (prefix, suffix)
-    } else {
-        let prefix = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                format!(" {} ", data.commit_ref),
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-        ];
-        let mut suffix = vec![Span::styled(
-            viewed_indicator,
-            Style::default().fg(t.ui.added).bg(bg),
-        )];
-        suffix.extend(stats_spans);
+        return (prefix, suffix);
+    }
+
+    let watch_indicator = if data.watching { " watching" } else { "" };
+    let prefix = vec![
+        Span::styled(" ", Style::default().bg(bg)),
+        Span::styled(
+            format!(" {} ", data.commit_ref),
+            Style::default()
+                .fg(t.ui.text_secondary)
+                .bg(t.ui.surface_raised),
+        ),
+        Span::styled(" ", Style::default().bg(bg)),
+    ];
+    let mut suffix = vec![Span::styled(
+        viewed_indicator,
+        Style::default().fg(t.ui.added).bg(bg),
+    )];
+    suffix.extend(stats_spans);
+    suffix.push(Span::styled(
+        watch_indicator,
+        Style::default().fg(t.ui.modified).bg(bg),
+    ));
+    suffix.push(Span::styled(
+        format!(" · {}", data.review.agent),
+        Style::default().fg(t.ui.text_muted).bg(bg),
+    ));
+    if data.review.queued_comments > 0 {
         suffix.push(Span::styled(
-            watch_indicator,
+            format!(" · {} queued", data.review.queued_comments),
             Style::default().fg(t.ui.modified).bg(bg),
         ));
+    }
+    if data.review.draft_comments > 0 {
+        let noun = if data.review.draft_comments == 1 {
+            "draft"
+        } else {
+            "drafts"
+        };
         suffix.push(Span::styled(
-            format!(" · {}", data.review.agent),
-            Style::default().fg(t.ui.text_muted).bg(bg),
+            format!(" · {} {noun}", data.review.draft_comments),
+            Style::default().fg(t.ui.text_secondary).bg(bg),
         ));
-        if data.review.queued_comments > 0 {
-            suffix.push(Span::styled(
-                format!(" · {} queued", data.review.queued_comments),
-                Style::default().fg(t.ui.modified).bg(bg),
-            ));
-        }
-        if data.review.draft_comments > 0 {
-            let noun = if data.review.draft_comments == 1 {
-                "draft"
-            } else {
-                "drafts"
-            };
-            suffix.push(Span::styled(
-                format!(" · {} {noun}", data.review.draft_comments),
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ));
-        }
-        (prefix, suffix)
+    }
+    (prefix, suffix)
+}
+
+pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: &FooterData) {
+    let t = theme::get();
+    let bg = t.ui.bg;
+
+    if data.search_state.is_active() {
+        render_search_input_footer(frame, footer_area, data.search_state, t);
+        return;
+    }
+
+    let has_selection = data.selection.is_active();
+    let show_search_footer = !has_selection && data.search_state.has_query();
+
+    let stats_spans: Vec<Span> = if show_search_footer {
+        vec![]
+    } else {
+        vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                format!("+{}", data.line_stats_added),
+                Style::default().fg(t.ui.added).bg(bg),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                format!("-{}", data.line_stats_removed),
+                Style::default().fg(t.ui.deleted).bg(bg),
+            ),
+        ]
     };
+
+    let right_spans = footer_right_spans(data, has_selection, show_search_footer, t);
+    let (left_prefix, left_suffix) = footer_left_chrome(data, stats_spans, t);
 
     let right_line = Line::from(right_spans);
     let footer_width = footer_area.width as usize;
@@ -454,7 +484,7 @@ mod tests {
                 render_footer(
                     frame,
                     frame.area(),
-                    FooterData {
+                    &FooterData {
                         filename: "src/lib.rs",
                         commit_ref: "main",
                         pr_info: None,
@@ -478,6 +508,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "renders and asserts multiple footer selection layouts"
+    )]
     fn test_footer_shows_selection_actions_while_selection_is_active() {
         let active_search = SearchState {
             query: "needle".to_string(),
@@ -504,7 +538,7 @@ mod tests {
                     render_footer(
                         frame,
                         frame.area(),
-                        FooterData {
+                        &FooterData {
                             filename,
                             commit_ref,
                             pr_info: None,
@@ -530,7 +564,7 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .map(|c| c.symbol())
+                .map(buffer::Cell::symbol)
                 .collect()
         };
 

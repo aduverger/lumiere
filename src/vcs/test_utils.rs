@@ -1,6 +1,6 @@
 //! Shared test utilities for VCS tests.
 //!
-//! Provides RepoGuard and JjRepoGuard for creating temporary test repositories.
+//! Provides `RepoGuard` and `JjRepoGuard` for creating temporary test repositories.
 
 use std::env;
 use std::fs;
@@ -27,7 +27,7 @@ pub fn make_temp_dir(prefix: &str) -> PathBuf {
         .as_nanos();
     let dir = env::temp_dir().join(format!("{}-{}-{}", prefix, std::process::id(), nanos));
     fs::create_dir_all(&dir)
-        .unwrap_or_else(|e| panic!("failed to create temp dir at {:?}: {}", dir, e));
+        .unwrap_or_else(|e| panic!("failed to create temp dir at {dir:?}: {e}"));
     dir
 }
 
@@ -35,9 +35,7 @@ pub fn make_temp_dir(prefix: &str) -> PathBuf {
 /// Supports common operations: init, config, add, commit, checkout, log.
 /// For unsupported operations, falls back to CLI.
 pub fn git(dir: &Path, args: &[&str]) {
-    if args.is_empty() {
-        panic!("git() called with empty args");
-    }
+    assert!(!args.is_empty(), "git() called with empty args");
 
     match args[0] {
         "init" => {
@@ -122,8 +120,7 @@ pub fn git(dir: &Path, args: &[&str]) {
         }
         _ => {
             panic!(
-                "Unsupported git command in test: {:?}. Add git2 implementation to test_utils::git()",
-                args
+                "Unsupported git command in test: {args:?}. Add git2 implementation to test_utils::git()"
             );
         }
     }
@@ -136,8 +133,7 @@ pub fn jj(dir: &Path, args: &[&str]) -> bool {
         .current_dir(dir)
         .args(args)
         .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+        .is_ok_and(|s| s.success())
 }
 
 /// RAII guard for a temporary git repository.

@@ -1,4 +1,5 @@
 use std::collections::HashSet;
+use std::fmt::Write;
 
 use crate::diff::{
     compute_hunk_fingerprints, compute_side_by_side, find_hunk_starts, match_viewed_hunks,
@@ -105,44 +106,53 @@ impl AppState {
             .entries(viewed_scope(commit_id.as_deref()))
             .filter(|entries| !entries.is_empty())
         {
-            let candidate_indices: Vec<usize> = self
-                .file_diffs
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, diff)| {
-                    let entry = entries.get(&diff.filename)?;
-                    let relevant = (sync_viewed_files && entry.viewed) || !entry.hunks.is_empty();
-                    relevant.then_some(idx)
-                })
-                .collect();
-            if !candidate_indices.is_empty() {
-                if let Some(backend) = backend {
-                    self.ensure_files_loaded(&candidate_indices, backend);
-                }
-                for idx in candidate_indices {
-                    let diff = &self.file_diffs[idx];
-                    let Some(entry) = entries.get(&diff.filename) else {
-                        continue;
-                    };
-                    if sync_viewed_files
-                        && entry.viewed
-                        && entry.fingerprint
-                            == diff_fingerprint(&diff.old_content, &diff.new_content)
-                    {
-                        self.viewed_files.insert(idx);
-                    }
-                    if !entry.hunks.is_empty() {
-                        let current_fps = self.hunk_fingerprints_for_file(idx);
-                        let matched = match_viewed_hunks(&current_fps, &entry.hunks);
-                        if !matched.is_empty() {
-                            self.viewed_hunks.insert(diff.filename.clone(), matched);
-                        }
-                    }
-                }
-            }
+            self.apply_persisted_viewed_entries(entries, backend, sync_viewed_files);
         }
         if sync_viewed_files && self.unviewed_only {
             self.rebuild_sidebar_visible();
+        }
+    }
+
+    fn apply_persisted_viewed_entries(
+        &mut self,
+        entries: &std::collections::BTreeMap<String, ViewedFileState>,
+        backend: Option<&dyn VcsBackend>,
+        sync_viewed_files: bool,
+    ) {
+        let candidate_indices: Vec<usize> = self
+            .file_diffs
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, diff)| {
+                let entry = entries.get(&diff.filename)?;
+                let relevant = (sync_viewed_files && entry.viewed) || !entry.hunks.is_empty();
+                relevant.then_some(idx)
+            })
+            .collect();
+        if candidate_indices.is_empty() {
+            return;
+        }
+        if let Some(backend) = backend {
+            self.ensure_files_loaded(&candidate_indices, backend);
+        }
+        for idx in candidate_indices {
+            let diff = &self.file_diffs[idx];
+            let Some(entry) = entries.get(&diff.filename) else {
+                continue;
+            };
+            let matches_fingerprint = sync_viewed_files
+                && entry.viewed
+                && entry.fingerprint == diff_fingerprint(&diff.old_content, &diff.new_content);
+            if matches_fingerprint {
+                self.viewed_files.insert(idx);
+            }
+            if !entry.hunks.is_empty() {
+                let current_fps = self.hunk_fingerprints_for_file(idx);
+                let matched = match_viewed_hunks(&current_fps, &entry.hunks);
+                if !matched.is_empty() {
+                    self.viewed_hunks.insert(diff.filename.clone(), matched);
+                }
+            }
         }
     }
 
@@ -376,7 +386,7 @@ impl AppState {
         &mut self,
         thread_id: &str,
         comment_id: &str,
-        body: String,
+        body: &str,
         state: CommentState,
     ) {
         self.change_threads(|threads| {
@@ -386,7 +396,7 @@ impl AppState {
                 .flat_map(|thread| thread.comments.iter_mut())
                 .find(|comment| comment.id == comment_id);
             if let Some(comment) = comment {
-                comment.body = body.clone();
+                body.clone_into(&mut comment.body);
                 comment.state = state;
             }
         });
@@ -458,7 +468,7 @@ impl AppState {
         let mut result = String::new();
 
         if let Some(ref reference) = self.diff_reference {
-            result.push_str(&format!("# {reference}\n\n"));
+            let _ = write!(result, "# {reference}\n\n");
         }
 
         let mut is_first = true;
@@ -476,16 +486,16 @@ impl AppState {
             }
             is_first = false;
 
-            result.push_str(&format!("**{}**", thread.filename));
+            let _ = write!(result, "**{}**", thread.filename);
             if let Some(line_reference) = thread.line_reference() {
-                result.push_str(&format!(" {line_reference}"));
+                let _ = write!(result, " {line_reference}");
             }
             result.push_str("\n\n");
 
             let names_authors = !only_queued && thread.comments.len() > 1;
             for comment in comments {
                 if names_authors {
-                    result.push_str(&format!("{}: ", comment.author_name));
+                    let _ = write!(result, "{}: ", comment.author_name);
                 }
                 result.push_str(&comment.body);
                 result.push_str("\n\n");

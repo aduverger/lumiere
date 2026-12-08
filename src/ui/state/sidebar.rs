@@ -35,22 +35,33 @@ pub fn is_child_path(path: &str, parent: &str) -> bool {
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
-    if file_diffs.is_empty() {
-        return Vec::new();
+fn collapse_single_child_dirs(
+    dir_path: &str,
+    dir_children: &BTreeMap<String, BTreeSet<String>>,
+    file_paths_set: &BTreeSet<String>,
+) -> String {
+    let mut current = dir_path.to_string();
+    while let Some(children) = dir_children.get(&current) {
+        if children.len() == 1 {
+            if let Some(child) = children.iter().next() {
+                if !file_paths_set.contains(child) {
+                    current = child.clone();
+                    continue;
+                }
+            }
+        }
+        break;
     }
+    current
+}
 
-    let mut file_paths: Vec<(String, usize, FileStatus)> = file_diffs
-        .iter()
-        .enumerate()
-        .map(|(idx, diff)| (diff.filename.clone(), idx, diff.status))
-        .collect();
-    file_paths.sort_by(|a, b| a.0.cmp(&b.0));
-
+fn collect_dir_children(
+    file_paths: &[(String, usize, FileStatus)],
+) -> BTreeMap<String, BTreeSet<String>> {
     let mut dir_children: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     dir_children.insert(String::new(), BTreeSet::new());
 
-    for (path, _, _) in &file_paths {
+    for (path, _, _) in file_paths {
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() > 1 {
             let parent_path = parts[..parts.len() - 1].join("/");
@@ -59,7 +70,10 @@ pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
                 .or_default()
                 .insert(path.clone());
         } else {
-            dir_children.get_mut("").unwrap().insert(path.clone());
+            dir_children
+                .entry(String::new())
+                .or_default()
+                .insert(path.clone());
         }
 
         for i in 0..parts.len().saturating_sub(1) {
@@ -77,25 +91,22 @@ pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
         }
     }
 
-    fn collapse_single_child_dirs(
-        dir_path: &str,
-        dir_children: &BTreeMap<String, BTreeSet<String>>,
-        file_paths_set: &BTreeSet<String>,
-    ) -> String {
-        let mut current = dir_path.to_string();
-        while let Some(children) = dir_children.get(&current) {
-            if children.len() == 1 {
-                let child = children.iter().next().unwrap();
-                if !file_paths_set.contains(child) {
-                    current = child.clone();
-                    continue;
-                }
-            }
-            break;
-        }
-        current
+    dir_children
+}
+
+pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
+    if file_diffs.is_empty() {
+        return Vec::new();
     }
 
+    let mut file_paths: Vec<(String, usize, FileStatus)> = file_diffs
+        .iter()
+        .enumerate()
+        .map(|(idx, diff)| (diff.filename.clone(), idx, diff.status))
+        .collect();
+    file_paths.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let dir_children = collect_dir_children(&file_paths);
     let file_paths_set: BTreeSet<String> = file_paths.iter().map(|(p, _, _)| p.clone()).collect();
     let mut items = Vec::new();
     let mut added_dirs = BTreeSet::new();
@@ -122,30 +133,20 @@ pub fn build_file_tree(file_diffs: &[FileDiff]) -> Vec<SidebarItem> {
                         .or_insert_with(|| collapsed_path.clone());
                 }
 
-                let depth = if i == 0 {
-                    0
-                } else {
-                    let parent_dir = parts[..i].join("/");
-                    path_to_collapsed
-                        .get(&parent_dir)
-                        .and_then(|parent_collapsed| collapsed_depth.get(parent_collapsed))
-                        .map_or(0, |d| d + 1)
-                };
+                let parent_collapsed = (i > 0)
+                    .then(|| parts[..i].join("/"))
+                    .and_then(|parent_dir| path_to_collapsed.get(&parent_dir).cloned());
+                let depth = parent_collapsed
+                    .as_deref()
+                    .and_then(|p| collapsed_depth.get(p))
+                    .map_or(0, |d| d + 1);
                 collapsed_depth.insert(collapsed_path.clone(), depth);
 
-                let display_name = if i == 0 {
-                    collapsed_path.clone()
-                } else {
-                    let parent_dir = parts[..i].join("/");
-                    path_to_collapsed
-                        .get(&parent_dir)
-                        .and_then(|parent_collapsed| {
-                            collapsed_path
-                                .strip_prefix(parent_collapsed.as_str())
-                                .and_then(|rest| rest.strip_prefix('/'))
-                        })
-                        .map_or_else(|| collapsed_path.clone(), str::to_string)
-                };
+                let display_name = parent_collapsed
+                    .as_deref()
+                    .and_then(|p| collapsed_path.strip_prefix(p))
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .map_or_else(|| collapsed_path.clone(), str::to_string);
 
                 items.push(SidebarItem::Directory {
                     name: display_name,
@@ -185,19 +186,21 @@ fn unviewed_ancestor_dirs<'a>(
 ) -> HashSet<&'a str> {
     let mut dirs = HashSet::new();
     for item in items {
-        if let SidebarItem::File {
+        let SidebarItem::File {
             path, file_index, ..
         } = item
-        {
-            if !viewed_files.contains(file_index) {
-                let mut prefix = path.as_str();
-                while let Some((parent, _)) = prefix.rsplit_once('/') {
-                    if !dirs.insert(parent) {
-                        break;
-                    }
-                    prefix = parent;
-                }
+        else {
+            continue;
+        };
+        if viewed_files.contains(file_index) {
+            continue;
+        }
+        let mut prefix = path.as_str();
+        while let Some((parent, _)) = prefix.rsplit_once('/') {
+            if !dirs.insert(parent) {
+                break;
             }
+            prefix = parent;
         }
     }
     dirs
@@ -320,7 +323,7 @@ impl AppState {
             .iter()
             .filter_map(|item| match item {
                 SidebarItem::Directory { path, .. } => Some(path.as_str()),
-                _ => None,
+                SidebarItem::File { .. } => None,
             })
             .collect();
         self.collapsed_dirs
@@ -384,14 +387,14 @@ impl AppState {
 
         self.rebuild_sidebar_visible();
 
-        if collapsing {
-            if let Some(item) = &selected_item {
-                if is_child_path(item.path(), dir_path) {
-                    if let Some(idx) = self.sidebar_visible_index_for_dir(dir_path) {
-                        self.sidebar_selected = idx;
-                        return;
-                    }
-                }
+        let collapsed_selected_child = collapsing
+            && selected_item
+                .as_ref()
+                .is_some_and(|item| is_child_path(item.path(), dir_path));
+        if collapsed_selected_child {
+            if let Some(idx) = self.sidebar_visible_index_for_dir(dir_path) {
+                self.sidebar_selected = idx;
+                return;
             }
         }
 

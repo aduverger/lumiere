@@ -21,7 +21,13 @@ exclude = [
   "install.sh",
   ".cargo/",
   ".github/",
+  ".pre-commit-config.yaml",
+  "AGENTS.md",
+  "CLAUDE.md",
+  "clippy.toml",
+  "justfile",
   "release-plz.toml",
+  "rust-toolchain.toml",
 ]
 
 [package.metadata.binstall]
@@ -48,7 +54,6 @@ crossterm = "0.29"
 similar = { version = "3.2", features = ["inline", "unicode"] }
 notify = "9.0"
 tree-sitter = "0.27"
-streaming-iterator = "0.1"
 tree-sitter-highlight = "0.27"
 tree-sitter-typescript = "0.23"
 tree-sitter-javascript = "0.25"
@@ -95,9 +100,47 @@ harness = false
 
 [lints.rust]
 unsafe_code = "deny"
+unused_qualifications = "warn"
+redundant_lifetimes = "warn"
 
 [lints.clippy]
-all = "warn"
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+
+# Complexity bounds (thresholds configured in clippy.toml)
+cognitive_complexity = "warn"
+too_many_lines = "warn"
+
+# Anti-suppression guardrails: require #[expect(..., reason = "...")]
+allow_attributes = "warn"
+allow_attributes_without_reason = "warn"
+
+# Panic and TUI stdout/stderr hygiene (tests exempted in clippy.toml)
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "deny"
+print_stdout = "warn"
+print_stderr = "warn"
+
+# Relax pedantic lints that are noisy for a Ratatui TUI / internal crate
+assert_is_empty = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_precision_loss = "allow"
+cast_sign_loss = "allow"
+if_not_else = "allow"
+implicit_hasher = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+single_match_else = "allow"
+struct_excessive_bools = "allow"
+unreadable_literal = "allow"
 
 [profile.bench]
 debug = true

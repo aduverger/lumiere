@@ -140,8 +140,7 @@ fn parse_pr_info_response(
 
     let base_repo_owner = pr
         .base_repository
-        .map(|r| r.owner.login)
-        .unwrap_or_else(|| repo_owner.clone());
+        .map_or_else(|| repo_owner.clone(), |r| r.owner.login);
     let head_repo_owner = pr.head_repository.map(|r| r.owner.login);
 
     Ok(PrInfo {
@@ -177,6 +176,16 @@ fn parse_viewed_files_response(json_bytes: &[u8]) -> Result<HashSet<String>, Str
 }
 
 pub fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrInfo, String> {
+    const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
+        repository(owner: $owner, name: $name) { \
+            pullRequest(number: $number) { \
+                id baseRefName headRefName \
+                baseRepository { owner { login } } \
+                headRepository { owner { login } } \
+            } \
+        } \
+    }";
+
     let (owner, repo, number) = parse_pr_input(pr_input)
         .ok_or_else(|| format!("Invalid PR reference: {pr_input}. Use a PR number or URL."))?;
 
@@ -196,16 +205,6 @@ pub fn fetch_pr_info(pr_input: &str, repo_override: Option<&str>) -> Result<PrIn
             repo.unwrap_or_else(|| parts[1].to_string()),
         )
     };
-
-    const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
-        repository(owner: $owner, name: $name) { \
-            pullRequest(number: $number) { \
-                id baseRefName headRefName \
-                baseRepository { owner { login } } \
-                headRepository { owner { login } } \
-            } \
-        } \
-    }";
 
     let output = Command::new("gh")
         .args([
@@ -398,11 +397,10 @@ fn load_pr_file_diffs_inner(
     }
 
     let base_repo = format!("{}/{}", pr_info.base_repo_owner, pr_info.repo_name);
-    let head_repo = pr_info
-        .head_repo_owner
-        .as_ref()
-        .map(|owner| format!("{owner}/{}", pr_info.repo_name))
-        .unwrap_or_else(|| base_repo.clone());
+    let head_repo = pr_info.head_repo_owner.as_ref().map_or_else(
+        || base_repo.clone(),
+        |owner| format!("{owner}/{}", pr_info.repo_name),
+    );
 
     let contents = fetch_pr_file_contents_parallel(
         &changed_files,
@@ -489,7 +487,10 @@ fn fetch_pr_file_contents_parallel(
         let queue = Arc::clone(&queue);
         let tx = tx.clone();
         handles.push(thread::spawn(move || loop {
-            let task = queue.lock().unwrap().pop();
+            let task = queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop();
             let Some(task) = task else { break };
             let _ = tx.send(FetchEvent::Started(task.filename.clone()));
             let content = fetch_file_content_from_github(&task.repo, &task.git_ref, &task.filename);

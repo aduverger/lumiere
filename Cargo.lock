@@ -2584,7 +2584,6 @@ dependencies = [
  "sha2 0.11.1",
  "shlex",
  "similar",
- "streaming-iterator",
  "tempfile",
  "terminal-light",
  "thiserror 2.0.21",

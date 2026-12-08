@@ -522,7 +522,7 @@ pub const GO_HIGHLIGHTS: &str = r#"
 ":" @punctuation.delimiter
 "#;
 
-pub const CSS_HIGHLIGHTS: &str = r#"
+pub const CSS_HIGHLIGHTS: &str = r"
 (comment) @comment
 (string_value) @string
 (integer_value) @number
@@ -533,16 +533,16 @@ pub const CSS_HIGHLIGHTS: &str = r#"
 (class_name) @type
 (id_name) @constant
 (at_keyword) @keyword
-"#;
+";
 
-pub const HTML_HIGHLIGHTS: &str = r#"
+pub const HTML_HIGHLIGHTS: &str = r"
 (comment) @comment
 (quoted_attribute_value) @string
 (tag_name) @tag
 (attribute_name) @attribute
-"#;
+";
 
-pub const TOML_HIGHLIGHTS: &str = r#"
+pub const TOML_HIGHLIGHTS: &str = r"
 (comment) @comment
 (string) @string
 (integer) @number
@@ -550,18 +550,18 @@ pub const TOML_HIGHLIGHTS: &str = r#"
 (boolean) @constant.builtin
 (bare_key) @property
 (dotted_key) @property
-"#;
+";
 
-pub const BASH_HIGHLIGHTS: &str = r#"
+pub const BASH_HIGHLIGHTS: &str = r"
 (comment) @comment
 (string) @string
 (raw_string) @string
 (number) @number
 (command_name) @function
 (variable_name) @variable
-"#;
+";
 
-pub const MD_HIGHLIGHTS: &str = r#"
+pub const MD_HIGHLIGHTS: &str = r"
 (atx_heading) @keyword
 (setext_heading) @keyword
 (thematic_break) @punctuation.delimiter
@@ -575,7 +575,7 @@ pub const MD_HIGHLIGHTS: &str = r#"
 (list_marker_parenthesis) @punctuation
 (link_destination) @string
 (link_title) @string
-"#;
+";
 
 pub const CSHARP_HIGHLIGHTS: &str = r#"
 ; Comments

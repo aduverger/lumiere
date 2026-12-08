@@ -214,7 +214,7 @@ fn test_threads_persist_and_pick_up_external_replies() {
             .unwrap()
             .update(None, |review| {
                 review.threads[0]
-                    .add_agent_reply(Comment::agent(body.to_string(), "pi".to_string()))
+                    .add_agent_reply(Comment::agent(body.to_string(), "pi".to_string()));
             })
             .unwrap();
     };
@@ -277,10 +277,10 @@ fn test_reload_marks_removed_file_threads_outdated() {
     assert!(state.threads[0].outdated);
 }
 
-fn python_file_diff(filename: &str, old_content: String) -> FileDiff {
+fn python_file_diff(filename: &str, old_content: &str) -> FileDiff {
     FileDiff::from_contents(
         filename.to_string(),
-        old_content.clone(),
+        old_content.to_string(),
         format!("{old_content}added = True\n"),
     )
 }
@@ -290,15 +290,20 @@ fn small_python_source() -> String {
 }
 
 fn large_python_source() -> String {
-    (0..60_000).map(|n| format!("value_{n} = {n}\n")).collect()
+    use std::fmt::Write;
+    let mut out = String::new();
+    for n in 0..60_000 {
+        let _ = writeln!(out, "value_{n} = {n}");
+    }
+    out
 }
 
 #[test]
 fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
     let mut state = AppState::new(
         vec![
-            python_file_diff("a_small.py", small_python_source()),
-            python_file_diff("b_large.py", large_python_source()),
+            python_file_diff("a_small.py", &small_python_source()),
+            python_file_diff("b_large.py", &large_python_source()),
         ],
         None,
     );
@@ -314,9 +319,9 @@ fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
     assert!(!state.cached_trees.old_file_trees.contains_key("b_large.py"));
     assert!(!state.cached_trees.new_file_trees.contains_key("b_large.py"));
 
-    let mut growing = AppState::new(vec![python_file_diff("a.py", small_python_source())], None);
+    let mut growing = AppState::new(vec![python_file_diff("a.py", &small_python_source())], None);
     assert!(growing.cached_trees.new_file_trees.contains_key("a.py"));
-    growing.reload(vec![python_file_diff("a.py", large_python_source())], None);
+    growing.reload(vec![python_file_diff("a.py", &large_python_source())], None);
     growing.ensure_cache();
     assert!(!growing.cached_trees.old_file_trees.contains_key("a.py"));
     assert!(!growing.cached_trees.new_file_trees.contains_key("a.py"));
@@ -509,16 +514,27 @@ fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed()
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end navigation stops scenario across hunks and threads"
+)]
 fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi_and_new_file_threads(
 ) {
-    let old: String = (1..=40).map(|n| format!("line {n}\n")).collect();
+    use std::fmt::Write;
+    let mut old = String::new();
+    for n in 1..=40 {
+        let _ = writeln!(old, "line {n}");
+    }
     let new = old
         .replace(
             "line 5\nline 6\nline 7\n",
             "changed 5\nchanged 6\nchanged 7\n",
         )
         .replace("line 35\n", "changed 35\n");
-    let new_file_content: String = (1..=30).map(|n| format!("new line {n}\n")).collect();
+    let mut new_file_content = String::new();
+    for n in 1..=30 {
+        let _ = writeln!(new_file_content, "new line {n}");
+    }
 
     let mut state = AppState::new(
         vec![

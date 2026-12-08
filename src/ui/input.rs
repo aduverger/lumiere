@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::time::Instant;
 
 use crossterm::event::{
@@ -228,18 +229,17 @@ fn format_annotation_preview(thread: &Thread) -> String {
         (thread.queued_count() > 0, "queued"),
         (thread.awaiting_agent(), "awaiting agent"),
     ];
-    let mut preview: String = states
-        .iter()
-        .filter(|(applies, _)| *applies)
-        .map(|(_, state)| format!("[{state}] "))
-        .collect();
+    let mut preview = String::new();
+    for (_, state) in states.iter().filter(|(applies, _)| *applies) {
+        let _ = write!(preview, "[{state}] ");
+    }
     let first_line = last_comment
         .body
         .lines()
         .next()
         .unwrap_or("")
         .replace(" | ", " / ");
-    preview.push_str(&format!("{}: {first_line}", last_comment.author_name));
+    let _ = write!(preview, "{}: {first_line}", last_comment.author_name);
     if preview.chars().count() > 60 {
         preview = format!("{}...", preview.chars().take(60).collect::<String>());
     }
@@ -456,7 +456,7 @@ fn save_comment(
     let body = editor.content();
     match (&editor.thread_id, &editor.comment_id) {
         (Some(thread_id), Some(comment_id)) => {
-            state.update_comment(thread_id, comment_id, body, comment_state);
+            state.update_comment(thread_id, comment_id, &body, comment_state);
             Some((thread_id.clone(), comment_id.clone()))
         }
         (Some(thread_id), None) => state
@@ -520,7 +520,7 @@ pub fn dismiss_modal(
         reopen_selected.map(|id| threads_modal(&state.threads, Some(&id), show_resolved_threads));
 }
 
-impl<'a> App<'a> {
+impl App<'_> {
     fn dismiss_editor_on_outside_click(&mut self, column: u16, row: u16, term_size: Rect) {
         let inside = self
             .state
@@ -559,10 +559,7 @@ impl<'a> App<'a> {
                     modal.pin_thread_to_bottom();
                 } else if is_new_thread {
                     if let Some((ref thread_id, _)) = saved {
-                        self.state.ensure_cache();
-                        if let Some(focus) = self.state.focus_for_thread(thread_id) {
-                            self.state.diff_focus = Some(focus);
-                        }
+                        self.focus_saved_thread(thread_id);
                     }
                 }
                 let message = match saved {
@@ -634,6 +631,10 @@ impl<'a> App<'a> {
         }
     }
 
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "callers pass owned crossterm::event::Event dequeued from the event loop"
+    )]
     pub fn handle_event(&mut self, event: Event, term_size: Rect) -> LoopAction {
         match event {
             Event::Resize(width, height) => {
@@ -720,6 +721,94 @@ impl<'a> App<'a> {
         self.apply_editor_result(result, term_size);
     }
 
+    fn focus_saved_thread(&mut self, thread_id: &str) {
+        self.state.ensure_cache();
+        if let Some(focus) = self.state.focus_for_thread(thread_id) {
+            self.state.diff_focus = Some(focus);
+        }
+    }
+
+    fn handle_picker_selection(&mut self, selected_index: usize, term_size: Rect) -> LoopAction {
+        match self.open_picker.take() {
+            Some(Picker::Repository) => {
+                self.switch_workspace_repository(selected_index, term_size);
+            }
+            Some(Picker::Agent) => {
+                let target = selected_index
+                    .checked_sub(1)
+                    .and_then(|idx| self.agent.known_candidates().get(idx).cloned());
+                self.agent.set_target(target);
+            }
+            Some(Picker::Quit) => match selected_index {
+                0 if self.agent.is_attached() => match self.send_queued(None) {
+                    Ok(_) => return LoopAction::Quit,
+                    Err(error) => {
+                        self.active_modal = Some(Modal::info("Not sent", error));
+                    }
+                },
+                0 => {
+                    self.send_annotations_on_exit = true;
+                    return LoopAction::Quit;
+                }
+                1 => return LoopAction::Quit,
+                _ => {}
+            },
+            None => {}
+        }
+        LoopAction::Continue
+    }
+
+    fn switch_workspace_repository(&mut self, selected_index: usize, term_size: Rect) {
+        let Some(session) = self.workspace_session.as_mut() else {
+            return;
+        };
+        match session.switch_to(selected_index, &self.options, &mut self.state) {
+            Ok(repository_backend) => {
+                self.backend = repository_backend;
+                self.pending_watch_event = None;
+                let watcher = self
+                    .state
+                    .watching
+                    .then(|| setup_watcher(self.backend.working_tree_root()))
+                    .flatten();
+                self.state.watching = watcher.is_some();
+                (self.watch_handle, self.watch_rx) = watcher.unzip();
+                ensure_sidebar_visible(
+                    &mut self.state,
+                    term_size.height.saturating_sub(5) as usize,
+                );
+                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+                self.start_stats_job();
+            }
+            Err(error) => {
+                self.active_modal = Some(Modal::info("Cannot open repository", error));
+            }
+        }
+    }
+
+    fn jump_to_search_line(
+        &mut self,
+        file_index: usize,
+        line_no: usize,
+        panel: MatchPanel,
+        term_size: Rect,
+    ) {
+        self.focus_file_in_sidebar(file_index, term_size.height);
+        let panel = match panel {
+            MatchPanel::Old => DiffPanelFocus::Old,
+            MatchPanel::New => DiffPanelFocus::New,
+        };
+        self.state.ensure_cache();
+        let mut row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
+        if row.is_none() && self.state.settings.hunks_only {
+            self.state.set_hunks_only(false, 0);
+            row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
+            self.set_notice("full file: the match is outside the hunks");
+        }
+        self.state.scroll = self.clamp_scroll(row.unwrap_or(0), term_size);
+        self.active_modal = None;
+    }
+
     fn handle_modal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
         let term_height = term_size.height;
         let Some(result) = self
@@ -796,75 +885,11 @@ impl<'a> App<'a> {
                 line_no,
                 panel,
             } => {
-                self.focus_file_in_sidebar(file_index, term_height);
-                let panel = match panel {
-                    MatchPanel::Old => DiffPanelFocus::Old,
-                    MatchPanel::New => DiffPanelFocus::New,
-                };
-                self.state.ensure_cache();
-                let mut row =
-                    find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
-                if row.is_none() && self.state.settings.hunks_only {
-                    self.state.set_hunks_only(false, 0);
-                    row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
-                    self.set_notice("full file: the match is outside the hunks");
-                }
-                self.state.scroll = self.clamp_scroll(row.unwrap_or(0), term_size);
-                self.active_modal = None;
+                self.jump_to_search_line(file_index, line_no, panel, term_size);
             }
             ModalResult::Selected(selected_index, _) => {
                 self.active_modal = None;
-                match self.open_picker.take() {
-                    Some(Picker::Repository) => {
-                        if let Some(session) = self.workspace_session.as_mut() {
-                            match session.switch_to(selected_index, &self.options, &mut self.state)
-                            {
-                                Ok(repository_backend) => {
-                                    self.backend = repository_backend;
-                                    self.pending_watch_event = None;
-                                    let watcher = self
-                                        .state
-                                        .watching
-                                        .then(|| setup_watcher(self.backend.working_tree_root()))
-                                        .flatten();
-                                    self.state.watching = watcher.is_some();
-                                    (self.watch_handle, self.watch_rx) = watcher.unzip();
-                                    ensure_sidebar_visible(
-                                        &mut self.state,
-                                        term_height.saturating_sub(5) as usize,
-                                    );
-                                    clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                                    self.start_stats_job();
-                                }
-                                Err(error) => {
-                                    self.active_modal =
-                                        Some(Modal::info("Cannot open repository", error));
-                                }
-                            }
-                        }
-                    }
-                    Some(Picker::Agent) => {
-                        let target = selected_index
-                            .checked_sub(1)
-                            .and_then(|idx| self.agent.known_candidates().get(idx).cloned());
-                        self.agent.set_target(target);
-                    }
-                    Some(Picker::Quit) => match selected_index {
-                        0 if self.agent.is_attached() => match self.send_queued(None) {
-                            Ok(_) => return LoopAction::Quit,
-                            Err(error) => {
-                                self.active_modal = Some(Modal::info("Not sent", error));
-                            }
-                        },
-                        0 => {
-                            self.send_annotations_on_exit = true;
-                            return LoopAction::Quit;
-                        }
-                        1 => return LoopAction::Quit,
-                        _ => {}
-                    },
-                    None => {}
-                }
+                return self.handle_picker_selection(selected_index, term_size);
             }
             ModalResult::Dismissed => {
                 dismiss_modal(
@@ -911,31 +936,274 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
-        if self.active_modal.is_some() {
-            if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-                if self.annotation_editor.is_some() {
-                    self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
-                    return;
-                }
-                if let Some(thread_id) = self
-                    .active_modal
-                    .as_ref()
-                    .and_then(|modal| modal.thread_reply_hit(mouse.column, mouse.row))
-                {
-                    if let Some(thread) = self.state.thread_by_id(thread_id) {
-                        self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
-                    }
-                    return;
-                }
+    fn handle_modal_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if self.annotation_editor.is_some() {
+                self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
+                return;
             }
-            if let Some(ref mut modal) = self.active_modal {
-                modal.handle_mouse(mouse, term_size.width, term_size.height);
+            let reply_thread = self
+                .active_modal
+                .as_ref()
+                .and_then(|modal| modal.thread_reply_hit(mouse.column, mouse.row))
+                .and_then(|thread_id| self.state.thread_by_id(thread_id));
+            if let Some(thread) = reply_thread {
+                self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
+                return;
+            }
+        }
+        if let Some(ref mut modal) = self.active_modal {
+            modal.handle_mouse(mouse, term_size.width, term_size.height);
+        }
+    }
+
+    fn handle_sidebar_left_click(&mut self, row: u16, header_height: u16, term_height: u16) {
+        self.state.clear_selection();
+        let clicked_row =
+            (row.saturating_sub(header_height + 1)) as usize + self.state.sidebar_scroll;
+        let Some(item) = self.state.sidebar_item_at_visible(clicked_row).cloned() else {
+            return;
+        };
+        self.state.sidebar_selected = clicked_row;
+        match item {
+            SidebarItem::File { file_index, .. } => {
+                self.state.focused_panel = FocusedPanel::DiffView;
+                self.state.select_file_loaded(file_index, self.backend);
+            }
+            SidebarItem::Directory { path, .. } => {
+                self.state.focused_panel = FocusedPanel::Sidebar;
+                self.state.toggle_directory(&path);
+                ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+            }
+        }
+    }
+
+    fn handle_diff_left_click(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        header_height: u16,
+        sidebar_width: u16,
+        effective_fullscreen: DiffFullscreen,
+    ) {
+        self.state.focused_panel = FocusedPanel::DiffView;
+        self.state.clear_selection();
+        let layout = PanelLayout::calculate(
+            term_size.width,
+            sidebar_width,
+            self.state.show_sidebar,
+            effective_fullscreen,
+        );
+        let content_start_y = header_height + 1;
+        let Some(panel) = layout.panel_at_x(mouse.column) else {
+            return;
+        };
+        if mouse.row < content_start_y {
+            return;
+        }
+        let rel_y = (mouse.row - content_start_y) as usize;
+        if rel_y < self.state.content_row_offset {
+            return;
+        }
+        let content_y = rel_y - self.state.content_row_offset;
+        let Some(adjusted_y) = self.state.adjust_for_overlay_gaps(content_y) else {
+            return;
+        };
+        let line = self.state.scroll as usize + adjusted_y;
+        if line >= self.state.side_by_side_ref().len() {
+            return;
+        }
+        let column = self.mouse_column_to_content(&layout, panel, mouse.column);
+        let mode = if layout.is_in_gutter(mouse.column, panel) {
+            SelectionMode::Line
+        } else {
+            SelectionMode::Character
+        };
+        self.state
+            .start_selection(panel, CursorPosition { line, column }, mode);
+    }
+
+    fn handle_left_click(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        header_height: u16,
+        sidebar_width: u16,
+        effective_fullscreen: DiffFullscreen,
+    ) {
+        const FOOTER_HEIGHT: u16 = 1;
+        if self.annotation_editor.is_some() {
+            self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
+            return;
+        }
+
+        if let Some(hit) = self
+            .state
+            .annotation_rects
+            .iter()
+            .find(|hit| rect_contains(hit.area, mouse.column, mouse.row))
+        {
+            if let Some(thread) = self.state.thread_by_id(&hit.thread_id) {
+                self.active_modal = Some(Modal::thread_view(
+                    thread.id.clone(),
+                    self.state.settings.tab_width,
+                    false,
+                ));
             }
             return;
         }
 
-        let footer_height = 1u16;
+        let in_body = mouse.row >= header_height
+            && mouse.row < term_size.height.saturating_sub(FOOTER_HEIGHT);
+        if self.state.stacked_mode && mouse.row < header_height {
+            if mouse.column < 4 && self.state.current_commit_index > 0 {
+                self.navigate_stacked_commit(self.state.current_commit_index - 1);
+            } else if mouse.column >= term_size.width.saturating_sub(4)
+                && self.state.current_commit_index
+                    < self.state.stacked_commits.len().saturating_sub(1)
+            {
+                self.navigate_stacked_commit(self.state.current_commit_index + 1);
+            }
+        } else if self.state.show_sidebar && mouse.column < sidebar_width && in_body {
+            self.handle_sidebar_left_click(mouse.row, header_height, term_size.height);
+        } else if mouse.column >= sidebar_width && in_body && !self.state.file_diffs.is_empty() {
+            self.handle_diff_left_click(
+                mouse,
+                term_size,
+                header_height,
+                sidebar_width,
+                effective_fullscreen,
+            );
+        } else if mouse.column >= sidebar_width {
+            self.state.focused_panel = FocusedPanel::DiffView;
+        }
+    }
+
+    fn handle_left_drag(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        header_height: u16,
+        sidebar_width: u16,
+        effective_fullscreen: DiffFullscreen,
+    ) {
+        if !self.state.is_dragging || self.state.file_diffs.is_empty() {
+            return;
+        }
+        let panel = self.state.selection.panel;
+        let content_start_y = header_height + 1;
+        if panel == DiffPanelFocus::None || mouse.row < content_start_y {
+            return;
+        }
+        let layout = PanelLayout::calculate(
+            term_size.width,
+            sidebar_width,
+            self.state.show_sidebar,
+            effective_fullscreen,
+        );
+        let rel_y = (mouse.row - content_start_y) as usize;
+        let content_y = rel_y.saturating_sub(self.state.content_row_offset);
+        let adjusted_y = self.state.adjust_for_overlay_gaps_clamped(content_y);
+        let sbs_len = self.state.side_by_side_ref().len();
+        let line = (self.state.scroll as usize + adjusted_y).min(sbs_len.saturating_sub(1));
+        let column = self.mouse_column_to_content(&layout, panel, mouse.column);
+        self.state.extend_selection(CursorPosition { line, column });
+    }
+
+    fn handle_vertical_scroll(&mut self, mouse: MouseEvent, term_size: Rect, sidebar_width: u16) {
+        let mut scroll_delta: i32 = match mouse.kind {
+            MouseEventKind::ScrollDown => 3,
+            MouseEventKind::ScrollUp => -3,
+            _ => 0,
+        };
+        while let Some(Event::Mouse(next)) = self.pending_events.front() {
+            match next.kind {
+                MouseEventKind::ScrollDown => {
+                    scroll_delta += 3;
+                    self.pending_events.pop_front();
+                }
+                MouseEventKind::ScrollUp => {
+                    scroll_delta -= 3;
+                    self.pending_events.pop_front();
+                }
+                _ => break,
+            }
+        }
+        if mouse.row >= term_size.height.saturating_sub(1) {
+            return;
+        }
+        if self.state.show_sidebar && mouse.column < sidebar_width {
+            let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
+            if scroll_delta > 0 {
+                self.state.sidebar_scroll =
+                    (self.state.sidebar_scroll + scroll_delta as usize).min(max_sidebar_scroll);
+            } else {
+                self.state.sidebar_scroll = self
+                    .state
+                    .sidebar_scroll
+                    .saturating_sub((-scroll_delta) as usize);
+            }
+        } else if mouse.column >= sidebar_width {
+            if scroll_delta > 0 {
+                let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
+                self.state.scroll = self.clamp_scroll(target, term_size);
+            } else {
+                self.state.scroll = self.state.scroll.saturating_sub((-scroll_delta) as u16);
+            }
+        }
+    }
+
+    fn handle_horizontal_scroll(&mut self, mouse: MouseEvent, term_size: Rect, sidebar_width: u16) {
+        let mut h_delta: i32 = match mouse.kind {
+            MouseEventKind::ScrollRight => 4,
+            MouseEventKind::ScrollLeft => -4,
+            _ => 0,
+        };
+        while let Some(Event::Mouse(next)) = self.pending_events.front() {
+            match next.kind {
+                MouseEventKind::ScrollRight => {
+                    h_delta += 4;
+                    self.pending_events.pop_front();
+                }
+                MouseEventKind::ScrollLeft => {
+                    h_delta -= 4;
+                    self.pending_events.pop_front();
+                }
+                _ => break,
+            }
+        }
+        if mouse.row >= term_size.height.saturating_sub(1) {
+            return;
+        }
+        if self.state.show_sidebar && mouse.column < sidebar_width {
+            if h_delta > 0 {
+                self.state.sidebar_h_scroll =
+                    self.state.sidebar_h_scroll.saturating_add(h_delta as u16);
+                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+            } else {
+                self.state.sidebar_h_scroll = self
+                    .state
+                    .sidebar_h_scroll
+                    .saturating_sub((-h_delta) as u16);
+            }
+        } else if mouse.column >= sidebar_width {
+            if self.state.settings.wrap {
+                self.state.h_scroll = 0;
+            } else if h_delta > 0 {
+                self.state.h_scroll = self.state.h_scroll.saturating_add(h_delta as u16);
+                clamp_h_scroll(&mut self.state, term_size.width);
+            } else {
+                self.state.h_scroll = self.state.h_scroll.saturating_sub((-h_delta) as u16);
+            }
+        }
+    }
+
+    fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
+        if self.active_modal.is_some() {
+            self.handle_modal_mouse(mouse, term_size);
+            return;
+        }
+
         let header_height = u16::from(self.state.stacked_mode);
         let sidebar_width = if self.state.show_sidebar {
             (term_size.width / 4).clamp(20, 35)
@@ -952,231 +1220,31 @@ impl<'a> App<'a> {
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                if self.annotation_editor.is_some() {
-                    self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
-                    return;
-                }
-
-                if let Some(hit) = self
-                    .state
-                    .annotation_rects
-                    .iter()
-                    .find(|hit| rect_contains(hit.area, mouse.column, mouse.row))
-                {
-                    if let Some(thread) = self.state.thread_by_id(&hit.thread_id) {
-                        self.active_modal = Some(Modal::thread_view(
-                            thread.id.clone(),
-                            self.state.settings.tab_width,
-                            false,
-                        ));
-                    }
-                    return;
-                }
-
-                if self.state.stacked_mode && mouse.row < header_height {
-                    if mouse.column < 4 && self.state.current_commit_index > 0 {
-                        let new_index = self.state.current_commit_index - 1;
-                        self.navigate_stacked_commit(new_index);
-                    } else if mouse.column >= term_size.width.saturating_sub(4)
-                        && self.state.current_commit_index
-                            < self.state.stacked_commits.len().saturating_sub(1)
-                    {
-                        let new_index = self.state.current_commit_index + 1;
-                        self.navigate_stacked_commit(new_index);
-                    }
-                } else if self.state.show_sidebar
-                    && mouse.column < sidebar_width
-                    && mouse.row >= header_height
-                    && mouse.row < term_size.height.saturating_sub(footer_height)
-                {
-                    self.state.clear_selection();
-                    let clicked_row = (mouse.row.saturating_sub(header_height + 1)) as usize
-                        + self.state.sidebar_scroll;
-                    if let Some(item) = self.state.sidebar_item_at_visible(clicked_row).cloned() {
-                        self.state.sidebar_selected = clicked_row;
-                        match item {
-                            SidebarItem::File { file_index, .. } => {
-                                self.state.focused_panel = FocusedPanel::DiffView;
-                                self.state.select_file_loaded(file_index, self.backend);
-                            }
-                            SidebarItem::Directory { path, .. } => {
-                                self.state.focused_panel = FocusedPanel::Sidebar;
-                                self.state.toggle_directory(&path);
-                                ensure_sidebar_visible(
-                                    &mut self.state,
-                                    term_size.height.saturating_sub(5) as usize,
-                                );
-                            }
-                        }
-                    }
-                } else if mouse.column >= sidebar_width
-                    && mouse.row >= header_height
-                    && mouse.row < term_size.height.saturating_sub(footer_height)
-                    && !self.state.file_diffs.is_empty()
-                {
-                    self.state.focused_panel = FocusedPanel::DiffView;
-                    self.state.clear_selection();
-                    let layout = PanelLayout::calculate(
-                        term_size.width,
-                        sidebar_width,
-                        self.state.show_sidebar,
-                        effective_fullscreen,
-                    );
-                    let content_start_y = header_height + 1;
-                    if let Some(panel) = layout.panel_at_x(mouse.column) {
-                        if mouse.row >= content_start_y {
-                            let rel_y = (mouse.row - content_start_y) as usize;
-                            if rel_y < self.state.content_row_offset {
-                                return;
-                            }
-                            let content_y = rel_y - self.state.content_row_offset;
-                            let Some(adjusted_y) = self.state.adjust_for_overlay_gaps(content_y)
-                            else {
-                                return;
-                            };
-                            let line = self.state.scroll as usize + adjusted_y;
-                            if line >= self.state.side_by_side_ref().len() {
-                                return;
-                            }
-                            let column = self.mouse_column_to_content(&layout, panel, mouse.column);
-                            let mode = if layout.is_in_gutter(mouse.column, panel) {
-                                SelectionMode::Line
-                            } else {
-                                SelectionMode::Character
-                            };
-                            self.state.start_selection(
-                                panel,
-                                CursorPosition { line, column },
-                                mode,
-                            );
-                        }
-                    }
-                } else if mouse.column >= sidebar_width {
-                    self.state.focused_panel = FocusedPanel::DiffView;
-                }
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                if !self.state.is_dragging || self.state.file_diffs.is_empty() {
-                    return;
-                }
-                let panel = self.state.selection.panel;
-                let content_start_y = header_height + 1;
-                if panel == DiffPanelFocus::None || mouse.row < content_start_y {
-                    return;
-                }
-                let layout = PanelLayout::calculate(
-                    term_size.width,
+                self.handle_left_click(
+                    mouse,
+                    term_size,
+                    header_height,
                     sidebar_width,
-                    self.state.show_sidebar,
                     effective_fullscreen,
                 );
-                let rel_y = (mouse.row - content_start_y) as usize;
-                let content_y = rel_y.saturating_sub(self.state.content_row_offset);
-                let adjusted_y = self.state.adjust_for_overlay_gaps_clamped(content_y);
-                let sbs_len = self.state.side_by_side_ref().len();
-                let line = (self.state.scroll as usize + adjusted_y).min(sbs_len.saturating_sub(1));
-                let column = self.mouse_column_to_content(&layout, panel, mouse.column);
-                self.state.extend_selection(CursorPosition { line, column });
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                self.handle_left_drag(
+                    mouse,
+                    term_size,
+                    header_height,
+                    sidebar_width,
+                    effective_fullscreen,
+                );
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.state.end_drag();
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                let mut scroll_delta: i32 = match mouse.kind {
-                    MouseEventKind::ScrollDown => 3,
-                    MouseEventKind::ScrollUp => -3,
-                    _ => 0,
-                };
-                while let Some(Event::Mouse(next)) = self.pending_events.front() {
-                    match next.kind {
-                        MouseEventKind::ScrollDown => {
-                            scroll_delta += 3;
-                            self.pending_events.pop_front();
-                        }
-                        MouseEventKind::ScrollUp => {
-                            scroll_delta -= 3;
-                            self.pending_events.pop_front();
-                        }
-                        _ => break,
-                    }
-                }
-
-                let in_sidebar = self.state.show_sidebar
-                    && mouse.column < sidebar_width
-                    && mouse.row < term_size.height.saturating_sub(footer_height);
-                let in_diff = mouse.column >= sidebar_width
-                    && mouse.row < term_size.height.saturating_sub(footer_height);
-
-                if in_sidebar {
-                    let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
-                    if scroll_delta > 0 {
-                        self.state.sidebar_scroll = (self.state.sidebar_scroll
-                            + scroll_delta as usize)
-                            .min(max_sidebar_scroll);
-                    } else {
-                        self.state.sidebar_scroll = self
-                            .state
-                            .sidebar_scroll
-                            .saturating_sub((-scroll_delta) as usize);
-                    }
-                } else if in_diff {
-                    if scroll_delta > 0 {
-                        let target =
-                            (self.state.scroll as usize).saturating_add(scroll_delta as usize);
-                        self.state.scroll = self.clamp_scroll(target, term_size);
-                    } else {
-                        self.state.scroll =
-                            self.state.scroll.saturating_sub((-scroll_delta) as u16);
-                    }
-                }
+                self.handle_vertical_scroll(mouse, term_size, sidebar_width);
             }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                let mut h_delta: i32 = match mouse.kind {
-                    MouseEventKind::ScrollRight => 4,
-                    MouseEventKind::ScrollLeft => -4,
-                    _ => 0,
-                };
-                while let Some(Event::Mouse(next)) = self.pending_events.front() {
-                    match next.kind {
-                        MouseEventKind::ScrollRight => {
-                            h_delta += 4;
-                            self.pending_events.pop_front();
-                        }
-                        MouseEventKind::ScrollLeft => {
-                            h_delta -= 4;
-                            self.pending_events.pop_front();
-                        }
-                        _ => break,
-                    }
-                }
-
-                let in_sidebar = self.state.show_sidebar
-                    && mouse.column < sidebar_width
-                    && mouse.row < term_size.height.saturating_sub(footer_height);
-                let in_diff = mouse.column >= sidebar_width
-                    && mouse.row < term_size.height.saturating_sub(footer_height);
-
-                if in_sidebar {
-                    if h_delta > 0 {
-                        self.state.sidebar_h_scroll =
-                            self.state.sidebar_h_scroll.saturating_add(h_delta as u16);
-                        clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                    } else {
-                        self.state.sidebar_h_scroll = self
-                            .state
-                            .sidebar_h_scroll
-                            .saturating_sub((-h_delta) as u16);
-                    }
-                } else if in_diff {
-                    if self.state.settings.wrap {
-                        self.state.h_scroll = 0;
-                    } else if h_delta > 0 {
-                        self.state.h_scroll = self.state.h_scroll.saturating_add(h_delta as u16);
-                        clamp_h_scroll(&mut self.state, term_size.width);
-                    } else {
-                        self.state.h_scroll = self.state.h_scroll.saturating_sub((-h_delta) as u16);
-                    }
-                }
+                self.handle_horizontal_scroll(mouse, term_size, sidebar_width);
             }
             _ => {}
         }
@@ -1197,90 +1265,293 @@ impl<'a> App<'a> {
         }
     }
 
-    fn handle_normal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
-        let visible_height =
-            DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
-
-        if key.code != KeyCode::Char('g') {
-            self.state.pending_key = PendingKey::None;
+    fn handle_quit_key(&mut self) -> LoopAction {
+        let queued = self.queued_total();
+        if queued == 0 {
+            return LoopAction::Quit;
         }
+        let queued_comments = count_of(queued, "queued comment");
+        let send_and_exit = if self.agent.is_attached() {
+            format!("Send {queued_comments} to the agent and exit")
+        } else {
+            format!("Write {queued_comments} to stdout and exit")
+        };
+        self.active_modal = Some(Modal::select(
+            "Queued comments",
+            vec![
+                send_and_exit,
+                "Exit and keep them queued".to_string(),
+                "Cancel".to_string(),
+            ],
+            0,
+        ));
+        self.open_picker = Some(Picker::Quit);
+        LoopAction::Continue
+    }
 
-        if self.state.line_select.is_some()
-            && self.state.focused_panel == FocusedPanel::DiffView
-            && self.handle_line_select_key(key, visible_height, term_size)
-        {
-            return LoopAction::Continue;
+    fn focus_sidebar_panel(&mut self) {
+        self.state.focused_panel = FocusedPanel::Sidebar;
+        self.state.show_sidebar = true;
+        let on_file = matches!(
+            self.state
+                .sidebar_item_at_visible(self.state.sidebar_selected),
+            Some(SidebarItem::File { .. })
+        );
+        if !on_file {
+            if let Some(idx) =
+                self.state.sidebar_visible.iter().position(|idx| {
+                    matches!(self.state.sidebar_items[*idx], SidebarItem::File { .. })
+                })
+            {
+                self.state.sidebar_selected = idx;
+            }
         }
+    }
 
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('c')
-                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
-                    && self.state.selection.is_active() =>
-            {
-                self.state.clear_selection();
-            }
-            KeyCode::Esc | KeyCode::Char('c')
-                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
-                    && self.state.search_state.has_query() =>
-            {
-                self.state.search_state.clear();
-                self.state.mark_search_dirty();
-            }
-            KeyCode::Char('q') | KeyCode::Char('c')
-                if key.code == KeyCode::Char('q')
-                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                let queued = self.queued_total();
-                if queued == 0 {
-                    return LoopAction::Quit;
-                }
-                let queued_comments = count_of(queued, "queued comment");
-                let send_and_exit = if self.agent.is_attached() {
-                    format!("Send {queued_comments} to the agent and exit")
-                } else {
-                    format!("Write {queued_comments} to stdout and exit")
-                };
-                self.active_modal = Some(Modal::select(
-                    "Queued comments",
-                    vec![
-                        send_and_exit,
-                        "Exit and keep them queued".to_string(),
-                        "Cancel".to_string(),
-                    ],
-                    0,
-                ));
-                self.open_picker = Some(Picker::Quit);
-            }
-            KeyCode::Char('1') => {
-                self.state.focused_panel = FocusedPanel::Sidebar;
-                self.state.show_sidebar = true;
-                if !matches!(
-                    self.state
-                        .sidebar_item_at_visible(self.state.sidebar_selected),
-                    Some(SidebarItem::File { .. })
-                ) {
-                    if let Some(idx) = self.state.sidebar_visible.iter().position(|idx| {
-                        matches!(self.state.sidebar_items[*idx], SidebarItem::File { .. })
-                    }) {
-                        self.state.sidebar_selected = idx;
-                    }
-                }
-            }
-            KeyCode::Char('2') => {
-                self.state.focused_panel = FocusedPanel::DiffView;
-            }
-            KeyCode::Tab => {
-                self.state.show_sidebar = !self.state.show_sidebar;
-                if !self.state.show_sidebar {
+    fn open_file_picker(&mut self) {
+        if self.state.file_diffs.is_empty() {
+            return;
+        }
+        let items: Vec<FilePickerItem> = self
+            .state
+            .file_diffs
+            .iter()
+            .enumerate()
+            .map(|(i, diff)| FilePickerItem {
+                name: diff.filename.clone(),
+                file_index: i,
+                status: diff.status,
+                viewed: self.state.viewed_files.contains(&i),
+            })
+            .collect();
+        self.active_modal = Some(Modal::file_picker("Find File", items));
+    }
+
+    fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen) {
+        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+            return;
+        };
+        let (has_side, hidden_panel) = match target {
+            DiffFullscreen::NewOnly => (!diff.new_content.is_empty(), DiffPanelFocus::Old),
+            DiffFullscreen::OldOnly => (!diff.old_content.is_empty(), DiffPanelFocus::New),
+            DiffFullscreen::None => return,
+        };
+        if !has_side {
+            return;
+        }
+        self.state.diff_fullscreen = if self.state.diff_fullscreen == target {
+            DiffFullscreen::None
+        } else {
+            target
+        };
+        if self.state.diff_fullscreen == target && self.state.selection.panel == hidden_panel {
+            self.state.clear_selection();
+        }
+        self.state.mark_search_dirty();
+    }
+
+    fn toggle_watching(&mut self) {
+        if self.pr_info.is_some() {
+            return;
+        }
+        self.state.watching = !self.state.watching;
+        if !self.state.watching {
+            self.watch_handle = None;
+            self.watch_rx = None;
+            return;
+        }
+        if let Some((handle, rx)) = setup_watcher(self.backend.working_tree_root()) {
+            self.watch_handle = Some(handle);
+            self.watch_rx = Some(rx);
+        } else {
+            self.state.watching = false;
+        }
+    }
+
+    fn handle_enter_key(&mut self, term_size: Rect) {
+        if self.state.focused_panel == FocusedPanel::Sidebar {
+            let Some(item) = self
+                .state
+                .sidebar_item_at_visible(self.state.sidebar_selected)
+                .cloned()
+            else {
+                return;
+            };
+            match item {
+                SidebarItem::File { file_index, .. } => {
+                    self.state.select_file_loaded(file_index, self.backend);
                     self.state.focused_panel = FocusedPanel::DiffView;
                 }
+                SidebarItem::Directory { path, .. } => {
+                    self.state.toggle_directory(&path);
+                    ensure_sidebar_visible(
+                        &mut self.state,
+                        term_size.height.saturating_sub(5) as usize,
+                    );
+                }
             }
-            KeyCode::Char('}') => {
-                self.select_adjacent_file(true, term_size.height);
+            return;
+        }
+        let Some(thread_id) = thread_id_at_cursor(&mut self.state) else {
+            return;
+        };
+        if let Some(thread) = self
+            .state
+            .thread_by_id(&thread_id)
+            .filter(|thread| !thread.resolved && thread.is_draft_only())
+        {
+            self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
+            if lines_are_selected(&self.state) {
+                self.state.clear_selection();
             }
-            KeyCode::Char('{') => {
-                self.select_adjacent_file(false, term_size.height);
+            self.ensure_editor_visible(term_size);
+        } else {
+            self.active_modal = Some(Modal::thread_view(
+                thread_id,
+                self.state.settings.tab_width,
+                false,
+            ));
+        }
+    }
+
+    fn handle_comment_key(&mut self, term_size: Rect) {
+        let had_selection = lines_are_selected(&self.state);
+        if let Some((filename, target)) = target_at_cursor(&mut self.state) {
+            self.annotation_editor = Some(
+                match thread_at_cursor(&self.state, &filename, &target, false) {
+                    Some(thread) => AnnotationEditor::for_thread(thread),
+                    None => AnnotationEditor::new(filename, target),
+                },
+            );
+        }
+        if had_selection {
+            self.state.clear_selection();
+        }
+        self.ensure_editor_visible(term_size);
+    }
+
+    fn handle_discard_draft_key(&mut self) {
+        let draft_target = thread_id_at_cursor(&mut self.state).and_then(|thread_id| {
+            let thread = self.state.thread_by_id(&thread_id)?;
+            (!thread.resolved)
+                .then(|| thread.draft_comment().map(|c| (thread_id, c.id.clone())))
+                .flatten()
+        });
+        match draft_target {
+            Some((thread_id, comment_id)) => {
+                self.state.remove_comment(&thread_id, &comment_id);
+                self.set_notice("draft discarded");
             }
+            None => self.set_notice("no draft here"),
+        }
+    }
+
+    fn handle_send_key(&mut self) {
+        let queued = self.queued_total();
+        if queued == 0 {
+            let drafts = self.draft_total();
+            if drafts > 0 {
+                self.set_notice(format!(
+                    "no queued comments ({})",
+                    count_of(drafts, "draft")
+                ));
+            } else {
+                self.set_notice("no queued comments");
+            }
+        } else if self.agent.is_attached() {
+            let message = self.send_queued(None).unwrap_or_else(|error| error);
+            self.set_notice(message);
+        } else {
+            let msg = format!(
+                "No agent is attached. Exit lumiere and write {} to stdout?\n\n\
+                 Use this to pipe feedback back to a coding agent.",
+                count_of(queued, "queued comment"),
+            );
+            self.active_modal = Some(Modal::confirm("Send comments", msg));
+        }
+    }
+
+    fn handle_copy_key(&mut self) {
+        if self.state.file_diffs.is_empty() {
+            return;
+        }
+        if self.state.selection.is_active() {
+            self.state.ensure_cache();
+            if let Some(text) =
+                extract_selected_text(&self.state.selection, self.state.side_by_side_ref())
+            {
+                if let Ok(mut clipboard) = arboard::Clipboard::new() {
+                    let _ = clipboard.set_text(&text);
+                }
+            }
+            self.state.clear_selection();
+        } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
+            let _ = clipboard.set_text(&self.state.file_diffs[self.state.current_file].filename);
+        }
+    }
+
+    fn open_current_file_in_pr(&self) {
+        let (Some(ref pr), Some(diff)) = (
+            &self.pr_info,
+            self.state.file_diffs.get(self.state.current_file),
+        ) else {
+            return;
+        };
+        let file_url = format!(
+            "https://github.com/{}/{}/pull/{}/files#diff-{}",
+            pr.repo_owner,
+            pr.repo_name,
+            pr.number,
+            generate_file_anchor(&diff.filename)
+        );
+        let _ = open_url(&file_url);
+    }
+
+    fn handle_horizontal_scroll_key(&mut self, forward: bool, term_width: u16) {
+        if self.state.focused_panel == FocusedPanel::DiffView && !self.state.settings.wrap {
+            if forward {
+                self.state.h_scroll = self.state.h_scroll.saturating_add(4);
+                clamp_h_scroll(&mut self.state, term_width);
+            } else {
+                self.state.h_scroll = self.state.h_scroll.saturating_sub(4);
+            }
+        } else if self.state.focused_panel == FocusedPanel::Sidebar {
+            if forward {
+                self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_add(4);
+                clamp_sidebar_h_scroll(&mut self.state, term_width);
+            } else {
+                self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_sub(4);
+            }
+        }
+    }
+
+    fn handle_vertical_step_key(&mut self, down: bool, term_size: Rect) {
+        if self.state.focused_panel == FocusedPanel::Sidebar {
+            if down {
+                if self.state.sidebar_selected + 1 < self.state.sidebar_visible_len() {
+                    self.state.sidebar_selected += 1;
+                }
+            } else {
+                self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
+            }
+            ensure_sidebar_visible(&mut self.state, term_size.height.saturating_sub(5) as usize);
+        } else if down {
+            let target = (self.state.scroll as usize).saturating_add(1);
+            self.state.scroll = self.clamp_scroll(target, term_size);
+        } else {
+            self.state.scroll = self.state.scroll.saturating_sub(1);
+        }
+    }
+
+    fn handle_navigation_key(
+        &mut self,
+        key: KeyEvent,
+        visible_height: usize,
+        term_size: Rect,
+    ) -> bool {
+        match key.code {
+            KeyCode::Char('}') => self.select_adjacent_file(true, term_size.height),
+            KeyCode::Char('{') => self.select_adjacent_file(false, term_size.height),
             KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
                 self.select_adjacent_file(true, term_size.height);
             }
@@ -1292,110 +1563,103 @@ impl<'a> App<'a> {
                     && self.state.current_commit_index
                         < self.state.stacked_commits.len().saturating_sub(1)
                 {
-                    let next = self.state.current_commit_index + 1;
-                    self.navigate_stacked_commit(next);
+                    self.navigate_stacked_commit(self.state.current_commit_index + 1);
                 }
             }
             KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if self.state.stacked_mode && self.state.current_commit_index > 0 {
-                    let prev = self.state.current_commit_index - 1;
-                    self.navigate_stacked_commit(prev);
+                    self.navigate_stacked_commit(self.state.current_commit_index - 1);
                 }
             }
             KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                let half_screen = visible_height.div_ceil(2);
-                let target = (self.state.scroll as usize).saturating_add(half_screen);
+                let target =
+                    (self.state.scroll as usize).saturating_add(visible_height.div_ceil(2));
                 self.state.scroll = self.clamp_scroll(target, term_size);
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 let half_screen = visible_height.div_ceil(2) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(half_screen);
             }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                if !self.state.file_diffs.is_empty() {
-                    let items: Vec<FilePickerItem> = self
-                        .state
-                        .file_diffs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, diff)| FilePickerItem {
-                            name: diff.filename.clone(),
-                            file_index: i,
-                            status: diff.status,
-                            viewed: self.state.viewed_files.contains(&i),
-                        })
-                        .collect();
-                    self.active_modal = Some(Modal::file_picker("Find File", items));
-                }
-            }
-            KeyCode::Char('-') => {
-                if let Some(diff) = self.state.file_diffs.get(self.state.current_file) {
-                    if !diff.new_content.is_empty() {
-                        self.state.diff_fullscreen = match self.state.diff_fullscreen {
-                            DiffFullscreen::NewOnly => DiffFullscreen::None,
-                            _ => DiffFullscreen::NewOnly,
-                        };
-                        if self.state.diff_fullscreen == DiffFullscreen::NewOnly
-                            && self.state.selection.panel == DiffPanelFocus::Old
-                        {
-                            self.state.clear_selection();
-                        }
-                        self.state.mark_search_dirty();
-                    }
-                }
-            }
-            KeyCode::Char('0') => {
-                if let Some(diff) = self.state.file_diffs.get(self.state.current_file) {
-                    if !diff.old_content.is_empty() {
-                        self.state.diff_fullscreen = match self.state.diff_fullscreen {
-                            DiffFullscreen::OldOnly => DiffFullscreen::None,
-                            _ => DiffFullscreen::OldOnly,
-                        };
-                        if self.state.diff_fullscreen == DiffFullscreen::OldOnly
-                            && self.state.selection.panel == DiffPanelFocus::New
-                        {
-                            self.state.clear_selection();
-                        }
-                        self.state.mark_search_dirty();
-                    }
-                }
-            }
-            KeyCode::Char('=') => {
-                self.state.diff_fullscreen = DiffFullscreen::None;
-                self.state.mark_search_dirty();
-            }
             KeyCode::Down | KeyCode::Char('j')
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
-                if self.state.focused_panel == FocusedPanel::Sidebar {
-                    if self.state.sidebar_selected + 1 < self.state.sidebar_visible_len() {
-                        self.state.sidebar_selected += 1;
-                    }
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
-                } else {
-                    let target = (self.state.scroll as usize).saturating_add(1);
-                    self.state.scroll = self.clamp_scroll(target, term_size);
-                }
+                self.handle_vertical_step_key(true, term_size);
             }
             KeyCode::Up | KeyCode::Char('k')
                 if !key
                     .modifiers
                     .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
             {
+                self.handle_vertical_step_key(false, term_size);
+            }
+            KeyCode::Char('h') | KeyCode::Left => {
+                self.handle_horizontal_scroll_key(false, term_size.width);
+            }
+            KeyCode::Char('l') | KeyCode::Right => {
+                self.handle_horizontal_scroll_key(true, term_size.width);
+            }
+            KeyCode::PageDown => {
+                let full_page = visible_height.saturating_sub(2).max(1);
+                let target = (self.state.scroll as usize).saturating_add(full_page);
+                self.state.scroll = self.clamp_scroll(target, term_size);
+            }
+            KeyCode::PageUp => {
+                let full_page = visible_height.saturating_sub(2).max(1) as u16;
+                self.state.scroll = self.state.scroll.saturating_sub(full_page);
+            }
+            KeyCode::Home => self.jump_to_top(term_size.height),
+            KeyCode::Char('g') => {
+                if self.state.pending_key == PendingKey::G {
+                    self.jump_to_top(term_size.height);
+                    self.state.pending_key = PendingKey::None;
+                } else {
+                    self.state.pending_key = PendingKey::G;
+                }
+            }
+            KeyCode::End | KeyCode::Char('G') => {
                 if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
+                    self.state.sidebar_selected =
+                        self.state.sidebar_visible_len().saturating_sub(1);
                     ensure_sidebar_visible(
                         &mut self.state,
                         term_size.height.saturating_sub(5) as usize,
                     );
                 } else {
-                    self.state.scroll = self.state.scroll.saturating_sub(1);
+                    self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
                 }
+            }
+            KeyCode::Char(']') => self.step_focus(true, visible_height, term_size),
+            KeyCode::Char('[') => self.step_focus(false, visible_height, term_size),
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_view_and_search_key(
+        &mut self,
+        key: KeyEvent,
+        visible_height: usize,
+        term_size: Rect,
+    ) -> bool {
+        match key.code {
+            KeyCode::Char('1') => self.focus_sidebar_panel(),
+            KeyCode::Char('2') => self.state.focused_panel = FocusedPanel::DiffView,
+            KeyCode::Tab => {
+                self.state.show_sidebar = !self.state.show_sidebar;
+                if !self.state.show_sidebar {
+                    self.state.focused_panel = FocusedPanel::DiffView;
+                }
+            }
+            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.open_file_picker();
+            }
+            KeyCode::Char('-') => self.toggle_diff_fullscreen(DiffFullscreen::NewOnly),
+            KeyCode::Char('0') => self.toggle_diff_fullscreen(DiffFullscreen::OldOnly),
+            KeyCode::Char('=') => {
+                self.state.diff_fullscreen = DiffFullscreen::None;
+                self.state.mark_search_dirty();
             }
             KeyCode::Char('z') => {
                 let hunks_only = !self.state.settings.hunks_only;
@@ -1420,244 +1684,7 @@ impl<'a> App<'a> {
                     "all files"
                 });
             }
-            KeyCode::Char('w') => {
-                if self.pr_info.is_none() {
-                    self.state.watching = !self.state.watching;
-                    if self.state.watching {
-                        if let Some((handle, rx)) = setup_watcher(self.backend.working_tree_root())
-                        {
-                            self.watch_handle = Some(handle);
-                            self.watch_rx = Some(rx);
-                        } else {
-                            self.state.watching = false;
-                        }
-                    } else {
-                        self.watch_handle = None;
-                        self.watch_rx = None;
-                    }
-                }
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                if self.state.focused_panel == FocusedPanel::DiffView && !self.state.settings.wrap {
-                    self.state.h_scroll = self.state.h_scroll.saturating_sub(4);
-                } else if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_sub(4);
-                }
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                if self.state.focused_panel == FocusedPanel::DiffView && !self.state.settings.wrap {
-                    self.state.h_scroll = self.state.h_scroll.saturating_add(4);
-                    clamp_h_scroll(&mut self.state, term_size.width);
-                } else if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_add(4);
-                    clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                }
-            }
-            KeyCode::Enter => {
-                if self.state.focused_panel == FocusedPanel::Sidebar {
-                    if let Some(item) = self
-                        .state
-                        .sidebar_item_at_visible(self.state.sidebar_selected)
-                        .cloned()
-                    {
-                        match item {
-                            SidebarItem::File { file_index, .. } => {
-                                self.state.select_file_loaded(file_index, self.backend);
-                                self.state.focused_panel = FocusedPanel::DiffView;
-                            }
-                            SidebarItem::Directory { path, .. } => {
-                                self.state.toggle_directory(&path);
-                                ensure_sidebar_visible(
-                                    &mut self.state,
-                                    term_size.height.saturating_sub(5) as usize,
-                                );
-                            }
-                        }
-                    }
-                } else if let Some(thread_id) = thread_id_at_cursor(&mut self.state) {
-                    if let Some(thread) = self
-                        .state
-                        .thread_by_id(&thread_id)
-                        .filter(|thread| !thread.resolved && thread.is_draft_only())
-                    {
-                        self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
-                        if lines_are_selected(&self.state) {
-                            self.state.clear_selection();
-                        }
-                        self.ensure_editor_visible(term_size);
-                    } else {
-                        self.active_modal = Some(Modal::thread_view(
-                            thread_id,
-                            self.state.settings.tab_width,
-                            false,
-                        ));
-                    }
-                }
-            }
-            KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
-            KeyCode::PageDown => {
-                let full_page = visible_height.saturating_sub(2).max(1);
-                let target = (self.state.scroll as usize).saturating_add(full_page);
-                self.state.scroll = self.clamp_scroll(target, term_size);
-            }
-            KeyCode::PageUp => {
-                let full_page = visible_height.saturating_sub(2).max(1) as u16;
-                self.state.scroll = self.state.scroll.saturating_sub(full_page);
-            }
-            KeyCode::Char(']') => self.step_focus(true, visible_height, term_size),
-            KeyCode::Char('[') => self.step_focus(false, visible_height, term_size),
-            KeyCode::Char('v') | KeyCode::Char('V')
-                if self.state.focused_panel == FocusedPanel::DiffView =>
-            {
-                self.enter_line_select(visible_height, term_size);
-            }
-            KeyCode::Char('m') => self.toggle_hunk_viewed(visible_height, term_size),
-            KeyCode::Char('i') => {
-                let had_selection = lines_are_selected(&self.state);
-                if let Some((filename, target)) = target_at_cursor(&mut self.state) {
-                    self.annotation_editor = Some(
-                        match thread_at_cursor(&self.state, &filename, &target, false) {
-                            Some(thread) => AnnotationEditor::for_thread(thread),
-                            None => AnnotationEditor::new(filename, target),
-                        },
-                    );
-                }
-                if had_selection {
-                    self.state.clear_selection();
-                }
-                self.ensure_editor_visible(term_size);
-            }
-            KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
-                let draft_target = thread_id_at_cursor(&mut self.state).and_then(|thread_id| {
-                    let thread = self.state.thread_by_id(&thread_id)?;
-                    (!thread.resolved)
-                        .then(|| thread.draft_comment().map(|c| (thread_id, c.id.clone())))
-                        .flatten()
-                });
-                match draft_target {
-                    Some((thread_id, comment_id)) => {
-                        self.state.remove_comment(&thread_id, &comment_id);
-                        self.set_notice("draft discarded");
-                    }
-                    None => self.set_notice("no draft here"),
-                }
-            }
-            KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
-                Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
-                None => self.set_notice("no thread here"),
-            },
-            KeyCode::Char('I') => {
-                if !self.state.threads.is_empty() {
-                    self.active_modal = Some(threads_modal(
-                        &self.state.threads,
-                        None,
-                        self.show_resolved_threads,
-                    ));
-                }
-            }
-            KeyCode::Char('r') => {
-                self.state.needs_reload = true;
-            }
-            KeyCode::Char('R') => {
-                if let Some(session) = &self.workspace_session {
-                    self.active_modal = Some(Modal::select(
-                        "Repositories",
-                        session.picker_items(&self.state),
-                        session.active(),
-                    ));
-                    self.open_picker = Some(Picker::Repository);
-                }
-            }
-            KeyCode::Char('A') => {
-                self.active_modal = Some(agent_picker(&self.agent));
-                self.open_picker = Some(Picker::Agent);
-                self.agent_worker.request(AgentRequest::FindCandidates {
-                    scope: self.review_scope.clone(),
-                });
-            }
-            KeyCode::Char('s') => {
-                let queued = self.queued_total();
-                if queued == 0 {
-                    let drafts = self.draft_total();
-                    if drafts > 0 {
-                        self.set_notice(format!(
-                            "no queued comments ({})",
-                            count_of(drafts, "draft")
-                        ));
-                    } else {
-                        self.set_notice("no queued comments");
-                    }
-                } else if self.agent.is_attached() {
-                    let message = self.send_queued(None).unwrap_or_else(|error| error);
-                    self.set_notice(message);
-                } else {
-                    let msg = format!(
-                        "No agent is attached. Exit lumiere and write {} to stdout?\n\n\
-                         Use this to pipe feedback back to a coding agent.",
-                        count_of(queued, "queued comment"),
-                    );
-                    self.active_modal = Some(Modal::confirm("Send comments", msg));
-                }
-            }
-            KeyCode::Char('y') => {
-                if !self.state.file_diffs.is_empty() {
-                    if self.state.selection.is_active() {
-                        self.state.ensure_cache();
-                        if let Some(text) = extract_selected_text(
-                            &self.state.selection,
-                            self.state.side_by_side_ref(),
-                        ) {
-                            if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                                let _ = clipboard.set_text(&text);
-                            }
-                        }
-                        self.state.clear_selection();
-                    } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                        let _ = clipboard
-                            .set_text(&self.state.file_diffs[self.state.current_file].filename);
-                    }
-                }
-            }
-            KeyCode::Char('e') => {
-                if !self.state.file_diffs.is_empty() {
-                    return LoopAction::OpenExternalEditor;
-                }
-            }
-            KeyCode::Char('o') => {
-                if let Some(ref pr) = self.pr_info {
-                    if let Some(diff) = self.state.file_diffs.get(self.state.current_file) {
-                        let file_url = format!(
-                            "https://github.com/{}/{}/pull/{}/files#diff-{}",
-                            pr.repo_owner,
-                            pr.repo_name,
-                            pr.number,
-                            generate_file_anchor(&diff.filename)
-                        );
-                        let _ = open_url(&file_url);
-                    }
-                }
-            }
-            KeyCode::Home => self.jump_to_top(term_size.height),
-            KeyCode::Char('g') => {
-                if self.state.pending_key == PendingKey::G {
-                    self.jump_to_top(term_size.height);
-                    self.state.pending_key = PendingKey::None;
-                } else {
-                    self.state.pending_key = PendingKey::G;
-                }
-            }
-            KeyCode::End | KeyCode::Char('G') => {
-                if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_selected =
-                        self.state.sidebar_visible_len().saturating_sub(1);
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
-                } else {
-                    self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                }
-            }
+            KeyCode::Char('w') => self.toggle_watching(),
             KeyCode::Char('/') => {
                 self.state.search_state.start_forward();
                 self.state.mark_search_dirty();
@@ -1688,6 +1715,97 @@ impl<'a> App<'a> {
                     help_initial_tab(self.state.focused_panel),
                 ));
             }
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_normal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
+        let visible_height =
+            DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
+
+        if key.code != KeyCode::Char('g') {
+            self.state.pending_key = PendingKey::None;
+        }
+
+        if self.state.line_select.is_some()
+            && self.state.focused_panel == FocusedPanel::DiffView
+            && self.handle_line_select_key(key, visible_height, term_size)
+        {
+            return LoopAction::Continue;
+        }
+
+        if self.handle_navigation_key(key, visible_height, term_size)
+            || self.handle_view_and_search_key(key, visible_height, term_size)
+        {
+            return LoopAction::Continue;
+        }
+
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('c')
+                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
+                    && self.state.selection.is_active() =>
+            {
+                self.state.clear_selection();
+            }
+            KeyCode::Esc | KeyCode::Char('c')
+                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
+                    && self.state.search_state.has_query() =>
+            {
+                self.state.search_state.clear();
+                self.state.mark_search_dirty();
+            }
+            KeyCode::Char('q' | 'c')
+                if key.code == KeyCode::Char('q')
+                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                return self.handle_quit_key();
+            }
+            KeyCode::Enter => self.handle_enter_key(term_size),
+            KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
+            KeyCode::Char('v' | 'V') if self.state.focused_panel == FocusedPanel::DiffView => {
+                self.enter_line_select(visible_height, term_size);
+            }
+            KeyCode::Char('m') => self.toggle_hunk_viewed(visible_height, term_size),
+            KeyCode::Char('i') => self.handle_comment_key(term_size),
+            KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
+                self.handle_discard_draft_key();
+            }
+            KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
+                Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
+                None => self.set_notice("no thread here"),
+            },
+            KeyCode::Char('I') if !self.state.threads.is_empty() => {
+                self.active_modal = Some(threads_modal(
+                    &self.state.threads,
+                    None,
+                    self.show_resolved_threads,
+                ));
+            }
+            KeyCode::Char('r') => self.state.needs_reload = true,
+            KeyCode::Char('R') => {
+                if let Some(session) = &self.workspace_session {
+                    self.active_modal = Some(Modal::select(
+                        "Repositories",
+                        session.picker_items(&self.state),
+                        session.active(),
+                    ));
+                    self.open_picker = Some(Picker::Repository);
+                }
+            }
+            KeyCode::Char('A') => {
+                self.active_modal = Some(agent_picker(&self.agent));
+                self.open_picker = Some(Picker::Agent);
+                self.agent_worker.request(AgentRequest::FindCandidates {
+                    scope: self.review_scope.clone(),
+                });
+            }
+            KeyCode::Char('s') => self.handle_send_key(),
+            KeyCode::Char('y') => self.handle_copy_key(),
+            KeyCode::Char('e') if !self.state.file_diffs.is_empty() => {
+                return LoopAction::OpenExternalEditor;
+            }
+            KeyCode::Char('o') => self.open_current_file_in_pr(),
             _ => {}
         }
 
@@ -1748,15 +1866,16 @@ impl<'a> App<'a> {
         let default_panel = match effective_fullscreen {
             DiffFullscreen::OldOnly => DiffPanelFocus::Old,
             DiffFullscreen::NewOnly => DiffPanelFocus::New,
-            DiffFullscreen::None => preferred
-                .map(|(panel, _)| panel)
-                .unwrap_or(DiffPanelFocus::New),
+            DiffFullscreen::None => preferred.map_or(DiffPanelFocus::New, |(panel, _)| panel),
         };
-        let target_row = preferred.map(|(_, row)| row).unwrap_or_else(|| {
-            scroll
-                .saturating_add(visible_height / 2)
-                .min(rows.len() - 1)
-        });
+        let target_row = preferred.map_or_else(
+            || {
+                scroll
+                    .saturating_add(visible_height / 2)
+                    .min(rows.len() - 1)
+            },
+            |(_, row)| row,
+        );
 
         let picked = nearest_selectable_row(rows, default_panel, target_row)
             .map(|row| (default_panel, row))
@@ -1859,7 +1978,7 @@ impl<'a> App<'a> {
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
 
         match key.code {
-            KeyCode::Char('v') | KeyCode::Char('V') => {
+            KeyCode::Char('v' | 'V') => {
                 match self.state.line_select {
                     Some(LineSelectMode::Cursor) => {
                         self.state.line_select = Some(LineSelectMode::Range);
@@ -1970,7 +2089,7 @@ impl<'a> App<'a> {
                         SidebarItem::File { file_index, .. } => {
                             Some((vis_idx, item_idx, *file_index))
                         }
-                        _ => None,
+                        SidebarItem::Directory { .. } => None,
                     },
                 );
         let found = if forward {
@@ -2049,21 +2168,8 @@ impl<'a> App<'a> {
             let current_file = self.state.current_file;
             let filename = self.state.file_diffs[current_file].filename.clone();
             let now_viewed = !self.state.viewed_files.contains(&current_file);
-            let next_unviewed = if now_viewed && !self.state.sidebar_visible.is_empty() {
-                ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len())
-                    .chain(0..=self.state.sidebar_selected)
-                    .find_map(|visible_idx| {
-                        let item_idx = self.state.sidebar_visible[visible_idx];
-                        match &self.state.sidebar_items[item_idx] {
-                            SidebarItem::File { file_index, .. }
-                                if *file_index != current_file
-                                    && !self.state.viewed_files.contains(file_index) =>
-                            {
-                                Some(*file_index)
-                            }
-                            _ => None,
-                        }
-                    })
+            let next_unviewed = if now_viewed {
+                self.next_unviewed_file(current_file)
             } else {
                 None
             };
@@ -2086,6 +2192,26 @@ impl<'a> App<'a> {
         if self.state.unviewed_only {
             clamp_sidebar_h_scroll(&mut self.state, term_size.width);
         }
+    }
+
+    fn next_unviewed_file(&self, current_file: usize) -> Option<usize> {
+        if self.state.sidebar_visible.is_empty() {
+            return None;
+        }
+        ((self.state.sidebar_selected + 1)..self.state.sidebar_visible_len())
+            .chain(0..=self.state.sidebar_selected)
+            .find_map(|visible_idx| {
+                let item_idx = self.state.sidebar_visible[visible_idx];
+                match &self.state.sidebar_items[item_idx] {
+                    SidebarItem::File { file_index, .. }
+                        if *file_index != current_file
+                            && !self.state.viewed_files.contains(file_index) =>
+                    {
+                        Some(*file_index)
+                    }
+                    _ => None,
+                }
+            })
     }
 
     fn sync_pr_file_viewed(&self, filename: &str, viewed: bool) {
@@ -2218,10 +2344,12 @@ fn open_url(url: &str) -> std::io::Result<()> {
 fn generate_file_anchor(filename: &str) -> String {
     use sha2::{Digest, Sha256};
 
-    Sha256::digest(filename.as_bytes())
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = Sha256::digest(filename.as_bytes());
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 #[cfg(test)]
@@ -2398,7 +2526,10 @@ mod tests {
 
     #[test]
     fn test_showing_a_thread_puts_its_first_line_on_the_top_row() {
-        let numbered_lines: String = (1..=80).map(|line| format!("line {line}\n")).collect();
+        let mut numbered_lines = String::new();
+        for line in 1..=80 {
+            let _ = writeln!(numbered_lines, "line {line}");
+        }
         let mut state = AppState::new(
             vec![FileDiff::from_contents(
                 "a.rs".to_string(),

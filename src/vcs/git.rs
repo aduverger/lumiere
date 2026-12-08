@@ -755,22 +755,25 @@ mod tests {
 
     #[test]
     fn test_compute_git_diff_stats_survives_concurrent_workdir_truncation() {
+        use std::fmt::Write;
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
 
         let dir = init_repo();
         let p = dir.path();
         let file = p.join("big.rs");
-        let base: String = (0..1500)
-            .map(|i| format!("let base_{i} = {i};\n"))
-            .collect();
+        let mut base = String::new();
+        for i in 0..1500 {
+            let _ = writeln!(base, "let base_{i} = {i};");
+        }
         fs::write(&file, &base).unwrap();
         git(p, &["add", "."]);
         git(p, &["commit", "-m", "add big"]);
 
-        let large: String = (0..2500)
-            .map(|i| format!("let line_{i} = {i};\n"))
-            .collect();
+        let mut large = String::new();
+        for i in 0..2500 {
+            let _ = writeln!(large, "let line_{i} = {i};");
+        }
         fs::write(&file, &large).unwrap();
 
         let done = Arc::new(AtomicBool::new(false));

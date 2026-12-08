@@ -231,10 +231,11 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
         let mut ranked = Vec::new();
         for session in self.transport.sessions() {
             for pane in self.transport.terminal_panes(&session.id) {
-                if let Some((updated_at, target)) = to_target(&session, pane) {
-                    if let Some(scope_match) = scope.match_cwd(&target.cwd) {
-                        ranked.push(((scope_match, updated_at), target));
-                    }
+                let Some((updated_at, target)) = to_target(&session, pane) else {
+                    continue;
+                };
+                if let Some(scope_match) = scope.match_cwd(&target.cwd) {
+                    ranked.push(((scope_match, updated_at), target));
                 }
             }
         }

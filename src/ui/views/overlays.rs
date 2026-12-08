@@ -19,7 +19,7 @@ pub enum OverlaySlot<'a, 'e> {
     Editor(&'e AnnotationEditor<'e>),
 }
 
-impl<'a, 'e> OverlaySlot<'a, 'e> {
+impl OverlaySlot<'_, '_> {
     pub fn height(&self) -> usize {
         match self {
             Self::Saved { rows, .. } => rows.len(),
@@ -163,6 +163,69 @@ fn truncation_indicator_row(
     )]
 }
 
+fn append_truncated_comment_rows(
+    rows: &mut Vec<Line<'static>>,
+    rendered_comments: &[Vec<Vec<Span<'static>>>],
+    max_inner: usize,
+    text_width: usize,
+    t: &theme::Theme,
+    boxed: &impl Fn(Vec<Span<'static>>) -> Line<'static>,
+) {
+    let budget_for_whole = max_inner.saturating_sub(1);
+    let mut kept_from_end = 0usize;
+    let mut used = 0usize;
+    for comment_rows in rendered_comments.iter().rev() {
+        if used + comment_rows.len() <= budget_for_whole {
+            used += comment_rows.len();
+            kept_from_end += 1;
+        } else {
+            break;
+        }
+    }
+
+    if kept_from_end > 0 {
+        let hidden_comments = rendered_comments.len() - kept_from_end;
+        rows.push(boxed(truncation_indicator_row(
+            hidden_comments,
+            "earlier comment",
+            text_width,
+            t,
+        )));
+        for comment_rows in &rendered_comments[hidden_comments..] {
+            for row in comment_rows {
+                rows.push(boxed(row.clone()));
+            }
+        }
+    } else if let Some(last) = rendered_comments.last() {
+        let hidden_comments = rendered_comments.len().saturating_sub(1);
+        let mut remaining = max_inner;
+        if hidden_comments > 0 && remaining > 0 {
+            rows.push(boxed(truncation_indicator_row(
+                hidden_comments,
+                "earlier comment",
+                text_width,
+                t,
+            )));
+            remaining -= 1;
+        }
+        if remaining > 0 {
+            let keep = remaining.saturating_sub(1).min(last.len());
+            let hidden_lines = last.len().saturating_sub(keep);
+            for row in &last[..keep] {
+                rows.push(boxed(row.clone()));
+            }
+            if hidden_lines > 0 {
+                rows.push(boxed(truncation_indicator_row(
+                    hidden_lines,
+                    "more line",
+                    text_width,
+                    t,
+                )));
+            }
+        }
+    }
+}
+
 fn thread_rows(
     thread: &Thread,
     edited_comment: Option<&str>,
@@ -253,59 +316,14 @@ fn thread_rows(
             }
         }
     } else {
-        let budget_for_whole = max_inner.saturating_sub(1);
-        let mut kept_from_end = 0usize;
-        let mut used = 0usize;
-        for comment_rows in rendered_comments.iter().rev() {
-            if used + comment_rows.len() <= budget_for_whole {
-                used += comment_rows.len();
-                kept_from_end += 1;
-            } else {
-                break;
-            }
-        }
-
-        if kept_from_end > 0 {
-            let hidden_comments = rendered_comments.len() - kept_from_end;
-            rows.push(boxed(truncation_indicator_row(
-                hidden_comments,
-                "earlier comment",
-                text_width,
-                t,
-            )));
-            for comment_rows in &rendered_comments[hidden_comments..] {
-                for row in comment_rows {
-                    rows.push(boxed(row.clone()));
-                }
-            }
-        } else if let Some(last) = rendered_comments.last() {
-            let hidden_comments = rendered_comments.len().saturating_sub(1);
-            let mut remaining = max_inner;
-            if hidden_comments > 0 && remaining > 0 {
-                rows.push(boxed(truncation_indicator_row(
-                    hidden_comments,
-                    "earlier comment",
-                    text_width,
-                    t,
-                )));
-                remaining -= 1;
-            }
-            if remaining > 0 {
-                let keep = remaining.saturating_sub(1).min(last.len());
-                let hidden_lines = last.len().saturating_sub(keep);
-                for row in &last[..keep] {
-                    rows.push(boxed(row.clone()));
-                }
-                if hidden_lines > 0 {
-                    rows.push(boxed(truncation_indicator_row(
-                        hidden_lines,
-                        "more line",
-                        text_width,
-                        t,
-                    )));
-                }
-            }
-        }
+        append_truncated_comment_rows(
+            &mut rows,
+            &rendered_comments,
+            max_inner,
+            text_width,
+            t,
+            &boxed,
+        );
     }
 
     rows.push(Line::from(Span::styled(
@@ -321,25 +339,27 @@ pub fn compute_target_index_ranges(
 ) -> Vec<(usize, usize, DiffPanelFocus)> {
     let mut ranges = Vec::new();
     for slot in slots {
-        if let AnnotationTarget::LineRange {
+        let AnnotationTarget::LineRange {
             panel,
             start_line,
             end_line,
         } = slot.target()
-        {
-            let mut first_idx = None;
-            let mut last_idx = None;
-            for (idx, dl) in side_by_side.iter().enumerate() {
-                if let Some(n) = dl.line_number(*panel) {
-                    if n >= *start_line && n <= *end_line {
-                        first_idx.get_or_insert(idx);
-                        last_idx = Some(idx);
-                    }
-                }
+        else {
+            continue;
+        };
+        let mut first_idx = None;
+        let mut last_idx = None;
+        for (idx, dl) in side_by_side.iter().enumerate() {
+            if dl
+                .line_number(*panel)
+                .is_some_and(|n| n >= *start_line && n <= *end_line)
+            {
+                first_idx.get_or_insert(idx);
+                last_idx = Some(idx);
             }
-            if let (Some(first), Some(last)) = (first_idx, last_idx) {
-                ranges.push((first, last, *panel));
-            }
+        }
+        if let (Some(first), Some(last)) = (first_idx, last_idx) {
+            ranges.push((first, last, *panel));
         }
     }
     ranges

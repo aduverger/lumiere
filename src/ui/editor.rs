@@ -46,7 +46,7 @@ fn configure_textarea_theme(textarea: &mut TextArea<'_>) {
     textarea.set_selection_style(Style::default().bg(t.ui.selection_bg));
 }
 
-impl<'a> AnnotationEditor<'a> {
+impl AnnotationEditor<'_> {
     pub fn new(filename: String, target: AnnotationTarget) -> Self {
         let mut textarea = TextArea::default();
         configure_textarea_theme(&mut textarea);
@@ -468,7 +468,7 @@ mod tests {
                 .buffer()
                 .content
                 .iter()
-                .map(|c| c.symbol())
+                .map(buffer::Cell::symbol)
                 .collect()
         };
         assert!(render_hint(&new_text, 60).contains("Esc draft · ^C discard"));

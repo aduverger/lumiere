@@ -1,6 +1,7 @@
 //! Session state for reviewing several repositories in a workspace folder, keeping each
 //! repository's `AppState` parked while another is on screen.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use crate::diff::{load_lazy_file_diffs, DiffOptions};
@@ -113,7 +114,7 @@ impl<'a> WorkspaceSession<'a> {
                     } else {
                         "threads"
                     };
-                    item.push_str(&format!(" · {thread_count} {noun}"));
+                    let _ = write!(item, " · {thread_count} {noun}");
                 }
                 item
             })

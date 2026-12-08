@@ -342,9 +342,15 @@ impl DiffRefs {
             },
             Some(CommitReference::TripleDots { from, to }) => {
                 let merge_base = backend.get_merge_base(from, to).unwrap_or_else(|e| {
-                    eprintln!(
-                        "Warning: failed to find merge-base for {from}...{to}: {e}. Using '{from}' as base."
-                    );
+                    #[expect(
+                        clippy::print_stderr,
+                        reason = "startup fallback warning before TUI enters raw mode"
+                    )]
+                    {
+                        eprintln!(
+                            "Warning: failed to find merge-base for {from}...{to}: {e}. Using '{from}' as base."
+                        );
+                    }
                     from.clone()
                 });
                 Self::Range {
@@ -466,7 +472,6 @@ fn reconcile_overlap_with_workdir(
         let full_path = root.join(path);
         let new_content = match fs::symlink_metadata(&full_path) {
             Ok(meta) if meta.is_file() => Some(fs::read_to_string(&full_path).ok()),
-            Ok(_) => Some(None),
             Err(e)
                 if matches!(
                     e.kind(),
@@ -475,7 +480,7 @@ fn reconcile_overlap_with_workdir(
             {
                 None
             }
-            Err(_) => Some(None),
+            Ok(_) | Err(_) => Some(None),
         };
         let net_status = match (old_content, new_content) {
             (None, None) => None,

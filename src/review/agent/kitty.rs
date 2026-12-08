@@ -159,8 +159,7 @@ fn windows_from_json(value: &Value) -> Vec<KittyWindow> {
                 let last_focused_at_ms = window["last_focused_at"]
                     .as_f64()
                     .filter(|ts| ts.is_finite() && *ts > 0.0)
-                    .map(|ts| (ts * 1000.0) as u64)
-                    .unwrap_or(0);
+                    .map_or(0, |ts| (ts * 1000.0) as u64);
 
                 windows.push(KittyWindow {
                     id,
@@ -287,9 +286,9 @@ fn location_for(window: &KittyWindow) -> String {
     join_location(&[primary, &window.title], "")
 }
 
-fn to_target(window: KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
-    let status = running_agent(&window)?;
-    let location = location_for(&window);
+fn to_target(window: &KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
+    let status = running_agent(window)?;
+    let location = location_for(window);
     Some(AgentTarget {
         id: window.id.to_string(),
         location,
@@ -358,7 +357,7 @@ impl<T: KittyTransport> AgentHost for KittyHost<T> {
                 window.is_active,
                 window.last_focused_at_ms,
             );
-            if let Some(target) = to_target(window, cwd) {
+            if let Some(target) = to_target(&window, cwd) {
                 ranked.push((rank, target));
             }
         }
@@ -375,7 +374,7 @@ impl<T: KittyTransport> AgentHost for KittyHost<T> {
             .find(|window| window.id == window_id)
             .and_then(|window| {
                 let cwd = effective_cwd(&window);
-                to_target(window, cwd)
+                to_target(&window, cwd)
             })
     }
 
@@ -446,6 +445,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "JSON fixture table covering kitty ls parsing and ranking"
+    )]
     fn test_parses_kitty_ls_ranks_active_tab_first_and_uses_foreground_cwd() {
         let ls_json = serde_json::json!([
             {
@@ -731,6 +734,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "multi-window tie-breaking fixture table"
+    )]
     fn test_program_status_edge_cases_and_multi_window_tie_breaking() {
         let base_window = |id: u64| KittyWindow {
             id,

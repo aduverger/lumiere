@@ -24,10 +24,10 @@ pub fn handle_global_search_input(
     let cmd =
         key.modifiers.contains(KeyModifiers::SUPER) || key.modifiers.contains(KeyModifiers::META);
 
-    let is_down = matches!(key.code, KeyCode::Down)
-        || (ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('j')));
-    let is_up = matches!(key.code, KeyCode::Up)
-        || (ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('k')));
+    let is_down =
+        matches!(key.code, KeyCode::Down) || (ctrl && matches!(key.code, KeyCode::Char('n' | 'j')));
+    let is_up =
+        matches!(key.code, KeyCode::Up) || (ctrl && matches!(key.code, KeyCode::Char('p' | 'k')));
 
     if is_down {
         state.move_down(visible_rows);
@@ -100,7 +100,7 @@ pub fn handle_global_search_mouse(
     terminal_width: u16,
     terminal_height: u16,
 ) -> bool {
-    let pane_boundary = (terminal_width as u32 * 50 / 100) as u16;
+    let pane_boundary = (u32::from(terminal_width) * 50 / 100) as u16;
     let in_left = mouse.column < pane_boundary;
     let list_y_start: u16 = 3;
     let visible_rows = (terminal_height as usize).saturating_sub(4);
@@ -238,10 +238,10 @@ pub fn render_global_search(frame: &mut Frame, area: Rect, title: &str, state: &
         .collect();
     frame.render_widget(List::new(list_items), list_area);
 
-    let preview_title = state
-        .current_entry()
-        .map(|e| format!(" {}:{} ", e.filename, e.line_no))
-        .unwrap_or_else(|| " preview ".to_string());
+    let preview_title = state.current_entry().map_or_else(
+        || " preview ".to_string(),
+        |e| format!(" {}:{} ", e.filename, e.line_no),
+    );
     let preview_block = Block::default()
         .title(preview_title)
         .title_style(Style::default().fg(t.ui.text_secondary))
@@ -359,6 +359,106 @@ fn build_result_row(
     ListItem::new(Line::from(spans))
 }
 
+#[derive(Clone, Copy)]
+enum PreviewSide {
+    Old,
+    New,
+}
+
+#[derive(Clone, Copy)]
+struct PreviewRowMeta {
+    sbs_idx: usize,
+    side: PreviewSide,
+    is_cursor: bool,
+}
+
+fn collect_preview_rows(
+    sbs: &[crate::diff::DiffLine],
+    entry: &GlobalSearchEntry,
+) -> (Vec<PreviewRowMeta>, Option<usize>) {
+    let mut metas: Vec<PreviewRowMeta> = Vec::with_capacity(sbs.len() + sbs.len() / 4);
+    let mut pending: Vec<PreviewRowMeta> = Vec::new();
+    let mut cursor_idx: Option<usize> = None;
+
+    let push_meta =
+        |metas: &mut Vec<PreviewRowMeta>, cursor_idx: &mut Option<usize>, meta: PreviewRowMeta| {
+            if meta.is_cursor {
+                *cursor_idx = Some(metas.len());
+            }
+            metas.push(meta);
+        };
+
+    for (sbs_idx, sbs_line) in sbs.iter().enumerate() {
+        let is_match_row = sbs_idx == entry.sbs_line_index;
+        let old_cursor = is_match_row && entry.panel == MatchPanel::Old;
+        let new_cursor = is_match_row && entry.panel == MatchPanel::New;
+        match sbs_line.change_type {
+            ChangeType::Equal => {
+                for p in pending.drain(..) {
+                    push_meta(&mut metas, &mut cursor_idx, p);
+                }
+                if sbs_line.new_line.is_some() {
+                    push_meta(
+                        &mut metas,
+                        &mut cursor_idx,
+                        PreviewRowMeta {
+                            sbs_idx,
+                            side: PreviewSide::New,
+                            is_cursor: new_cursor,
+                        },
+                    );
+                }
+            }
+            ChangeType::Insert => {
+                if sbs_line.new_line.is_some() {
+                    pending.push(PreviewRowMeta {
+                        sbs_idx,
+                        side: PreviewSide::New,
+                        is_cursor: new_cursor,
+                    });
+                }
+            }
+            ChangeType::Delete => {
+                if sbs_line.old_line.is_some() {
+                    push_meta(
+                        &mut metas,
+                        &mut cursor_idx,
+                        PreviewRowMeta {
+                            sbs_idx,
+                            side: PreviewSide::Old,
+                            is_cursor: old_cursor,
+                        },
+                    );
+                }
+            }
+            ChangeType::Modified => {
+                if sbs_line.old_line.is_some() {
+                    push_meta(
+                        &mut metas,
+                        &mut cursor_idx,
+                        PreviewRowMeta {
+                            sbs_idx,
+                            side: PreviewSide::Old,
+                            is_cursor: old_cursor,
+                        },
+                    );
+                }
+                if sbs_line.new_line.is_some() {
+                    pending.push(PreviewRowMeta {
+                        sbs_idx,
+                        side: PreviewSide::New,
+                        is_cursor: new_cursor,
+                    });
+                }
+            }
+        }
+    }
+    for p in pending.drain(..) {
+        push_meta(&mut metas, &mut cursor_idx, p);
+    }
+    (metas, cursor_idx)
+}
+
 fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState, t: &Theme) {
     if area.height == 0 || area.width == 0 {
         return;
@@ -379,101 +479,10 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
     let body_height = area.height as usize;
     let tab_width = state.files.get(entry.file_index).map_or(4, |f| f.tab_width);
 
-    #[derive(Clone, Copy)]
-    enum Side {
-        Old,
-        New,
-    }
-    #[derive(Clone, Copy)]
-    struct PreviewRowMeta {
-        sbs_idx: usize,
-        side: Side,
-        is_cursor: bool,
-    }
-
     state.with_sbs(entry.file_index, |sbs| {
-        let mut metas: Vec<PreviewRowMeta> = Vec::with_capacity(sbs.len() + sbs.len() / 4);
-        let mut pending: Vec<PreviewRowMeta> = Vec::new();
-        let mut cursor_idx: Option<usize> = None;
-
-        let flush = |metas: &mut Vec<PreviewRowMeta>,
-                     pending: &mut Vec<PreviewRowMeta>,
-                     cursor_idx: &mut Option<usize>| {
-            for p in pending.drain(..) {
-                if p.is_cursor {
-                    *cursor_idx = Some(metas.len());
-                }
-                metas.push(p);
-            }
-        };
-
-        for (sbs_idx, sbs_line) in sbs.iter().enumerate() {
-            let is_match_row = sbs_idx == entry.sbs_line_index;
-            match sbs_line.change_type {
-                ChangeType::Equal => {
-                    flush(&mut metas, &mut pending, &mut cursor_idx);
-                    if sbs_line.new_line.is_some() {
-                        let is_cursor = is_match_row && entry.panel == MatchPanel::New;
-                        if is_cursor {
-                            cursor_idx = Some(metas.len());
-                        }
-                        metas.push(PreviewRowMeta {
-                            sbs_idx,
-                            side: Side::New,
-                            is_cursor,
-                        });
-                    }
-                }
-                ChangeType::Insert => {
-                    if sbs_line.new_line.is_some() {
-                        pending.push(PreviewRowMeta {
-                            sbs_idx,
-                            side: Side::New,
-                            is_cursor: is_match_row && entry.panel == MatchPanel::New,
-                        });
-                    }
-                }
-                ChangeType::Delete => {
-                    if sbs_line.old_line.is_some() {
-                        let is_cursor = is_match_row && entry.panel == MatchPanel::Old;
-                        if is_cursor {
-                            cursor_idx = Some(metas.len());
-                        }
-                        metas.push(PreviewRowMeta {
-                            sbs_idx,
-                            side: Side::Old,
-                            is_cursor,
-                        });
-                    }
-                }
-                ChangeType::Modified => {
-                    if sbs_line.old_line.is_some() {
-                        let is_cursor = is_match_row && entry.panel == MatchPanel::Old;
-                        if is_cursor {
-                            cursor_idx = Some(metas.len());
-                        }
-                        metas.push(PreviewRowMeta {
-                            sbs_idx,
-                            side: Side::Old,
-                            is_cursor,
-                        });
-                    }
-                    if sbs_line.new_line.is_some() {
-                        pending.push(PreviewRowMeta {
-                            sbs_idx,
-                            side: Side::New,
-                            is_cursor: is_match_row && entry.panel == MatchPanel::New,
-                        });
-                    }
-                }
-            }
-        }
-        flush(&mut metas, &mut pending, &mut cursor_idx);
-
+        let (metas, cursor_idx) = collect_preview_rows(sbs, entry);
         let total_rows = metas.len();
-        let base_drop = cursor_idx
-            .map(|i| i.saturating_sub(body_height / 2))
-            .unwrap_or(0);
+        let base_drop = cursor_idx.map_or(0, |i| i.saturating_sub(body_height / 2));
         let max_drop = total_rows.saturating_sub(body_height);
         let drop = ((base_drop as i32 + state.preview_scroll_y).max(0) as usize).min(max_drop);
         let end = (drop + body_height).min(total_rows);
@@ -483,7 +492,7 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
             .filter_map(|m| {
                 let sbs_line = &sbs[m.sbs_idx];
                 let (line_no, text, sym, row_bg, gutter_bg, panel) = match m.side {
-                    Side::Old => {
+                    PreviewSide::Old => {
                         let (ln, text) = sbs_line.old_line.as_ref()?;
                         (
                             *ln,
@@ -494,7 +503,7 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
                             MatchPanel::Old,
                         )
                     }
-                    Side::New => {
+                    PreviewSide::New => {
                         let (ln, text) = sbs_line.new_line.as_ref()?;
                         let (sym, row_bg, gutter_bg) = match sbs_line.change_type {
                             ChangeType::Equal => (' ', t.ui.bg, t.ui.bg),

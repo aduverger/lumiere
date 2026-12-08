@@ -56,12 +56,17 @@ use crate::vcs::{CommitReference, StackedCommitInfo, VcsBackend};
 
 const LARGE_FILE_NOTICE: &str = "large file: colours are approximate";
 
+enum HighlightedAgent {
+    Auto,
+    Target(String),
+}
+
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
-fn open_tui_writer() -> io::Result<Box<dyn Write + Send>> {
+fn open_tui_writer() -> Box<dyn Write + Send> {
     if io::stdout().is_terminal() {
-        return Ok(Box::new(io::stdout()));
+        return Box::new(io::stdout());
     }
     #[cfg(unix)]
     if let Ok(f) = std::fs::OpenOptions::new()
@@ -69,9 +74,9 @@ fn open_tui_writer() -> io::Result<Box<dyn Write + Send>> {
         .write(true)
         .open("/dev/tty")
     {
-        return Ok(Box::new(f));
+        return Box::new(f);
     }
-    Ok(Box::new(io::stdout()))
+    Box::new(io::stdout())
 }
 
 fn restore_writer<W: Write>(writer: &mut W) {
@@ -85,9 +90,8 @@ fn restore_writer<W: Write>(writer: &mut W) {
 }
 
 fn restore_terminal_best_effort() {
-    if let Ok(mut writer) = open_tui_writer() {
-        restore_writer(&mut writer);
-    }
+    let mut writer = open_tui_writer();
+    restore_writer(&mut writer);
     let _ = disable_raw_mode();
 }
 
@@ -111,15 +115,7 @@ impl TerminalGuard {
 
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        let mut tui_writer = match open_tui_writer() {
-            Ok(w) => w,
-            Err(e) => {
-                if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-                    let _ = disable_raw_mode();
-                }
-                return Err(e);
-            }
-        };
+        let mut tui_writer = open_tui_writer();
         if let Err(e) = execute!(tui_writer, EnterAlternateScreen, EnableMouseCapture) {
             if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
                 restore_writer(&mut tui_writer);
@@ -272,31 +268,7 @@ impl<'a> App<'a> {
             (None, None)
         };
 
-        let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
-        let launch_dir = std::env::current_dir().ok().map(canonical);
-        let (review_scope, review_path) = match &workspace_session {
-            Some(session) => {
-                let repo_roots: Vec<PathBuf> = session
-                    .repository_roots()
-                    .into_iter()
-                    .map(canonical)
-                    .collect();
-                let review_path = launch_dir.clone().unwrap_or_else(|| repo_roots[0].clone());
-                (
-                    ReviewScope::for_workspace(repo_roots, launch_dir),
-                    review_path,
-                )
-            }
-            None => {
-                let repo_root = canonical(backend.working_tree_root().to_path_buf());
-                let home_dir = dirs::home_dir();
-                let review_path = repo_root.clone();
-                (
-                    ReviewScope::for_single_repo(repo_root, launch_dir, home_dir.as_deref()),
-                    review_path,
-                )
-            }
-        };
+        let (review_scope, review_path) = resolve_review_scope(workspace_session.as_ref(), backend);
 
         let host = resolve_host(options.agent_host);
         let agent = AgentLink::new(Arc::clone(&host), review_path);
@@ -393,7 +365,7 @@ impl<'a> App<'a> {
         Ok(format!("sent {} to the agent", count_of(sent, "comment")))
     }
 
-    fn highlighted_agent_picker_target(&self) -> Option<Option<String>> {
+    fn highlighted_agent_picker_target(&self) -> Option<HighlightedAgent> {
         if !matches!(self.open_picker, Some(Picker::Agent)) {
             return None;
         }
@@ -408,37 +380,33 @@ impl<'a> App<'a> {
             return None;
         }
         if *selected == 0 {
-            Some(None)
+            Some(HighlightedAgent::Auto)
         } else {
             candidates
                 .get(selected - 1)
-                .map(|target| Some(target.id.clone()))
+                .map(|target| HighlightedAgent::Target(target.id.clone()))
         }
     }
 
-    fn refresh_open_agent_picker(&mut self, highlighted: Option<Option<String>>) {
+    fn refresh_open_agent_picker(&mut self, highlighted: Option<&HighlightedAgent>) {
         if matches!(self.open_picker, Some(Picker::Agent)) {
-            let target_ref = highlighted.as_ref().map(|opt| opt.as_deref());
+            let target_ref = highlighted.map(|selection| match selection {
+                HighlightedAgent::Auto => None,
+                HighlightedAgent::Target(id) => Some(id.as_str()),
+            });
             self.active_modal = Some(agent_picker_with_selection(&self.agent, target_ref));
             self.dirty = true;
         }
     }
 
-    fn poll_background_updates(&mut self) {
-        if self
-            .state
-            .reload_review_if_changed(Some(self.backend), self.pr_info.is_none())
-        {
-            self.dirty = true;
-        }
-
+    fn poll_agent_worker(&mut self) {
         while let Some(response) = self.agent_worker.try_recv() {
             match response {
                 AgentResponse::Attached(candidates) => {
                     let highlighted = self.highlighted_agent_picker_target();
                     self.agent.apply_attached(candidates);
                     self.agent_refreshed_at = Instant::now();
-                    self.refresh_open_agent_picker(highlighted);
+                    self.refresh_open_agent_picker(highlighted.as_ref());
                     self.dirty = true;
                 }
                 AgentResponse::Refreshed { id, status } => {
@@ -451,7 +419,7 @@ impl<'a> App<'a> {
                 AgentResponse::Candidates(candidates) => {
                     let highlighted = self.highlighted_agent_picker_target();
                     self.agent.apply_candidates(candidates);
-                    self.refresh_open_agent_picker(highlighted);
+                    self.refresh_open_agent_picker(highlighted.as_ref());
                 }
             }
         }
@@ -467,6 +435,80 @@ impl<'a> App<'a> {
             }
             self.agent_refreshed_at = Instant::now();
         }
+    }
+
+    fn reload_if_needed(&mut self) {
+        if !self.state.needs_reload {
+            return;
+        }
+        let changed_files = self.pending_watch_event.take().map(|e| e.changed_files);
+        if let Some(ref pr) = self.pr_info {
+            match load_pr_file_diffs_silent(pr) {
+                Ok(file_diffs) => {
+                    self.state.reload(file_diffs, changed_files.as_ref());
+                    self.state.refresh_branch(self.backend);
+                    sync_viewed_files_from_github(pr, &mut self.state);
+                }
+                Err(e) => {
+                    self.state.needs_reload = false;
+                    self.set_notice(format!("reload failed: {e}"));
+                }
+            }
+        } else if self.state.stacked_mode {
+            if let Some(commit) = self.state.current_commit().cloned() {
+                self.state.save_stacked_viewed_files();
+                let (file_diffs, diff_source) = load_lazy_single_commit_diffs(
+                    &commit.commit_id,
+                    &self.options.file,
+                    self.backend,
+                );
+                self.state.reload_lazy(
+                    file_diffs,
+                    diff_source,
+                    changed_files.as_ref(),
+                    self.backend,
+                );
+                self.state.refresh_branch(self.backend);
+                self.state.load_stacked_viewed_files();
+                self.start_stats_job();
+            } else {
+                self.state.needs_reload = false;
+            }
+        } else {
+            let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
+            let next_target = resolve_review_target(Some(&self.options), None, self.backend);
+            let target_changed = self
+                .state
+                .review_target()
+                .is_some_and(|current| current != &next_target);
+            if target_changed {
+                self.state.detach_review_store();
+                self.state
+                    .reload_lazy(file_diffs, diff_source, None, self.backend);
+                self.state.attach_review_store(next_target, self.backend);
+            } else {
+                self.state.reload_lazy(
+                    file_diffs,
+                    diff_source,
+                    changed_files.as_ref(),
+                    self.backend,
+                );
+            }
+            self.state.refresh_branch(self.backend);
+            self.start_stats_job();
+        }
+        self.dirty = true;
+    }
+
+    fn poll_background_updates(&mut self) {
+        if self
+            .state
+            .reload_review_if_changed(Some(self.backend), self.pr_info.is_none())
+        {
+            self.dirty = true;
+        }
+
+        self.poll_agent_worker();
 
         if self
             .notice
@@ -509,65 +551,7 @@ impl<'a> App<'a> {
             }
         }
 
-        if self.state.needs_reload {
-            let changed_files = self.pending_watch_event.take().map(|e| e.changed_files);
-            if let Some(ref pr) = self.pr_info {
-                match load_pr_file_diffs_silent(pr) {
-                    Ok(file_diffs) => {
-                        self.state.reload(file_diffs, changed_files.as_ref());
-                        self.state.refresh_branch(self.backend);
-                        sync_viewed_files_from_github(pr, &mut self.state);
-                    }
-                    Err(e) => {
-                        self.state.needs_reload = false;
-                        self.set_notice(format!("reload failed: {e}"));
-                    }
-                }
-            } else if self.state.stacked_mode {
-                if let Some(commit) = self.state.current_commit().cloned() {
-                    self.state.save_stacked_viewed_files();
-                    let (file_diffs, diff_source) = load_lazy_single_commit_diffs(
-                        &commit.commit_id,
-                        &self.options.file,
-                        self.backend,
-                    );
-                    self.state.reload_lazy(
-                        file_diffs,
-                        diff_source,
-                        changed_files.as_ref(),
-                        self.backend,
-                    );
-                    self.state.refresh_branch(self.backend);
-                    self.state.load_stacked_viewed_files();
-                    self.start_stats_job();
-                } else {
-                    self.state.needs_reload = false;
-                }
-            } else {
-                let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
-                let next_target = resolve_review_target(Some(&self.options), None, self.backend);
-                let target_changed = self
-                    .state
-                    .review_target()
-                    .is_some_and(|current| current != &next_target);
-                if target_changed {
-                    self.state.detach_review_store();
-                    self.state
-                        .reload_lazy(file_diffs, diff_source, None, self.backend);
-                    self.state.attach_review_store(next_target, self.backend);
-                } else {
-                    self.state.reload_lazy(
-                        file_diffs,
-                        diff_source,
-                        changed_files.as_ref(),
-                        self.backend,
-                    );
-                }
-                self.state.refresh_branch(self.backend);
-                self.start_stats_job();
-            }
-            self.dirty = true;
-        }
+        self.reload_if_needed();
 
         if close_deleted_thread_modal(
             &self.state,
@@ -607,7 +591,9 @@ impl<'a> App<'a> {
 
         self.state.update_search_matches();
         self.state.get_highlighters();
-        let (old_hl, new_hl) = self.state.highlighters_ref().unwrap();
+        let Some((old_hl, new_hl)) = self.state.highlighters_ref() else {
+            return Ok(());
+        };
 
         let base_ref = self
             .state
@@ -738,6 +724,37 @@ impl<'a> App<'a> {
     }
 }
 
+fn resolve_review_scope(
+    workspace_session: Option<&WorkspaceSession<'_>>,
+    backend: &dyn VcsBackend,
+) -> (ReviewScope, PathBuf) {
+    let canonical = |path: PathBuf| path.canonicalize().unwrap_or(path);
+    let launch_dir = std::env::current_dir().ok().map(canonical);
+    match workspace_session {
+        Some(session) => {
+            let repo_roots: Vec<PathBuf> = session
+                .repository_roots()
+                .into_iter()
+                .map(canonical)
+                .collect();
+            let review_path = launch_dir.clone().unwrap_or_else(|| repo_roots[0].clone());
+            (
+                ReviewScope::for_workspace(repo_roots, launch_dir),
+                review_path,
+            )
+        }
+        None => {
+            let repo_root = canonical(backend.working_tree_root().to_path_buf());
+            let home_dir = dirs::home_dir();
+            let review_path = repo_root.clone();
+            (
+                ReviewScope::for_single_repo(repo_root, launch_dir, home_dir.as_deref()),
+                review_path,
+            )
+        }
+    }
+}
+
 fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
     if let Ok(viewed_paths) = fetch_viewed_files(pr_info) {
         state.viewed_files.clear();
@@ -752,7 +769,7 @@ fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
     }
 }
 
-fn run_loop<'a>(mut app: App<'a>) -> Result<(), LumiereError> {
+fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
     let mut guard = TerminalGuard::enter()?;
 
     'main: loop {

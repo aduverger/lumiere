@@ -1,13 +1,89 @@
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
+use ratatui::buffer::Cell;
 use tempfile::TempDir;
 
 use super::*;
 use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope};
+use crate::review::AnnotationTarget;
 use crate::vcs::test_utils::git;
 use crate::vcs::GitBackend;
+
+fn numbered_lines(prefix: &str, count: usize) -> String {
+    let mut out = String::new();
+    for n in 1..=count {
+        let _ = writeln!(out, "{prefix} {n}");
+    }
+    out
+}
+
+fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
+    terminal
+        .backend()
+        .buffer()
+        .content
+        .iter()
+        .map(Cell::symbol)
+        .collect()
+}
+
+fn open_session(backend: &GitBackend) -> App<'_> {
+    let options = DiffOptions {
+        hunks_only: true,
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+    App::new(options, None, file_diffs, diff_source, None, backend, None)
+}
+
+fn open_stacked(backend: &GitBackend) -> App<'_> {
+    let commits = backend.get_commits_in_range("HEAD~2", "HEAD").unwrap();
+    assert_eq!(commits.len(), 2);
+    let options = DiffOptions {
+        stacked: true,
+        hunks_only: true,
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) =
+        load_lazy_single_commit_diffs(&commits[0].commit_id, &options.file, backend);
+    App::new(
+        options,
+        None,
+        file_diffs,
+        diff_source,
+        Some(commits),
+        backend,
+        None,
+    )
+}
+
+fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) {
+    let backend = GitBackend::new(repo_path).unwrap();
+    let options = DiffOptions {
+        reference: Some(CommitReference::Range {
+            from: from.to_string(),
+            to: to.to_string(),
+        }),
+        hunks_only: true,
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+    let mut state = AppState::for_repo_lazy(&options, file_diffs, diff_source, &backend, None);
+    state.attach_review_store(
+        resolve_review_target(Some(&options), None, &backend),
+        &backend,
+    );
+    (backend, state)
+}
+
+fn current_name<'a>(app: &'a App<'_>) -> &'a str {
+    app.state.file_diffs[app.state.current_file]
+        .filename
+        .as_str()
+}
 
 struct StubHost {
     root: PathBuf,
@@ -52,7 +128,7 @@ fn init_repo_with_diff() -> (TempDir, GitBackend) {
     git(p, &["init"]);
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
-    let base: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    let base = numbered_lines("line", 60);
     std::fs::write(p.join("a.rs"), &base).unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
@@ -212,7 +288,7 @@ fn test_late_attach_respects_user_choice_and_picker_preserves_highlight() {
     let highlighted = app.highlighted_agent_picker_target();
     app.agent
         .apply_candidates(vec![host.target("b2"), host.target("b1")]);
-    app.refresh_open_agent_picker(highlighted);
+    app.refresh_open_agent_picker(highlighted.as_ref());
     match &app.active_modal {
         Some(Modal {
             content: ModalContent::Select { selected, .. },
@@ -233,7 +309,7 @@ fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_ent
 
     let (thread_id, _) = app.state.add_thread(
         "a.rs".to_string(),
-        crate::review::AnnotationTarget::File,
+        AnnotationTarget::File,
         "initial note".to_string(),
     );
     app.state.mark_sent(None);
@@ -298,7 +374,7 @@ fn test_enter_opens_thread_modal_in_diff_view_and_is_noop_without_thread() {
     assert!(app.active_modal.is_none());
     assert!(app.notice.is_none());
 
-    let (filename, target) = crate::ui::input::target_at_cursor(&mut app.state).unwrap();
+    let (filename, target) = input::target_at_cursor(&mut app.state).unwrap();
     let (thread_id, _) = app
         .state
         .add_thread(filename, target, "check this hunk".to_string());
@@ -306,13 +382,10 @@ fn test_enter_opens_thread_modal_in_diff_view_and_is_noop_without_thread() {
     app.handle_event(key(KeyCode::Char('t'), KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
 
-    app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+    app.state.focused_panel = state::FocusedPanel::Sidebar;
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(
-        app.state.focused_panel,
-        crate::ui::state::FocusedPanel::DiffView
-    );
+    assert_eq!(app.state.focused_panel, state::FocusedPanel::DiffView);
 
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     match &app.active_modal {
@@ -342,14 +415,6 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
     std::fs::write(p.join("dir/y.rs"), "y new\n").unwrap();
 
     let screen = Rect::new(0, 0, 120, 30);
-    fn open_session(backend: &GitBackend) -> App<'_> {
-        let options = DiffOptions {
-            hunks_only: true,
-            ..DiffOptions::default()
-        };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-        App::new(options, None, file_diffs, diff_source, None, backend, None)
-    }
     let file_idx = |app: &App<'_>, name: &str| {
         app.state
             .file_diffs
@@ -376,7 +441,7 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
 
         // Focus sidebar, select `dir` directory, press Space to mark both files (with `dir/y.rs` still unloaded).
         assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
-        app.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+        app.state.focused_panel = state::FocusedPanel::Sidebar;
         app.state.sidebar_selected = app.state.sidebar_visible_index_for_dir("dir").unwrap();
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/x.rs")));
@@ -425,7 +490,7 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
             .contains(&file_idx(&after_edit, "dir/y.rs")));
 
         // Explicitly unmark `dir/y.rs` and verify unmarking persists too.
-        after_edit.state.focused_panel = crate::ui::state::FocusedPanel::Sidebar;
+        after_edit.state.focused_panel = state::FocusedPanel::Sidebar;
         after_edit.state.sidebar_selected = after_edit
             .state
             .sidebar_visible_index_for_file(file_idx(&after_edit, "dir/y.rs"))
@@ -463,27 +528,6 @@ fn test_stacked_commits_persist_viewed_files_and_hunks_independently() {
 
     let backend = GitBackend::new(p).unwrap();
     let screen = Rect::new(0, 0, 120, 30);
-
-    fn open_stacked(backend: &GitBackend) -> App<'_> {
-        let commits = backend.get_commits_in_range("HEAD~2", "HEAD").unwrap();
-        assert_eq!(commits.len(), 2);
-        let options = DiffOptions {
-            stacked: true,
-            hunks_only: true,
-            ..DiffOptions::default()
-        };
-        let (file_diffs, diff_source) =
-            load_lazy_single_commit_diffs(&commits[0].commit_id, &options.file, backend);
-        App::new(
-            options,
-            None,
-            file_diffs,
-            diff_source,
-            Some(commits),
-            backend,
-            None,
-        )
-    }
 
     {
         let mut app = open_stacked(&backend);
@@ -543,6 +587,10 @@ fn test_stacked_commits_persist_viewed_files_and_hunks_independently() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end multi-branch and worktree persistence scenario"
+)]
 fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     let parent = TempDir::new().unwrap();
     let main_repo = parent.path().join("repo");
@@ -572,24 +620,6 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     git(&main_repo, &["commit", "-m", "branch b"]);
 
     let screen = Rect::new(0, 0, 120, 30);
-    fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) {
-        let backend = GitBackend::new(repo_path).unwrap();
-        let options = DiffOptions {
-            reference: Some(CommitReference::Range {
-                from: from.to_string(),
-                to: to.to_string(),
-            }),
-            hunks_only: true,
-            ..DiffOptions::default()
-        };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
-        let mut state = AppState::for_repo_lazy(&options, file_diffs, diff_source, &backend, None);
-        state.attach_review_store(
-            resolve_review_target(Some(&options), None, &backend),
-            &backend,
-        );
-        (backend, state)
-    }
 
     // On `branch-a`: mark `shared.rs` viewed and add a thread.
     git(&main_repo, &["checkout", "branch-a"]);
@@ -605,7 +635,7 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         app.state.add_thread(
             "shared.rs".to_string(),
-            crate::review::AnnotationTarget::File,
+            AnnotationTarget::File,
             "branch-a note".to_string(),
         );
     }
@@ -627,7 +657,7 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         app.state.add_thread(
             "shared.rs".to_string(),
-            crate::review::AnnotationTarget::File,
+            AnnotationTarget::File,
             "branch-b note".to_string(),
         );
     }
@@ -726,14 +756,6 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
     std::fs::write(p.join("b.rs"), &v1).unwrap();
 
     let screen = Rect::new(0, 0, 120, 30);
-    fn open_session(backend: &GitBackend) -> App<'_> {
-        let options = DiffOptions {
-            hunks_only: true,
-            ..DiffOptions::default()
-        };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-        App::new(options, None, file_diffs, diff_source, None, backend, None)
-    }
 
     let backend = GitBackend::new(p).unwrap();
     {
@@ -767,6 +789,11 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end unviewed filter navigation scenario"
+)]
 fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
@@ -791,11 +818,6 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     let screen = Rect::new(0, 0, 120, 30);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
-    fn current_name<'a>(app: &'a App<'_>) -> &'a str {
-        app.state.file_diffs[app.state.current_file]
-            .filename
-            .as_str()
-    }
     let buffer_text = |terminal: &Terminal<TestBackend>| -> String {
         let buf = terminal.backend().buffer();
         (0..buf.area.height)
@@ -862,7 +884,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     assert_eq!(app.state.sidebar_h_scroll, 0);
     assert!(matches!(
         app.state.sidebar_item_at_visible(app.state.sidebar_selected),
-        Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "m.rs"
+        Some(state::SidebarItem::File { path, .. }) if path == "m.rs"
     ));
 
     // Mark remaining files (`m.rs`, `z.rs`) viewed: sidebar shows placeholder and navigation is safe.
@@ -887,7 +909,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
     assert!(matches!(
         app.state.sidebar_item_at_visible(app.state.sidebar_selected),
-        Some(crate::ui::state::SidebarItem::File { path, .. }) if path == "dir/y.rs"
+        Some(state::SidebarItem::File { path, .. }) if path == "dir/y.rs"
     ));
 
     // Press `u` again: restores all files and notice.
@@ -901,6 +923,10 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end inline editor scrolling and resize scenario"
+)]
 fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
@@ -908,7 +934,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
 
-    let base: String = (1..=60).map(|n| format!("line {n}\n")).collect();
+    let base = numbered_lines("line", 60);
     std::fs::write(p.join("a.rs"), &base).unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
@@ -1004,11 +1030,11 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     let last_idx = app.state.side_by_side_ref().len() - 1;
     app.state.start_selection(
         crate::diff::DiffPanelFocus::New,
-        crate::ui::coordinates::CursorPosition {
+        coordinates::CursorPosition {
             line: last_idx,
             column: 0,
         },
-        crate::ui::coordinates::SelectionMode::Line,
+        coordinates::SelectionMode::Line,
     );
     app.state.end_drag();
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
@@ -1024,11 +1050,11 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     app.state.start_selection(
         crate::diff::DiffPanelFocus::New,
-        crate::ui::coordinates::CursorPosition { line: 4, column: 0 },
-        crate::ui::coordinates::SelectionMode::Line,
+        coordinates::CursorPosition { line: 4, column: 0 },
+        coordinates::SelectionMode::Line,
     );
     app.state
-        .extend_selection(crate::ui::coordinates::CursorPosition { line: 7, column: 0 });
+        .extend_selection(coordinates::CursorPosition { line: 7, column: 0 });
     app.state.end_drag();
     app.state.scroll = 30;
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
@@ -1054,8 +1080,12 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end hunk/thread bracket navigation scenario"
+)]
 fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_threads() {
-    use crate::review::AnnotationTarget;
     use crate::ui::state::DiffFocus;
 
     let dir = TempDir::new().unwrap();
@@ -1064,7 +1094,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
 
-    let base: String = (1..=45).map(|n| format!("line {n}\n")).collect();
+    let base = numbered_lines("line", 45);
     std::fs::write(p.join("a_mod.rs"), &base).unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
@@ -1078,7 +1108,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
         .replace("line 22\n", "temp_edit_22\n")
         .replace("line 40\n", "h1_changed\n");
     std::fs::write(p.join("a_mod.rs"), &v1).unwrap();
-    let new_file_src: String = (1..=70).map(|n| format!("new line {n}\n")).collect();
+    let new_file_src = numbered_lines("new line", 70);
     std::fs::write(p.join("b_new.rs"), &new_file_src).unwrap();
 
     let backend = GitBackend::new(p).unwrap();
@@ -1234,13 +1264,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     assert_eq!(app.state.scroll, 0);
     assert_eq!(app.state.diff_focus, None);
     app.draw(&mut terminal).unwrap();
-    let initial_buf: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let initial_buf = terminal_text(&terminal);
     assert!(initial_buf.contains("(2 threads)"), "{initial_buf}");
 
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
@@ -1253,13 +1277,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     );
     assert!(app.state.scroll > 0);
     app.draw(&mut terminal).unwrap();
-    let second_buf: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let second_buf = terminal_text(&terminal);
     assert!(second_buf.contains("(2/2 threads)"), "{second_buf}");
     assert!(second_buf.contains("second new-file note"), "{second_buf}");
 
@@ -1273,6 +1291,11 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end draft annotation lifecycle scenario"
+)]
 fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model() {
     use crate::review::{CommentState, ReviewStore, ReviewTarget};
 
@@ -1299,13 +1322,7 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
     let draw_text = |app: &mut App<'_>, terminal: &mut Terminal<TestBackend>| -> String {
         app.draw(terminal).unwrap();
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(|c| c.symbol())
-            .collect()
+        terminal_text(terminal)
     };
 
     // 1. Type a new comment and press Esc -> saved as a persisted draft, not queued.
@@ -1481,6 +1498,11 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end keyboard navigation scenario"
+)]
 fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
@@ -1488,7 +1510,7 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
 
-    let base: String = (1..=80).map(|n| format!("line {n}\n")).collect();
+    let base = numbered_lines("line", 80);
     std::fs::write(p.join("a.rs"), &base).unwrap();
     std::fs::write(p.join("b.rs"), "b old\n").unwrap();
     git(p, &["add", "."]);
@@ -1602,9 +1624,13 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end keyboard line-select scenario"
+)]
 fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     use crate::diff::DiffPanelFocus;
-    use crate::review::AnnotationTarget;
     use crate::ui::state::LineSelectMode;
 
     let dir = TempDir::new().unwrap();
@@ -1613,7 +1639,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
 
-    let base: String = (1..=30).map(|n| format!("line {n}\n")).collect();
+    let base = numbered_lines("line", 30);
     std::fs::write(p.join("a.rs"), &base).unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
@@ -1641,13 +1667,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     assert_eq!(app.state.selection.head.line, 4);
 
     app.draw(&mut terminal).unwrap();
-    let footer_cursor: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let footer_cursor = terminal_text(&terminal);
     assert!(footer_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
 
     // Move down to unchanged line 18 (skipping the Old-only deleted line 12 row on the New panel).
@@ -1667,13 +1687,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.line_select, Some(LineSelectMode::Range));
     app.draw(&mut terminal).unwrap();
-    let footer_range: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let footer_range = terminal_text(&terminal);
     assert!(footer_range.contains("v single · tab side · i comment · y copy · esc clear"));
 
     // Pressing `i` opens comment editor targeting unchanged lines 18..=20 on New and clears selection.
@@ -1755,13 +1769,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
         .1
         .clone();
     app.draw(&mut terminal).unwrap();
-    let with_overlay: String = terminal
-        .backend()
-        .buffer()
-        .content
-        .iter()
-        .map(|c| c.symbol())
-        .collect();
+    let with_overlay = terminal_text(&terminal);
     assert!(
         with_overlay.contains(&cursor_text),
         "expected selected line {cursor_text:?} visible below file overlay"

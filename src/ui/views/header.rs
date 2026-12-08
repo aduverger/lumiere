@@ -117,7 +117,7 @@ mod tests {
             .buffer()
             .content
             .iter()
-            .map(|c| c.symbol())
+            .map(buffer::Cell::symbol)
             .collect();
         assert!(rendered.contains("1/3"));
         assert!(rendered.contains("abcdef1"));

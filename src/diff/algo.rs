@@ -1,4 +1,5 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write;
 
 use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
@@ -17,6 +18,7 @@ fn compute_word_diff(
     old_text: &str,
     new_text: &str,
 ) -> Option<(Vec<InlineSegment>, Vec<InlineSegment>)> {
+    const MIN_UNCHANGED_RATIO: f64 = 0.20;
     let diff = TextDiff::configure().diff_unicode_words(old_text, new_text);
 
     let mut old_segments = Vec::new();
@@ -55,7 +57,6 @@ fn compute_word_diff(
     }
 
     let total_len = old_text.trim().len().max(new_text.trim().len());
-    const MIN_UNCHANGED_RATIO: f64 = 0.20;
     if total_len == 0 || (unchanged_len as f64 / total_len as f64) < MIN_UNCHANGED_RATIO {
         return None;
     }
@@ -437,10 +438,12 @@ pub struct HunkFingerprint {
 }
 
 fn short_hex(hasher: Sha256) -> String {
-    hasher.finalize()[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(16);
+    for byte in &digest[..8] {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
 }
 
 fn feed_opt_line(hasher: &mut Sha256, line: Option<&(usize, String)>) {
