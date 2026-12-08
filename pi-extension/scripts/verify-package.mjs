@@ -65,12 +65,14 @@ if (!builtIndex.includes("./review-display.js")) {
   throw new Error("dist/index.js must import compiled ./review-display.js");
 }
 
+const packageRoot = new URL("..", import.meta.url);
 const packEnvironment = {
   ...process.env,
   npm_config_cache: new URL("../.npm-cache", import.meta.url).pathname,
 };
 const packResult = JSON.parse(
   execFileSync("npm", ["pack", "--dry-run", "--json", "--ignore-scripts"], {
+    cwd: packageRoot,
     encoding: "utf8",
     env: packEnvironment,
   }),
@@ -98,11 +100,6 @@ for (const file of packed) {
 for (const file of allowed) {
   if (!packed.has(file)) {
     throw new Error(`package omits required file: ${file}`);
-  }
-}
-for (const file of packed) {
-  if (/(^|\/)scripts\/|\.test\.|package-lock\.json|tsconfig/.test(file)) {
-    throw new Error(`package contains forbidden development file: ${file}`);
   }
 }
 
