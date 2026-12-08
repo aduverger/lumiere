@@ -47,9 +47,15 @@ pub fn get_backend(
             }
             #[cfg(not(feature = "jj"))]
             {
-                eprintln!(
-                    "Warning: jj repository detected but jj support not compiled in. Using git backend."
-                );
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "startup fallback warning when jj repo is opened in a git-only build"
+                )]
+                {
+                    eprintln!(
+                        "Warning: jj repository detected but jj support not compiled in. Using git backend."
+                    );
+                }
                 GitBackend::new(path).map(|b| Box::new(b) as Box<dyn VcsBackend>)
             }
         }

@@ -1,3 +1,4 @@
+use std::fmt::Write;
 use std::hint::black_box;
 
 use gungraun::prelude::*;
@@ -16,17 +17,20 @@ fn python_pair(functions: usize, edit_every: usize) -> (String, String) {
     let mut old = String::from("# benchmark fixture\n");
     let mut new = String::from("# benchmark fixture\n");
     for i in 0..functions {
-        old.push_str(&format!(
+        let _ = write!(
+            old,
             "def compute_item_{i}(value, factor=2):\n    total = value * factor + {i}\n    return total\n\n"
-        ));
+        );
         if i % edit_every == 0 {
-            new.push_str(&format!(
+            let _ = write!(
+                new,
                 "def compute_item_{i}(value, factor=3):\n    adjusted = value * factor + {i}\n    # updated calculation\n    return adjusted\n\n"
-            ));
+            );
         } else {
-            new.push_str(&format!(
+            let _ = write!(
+                new,
                 "def compute_item_{i}(value, factor=2):\n    total = value * factor + {i}\n    return total\n\n"
-            ));
+            );
         }
     }
     (old, new)
@@ -35,9 +39,10 @@ fn python_pair(functions: usize, edit_every: usize) -> (String, String) {
 fn rust_source(functions: usize) -> String {
     let mut src = String::from("//! Benchmark Rust fixture\nuse std::collections::HashMap;\n\n");
     for i in 0..functions {
-        src.push_str(&format!(
+        let _ = write!(
+            src,
             "/// Computes metric {i}.\npub fn compute_{i}(items: &[u64], map: &HashMap<&str, u64>) -> u64 {{\n    let base = map.get(\"key_{i}\").copied().unwrap_or({i});\n    items.iter().enumerate().map(|(idx, v)| v.wrapping_add(idx as u64 + base)).sum()\n}}\n\n"
-        ));
+        );
     }
     src
 }
@@ -45,9 +50,10 @@ fn rust_source(functions: usize) -> String {
 fn go_source(functions: usize) -> String {
     let mut src = String::from("package bench\n\nimport \"fmt\"\n\n");
     for i in 0..functions {
-        src.push_str(&format!(
+        let _ = write!(
+            src,
             "// Compute{i} processes input values.\nfunc Compute{i}(values []int, label string) string {{\n\tsum := {i}\n\tfor _, v := range values {{\n\t\tsum += v * 2\n\t}}\n\treturn fmt.Sprintf(\"%s:%d\", label, sum)\n}}\n\n"
-        ));
+        );
     }
     src
 }
@@ -55,9 +61,10 @@ fn go_source(functions: usize) -> String {
 fn js_source(functions: usize) -> String {
     let mut src = String::from("// Benchmark JavaScript fixture\n");
     for i in 0..functions {
-        src.push_str(&format!(
+        let _ = write!(
+            src,
             "export function computeItem{i}(items, factor = 2) {{\n  const label = `item-${{factor}}-{i}`;\n  return items.reduce((acc, value) => acc + value * factor, {i}) + label.length;\n}}\n\n"
-        ));
+        );
     }
     src
 }

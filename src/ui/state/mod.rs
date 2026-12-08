@@ -163,9 +163,15 @@ impl AppState {
                     .unwrap_or(0);
                 (sidebar_idx, file_idx)
             } else {
-                eprintln!(
-                    "\x1b[93mwarning:\x1b[0m --focus file '{focus_path}' not found in diff, using first file"
-                );
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "startup CLI warning before TUI enters raw mode"
+                )]
+                {
+                    eprintln!(
+                        "\x1b[93mwarning:\x1b[0m --focus file '{focus_path}' not found in diff, using first file"
+                    );
+                }
                 Self::find_first_file(&sidebar_items, &sidebar_visible)
             }
         } else {
@@ -392,6 +398,42 @@ impl AppState {
         self.reload_inner(file_diffs, changed_files, Some(backend));
     }
 
+    fn reload_persisted_viewed(
+        &mut self,
+        changed_files: Option<&HashSet<String>>,
+        backend: Option<&dyn VcsBackend>,
+    ) -> Option<crate::review::ViewedState> {
+        let store = self.review_store.as_ref()?;
+        let head = backend
+            .and_then(VcsBackend::working_copy_review_id)
+            .or_else(|| self.last_seen_head.clone());
+        let result = match changed_files {
+            Some(changed) if !self.stacked_mode => store
+                .update(head.as_deref(), |review| {
+                    review
+                        .viewed
+                        .unmark_files_viewed(ViewedScope::Files, changed.iter());
+                })
+                .map(|(review, ())| (review, store.stamp())),
+            _ => {
+                let stamp = store.stamp();
+                store.load().map(|review| (review, stamp))
+            }
+        };
+        self.last_seen_head = head;
+        match result {
+            Ok((review, stamp)) => {
+                self.threads = review.threads;
+                self.review_store_stamp = stamp;
+                Some(review.viewed)
+            }
+            Err(error) => {
+                self.stop_saving_review(error);
+                None
+            }
+        }
+    }
+
     fn reload_inner(
         &mut self,
         file_diffs: Vec<FileDiff>,
@@ -424,40 +466,7 @@ impl AppState {
             initial_total_stats(&self.file_diffs, &self.diff_source);
         self.sidebar_items = build_file_tree(&self.file_diffs);
 
-        let persisted_viewed = if let Some(store) = &self.review_store {
-            let head = backend
-                .and_then(VcsBackend::working_copy_review_id)
-                .or_else(|| self.last_seen_head.clone());
-            let result = match changed_files {
-                Some(changed) if !self.stacked_mode => store
-                    .update(head.as_deref(), |review| {
-                        review
-                            .viewed
-                            .unmark_files_viewed(ViewedScope::Files, changed.iter());
-                    })
-                    .map(|(review, ())| (review, store.stamp())),
-                _ => {
-                    let stamp = store.stamp();
-                    store.load().map(|review| (review, stamp))
-                }
-            };
-            self.last_seen_head = head;
-            match result {
-                Ok((review, stamp)) => {
-                    self.threads = review.threads;
-                    self.review_store_stamp = stamp;
-                    Some(review.viewed)
-                }
-                Err(error) => {
-                    self.stop_saving_review(error);
-                    None
-                }
-            }
-        } else {
-            None
-        };
-
-        if let Some(persisted) = persisted_viewed {
+        if let Some(persisted) = self.reload_persisted_viewed(changed_files, backend) {
             self.apply_viewed_state(&persisted, backend, true);
         } else {
             let filenames: HashSet<&str> = self

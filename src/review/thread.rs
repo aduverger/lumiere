@@ -1,5 +1,6 @@
 //! Review threads: comments anchored to a file or line range, with agent replies.
 
+use std::fmt::Write;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -265,7 +266,7 @@ impl Thread {
 
         let mut text = format!("## Thread {} · {}", self.id, self.filename);
         if let Some(line_reference) = self.line_reference() {
-            text.push_str(&format!(" {line_reference}"));
+            let _ = write!(text, " {line_reference}");
         }
         let states = [
             (self.resolved, "resolved"),
@@ -273,28 +274,26 @@ impl Thread {
             (self.awaiting_agent(), "awaiting your reply"),
         ];
         for (_, state) in states.iter().filter(|(applies, _)| *applies) {
-            text.push_str(&format!(" · {state}"));
+            let _ = write!(text, " · {state}");
         }
         if earlier_comments > 0 {
-            text.push_str(&format!(" · {EARLIER_COMMENTS_LABEL} {earlier_comments}"));
+            let _ = write!(text, " · {EARLIER_COMMENTS_LABEL} {earlier_comments}");
         }
 
         if let Some(anchor_text) = self.anchor_text.as_ref().filter(|_| earlier_comments == 0) {
             let code_lines: Vec<&str> = anchor_text.split('\n').collect();
             let shown_lines = code_lines.len().min(MAX_CODE_LINES);
-            text.push_str(&format!(
+            let _ = write!(
+                text,
                 "\n\n```\n{}\n```",
                 code_lines[..shown_lines].join("\n")
-            ));
+            );
             if shown_lines < code_lines.len() {
-                text.push_str(&format!(
-                    "\n({} more lines)",
-                    code_lines.len() - shown_lines
-                ));
+                let _ = write!(text, "\n({} more lines)", code_lines.len() - shown_lines);
             }
         }
         for comment in comments {
-            text.push_str(&format!("\n\n{}: {}", comment.author_name, comment.body));
+            let _ = write!(text, "\n\n{}: {}", comment.author_name, comment.body);
         }
         text
     }
@@ -502,10 +501,12 @@ fn new_id() -> String {
             .fetch_add(1, Ordering::Relaxed)
             .to_le_bytes(),
     );
-    hasher.finalize()[..4]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    let digest = hasher.finalize();
+    let mut id = String::with_capacity(8);
+    for byte in &digest[..4] {
+        let _ = write!(id, "{byte:02x}");
+    }
+    id
 }
 
 #[cfg(test)]

@@ -3,6 +3,7 @@
 //! protected by advisory file locking and atomic rename.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -127,16 +128,21 @@ pub fn resolve_review_target(
     current_review_target(backend)
 }
 
+fn encode_hex(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
 pub fn diff_fingerprint(old_content: &str, new_content: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update((old_content.len() as u64).to_le_bytes());
     hasher.update(old_content.as_bytes());
     hasher.update((new_content.len() as u64).to_le_bytes());
     hasher.update(new_content.as_bytes());
-    hasher.finalize()[..16]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    encode_hex(&hasher.finalize()[..16])
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,11 +246,12 @@ impl ViewedState {
         self.mutate_existing_scope(scope, |entries| {
             for name in filenames {
                 let name = name.as_ref();
-                if let Some(entry) = entries.get_mut(name) {
+                let should_remove = entries.get_mut(name).is_some_and(|entry| {
                     entry.viewed = false;
-                    if entry.is_empty() {
-                        entries.remove(name);
-                    }
+                    entry.is_empty()
+                });
+                if should_remove {
+                    entries.remove(name);
                 }
             }
         });
@@ -476,10 +483,7 @@ fn read_reviews_dir(state_dir: &Path, common_dir: &Path) -> Result<Option<fs::Re
 }
 
 fn short_hash(bytes: &[u8]) -> String {
-    Sha256::digest(bytes)[..8]
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    encode_hex(&Sha256::digest(bytes)[..8])
 }
 
 fn repository_state_directory(state_dir: &Path, common_dir: &Path) -> (PathBuf, PathBuf) {
@@ -546,6 +550,10 @@ fn now_seconds() -> u64 {
 }
 
 #[cfg(test)]
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "matches non-test default_state_dir signature"
+)]
 fn default_state_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("lumiere-test-state-{}", std::process::id())))
 }
@@ -665,28 +673,29 @@ mod tests {
             .update(None, |review| review.threads.push(thread))
             .unwrap();
 
+        let append_replies = |state_path: PathBuf, thread_id: String, writer: usize| {
+            let store = store_in(&state_path, "main");
+            for reply in 0..20 {
+                store
+                    .update(None, |review| {
+                        let thread = review
+                            .threads
+                            .iter_mut()
+                            .find(|t| t.id == thread_id)
+                            .unwrap();
+                        thread.comments.push(Comment::agent(
+                            format!("writer {writer} reply {reply}"),
+                            "pi".to_string(),
+                        ));
+                    })
+                    .unwrap();
+            }
+        };
         let writers: Vec<_> = (0..2)
             .map(|writer| {
                 let state_path = state_dir.path().to_path_buf();
                 let thread_id = thread_id.clone();
-                std::thread::spawn(move || {
-                    let store = store_in(&state_path, "main");
-                    for reply in 0..20 {
-                        store
-                            .update(None, |review| {
-                                let thread = review
-                                    .threads
-                                    .iter_mut()
-                                    .find(|t| t.id == thread_id)
-                                    .unwrap();
-                                thread.comments.push(Comment::agent(
-                                    format!("writer {writer} reply {reply}"),
-                                    "pi".to_string(),
-                                ));
-                            })
-                            .unwrap();
-                    }
-                })
+                std::thread::spawn(move || append_replies(state_path, thread_id, writer))
             })
             .collect();
         for writer in writers {

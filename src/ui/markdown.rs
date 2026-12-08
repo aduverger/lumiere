@@ -44,17 +44,13 @@ pub fn expand_tabs_in_spans<'a>(spans: Vec<Span<'a>>, tab_width: usize) -> Vec<S
         }
         let mut buf = String::with_capacity(span.content.len());
         for ch in span.content.chars() {
-            if ch == '\t' {
-                if tab_width > 0 {
-                    let spaces = tab_width - (col % tab_width);
-                    for _ in 0..spaces {
-                        buf.push(' ');
-                    }
-                    col += spaces;
-                }
-            } else {
+            if ch != '\t' {
                 buf.push(ch);
                 col += 1;
+            } else if tab_width > 0 {
+                let spaces = tab_width - (col % tab_width);
+                buf.extend(std::iter::repeat_n(' ', spaces));
+                col += spaces;
             }
         }
         out.push(Span::styled(buf, span.style));
@@ -194,7 +190,7 @@ struct MarkdownRenderer<'a> {
     last_content_end: Option<usize>,
 }
 
-impl<'a> MarkdownRenderer<'a> {
+impl MarkdownRenderer<'_> {
     fn current_style(&self) -> Style {
         self.style_stack
             .iter()
@@ -337,8 +333,9 @@ impl<'a> MarkdownRenderer<'a> {
                     return;
                 }
                 Event::End(TagEnd::CodeBlock) => {
-                    let buf = self.code_block.take().unwrap();
-                    self.emit_code_block(buf);
+                    if let Some(buf) = self.code_block.take() {
+                        self.emit_code_block(&buf);
+                    }
                     self.last_content_end = Some(range.end);
                     return;
                 }
@@ -349,16 +346,12 @@ impl<'a> MarkdownRenderer<'a> {
         match event {
             Event::Start(tag) => self.handle_start(tag, range.start),
             Event::End(tag_end) => self.handle_end(tag_end, range.end),
-            Event::Text(text) => {
+            Event::Text(text) | Event::InlineHtml(text) => {
                 self.push_multiline_text(&text, false);
                 self.last_content_end = Some(range.end);
             }
             Event::Html(text) => {
                 self.push_multiline_text(&text, true);
-                self.last_content_end = Some(range.end);
-            }
-            Event::InlineHtml(text) => {
-                self.push_multiline_text(&text, false);
                 self.last_content_end = Some(range.end);
             }
             Event::Code(code) => {
@@ -531,7 +524,7 @@ impl<'a> MarkdownRenderer<'a> {
         }
     }
 
-    fn emit_code_block(&mut self, buf: CodeBlockBuffer) {
+    fn emit_code_block(&mut self, buf: &CodeBlockBuffer) {
         let normalized = buf.content.replace("\r\n", "\n");
         let code = normalized.strip_suffix('\n').unwrap_or(&normalized);
         let code_style = Style::default().bg(self.theme.ui.surface_code);
@@ -633,6 +626,34 @@ fn truncate_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Span<'static
     graphemes_to_spans(&kept)
 }
 
+fn tokenize_graphemes(graphemes: Vec<StyledGrapheme>) -> Vec<(bool, Vec<StyledGrapheme>)> {
+    let mut tokens: Vec<(bool, Vec<StyledGrapheme>)> = Vec::new();
+    for g in graphemes {
+        let is_space = g.text == " ";
+        if let Some((last_is_space, buf)) = tokens.last_mut() {
+            if *last_is_space == is_space {
+                buf.push(g);
+                continue;
+            }
+        }
+        tokens.push((is_space, vec![g]));
+    }
+    tokens
+}
+
+fn split_token_prefix(remaining: &[StyledGrapheme], avail: usize) -> (usize, usize) {
+    let mut take = 0usize;
+    let mut take_width = 0usize;
+    for (idx, g) in remaining.iter().enumerate() {
+        if take > 0 && take_width + g.width > avail {
+            break;
+        }
+        take = idx + 1;
+        take_width += g.width;
+    }
+    (take, take_width)
+}
+
 fn wrap_prose_line(
     spans: Vec<Span<'static>>,
     first_prefix: &[Span<'static>],
@@ -652,18 +673,7 @@ fn wrap_prose_line(
         return vec![first_prefix];
     }
 
-    let mut tokens: Vec<(bool, Vec<StyledGrapheme>)> = Vec::new();
-    for g in graphemes {
-        let is_space = g.text == " ";
-        if let Some((last_is_space, buf)) = tokens.last_mut() {
-            if *last_is_space == is_space {
-                buf.push(g);
-                continue;
-            }
-        }
-        tokens.push((is_space, vec![g]));
-    }
-
+    let tokens = tokenize_graphemes(graphemes);
     let mut rows: Vec<Vec<Span<'static>>> = Vec::new();
     let mut line_graphemes: Vec<StyledGrapheme> = Vec::new();
     let mut line_width = 0usize;
@@ -718,9 +728,8 @@ fn wrap_prose_line(
         let mut remaining = token.as_slice();
         while !remaining.is_empty() {
             let avail = if is_first { first_avail } else { cont_avail };
-            let space_left = avail.saturating_sub(line_width);
             let rem_width: usize = remaining.iter().map(|g| g.width).sum();
-            if rem_width <= space_left {
+            if rem_width <= avail.saturating_sub(line_width) {
                 line_graphemes.extend_from_slice(remaining);
                 line_width += rem_width;
                 break;
@@ -734,15 +743,7 @@ fn wrap_prose_line(
                 );
                 continue;
             }
-            let mut take = 0usize;
-            let mut take_width = 0usize;
-            for (idx, g) in remaining.iter().enumerate() {
-                if take > 0 && take_width + g.width > avail {
-                    break;
-                }
-                take = idx + 1;
-                take_width += g.width;
-            }
+            let (take, take_width) = split_token_prefix(remaining, avail);
             line_graphemes.extend_from_slice(&remaining[..take]);
             line_width += take_width;
             remaining = &remaining[take..];
@@ -1127,9 +1128,7 @@ mod tests {
                 let text = row_text(row);
                 assert!(
                     !text.contains('\u{26A0}') || text.contains("⚠️"),
-                    "warning emoji grapheme was split at width {}: {:?}",
-                    width,
-                    text
+                    "warning emoji grapheme was split at width {width}: {text:?}"
                 );
             }
         }

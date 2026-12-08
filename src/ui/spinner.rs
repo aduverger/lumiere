@@ -33,7 +33,9 @@ impl Spinner {
             Some(thread::spawn(move || {
                 let (lock, cvar) = &*shared_bg;
                 let mut frame_idx = 0usize;
-                let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut state = lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 while state.running {
                     let frame = FRAMES[frame_idx % FRAMES.len()];
                     frame_idx = frame_idx.wrapping_add(1);
@@ -45,7 +47,7 @@ impl Spinner {
                     let _ = io::stdout().flush();
                     let (guard, _) = cvar
                         .wait_timeout(state, FRAME_INTERVAL)
-                        .unwrap_or_else(|e| e.into_inner());
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     state = guard;
                 }
             }))
@@ -62,7 +64,9 @@ impl Spinner {
 
     pub fn update_text(&mut self, text: impl Into<String>) {
         let (lock, _) = &*self.shared;
-        let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut state = lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         state.text = text.into();
     }
 
@@ -87,7 +91,9 @@ impl Spinner {
     fn stop(&mut self) {
         let (lock, cvar) = &*self.shared;
         {
-            let mut state = lock.lock().unwrap_or_else(|e| e.into_inner());
+            let mut state = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             state.running = false;
         }
         cvar.notify_all();

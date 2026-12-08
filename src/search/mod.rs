@@ -173,6 +173,26 @@ impl SearchState {
         !self.query.is_empty()
     }
 
+    fn push_line_matches(
+        &mut self,
+        line_index: usize,
+        line: Option<&(usize, String)>,
+        panel: MatchPanel,
+        query_lower: &str,
+    ) {
+        let Some((_, text)) = line else {
+            return;
+        };
+        for (start_col, end_col) in find_case_insensitive_byte_ranges(text, query_lower) {
+            self.matches.push(SearchMatch {
+                line_index,
+                start_col,
+                end_col,
+                panel,
+            });
+        }
+    }
+
     pub fn update_matches(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen) {
         if self.query.is_empty() {
             self.matches.clear();
@@ -190,33 +210,10 @@ impl SearchState {
 
         for (i, line) in lines.iter().enumerate() {
             if !matches!(fullscreen, DiffFullscreen::NewOnly) {
-                if let Some((_, text)) = &line.old_line {
-                    for (start_col, end_col) in
-                        find_case_insensitive_byte_ranges(text, &query_lower)
-                    {
-                        self.matches.push(SearchMatch {
-                            line_index: i,
-                            start_col,
-                            end_col,
-                            panel: MatchPanel::Old,
-                        });
-                    }
-                }
+                self.push_line_matches(i, line.old_line.as_ref(), MatchPanel::Old, &query_lower);
             }
-
             if !matches!(fullscreen, DiffFullscreen::OldOnly) {
-                if let Some((_, text)) = &line.new_line {
-                    for (start_col, end_col) in
-                        find_case_insensitive_byte_ranges(text, &query_lower)
-                    {
-                        self.matches.push(SearchMatch {
-                            line_index: i,
-                            start_col,
-                            end_col,
-                            panel: MatchPanel::New,
-                        });
-                    }
-                }
+                self.push_line_matches(i, line.new_line.as_ref(), MatchPanel::New, &query_lower);
             }
         }
 

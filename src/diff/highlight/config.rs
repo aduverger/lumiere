@@ -1,7 +1,12 @@
 use std::sync::OnceLock;
 use tree_sitter_highlight::HighlightConfiguration;
 
-use super::queries::*;
+use super::queries::{
+    BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSHARP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS,
+    GO_HIGHLIGHTS, HTML_HIGHLIGHTS, JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS,
+    PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS, TSX_HIGHLIGHTS,
+    TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+};
 
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
 const JAVA_HIGHLIGHTS: &str = tree_sitter_java::HIGHLIGHTS_QUERY;
@@ -78,12 +83,19 @@ impl Language {
                         config.configure(HIGHLIGHT_NAMES);
                         Some(LanguageConfig { config })
                     }
-                    Err(_e) => {
+                    Err(err) => {
                         #[cfg(debug_assertions)]
-                        eprintln!(
-                            "[WARN] Failed to load {} highlight config: {:?}",
-                            self.name, _e
-                        );
+                        #[expect(
+                            clippy::print_stderr,
+                            reason = "debug-only warning when tree-sitter query fails to compile"
+                        )]
+                        {
+                            eprintln!(
+                                "[WARN] Failed to load {} highlight config: {err:?}",
+                                self.name
+                            );
+                        }
+                        let _ = err;
                         None
                     }
                 }

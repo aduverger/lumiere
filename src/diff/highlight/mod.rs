@@ -132,21 +132,12 @@ impl FileHighlighter {
         for event in highlights.flatten() {
             match event {
                 HighlightEvent::Source { start, end } => {
-                    let text = &content[start..end];
-                    let highlight = stack.last().copied();
-                    let mut current_line = byte_to_line(start);
-
-                    for (part_idx, part) in text.split('\n').enumerate() {
-                        if part_idx > 0 {
-                            current_line += 1;
-                        }
-                        if !part.is_empty() {
-                            line_highlights
-                                .entry(current_line)
-                                .or_default()
-                                .push((part.to_string(), highlight));
-                        }
-                    }
+                    append_file_source_spans(
+                        &mut line_highlights,
+                        &content[start..end],
+                        stack.last().copied(),
+                        byte_to_line(start),
+                    );
                 }
                 HighlightEvent::HighlightStart(h) => stack.push(h.0),
                 HighlightEvent::HighlightEnd => {
@@ -247,24 +238,8 @@ pub fn highlight_code_lines(
         for event in highlights.flatten() {
             match event {
                 HighlightEvent::Source { start, end } => {
-                    let fg = stack
-                        .last()
-                        .copied()
-                        .map(highlight_color)
-                        .unwrap_or(default_fg);
-                    let style = base_style.fg(fg);
-                    let text = &code[start..end];
-                    for (i, part) in text.split('\n').enumerate() {
-                        if i > 0 {
-                            lines.push(Vec::new());
-                        }
-                        if !part.is_empty() {
-                            lines
-                                .last_mut()
-                                .unwrap()
-                                .push(Span::styled(part.to_string(), style));
-                        }
-                    }
+                    let fg = stack.last().copied().map_or(default_fg, highlight_color);
+                    append_snippet_source_spans(&mut lines, &code[start..end], base_style.fg(fg));
                 }
                 HighlightEvent::HighlightStart(h) => stack.push(h.0),
                 HighlightEvent::HighlightEnd => {
@@ -274,6 +249,39 @@ pub fn highlight_code_lines(
         }
         lines
     })
+}
+
+fn append_file_source_spans(
+    line_highlights: &mut HashMap<usize, Vec<(String, Option<usize>)>>,
+    text: &str,
+    highlight: Option<usize>,
+    start_line: usize,
+) {
+    let mut current_line = start_line;
+    for (part_idx, part) in text.split('\n').enumerate() {
+        if part_idx > 0 {
+            current_line += 1;
+        }
+        if !part.is_empty() {
+            line_highlights
+                .entry(current_line)
+                .or_default()
+                .push((part.to_string(), highlight));
+        }
+    }
+}
+
+fn append_snippet_source_spans(lines: &mut Vec<Vec<Span<'static>>>, text: &str, style: Style) {
+    for (i, part) in text.split('\n').enumerate() {
+        if i > 0 {
+            lines.push(Vec::new());
+        }
+        if !part.is_empty() {
+            if let Some(current) = lines.last_mut() {
+                current.push(Span::styled(part.to_string(), style));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

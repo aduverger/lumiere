@@ -526,11 +526,13 @@ impl AppState {
 
     pub fn get_highlighters(&mut self) -> (&FileHighlighter, &FileHighlighter) {
         let current = self.current_file;
-        let needs_recompute =
-            !matches!(&self.cached_highlighters, Some((f, _, _)) if *f == current);
-        if needs_recompute {
-            let diff = &self.file_diffs[current];
-            let (old_hl, new_hl) = if self.current_file_is_too_large_to_parse() {
+        if !matches!(&self.cached_highlighters, Some((f, _, _)) if *f == current) {
+            self.cached_highlighters = None;
+        }
+        let too_large = self.current_file_is_too_large_to_parse();
+        let diff = &self.file_diffs[current];
+        let (_, old_hl, new_hl) = self.cached_highlighters.get_or_insert_with(|| {
+            let (old_hl, new_hl) = if too_large {
                 (FileHighlighter::default(), FileHighlighter::default())
             } else {
                 (
@@ -538,9 +540,8 @@ impl AppState {
                     FileHighlighter::new(&diff.new_content, &diff.filename),
                 )
             };
-            self.cached_highlighters = Some((current, old_hl, new_hl));
-        }
-        let (_, old_hl, new_hl) = self.cached_highlighters.as_ref().unwrap();
+            (current, old_hl, new_hl)
+        });
         (old_hl, new_hl)
     }
 

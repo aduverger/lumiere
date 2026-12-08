@@ -79,49 +79,7 @@ impl GlobalSearchState {
             }
             let sbs =
                 compute_side_by_side(&file.old_content, &file.new_content, settings.tab_width);
-
-            for (sbs_idx, line) in sbs.iter().enumerate() {
-                let change = match line.change_type {
-                    ChangeType::Equal => LineChange::Equal,
-                    ChangeType::Delete => LineChange::Removed,
-                    ChangeType::Insert => LineChange::Added,
-                    ChangeType::Modified => LineChange::Modified,
-                };
-
-                let (emit_old, emit_new) = match line.change_type {
-                    ChangeType::Equal | ChangeType::Insert => (false, true),
-                    ChangeType::Delete => (true, false),
-                    ChangeType::Modified => (true, true),
-                };
-
-                let mut push = |panel: MatchPanel, ln: usize, text: &str| {
-                    if text.trim().is_empty() {
-                        return;
-                    }
-                    let haystack = format!("{}:{ln}  {text}", file.filename);
-                    entries.push(GlobalSearchEntry {
-                        file_index: file_idx,
-                        sbs_line_index: sbs_idx,
-                        panel,
-                        line_no: ln,
-                        change,
-                        filename: file.filename.clone(),
-                        haystack,
-                    });
-                };
-
-                if emit_old {
-                    if let Some((ln, text)) = &line.old_line {
-                        push(MatchPanel::Old, *ln, text);
-                    }
-                }
-                if emit_new {
-                    if let Some((ln, text)) = &line.new_line {
-                        push(MatchPanel::New, *ln, text);
-                    }
-                }
-            }
-
+            index_file_sbs_entries(&mut entries, file_idx, &file.filename, &sbs);
             sbs_cache.insert(file_idx, sbs);
         }
 
@@ -181,7 +139,7 @@ impl GlobalSearchState {
             }
         }
         let cache = self.sbs_cache.borrow();
-        f(cache.get(&file_index).map(Vec::as_slice).unwrap_or(&[]))
+        f(cache.get(&file_index).map_or(&[], Vec::as_slice))
     }
 
     pub fn highlighted_line_spans<'a>(
@@ -330,5 +288,54 @@ impl GlobalSearchState {
         scored.sort_by(cmp);
         self.results = scored;
         self.matcher = Some(matcher);
+    }
+}
+
+fn index_file_sbs_entries(
+    entries: &mut Vec<GlobalSearchEntry>,
+    file_index: usize,
+    filename: &str,
+    sbs: &[DiffLine],
+) {
+    let mut push_line = |sbs_line_index: usize,
+                         change: LineChange,
+                         panel: MatchPanel,
+                         line: Option<&(usize, String)>| {
+        let Some((line_no, text)) = line else {
+            return;
+        };
+        if text.trim().is_empty() {
+            return;
+        }
+        entries.push(GlobalSearchEntry {
+            file_index,
+            sbs_line_index,
+            panel,
+            line_no: *line_no,
+            change,
+            filename: filename.to_string(),
+            haystack: format!("{filename}:{line_no}  {text}"),
+        });
+    };
+
+    for (sbs_idx, line) in sbs.iter().enumerate() {
+        let change = match line.change_type {
+            ChangeType::Equal => LineChange::Equal,
+            ChangeType::Delete => LineChange::Removed,
+            ChangeType::Insert => LineChange::Added,
+            ChangeType::Modified => LineChange::Modified,
+        };
+        match line.change_type {
+            ChangeType::Equal | ChangeType::Insert => {
+                push_line(sbs_idx, change, MatchPanel::New, line.new_line.as_ref());
+            }
+            ChangeType::Delete => {
+                push_line(sbs_idx, change, MatchPanel::Old, line.old_line.as_ref());
+            }
+            ChangeType::Modified => {
+                push_line(sbs_idx, change, MatchPanel::Old, line.old_line.as_ref());
+                push_line(sbs_idx, change, MatchPanel::New, line.new_line.as_ref());
+            }
+        }
     }
 }

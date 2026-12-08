@@ -1,6 +1,7 @@
 //! `lumiere thread` and `lumiere review`: CLI interfaces for inspecting and replying
 //! to review threads and managing persisted review sessions.
 
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -224,9 +225,9 @@ pub fn list(
         let mut section = repository_heading(repository);
         for (target, thread) in &threads {
             if all_reviews && target != &repository.active_target {
-                section.push_str(&format!("\n\n[{}]", target.display_label()));
+                let _ = write!(section, "\n\n[{}]", target.display_label());
             }
-            section.push_str(&format!("\n\n{}", thread.describe(thread.sent_comments())));
+            let _ = write!(section, "\n\n{}", thread.describe(thread.sent_comments()));
         }
         sections.push(section);
     }
@@ -337,7 +338,7 @@ fn format_review_line(review: &Review, is_current: bool) -> String {
     let awaiting = review.threads.iter().filter(|t| t.awaiting_agent()).count();
     let mut thread_part = count_noun(thread_count, "thread");
     if awaiting > 0 {
-        thread_part.push_str(&format!(" ({awaiting} awaiting)"));
+        let _ = write!(thread_part, " ({awaiting} awaiting)");
     }
     let viewed_part = count_noun(review.viewed.viewed_file_count(), "viewed file");
     format!("{line} · {thread_part} · {viewed_part}")
@@ -356,7 +357,7 @@ pub fn list_reviews(repositories: &[ReviewRepository], json: bool) -> Result<Str
         let mut section = repository_heading(repository);
         for review in &reviews {
             let is_current = review.target == repository.active_target;
-            section.push_str(&format!("\n{}", format_review_line(review, is_current)));
+            let _ = write!(section, "\n{}", format_review_line(review, is_current));
         }
         sections.push(section);
     }

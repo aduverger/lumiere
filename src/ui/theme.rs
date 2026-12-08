@@ -52,8 +52,7 @@ impl FromStr for ThemePreset {
             "flexoki-dark" => Ok(Self::FlexokiDark),
             "flexoki-light" => Ok(Self::FlexokiLight),
             _ => Err(format!(
-                "Unknown theme '{}'. Valid: default-dark, default-light, lumiere-dark, lumiere-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light",
-                s
+                "Unknown theme '{s}'. Valid: default-dark, default-light, lumiere-dark, lumiere-light, catppuccin-mocha, catppuccin-latte, dracula, nord, gruvbox-dark, gruvbox-light, one-dark, solarized-dark, solarized-light, flexoki-dark, flexoki-light"
             )),
         }
     }
@@ -143,6 +142,7 @@ pub struct Theme {
     pub ui: UiColors,
 }
 
+#[derive(Clone, Copy)]
 struct Palette {
     mode: ThemeMode,
     bg: Color,
@@ -1208,14 +1208,20 @@ impl Theme {
 pub fn init(config_theme: Option<&str>) {
     // Priority: config file > env var > OS auto-detect
     let theme_name = config_theme
-        .map(|s| s.to_string())
+        .map(ToString::to_string)
         .or_else(|| std::env::var("LUMIERE_THEME").ok());
 
     let theme = if let Some(name) = theme_name {
         match name.parse::<ThemePreset>() {
             Ok(preset) => Theme::from_preset(preset),
             Err(err) => {
-                eprintln!("\x1b[33mwarning:\x1b[0m {}", err);
+                #[expect(
+                    clippy::print_stderr,
+                    reason = "startup theme warning before TUI enters raw mode"
+                )]
+                {
+                    eprintln!("\x1b[33mwarning:\x1b[0m {err}");
+                }
                 Theme::from_mode(ThemeMode::detect())
             }
         }
@@ -1234,6 +1240,10 @@ mod tests {
     use super::*;
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "checks invariants across all built-in theme presets"
+    )]
     fn test_presets_parse_and_satisfy_rgb_and_brand_invariants() {
         let cases = [
             ("default-dark", ThemePreset::DefaultDark, false),

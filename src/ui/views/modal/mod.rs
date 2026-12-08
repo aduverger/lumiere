@@ -291,16 +291,8 @@ impl Modal {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, threads: &[Thread], editor: Option<&AnnotationEditor>) {
-        let area = frame.area();
-
-        if let ModalContent::GlobalSearch { title, state } = &self.content {
-            frame.render_widget(Clear, area);
-            global_search::render_global_search(frame, area, title, state);
-            return;
-        }
-
-        let (modal_width, modal_height) = match &self.content {
+    fn modal_dimensions(&self, area: Rect) -> (u16, u16) {
+        match &self.content {
             ModalContent::Info { message, .. } => {
                 let width = 80.min(area.width.saturating_sub(4));
                 let lines = message.lines().count() as u16;
@@ -357,8 +349,20 @@ impl Modal {
                     .min(area.height.saturating_sub(2));
                 (width, height)
             }
-            ModalContent::GlobalSearch { .. } => unreachable!(),
-        };
+            ModalContent::GlobalSearch { .. } => (area.width, area.height),
+        }
+    }
+
+    pub fn render(&self, frame: &mut Frame, threads: &[Thread], editor: Option<&AnnotationEditor>) {
+        let area = frame.area();
+
+        if let ModalContent::GlobalSearch { title, state } = &self.content {
+            frame.render_widget(Clear, area);
+            global_search::render_global_search(frame, area, title, state);
+            return;
+        }
+
+        let (modal_width, modal_height) = self.modal_dimensions(area);
 
         let modal_x = area.width.saturating_sub(modal_width) / 2;
         let modal_y = area.height.saturating_sub(modal_height) / 2;
@@ -424,7 +428,7 @@ impl Modal {
                     view.last_reply_box_rect.set(None);
                 }
             }
-            ModalContent::GlobalSearch { .. } => unreachable!(),
+            ModalContent::GlobalSearch { .. } => {}
         }
     }
 
@@ -490,224 +494,249 @@ impl Modal {
             }
             ModalContent::Select {
                 items, selected, ..
-            } => match key.code {
-                KeyCode::Down | KeyCode::Char('j') => {
-                    if *selected < items.len().saturating_sub(1) {
-                        *selected += 1;
-                    }
-                    None
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    *selected = selected.saturating_sub(1);
-                    None
-                }
-                KeyCode::Enter => {
-                    let idx = *selected;
-                    let value = items.get(idx).cloned().unwrap_or_default();
-                    Some(ModalResult::Selected(idx, value))
-                }
-                _ => None,
-            },
+            } => handle_select_input(key, items, selected),
             ModalContent::KeyBindings {
                 sections,
                 active_tab,
                 scroll,
                 ..
-            } => {
-                let tab_count = sections.len();
-                let active_height = sections
-                    .get(*active_tab)
-                    .map_or(0, |section| section.bindings.len() as u16);
-                let visible_height =
-                    calculate_keybindings_visible_height(terminal_height, sections);
-                let max_scroll = active_height.saturating_sub(visible_height);
-                let half_page = (visible_height / 2).max(1);
-                let full_page = visible_height.saturating_sub(2).max(1);
-
-                match key.code {
-                    KeyCode::Enter | KeyCode::Char('?') => Some(ModalResult::Dismissed),
-                    KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if tab_count > 0 => {
-                        *active_tab = (*active_tab + 1) % tab_count;
-                        *scroll = 0;
-                        None
-                    }
-                    KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if tab_count > 0 => {
-                        *active_tab = (*active_tab + tab_count - 1) % tab_count;
-                        *scroll = 0;
-                        None
-                    }
-                    KeyCode::Char(c @ '1'..='9') => {
-                        let idx = (c as usize) - ('1' as usize);
-                        if idx < tab_count {
-                            *active_tab = idx;
-                            *scroll = 0;
-                        }
-                        None
-                    }
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        *scroll = (*scroll + 1).min(max_scroll);
-                        None
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        *scroll = scroll.saturating_sub(1);
-                        None
-                    }
-                    KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *scroll = (*scroll + half_page).min(max_scroll);
-                        None
-                    }
-                    KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        *scroll = scroll.saturating_sub(half_page);
-                        None
-                    }
-                    KeyCode::PageDown => {
-                        *scroll = (*scroll + full_page).min(max_scroll);
-                        None
-                    }
-                    KeyCode::PageUp => {
-                        *scroll = scroll.saturating_sub(full_page);
-                        None
-                    }
-                    KeyCode::Home | KeyCode::Char('g') => {
-                        *scroll = 0;
-                        None
-                    }
-                    KeyCode::End | KeyCode::Char('G') => {
-                        *scroll = max_scroll;
-                        None
-                    }
-                    _ => None,
-                }
-            }
+            } => handle_keybindings_input(key, terminal_height, sections, active_tab, scroll),
             ModalContent::FilePicker {
                 items,
                 filtered_indices,
                 query,
                 selected,
                 ..
-            } => match key.code {
-                KeyCode::Esc => Some(ModalResult::Dismissed),
-                KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    Some(ModalResult::Dismissed)
-                }
-                KeyCode::Down | KeyCode::Char('j')
-                    if key.modifiers.contains(KeyModifiers::CONTROL)
-                        || key.code == KeyCode::Down =>
-                {
-                    if *selected < filtered_indices.len().saturating_sub(1) {
-                        *selected += 1;
-                    }
-                    None
-                }
-                KeyCode::Up | KeyCode::Char('k')
-                    if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::Up =>
-                {
-                    *selected = selected.saturating_sub(1);
-                    None
-                }
-                KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    if *selected < filtered_indices.len().saturating_sub(1) {
-                        *selected += 1;
-                    }
-                    None
-                }
-                KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    *selected = selected.saturating_sub(1);
-                    None
-                }
-                KeyCode::Enter => {
-                    if let Some(&file_idx) = filtered_indices.get(*selected) {
-                        Some(ModalResult::FileSelected(items[file_idx].file_index))
-                    } else {
-                        Some(ModalResult::Dismissed)
-                    }
-                }
-                KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                    erase_word_backward(query);
-                    update_filtered_indices(items, query, filtered_indices, selected);
-                    None
-                }
-                KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                    erase_word_backward(query);
-                    update_filtered_indices(items, query, filtered_indices, selected);
-                    None
-                }
-                KeyCode::Backspace => {
-                    query.pop();
-                    update_filtered_indices(items, query, filtered_indices, selected);
-                    None
-                }
-                KeyCode::Char(c)
-                    if !key.modifiers.contains(KeyModifiers::ALT)
-                        && !key.modifiers.contains(KeyModifiers::CONTROL) =>
-                {
-                    query.push(c);
-                    update_filtered_indices(items, query, filtered_indices, selected);
-                    None
-                }
-                _ => None,
-            },
+            } => handle_file_picker_input(key, items, filtered_indices, query, selected),
             ModalContent::Annotations {
                 items,
                 annotations,
                 selected,
                 ..
-            } => {
-                match key.code {
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        if *selected < items.len().saturating_sub(1) {
-                            *selected += 1;
-                        }
-                        None
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        *selected = selected.saturating_sub(1);
-                        None
-                    }
-                    KeyCode::Enter => {
-                        annotations
-                            .get(*selected)
-                            .map(|ann| ModalResult::AnnotationOpen {
-                                annotation_id: ann.id.clone(),
-                            })
-                    }
-                    KeyCode::Char('g') => {
-                        annotations
-                            .get(*selected)
-                            .map(|ann| ModalResult::AnnotationJump {
-                                annotation_id: ann.id.clone(),
-                            })
-                    }
-                    KeyCode::Char('e') => {
-                        annotations
-                            .get(*selected)
-                            .map(|ann| ModalResult::AnnotationEdit {
-                                annotation_id: ann.id.clone(),
-                            })
-                    }
-                    KeyCode::Char('d') => {
-                        annotations
-                            .get(*selected)
-                            .map(|ann| ModalResult::AnnotationDelete {
-                                annotation_id: ann.id.clone(),
-                            })
-                    }
-                    KeyCode::Char('x') => annotations.get(*selected).map(|ann| {
-                        ModalResult::AnnotationToggleResolved {
-                            annotation_id: ann.id.clone(),
-                        }
-                    }),
-                    KeyCode::Char('r') => Some(ModalResult::AnnotationsToggleResolvedShown {
-                        selected_id: annotations.get(*selected).map(|ann| ann.id.clone()),
-                    }),
-                    _ => None,
-                }
-            }
+            } => handle_annotations_input(key, items, annotations, selected),
             ModalContent::ThreadView(view) => view.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => {
                 global_search::handle_global_search_input(state, key, terminal_height)
             }
         }
+    }
+}
+
+fn handle_select_input(
+    key: KeyEvent,
+    items: &[String],
+    selected: &mut usize,
+) -> Option<ModalResult> {
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if *selected < items.len().saturating_sub(1) {
+                *selected += 1;
+            }
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Enter => {
+            let idx = *selected;
+            let value = items.get(idx).cloned().unwrap_or_default();
+            Some(ModalResult::Selected(idx, value))
+        }
+        _ => None,
+    }
+}
+
+fn handle_keybindings_input(
+    key: KeyEvent,
+    terminal_height: u16,
+    sections: &[KeyBindSection],
+    active_tab: &mut usize,
+    scroll: &mut u16,
+) -> Option<ModalResult> {
+    let tab_count = sections.len();
+    let active_height = sections
+        .get(*active_tab)
+        .map_or(0, |section| section.bindings.len() as u16);
+    let visible_height = calculate_keybindings_visible_height(terminal_height, sections);
+    let max_scroll = active_height.saturating_sub(visible_height);
+    let half_page = (visible_height / 2).max(1);
+    let full_page = visible_height.saturating_sub(2).max(1);
+
+    match key.code {
+        KeyCode::Enter | KeyCode::Char('?') => Some(ModalResult::Dismissed),
+        KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') if tab_count > 0 => {
+            *active_tab = (*active_tab + 1) % tab_count;
+            *scroll = 0;
+            None
+        }
+        KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') if tab_count > 0 => {
+            *active_tab = (*active_tab + tab_count - 1) % tab_count;
+            *scroll = 0;
+            None
+        }
+        KeyCode::Char(c @ '1'..='9') => {
+            let idx = (c as usize) - ('1' as usize);
+            if idx < tab_count {
+                *active_tab = idx;
+                *scroll = 0;
+            }
+            None
+        }
+        KeyCode::Down | KeyCode::Char('j') => {
+            *scroll = (*scroll + 1).min(max_scroll);
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            *scroll = scroll.saturating_sub(1);
+            None
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            *scroll = (*scroll + half_page).min(max_scroll);
+            None
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            *scroll = scroll.saturating_sub(half_page);
+            None
+        }
+        KeyCode::PageDown => {
+            *scroll = (*scroll + full_page).min(max_scroll);
+            None
+        }
+        KeyCode::PageUp => {
+            *scroll = scroll.saturating_sub(full_page);
+            None
+        }
+        KeyCode::Home | KeyCode::Char('g') => {
+            *scroll = 0;
+            None
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            *scroll = max_scroll;
+            None
+        }
+        _ => None,
+    }
+}
+
+fn handle_file_picker_input(
+    key: KeyEvent,
+    items: &[FilePickerItem],
+    filtered_indices: &mut Vec<usize>,
+    query: &mut String,
+    selected: &mut usize,
+) -> Option<ModalResult> {
+    match key.code {
+        KeyCode::Esc => Some(ModalResult::Dismissed),
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(ModalResult::Dismissed)
+        }
+        KeyCode::Down | KeyCode::Char('j')
+            if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::Down =>
+        {
+            if *selected < filtered_indices.len().saturating_sub(1) {
+                *selected += 1;
+            }
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k')
+            if key.modifiers.contains(KeyModifiers::CONTROL) || key.code == KeyCode::Up =>
+        {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            if *selected < filtered_indices.len().saturating_sub(1) {
+                *selected += 1;
+            }
+            None
+        }
+        KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Enter => {
+            if let Some(&file_idx) = filtered_indices.get(*selected) {
+                Some(ModalResult::FileSelected(items[file_idx].file_index))
+            } else {
+                Some(ModalResult::Dismissed)
+            }
+        }
+        KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
+            erase_word_backward(query);
+            update_filtered_indices(items, query, filtered_indices, selected);
+            None
+        }
+        KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            erase_word_backward(query);
+            update_filtered_indices(items, query, filtered_indices, selected);
+            None
+        }
+        KeyCode::Backspace => {
+            query.pop();
+            update_filtered_indices(items, query, filtered_indices, selected);
+            None
+        }
+        KeyCode::Char(c)
+            if !key.modifiers.contains(KeyModifiers::ALT)
+                && !key.modifiers.contains(KeyModifiers::CONTROL) =>
+        {
+            query.push(c);
+            update_filtered_indices(items, query, filtered_indices, selected);
+            None
+        }
+        _ => None,
+    }
+}
+
+fn handle_annotations_input(
+    key: KeyEvent,
+    items: &[String],
+    annotations: &[Thread],
+    selected: &mut usize,
+) -> Option<ModalResult> {
+    match key.code {
+        KeyCode::Down | KeyCode::Char('j') => {
+            if *selected < items.len().saturating_sub(1) {
+                *selected += 1;
+            }
+            None
+        }
+        KeyCode::Up | KeyCode::Char('k') => {
+            *selected = selected.saturating_sub(1);
+            None
+        }
+        KeyCode::Enter => annotations
+            .get(*selected)
+            .map(|ann| ModalResult::AnnotationOpen {
+                annotation_id: ann.id.clone(),
+            }),
+        KeyCode::Char('g') => annotations
+            .get(*selected)
+            .map(|ann| ModalResult::AnnotationJump {
+                annotation_id: ann.id.clone(),
+            }),
+        KeyCode::Char('e') => annotations
+            .get(*selected)
+            .map(|ann| ModalResult::AnnotationEdit {
+                annotation_id: ann.id.clone(),
+            }),
+        KeyCode::Char('d') => annotations
+            .get(*selected)
+            .map(|ann| ModalResult::AnnotationDelete {
+                annotation_id: ann.id.clone(),
+            }),
+        KeyCode::Char('x') => {
+            annotations
+                .get(*selected)
+                .map(|ann| ModalResult::AnnotationToggleResolved {
+                    annotation_id: ann.id.clone(),
+                })
+        }
+        KeyCode::Char('r') => Some(ModalResult::AnnotationsToggleResolvedShown {
+            selected_id: annotations.get(*selected).map(|ann| ann.id.clone()),
+        }),
+        _ => None,
     }
 }
 
@@ -873,15 +902,24 @@ fn render_keybindings(
         frame.render_stateful_widget(scrollbar, body_area, &mut scrollbar_state);
     }
 
+    render_keybindings_footer(frame, footer_area, sections.len(), t);
+}
+
+fn render_keybindings_footer(
+    frame: &mut Frame,
+    footer_area: Rect,
+    section_count: usize,
+    t: &theme::Theme,
+) {
     let muted = Style::default().fg(t.ui.text_muted);
     let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
     let mut footer_spans = vec![
         Span::styled("tab / h / l", muted),
         Span::styled(" switch  ", muted),
     ];
-    if sections.len() > 1 {
+    if section_count > 1 {
         footer_spans.push(sep.clone());
-        footer_spans.push(Span::styled(format!("1-{}", sections.len()), muted));
+        footer_spans.push(Span::styled(format!("1-{section_count}"), muted));
         footer_spans.push(Span::styled(" jump  ", muted));
     }
     footer_spans.push(sep);
@@ -981,6 +1019,72 @@ fn render_file_picker(
     frame.render_widget(List::new(list_items), chunks[2]);
 }
 
+fn build_annotation_list_item<'a>(
+    item: &str,
+    is_selected: bool,
+    available_width: usize,
+    t: &theme::Theme,
+) -> ListItem<'a> {
+    let parts: Vec<&str> = item.splitn(3, " | ").collect();
+    let location = parts.first().copied().unwrap_or("");
+    let preview = parts.get(1).copied().unwrap_or("");
+    let time = parts.get(2).copied().unwrap_or("");
+
+    let time_width = Span::raw(time).width() + 2;
+    let content_width = available_width.saturating_sub(time_width + 4);
+    let location_max = (content_width * 45 / 100)
+        .max(20)
+        .min(content_width.saturating_sub(20));
+    let preview_max = content_width.saturating_sub(location_max);
+
+    let truncated_location = if location_max > 3 {
+        truncate_with_ellipsis(location, location_max)
+    } else {
+        location.to_string()
+    };
+    let truncated_preview = if preview_max > 3 {
+        truncate_with_ellipsis(preview, preview_max)
+    } else {
+        preview.to_string()
+    };
+
+    let used_width = Span::raw(&truncated_location).width()
+        + 2
+        + Span::raw(&truncated_preview).width()
+        + 1
+        + time_width;
+    let padding = available_width.saturating_sub(used_width);
+
+    let row_bg = is_selected.then_some(t.ui.selection_bg);
+    let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+    let (location_style, preview_style) = if is_selected {
+        (
+            with_bg(Style::default().fg(t.ui.text_primary).bold()),
+            with_bg(Style::default().fg(t.ui.text_secondary).italic()),
+        )
+    } else {
+        (
+            Style::default().fg(t.ui.text_secondary),
+            Style::default().fg(t.ui.text_muted).italic(),
+        )
+    };
+    let spans = vec![
+        if is_selected {
+            Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+        } else {
+            Span::raw(" ")
+        },
+        Span::styled(format!("{truncated_location} "), location_style),
+        Span::styled(format!(" {truncated_preview}"), preview_style),
+        Span::styled(" ".repeat(padding), with_bg(Style::default())),
+        Span::styled(
+            format!(" {time} "),
+            with_bg(Style::default().fg(t.ui.text_muted)),
+        ),
+    ];
+    ListItem::new(Line::from(spans))
+}
+
 fn render_annotations(
     frame: &mut Frame,
     area: Rect,
@@ -1006,73 +1110,13 @@ fn render_annotations(
         0
     };
 
+    let available_width = list_area.width as usize;
     let list_items: Vec<ListItem> = items
         .iter()
         .enumerate()
         .skip(scroll_offset)
         .take(visible_count)
-        .map(|(i, item)| {
-            let is_selected = i == selected;
-            let parts: Vec<&str> = item.splitn(3, " | ").collect();
-            let location = parts.first().copied().unwrap_or("");
-            let preview = parts.get(1).copied().unwrap_or("");
-            let time = parts.get(2).copied().unwrap_or("");
-
-            let available_width = list_area.width as usize;
-            let time_width = Span::raw(time).width() + 2;
-            let content_width = available_width.saturating_sub(time_width + 4);
-            let location_max = (content_width * 45 / 100)
-                .max(20)
-                .min(content_width.saturating_sub(20));
-            let preview_max = content_width.saturating_sub(location_max);
-
-            let truncated_location = if location_max > 3 {
-                truncate_with_ellipsis(location, location_max)
-            } else {
-                location.to_string()
-            };
-            let truncated_preview = if preview_max > 3 {
-                truncate_with_ellipsis(preview, preview_max)
-            } else {
-                preview.to_string()
-            };
-
-            let used_width = Span::raw(&truncated_location).width()
-                + 2
-                + Span::raw(&truncated_preview).width()
-                + 1
-                + time_width;
-            let padding = available_width.saturating_sub(used_width);
-
-            let row_bg = is_selected.then_some(t.ui.selection_bg);
-            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
-            let (location_style, preview_style) = if is_selected {
-                (
-                    with_bg(Style::default().fg(t.ui.text_primary).bold()),
-                    with_bg(Style::default().fg(t.ui.text_secondary).italic()),
-                )
-            } else {
-                (
-                    Style::default().fg(t.ui.text_secondary),
-                    Style::default().fg(t.ui.text_muted).italic(),
-                )
-            };
-            let spans = vec![
-                if is_selected {
-                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
-                } else {
-                    Span::raw(" ")
-                },
-                Span::styled(format!("{truncated_location} "), location_style),
-                Span::styled(format!(" {truncated_preview}"), preview_style),
-                Span::styled(" ".repeat(padding), with_bg(Style::default())),
-                Span::styled(
-                    format!(" {time} "),
-                    with_bg(Style::default().fg(t.ui.text_muted)),
-                ),
-            ];
-            ListItem::new(Line::from(spans))
-        })
+        .map(|(i, item)| build_annotation_list_item(item, i == selected, available_width, t))
         .collect();
 
     frame.render_widget(List::new(list_items), list_area);
@@ -1176,7 +1220,7 @@ mod tests {
             .buffer()
             .content
             .iter()
-            .map(|cell| cell.symbol())
+            .map(buffer::Cell::symbol)
             .collect::<Vec<_>>()
             .join("")
     }
@@ -1220,6 +1264,11 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cognitive_complexity,
+        reason = "exercises j/k navigation across all modal variants"
+    )]
     fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
         let mut select = Modal::select("Pick", vec!["a".into(), "b".into(), "c".into()], 0);
         select.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
@@ -1273,7 +1322,11 @@ mod tests {
             ModalContent::Annotations { selected: 0, .. }
         ));
 
-        let gs_lines: String = (1..=40).map(|n| format!("item {n}\n")).collect();
+        let mut gs_lines = String::new();
+        for n in 1..=40 {
+            use std::fmt::Write;
+            let _ = writeln!(gs_lines, "item {n}");
+        }
         let gs = GlobalSearchState::build(
             &[crate::diff::FileDiff::from_contents(
                 "a.rs".into(),
@@ -1353,6 +1406,10 @@ mod tests {
     }
 
     #[test]
+    #[expect(
+        clippy::cognitive_complexity,
+        reason = "exercises thread modal scrolling and editor docking lifecycle"
+    )]
     fn test_thread_view_opens_at_bottom_scrolls_and_docks_editor() {
         let anchor = (1..=10)
             .map(|n| format!("let v{n} = {n};"))

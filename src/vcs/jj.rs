@@ -47,7 +47,7 @@ const DIFF_EXCLUDED_FILES: &[&str] = &[
 const DIFF_EXCLUDED_PATTERNS: &[&str] = &["node_modules/"];
 
 /// Detect git-style refs and suggest jj equivalents.
-/// Returns Some(jj_suggestion) if git syntax detected.
+/// Returns `Some(jj_suggestion)` if git syntax detected.
 fn detect_git_syntax(ref_str: &str) -> Option<String> {
     let s = ref_str.trim();
 
@@ -75,8 +75,7 @@ fn detect_git_syntax(ref_str: &str) -> Option<String> {
 fn format_ref_error(ref_str: &str, base_error: &str) -> VcsError {
     if let Some(suggestion) = detect_git_syntax(ref_str) {
         VcsError::Other(format!(
-            "'{}' is git syntax, use '{}' instead",
-            ref_str, suggestion
+            "'{ref_str}' is git syntax, use '{suggestion}' instead"
         ))
     } else {
         VcsError::InvalidRef(base_error.to_string())
@@ -122,25 +121,25 @@ impl JjBackend {
         // Create minimal settings
         let config = StackedConfig::with_defaults();
         let settings = UserSettings::from_config_and_home_dir(config, dirs::home_dir())
-            .map_err(|e| VcsError::Other(format!("failed to create settings: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to create settings: {e}")))?;
 
         // Load workspace
         let loader = DefaultWorkspaceLoaderFactory
             .create(workspace_path)
-            .map_err(|e| VcsError::Other(format!("failed to load workspace: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to load workspace: {e}")))?;
         let workspace = loader
             .load(
                 &settings,
                 &default_backend_factories(),
                 &default_working_copy_factories(),
             )
-            .map_err(|e| VcsError::Other(format!("failed to load workspace: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to load workspace: {e}")))?;
 
         // Load repo at HEAD
         let repo = workspace
             .load_at_head()
             .block_on()
-            .map_err(|e| VcsError::Other(format!("failed to load repo: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to load repo: {e}")))?;
 
         Ok(JjBackend {
             workspace,
@@ -150,7 +149,7 @@ impl JjBackend {
         })
     }
 
-    /// Create RevsetParseContext and call the provided function with it.
+    /// Create `RevsetParseContext` and call the provided function with it.
     /// This handles the lifetime complexity of the context's internal references.
     fn with_revset_context<T, F>(&self, f: F) -> Result<T, VcsError>
     where
@@ -189,7 +188,7 @@ impl JjBackend {
             // Parse the revset expression
             let mut diagnostics = RevsetDiagnostics::new();
             let expression = jj_lib::revset::parse(&mut diagnostics, revset_str, context)
-                .map_err(|e| format_ref_error(revset_str, &format!("parse error: {}", e)))?;
+                .map_err(|e| format_ref_error(revset_str, &format!("parse error: {e}")))?;
 
             // Create symbol resolver
             let symbol_resolver =
@@ -198,25 +197,25 @@ impl JjBackend {
             // Resolve and evaluate
             let resolved = expression
                 .resolve_user_expression(repo, &symbol_resolver)
-                .map_err(|e| format_ref_error(revset_str, &format!("resolution error: {}", e)))?;
+                .map_err(|e| format_ref_error(revset_str, &format!("resolution error: {e}")))?;
 
             let revset = resolved
                 .evaluate()
-                .map_err(|e| VcsError::Other(format!("evaluation error: {}", e)))?;
+                .map_err(|e| VcsError::Other(format!("evaluation error: {e}")))?;
 
             // Get the first commit
             let commit_id = async { revset.stream().next().await }
                 .block_on()
                 .ok_or_else(|| {
-                    format_ref_error(revset_str, &format!("revision '{}' not found", revset_str))
+                    format_ref_error(revset_str, &format!("revision '{revset_str}' not found"))
                 })?
-                .map_err(|e| VcsError::Other(format!("iterator error: {}", e)))?;
+                .map_err(|e| VcsError::Other(format!("iterator error: {e}")))?;
 
             // Load the commit
             let commit = repo
                 .store()
                 .get_commit(&commit_id)
-                .map_err(|e| VcsError::Other(format!("failed to load commit: {}", e)))?;
+                .map_err(|e| VcsError::Other(format!("failed to load commit: {e}")))?;
 
             Ok(commit)
         })
@@ -224,7 +223,6 @@ impl JjBackend {
 
     /// Materialize a conflict value into a string with conflict markers.
     fn materialize_conflict(
-        &self,
         repo: &dyn Repo,
         path: &RepoPath,
         value: &MergedTreeValue,
@@ -233,7 +231,7 @@ impl JjBackend {
         let labels = ConflictLabels::unlabeled();
         let file_conflict = try_materialize_file_conflict_value(repo.store(), path, value, &labels)
             .block_on()
-            .map_err(|e| VcsError::Other(format!("failed to materialize conflict: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to materialize conflict: {e}")))?;
 
         match file_conflict {
             Some(file) => {
@@ -312,13 +310,13 @@ impl VcsBackend for JjBackend {
         // Convert path to RepoPath
         let path_str = path.to_string_lossy().into_owned();
         let repo_path = jj_lib::repo_path::RepoPathBuf::from_internal_string(path_str.clone())
-            .map_err(|e| VcsError::InvalidRef(format!("invalid path: {}", e)))?;
+            .map_err(|e| VcsError::InvalidRef(format!("invalid path: {e}")))?;
 
         // Get the value at the path
         let value = tree
             .path_value(&repo_path)
             .block_on()
-            .map_err(|e| VcsError::Other(format!("failed to get path value: {}", e)))?;
+            .map_err(|e| VcsError::Other(format!("failed to get path value: {e}")))?;
 
         // Check if resolved (no conflict)
         if let Some(resolved) = value.as_resolved() {
@@ -331,11 +329,11 @@ impl VcsBackend for JjBackend {
                         .store()
                         .read_file(&repo_path, id)
                         .block_on()
-                        .map_err(|e| VcsError::Other(format!("failed to read file: {}", e)))?;
+                        .map_err(|e| VcsError::Other(format!("failed to read file: {e}")))?;
 
                     async { reader.read_to_end(&mut content).await }
                         .block_on()
-                        .map_err(|e| VcsError::Other(format!("failed to read content: {}", e)))?;
+                        .map_err(|e| VcsError::Other(format!("failed to read content: {e}")))?;
 
                     Ok(String::from_utf8_lossy(&content).into_owned())
                 }
@@ -351,7 +349,7 @@ impl VcsBackend for JjBackend {
         } else {
             // Conflicted file - materialize with proper conflict markers
             let repo = self.repo.as_ref();
-            match self.materialize_conflict(repo, &repo_path, &value)? {
+            match Self::materialize_conflict(repo, &repo_path, &value)? {
                 Some(content) => Ok(content),
                 None => Err(VcsError::FileNotFound(path_str)),
             }
@@ -429,7 +427,7 @@ impl VcsBackend for JjBackend {
 
         // jj range syntax: from::to (inclusive on both ends)
         // We want exclusive on from (like git from..to), so use (from::to) ~ from
-        let revset_str = format!("({}::{}) ~ ({})", from, to, from);
+        let revset_str = format!("({from}::{to}) ~ ({from})");
 
         self.with_revset_context(|context| {
             let mut diagnostics = RevsetDiagnostics::new();
@@ -445,19 +443,19 @@ impl VcsBackend for JjBackend {
 
             let revset = resolved
                 .evaluate()
-                .map_err(|e| VcsError::Other(format!("evaluation error: {}", e)))?;
+                .map_err(|e| VcsError::Other(format!("evaluation error: {e}")))?;
 
             let mut commits = Vec::new();
 
             let commit_ids: Vec<_> = async { revset.stream().collect().await }.block_on();
             for commit_id_result in commit_ids {
                 let commit_id = commit_id_result
-                    .map_err(|e| VcsError::Other(format!("iterator error: {}", e)))?;
+                    .map_err(|e| VcsError::Other(format!("iterator error: {e}")))?;
 
                 let commit = repo
                     .store()
                     .get_commit(&commit_id)
-                    .map_err(|e| VcsError::Other(format!("failed to load commit: {}", e)))?;
+                    .map_err(|e| VcsError::Other(format!("failed to load commit: {e}")))?;
 
                 // Filter empty commits by checking tree diff
                 let changed_files = self.get_changed_files(&commit.id().hex())?;
@@ -569,8 +567,7 @@ mod tests {
 
         assert!(
             matches!(content, Err(VcsError::FileNotFound(_))),
-            "Expected FileNotFound error, got: {:?}",
-            content
+            "Expected FileNotFound error, got: {content:?}"
         );
     }
 
@@ -629,8 +626,7 @@ mod tests {
         let files = files.unwrap();
         assert!(
             files.contains(&"README.md".to_string()),
-            "changed files should contain README.md, got: {:?}",
-            files
+            "changed files should contain README.md, got: {files:?}"
         );
     }
 
@@ -673,7 +669,7 @@ mod tests {
         );
 
         let sha = sha.unwrap();
-        assert_eq!(sha.len(), 40, "should return 40-char SHA, got: {}", sha);
+        assert_eq!(sha.len(), 40, "should return 40-char SHA, got: {sha}");
         assert!(
             sha.chars().all(|c| c.is_ascii_hexdigit()),
             "SHA should be hex"
@@ -697,7 +693,7 @@ mod tests {
         );
 
         let sha = sha.unwrap();
-        assert_eq!(sha.len(), 40, "should return 40-char SHA, got: {}", sha);
+        assert_eq!(sha.len(), 40, "should return 40-char SHA, got: {sha}");
     }
 
     #[test]
@@ -747,8 +743,7 @@ mod tests {
 
         assert!(
             files.contains(&"README.md".to_string()),
-            "should include README.md, got: {:?}",
-            files
+            "should include README.md, got: {files:?}"
         );
     }
 
@@ -773,8 +768,7 @@ mod tests {
 
         assert!(
             files.contains(&"newfile.txt".to_string()),
-            "should include newfile.txt, got: {:?}",
-            files
+            "should include newfile.txt, got: {files:?}"
         );
     }
 
@@ -797,8 +791,7 @@ mod tests {
 
         assert!(
             files.is_empty(),
-            "empty working copy should return empty vec, got: {:?}",
-            files
+            "empty working copy should return empty vec, got: {files:?}"
         );
     }
 
@@ -841,8 +834,7 @@ mod tests {
         assert_eq!(
             merge_base.len(),
             40,
-            "should return 40-char SHA, got: {}",
-            merge_base
+            "should return 40-char SHA, got: {merge_base}"
         );
     }
 

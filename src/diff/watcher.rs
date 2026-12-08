@@ -16,7 +16,10 @@ pub struct WatchEvent {
 }
 
 /// Owns the filesystem watcher; dropping it stops watching.
-#[allow(dead_code)]
+#[expect(
+    dead_code,
+    reason = "owns the watcher so dropping WatchHandle stops watching"
+)]
 pub struct WatchHandle(Arc<Mutex<RecommendedWatcher>>);
 
 struct WatchedTree {

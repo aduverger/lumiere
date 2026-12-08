@@ -69,52 +69,16 @@ pub fn run() -> Result<(), LumiereError> {
                 Some(workspace) => ui::run_workspace_diff_ui(options, &workspace)?,
                 None => {
                     let backend = vcs::get_backend(&cwd, vcs_override)?;
-                    ui::run_diff_ui(options, backend.as_ref())?
+                    ui::run_diff_ui(options, backend.as_ref())?;
                 }
             }
         }
         Commands::Thread { action } => {
-            let output = match action {
-                ThreadAction::List {
-                    repo,
-                    json,
-                    awaiting,
-                    all,
-                } => thread_cli::list(
-                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
-                    awaiting,
-                    all,
-                    json,
-                ),
-                ThreadAction::Show {
-                    thread_id,
-                    repo,
-                    json,
-                } => thread_cli::show(
-                    &repositories_at(&cwd, repo.as_deref(), vcs_override)?,
-                    &thread_id,
-                    json,
-                ),
-                ThreadAction::Reply {
-                    thread_id,
-                    body,
-                    repo,
-                    author,
-                    ..
-                } => {
-                    let repositories = repositories_at(&cwd, repo.as_deref(), vcs_override)?;
-                    let body = match body {
-                        Some(body) => body,
-                        None => {
-                            let mut buffer = String::new();
-                            std::io::stdin().read_to_string(&mut buffer)?;
-                            buffer
-                        }
-                    };
-                    thread_cli::reply(&repositories, &thread_id, &body, &author)
-                }
-            };
-            println!("{}", output.map_err(LumiereError::CommandError)?);
+            let output = run_thread_action(action, &cwd, vcs_override)?;
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("{output}");
+            }
         }
         Commands::Review { action } => {
             let output = match action {
@@ -128,11 +92,62 @@ pub fn run() -> Result<(), LumiereError> {
                     all,
                 ),
             };
-            println!("{}", output.map_err(LumiereError::CommandError)?);
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("{}", output.map_err(LumiereError::CommandError)?);
+            }
         }
     }
 
     Ok(())
+}
+
+fn run_thread_action(
+    action: ThreadAction,
+    cwd: &std::path::Path,
+    vcs_override: Option<VcsBackendType>,
+) -> Result<String, LumiereError> {
+    let output = match action {
+        ThreadAction::List {
+            repo,
+            json,
+            awaiting,
+            all,
+        } => thread_cli::list(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            awaiting,
+            all,
+            json,
+        ),
+        ThreadAction::Show {
+            thread_id,
+            repo,
+            json,
+        } => thread_cli::show(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            &thread_id,
+            json,
+        ),
+        ThreadAction::Reply {
+            thread_id,
+            body,
+            repo,
+            author,
+            ..
+        } => {
+            let repositories = repositories_at(cwd, repo.as_deref(), vcs_override)?;
+            let body = match body {
+                Some(body) => body,
+                None => {
+                    let mut buffer = String::new();
+                    std::io::stdin().read_to_string(&mut buffer)?;
+                    buffer
+                }
+            };
+            thread_cli::reply(&repositories, &thread_id, &body, &author)
+        }
+    };
+    output.map_err(LumiereError::CommandError)
 }
 
 fn repositories_at(

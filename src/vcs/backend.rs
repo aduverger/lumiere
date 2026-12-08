@@ -30,7 +30,6 @@ impl FileStatus {
 
 /// Error types for VCS operations.
 #[derive(Error, Debug)]
-#[allow(dead_code)] // Some variants used only by jj backend
 pub enum VcsError {
     #[error("invalid reference: {0}")]
     InvalidRef(String),
@@ -68,9 +67,8 @@ pub struct StackedCommitInfo {
 ///
 /// Note: This trait intentionally does not require `Send + Sync` bounds.
 /// The VCS backend is used synchronously from a single thread - there's no
-/// cross-thread sharing needed. JjBackend holds jj_lib::Workspace which may
+/// cross-thread sharing needed. `JjBackend` holds `jj_lib::Workspace` which may
 /// not be thread-safe, so adding these bounds would prevent jj support.
-#[allow(dead_code)] // Not all methods used by all commands yet
 pub trait VcsBackend {
     /// Get list of changed files for a commit or range.
     fn get_changed_files(&self, reference: &str) -> Result<Vec<String>, VcsError>;
