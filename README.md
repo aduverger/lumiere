@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>A diff-native interface to your coding agent session. Continue the discussion directly on the lines that changed.</strong>
+  <strong>Your agent, inside the diff.</strong>
 </p>
 
 <p align="center">
