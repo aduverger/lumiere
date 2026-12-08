@@ -844,7 +844,8 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     assert_eq!(current_name(&app), "dir/x.rs");
     app.draw(&mut terminal).unwrap();
     let rendered = buffer_text(&terminal);
-    assert!(rendered.contains("4/5 unviewed"), "{rendered}");
+    assert!(rendered.contains("· 4/5 "), "{rendered}");
+    assert!(!rendered.contains("4/5 unviewed"), "{rendered}");
 
     // Mark `dir/x.rs` viewed (`Space`): advances to `dir/y.rs` without skipping it.
     app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
@@ -896,7 +897,8 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     let empty_rendered = buffer_text(&terminal);
-    assert!(empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
+    assert!(empty_rendered.contains("· 0/5 "), "{empty_rendered}");
+    assert!(!empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
     assert!(
         empty_rendered.contains("All files viewed"),
         "{empty_rendered}"
