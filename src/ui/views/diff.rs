@@ -867,12 +867,21 @@ fn is_in_focused_hunk(
     line_idx >= hunk_start && line_idx < hunk_end
 }
 
+#[derive(Clone, Copy)]
+struct SideBySideRowFlags {
+    hunk_viewed: bool,
+    focus_on_old: bool,
+    focus_on_new: bool,
+    old_in_annotation: bool,
+    new_in_annotation: bool,
+}
+
 fn resolve_row_focus_and_style(
     diff_line: &DiffLine,
     line_idx: usize,
     row_ctx: &SideBySideRowCtx<'_>,
     t: &theme::Theme,
-) -> (DiffLineStyle, bool, bool, bool) {
+) -> (DiffLineStyle, SideBySideRowFlags) {
     let bg = t.ui.bg;
     let in_focused = is_in_focused_hunk(
         row_ctx.hunks,
@@ -919,16 +928,22 @@ fn resolve_row_focus_and_style(
                 Some(DiffPanelFocus::New) => diff_line.new_line.is_some(),
                 _ => !row_ctx.has_old,
             });
-    (style, hunk_viewed, focus_on_old, focus_on_new)
-}
-
-#[derive(Clone, Copy)]
-struct SideBySideRowFlags {
-    hunk_viewed: bool,
-    focus_on_old: bool,
-    focus_on_new: bool,
-    old_in_annotation: bool,
-    new_in_annotation: bool,
+    let flags = SideBySideRowFlags {
+        hunk_viewed,
+        focus_on_old,
+        focus_on_new,
+        old_in_annotation: is_in_ann_range(
+            line_idx,
+            Some(DiffPanelFocus::Old),
+            row_ctx.ann_index_ranges,
+        ),
+        new_in_annotation: is_in_ann_range(
+            line_idx,
+            Some(DiffPanelFocus::New),
+            row_ctx.ann_index_ranges,
+        ),
+    };
+    (style, flags)
 }
 
 fn render_side_by_side_panel_pair(
@@ -1029,37 +1044,12 @@ fn push_side_by_side_row<'a, 'b, 'e>(
         return;
     }
 
-    let (style, hunk_viewed, focus_on_old, focus_on_new) =
-        resolve_row_focus_and_style(diff_line, line_idx, row_ctx, t);
-    let old_in_annotation = is_in_ann_range(
-        line_idx,
-        Some(DiffPanelFocus::Old),
-        row_ctx.ann_index_ranges,
-    );
-    let new_in_annotation = is_in_ann_range(
-        line_idx,
-        Some(DiffPanelFocus::New),
-        row_ctx.ann_index_ranges,
-    );
+    let (style, flags) = resolve_row_focus_and_style(diff_line, line_idx, row_ctx, t);
 
     let old_start_len = buffers.old_lines.len();
     let new_start_len = buffers.new_lines.len();
 
-    render_side_by_side_panel_pair(
-        buffers,
-        diff_line,
-        line_idx,
-        &style,
-        SideBySideRowFlags {
-            hunk_viewed,
-            focus_on_old,
-            focus_on_new,
-            old_in_annotation,
-            new_in_annotation,
-        },
-        row_ctx,
-        t,
-    );
+    render_side_by_side_panel_pair(buffers, diff_line, line_idx, &style, flags, row_ctx, t);
 
     let row_count = (buffers.old_lines.len().saturating_sub(old_start_len))
         .max(buffers.new_lines.len().saturating_sub(new_start_len));
@@ -1074,10 +1064,10 @@ fn push_side_by_side_row<'a, 'b, 'e>(
     );
 
     let screen_lines = old_start_len..old_start_len + row_count;
-    if new_in_annotation {
+    if flags.new_in_annotation {
         buffers.border_marker_rows.extend(screen_lines.clone());
     }
-    if focus_on_new {
+    if flags.focus_on_new {
         buffers.border_focus_rows.extend(screen_lines);
     }
 
