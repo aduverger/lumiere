@@ -3,7 +3,7 @@ pub mod editor;
 pub mod input;
 pub mod keybindings;
 pub mod markdown;
-pub mod program_status;
+mod program_status;
 pub mod spinner;
 pub mod state;
 pub mod theme;
@@ -339,7 +339,7 @@ impl<'a> App<'a> {
         }
     }
 
-    pub fn program_status(&self) -> ProgramStatus {
+    fn program_status(&self) -> ProgramStatus {
         ProgramStatus::from_unread_count(self.state.unread_thread_count())
     }
 

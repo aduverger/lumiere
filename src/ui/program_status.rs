@@ -4,7 +4,6 @@ use std::io::{self, Write};
 
 const APP_NAME: &str = "lumiere";
 const OSC_CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
-const MAX_MSG_DECODED_BYTES: usize = 2048;
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -28,7 +27,7 @@ impl ProgramStatus {
             Self::UnreadReplies(count) => {
                 let noun = if count == 1 { "reply" } else { "replies" };
                 let msg = format!("{count} unread {noun}");
-                let encoded = encode_msg(&msg);
+                let encoded = encode_base64(msg.as_bytes());
                 format!("\x1b]7501;state=done:app={APP_NAME}:msg={encoded}\x1b\\")
             }
         }
@@ -64,20 +63,6 @@ impl ProgramStatusTracker {
 pub fn write_clear<W: Write>(writer: &mut W) -> io::Result<()> {
     writer.write_all(OSC_CLEAR)?;
     writer.flush()
-}
-
-fn encode_msg(raw: &str) -> String {
-    let mut clean = String::with_capacity(raw.len().min(MAX_MSG_DECODED_BYTES));
-    for ch in raw.chars() {
-        if ch.is_control() {
-            continue;
-        }
-        if clean.len() + ch.len_utf8() > MAX_MSG_DECODED_BYTES {
-            break;
-        }
-        clean.push(ch);
-    }
-    encode_base64(clean.as_bytes())
 }
 
 fn encode_base64(input: &[u8]) -> String {
@@ -120,17 +105,6 @@ mod tests {
             encode_base64(b"Apply 3 to add, 1 to change, 0 to destroy?"),
             "QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/"
         );
-    }
-
-    #[test]
-    fn test_encode_msg_strips_control_chars_and_enforces_byte_limit() {
-        let with_controls = "hello\n\t\x1b\x7f\u{0085}world";
-        assert_eq!(encode_msg(with_controls), encode_base64(b"helloworld"));
-
-        let long_utf8 = "é".repeat(1500); // 3000 bytes (> 2048)
-        let encoded = encode_msg(&long_utf8);
-        assert!(encoded.len() <= 2732);
-        assert_eq!(encoded, encode_base64("é".repeat(1024).as_bytes()));
     }
 
     #[test]
