@@ -17,18 +17,17 @@ pub fn handle_global_search_input(
     terminal_height: u16,
 ) -> Option<ModalResult> {
     let visible_rows = (terminal_height as usize).saturating_sub(4);
-    let page_step = (visible_rows / 2).max(5);
+    let half_page = (visible_rows / 2).max(5);
+    let full_page = visible_rows.saturating_sub(2).max(5);
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let cmd =
         key.modifiers.contains(KeyModifiers::SUPER) || key.modifiers.contains(KeyModifiers::META);
 
     let is_down = matches!(key.code, KeyCode::Down)
-        || (ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('k')));
+        || (ctrl && matches!(key.code, KeyCode::Char('n') | KeyCode::Char('j')));
     let is_up = matches!(key.code, KeyCode::Up)
-        || (ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('j')));
-    let is_page_down =
-        matches!(key.code, KeyCode::PageDown) || (ctrl && matches!(key.code, KeyCode::Char('d')));
+        || (ctrl && matches!(key.code, KeyCode::Char('p') | KeyCode::Char('k')));
 
     if is_down {
         state.move_down(visible_rows);
@@ -38,8 +37,12 @@ pub fn handle_global_search_input(
         state.move_up(visible_rows);
         return None;
     }
-    if is_page_down {
-        state.page_down(page_step);
+    if ctrl && matches!(key.code, KeyCode::Char('d')) {
+        state.page_down(half_page);
+        return None;
+    }
+    if matches!(key.code, KeyCode::PageDown) {
+        state.page_down(full_page);
         return None;
     }
 
@@ -52,7 +55,7 @@ pub fn handle_global_search_input(
             panel: e.panel,
         }),
         KeyCode::PageUp => {
-            state.page_up(page_step);
+            state.page_up(full_page);
             None
         }
         KeyCode::Home => {

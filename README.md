@@ -46,7 +46,7 @@ Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewi
 ## How it works
 
 1. **Open any diff:** working tree changes, a feature branch (`origin/main...-`), a commit range, a GitHub PR (`--pr 123`), or a multi-repo workspace folder.
-2. **Comment right on the code:** focus a hunk (`[` / `]`) or drag with the mouse, press `i`, and hit `Enter` to send immediately (or `Alt+Enter` / `Ctrl+S` to queue a batch and send together with `s`).
+2. **Comment right on the code:** focus a hunk (`[` / `]`), select lines with `v` or the mouse, press `i`, and hit `Enter` to send immediately (or `Alt+Enter` / `Ctrl+S` to queue a batch and send together with `s`).
 3. **Iterate inside the thread:** Lumiere sends the file, lines, code context, and reply command to your coding agent. When the agent answers with `lumiere thread reply`, its Markdown response appears live inside the open viewer.
 
 ### Highlights
@@ -170,7 +170,7 @@ Use `A...-` on a feature branch so you keep seeing only your branch's changes ev
 
 ### Review threads & coding agents
 
-Select lines with the mouse or focus a hunk with `[` / `]`. With neither active, `i` opens a file-level thread. Hunk comments attach to the hunk's new lines (or old lines when viewing only the old panel with `0`).
+Select lines with `v` or the mouse, or focus a hunk with `[` / `]`. With neither active, `i` opens a file-level thread. Hunk comments attach to the hunk's new lines (or old lines when viewing only the old panel with `0`).
 
 | Key | Effect |
 | --- | --- |
@@ -255,9 +255,10 @@ Press `?` inside Lumiere for the full keybinding sheet.
 
 | Key | Effect |
 | --- | --- |
-| `j` / `k`, arrows | Scroll, or move in a list |
-| `Option+Up` / `Option+Down`, `Option+J` / `Option+K` | Previous / next file |
-| `[` / `]` | Previous / next hunk |
+| `j` / `k`, arrows | Scroll down / up, or move in a list |
+| `{` / `}`, `Option+Up` / `Option+Down` | Previous / next file |
+| `[` / `]` | Previous / next hunk or thread |
+| `v` | Select lines (`v` or `J`/`K` for range, `Tab` switches panel) |
 | `Ctrl+P` | File picker |
 | `/`, `Ctrl+F` | Search in current file, or across every file |
 | `Tab` | Toggle the file sidebar |

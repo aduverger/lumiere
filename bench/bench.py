@@ -38,7 +38,7 @@ TOOLS = {
         "command": ["lumiere", "diff"],
         "watch": ["--watch"],
         "keys": {
-            "next_file": b"\x1bk",
+            "next_file": b"\x1b[1;3B",
             "toggle_view": b"z",
             "page_down": b"\x04",
             "toggle_sidebar": b"\t",

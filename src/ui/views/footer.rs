@@ -38,6 +38,25 @@ pub enum FooterFocus {
     ResolvedThread,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum SelectionFooter {
+    #[default]
+    None,
+    Mouse,
+    KeyboardCursor {
+        can_switch_side: bool,
+    },
+    KeyboardRange {
+        can_switch_side: bool,
+    },
+}
+
+impl SelectionFooter {
+    pub fn is_active(self) -> bool {
+        !matches!(self, Self::None)
+    }
+}
+
 pub struct FooterData<'a> {
     pub filename: &'a str,
     pub commit_ref: &'a str,
@@ -49,7 +68,7 @@ pub struct FooterData<'a> {
     pub line_stats_removed: usize,
     pub focus: FooterFocus,
     pub search_state: &'a SearchState,
-    pub has_selection: bool,
+    pub selection: SelectionFooter,
     pub area_width: u16,
     pub review: &'a ReviewStatus<'a>,
 }
@@ -108,11 +127,33 @@ pub fn truncate_path(path: &str, max_width: usize) -> String {
 }
 
 #[cold]
-fn selection_hint_spans(t: &theme::Theme, bg: Color) -> Vec<Span<'static>> {
+fn selection_hint_spans(
+    selection: SelectionFooter,
+    t: &theme::Theme,
+    bg: Color,
+) -> Vec<Span<'static>> {
     let key_style = Style::default().fg(t.ui.accent).bg(bg).bold();
     let primary_style = Style::default().fg(t.ui.text_secondary).bg(bg);
     let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
-    vec![
+    let mut spans = Vec::new();
+    if matches!(selection, SelectionFooter::None) {
+        return spans;
+    }
+    if let Some((toggle_label, can_switch_side)) = match selection {
+        SelectionFooter::KeyboardCursor { can_switch_side } => Some((" range", can_switch_side)),
+        SelectionFooter::KeyboardRange { can_switch_side } => Some((" single", can_switch_side)),
+        SelectionFooter::None | SelectionFooter::Mouse => None,
+    } {
+        spans.push(Span::styled("v", key_style));
+        spans.push(Span::styled(toggle_label, muted_style));
+        spans.push(Span::styled(" · ", muted_style));
+        if can_switch_side {
+            spans.push(Span::styled("tab", key_style));
+            spans.push(Span::styled(" side", muted_style));
+            spans.push(Span::styled(" · ", muted_style));
+        }
+    }
+    spans.extend([
         Span::styled("i", key_style),
         Span::styled(" comment", primary_style),
         Span::styled(" · ", muted_style),
@@ -121,7 +162,8 @@ fn selection_hint_spans(t: &theme::Theme, bg: Color) -> Vec<Span<'static>> {
         Span::styled(" · ", muted_style),
         Span::styled("esc", key_style),
         Span::styled(" clear ", muted_style),
-    ]
+    ]);
+    spans
 }
 
 pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
@@ -154,16 +196,9 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         return;
     }
 
-    let show_search_footer = !data.has_selection && data.search_state.has_query();
+    let has_selection = data.selection.is_active();
+    let show_search_footer = !has_selection && data.search_state.has_query();
     let watch_indicator = if data.watching { " watching" } else { "" };
-    let max_filename_len = if data.has_selection {
-        (data.area_width as usize).saturating_sub(72).min(45)
-    } else if show_search_footer {
-        (data.area_width as usize).saturating_sub(80).min(40)
-    } else {
-        (data.area_width as usize).saturating_sub(60).min(50)
-    };
-    let truncated_filename = truncate_path(data.filename, max_filename_len);
     let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
         " ✓"
     } else {
@@ -187,93 +222,8 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         ]
     };
 
-    let left_spans = if let Some(pr) = data.pr_info {
-        let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
-        let base_label = if is_fork {
-            format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
-        } else {
-            format!(" {} ", pr.base_ref)
-        };
-        let head_label = if is_fork {
-            match &pr.head_repo_owner {
-                Some(owner) => format!(" {owner}:{} ", pr.head_ref),
-                None => format!(" {} ", pr.head_ref),
-            }
-        } else {
-            format!(" {} ", pr.head_ref)
-        };
-
-        let mut spans = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                base_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
-            Span::styled(
-                head_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                truncated_filename,
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
-        ];
-        spans.extend(stats_spans);
-        spans
-    } else {
-        let mut spans = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                format!(" {} ", data.commit_ref),
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                truncated_filename,
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ),
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
-        ];
-        spans.extend(stats_spans);
-        spans.push(Span::styled(
-            watch_indicator,
-            Style::default().fg(t.ui.modified).bg(bg),
-        ));
-        spans.push(Span::styled(
-            format!(" · {}", data.review.agent),
-            Style::default().fg(t.ui.text_muted).bg(bg),
-        ));
-        if data.review.queued_comments > 0 {
-            spans.push(Span::styled(
-                format!(" · {} queued", data.review.queued_comments),
-                Style::default().fg(t.ui.modified).bg(bg),
-            ));
-        }
-        if data.review.draft_comments > 0 {
-            let noun = if data.review.draft_comments == 1 {
-                "draft"
-            } else {
-                "drafts"
-            };
-            spans.push(Span::styled(
-                format!(" · {} {noun}", data.review.draft_comments),
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ));
-        }
-        spans
-    };
-
-    let right_spans: Vec<Span> = if data.has_selection {
-        selection_hint_spans(t, bg)
+    let right_spans: Vec<Span> = if has_selection {
+        selection_hint_spans(data.selection, t, bg)
     } else if show_search_footer {
         let match_count = data.search_state.match_count();
         let current_idx = data
@@ -344,9 +294,115 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: FooterData) {
         ]
     };
 
-    let left_line = Line::from(left_spans);
+    let (left_prefix, left_suffix) = if let Some(pr) = data.pr_info {
+        let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
+        let base_label = if is_fork {
+            format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
+        } else {
+            format!(" {} ", pr.base_ref)
+        };
+        let head_label = if is_fork {
+            match &pr.head_repo_owner {
+                Some(owner) => format!(" {owner}:{} ", pr.head_ref),
+                None => format!(" {} ", pr.head_ref),
+            }
+        } else {
+            format!(" {} ", pr.head_ref)
+        };
+
+        let prefix = vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                base_label,
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
+            Span::styled(
+                head_label,
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+        ];
+        let mut suffix = vec![Span::styled(
+            viewed_indicator,
+            Style::default().fg(t.ui.added).bg(bg),
+        )];
+        suffix.extend(stats_spans);
+        (prefix, suffix)
+    } else {
+        let prefix = vec![
+            Span::styled(" ", Style::default().bg(bg)),
+            Span::styled(
+                format!(" {} ", data.commit_ref),
+                Style::default()
+                    .fg(t.ui.text_secondary)
+                    .bg(t.ui.surface_raised),
+            ),
+            Span::styled(" ", Style::default().bg(bg)),
+        ];
+        let mut suffix = vec![Span::styled(
+            viewed_indicator,
+            Style::default().fg(t.ui.added).bg(bg),
+        )];
+        suffix.extend(stats_spans);
+        suffix.push(Span::styled(
+            watch_indicator,
+            Style::default().fg(t.ui.modified).bg(bg),
+        ));
+        suffix.push(Span::styled(
+            format!(" · {}", data.review.agent),
+            Style::default().fg(t.ui.text_muted).bg(bg),
+        ));
+        if data.review.queued_comments > 0 {
+            suffix.push(Span::styled(
+                format!(" · {} queued", data.review.queued_comments),
+                Style::default().fg(t.ui.modified).bg(bg),
+            ));
+        }
+        if data.review.draft_comments > 0 {
+            let noun = if data.review.draft_comments == 1 {
+                "draft"
+            } else {
+                "drafts"
+            };
+            suffix.push(Span::styled(
+                format!(" · {} {noun}", data.review.draft_comments),
+                Style::default().fg(t.ui.text_secondary).bg(bg),
+            ));
+        }
+        (prefix, suffix)
+    };
+
     let right_line = Line::from(right_spans);
     let footer_width = footer_area.width as usize;
+    let max_filename_len = if has_selection {
+        let chrome_width: usize = left_prefix
+            .iter()
+            .chain(left_suffix.iter())
+            .map(Span::width)
+            .sum();
+        footer_width
+            .saturating_sub(chrome_width + right_line.width() + 1)
+            .min(45)
+    } else if show_search_footer {
+        (data.area_width as usize).saturating_sub(80).min(40)
+    } else {
+        (data.area_width as usize).saturating_sub(60).min(50)
+    };
+    let truncated_filename = truncate_path(data.filename, max_filename_len);
+
+    let mut left_spans = left_prefix;
+    left_spans.push(Span::styled(
+        truncated_filename,
+        Style::default().fg(t.ui.text_secondary).bg(bg),
+    ));
+    left_spans.extend(left_suffix);
+
+    let left_line = Line::from(left_spans);
     let padding = footer_width
         .saturating_sub(left_line.width() + right_line.width())
         .max(1);
@@ -412,7 +468,7 @@ mod tests {
                             total: 0,
                         },
                         search_state: &search,
-                        has_selection: false,
+                        selection: SelectionFooter::None,
                         area_width: 20,
                         review: &review,
                     },
@@ -436,7 +492,7 @@ mod tests {
             notice: Some("saved"),
         };
 
-        let render_text = |has_selection: bool,
+        let render_text = |selection: SelectionFooter,
                            search_state: &SearchState,
                            commit_ref: &str,
                            filename: &str,
@@ -462,7 +518,7 @@ mod tests {
                                 total: 2,
                             },
                             search_state,
-                            has_selection,
+                            selection,
                             area_width: width,
                             review: &review,
                         },
@@ -478,14 +534,20 @@ mod tests {
                 .collect()
         };
 
-        let selected = render_text(true, &active_search, "main", "src/lib.rs", 100);
+        let selected = render_text(
+            SelectionFooter::Mouse,
+            &active_search,
+            "main",
+            "src/lib.rs",
+            100,
+        );
         assert!(selected.contains("i comment · y copy · esc clear"));
         assert!(selected.contains("src/lib.rs"));
         assert!(selected.contains("+3 -1"));
         assert!(!selected.contains("n/N navigate"));
 
         let narrow_selected = render_text(
-            true,
+            SelectionFooter::Mouse,
             &empty_search,
             "origin/main",
             "alpha/beta/gamma/very_long_filename.rs",
@@ -495,7 +557,47 @@ mod tests {
         assert!(narrow_selected.contains("a/b/g/"));
         assert!(narrow_selected.contains("+3 -1"));
 
-        let unselected = render_text(false, &active_search, "main", "src/lib.rs", 100);
+        let kb_cursor = render_text(
+            SelectionFooter::KeyboardCursor {
+                can_switch_side: true,
+            },
+            &empty_search,
+            "main",
+            "src/lib.rs",
+            120,
+        );
+        assert!(kb_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+
+        let kb_range_narrow = render_text(
+            SelectionFooter::KeyboardRange {
+                can_switch_side: true,
+            },
+            &empty_search,
+            "origin/main",
+            "alpha/beta/gamma/very_long_filename.rs",
+            100,
+        );
+        assert!(kb_range_narrow.contains("v single · tab side · i comment · y copy · esc clear"));
+
+        let kb_range = render_text(
+            SelectionFooter::KeyboardRange {
+                can_switch_side: false,
+            },
+            &empty_search,
+            "main",
+            "src/lib.rs",
+            120,
+        );
+        assert!(kb_range.contains("v single · i comment · y copy · esc clear"));
+        assert!(!kb_range.contains("tab side"));
+
+        let unselected = render_text(
+            SelectionFooter::None,
+            &active_search,
+            "main",
+            "src/lib.rs",
+            100,
+        );
         assert!(!unselected.contains("i comment · y copy · esc clear"));
         assert!(unselected.contains("n/N navigate"));
     }

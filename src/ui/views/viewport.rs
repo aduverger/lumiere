@@ -275,6 +275,29 @@ impl<'a> DiffViewport<'a> {
         self.fit_scroll_before(last_row, self.row_total_height(last_row), 0, budget)
     }
 
+    pub fn scroll_to_row(&self, row: usize, current_scroll: usize) -> Option<usize> {
+        if self.viewport_height == 0 {
+            return None;
+        }
+        let row_height = self.row_base_height(row);
+        let margin = 3usize.min(
+            self.viewport_height
+                .saturating_sub(self.file_slots_height + row_height)
+                / 4,
+        );
+        let budget = self.viewport_height.saturating_sub(margin);
+
+        let target = if row < current_scroll.saturating_add(margin) {
+            self.fit_scroll_before(row, row_height, row.saturating_sub(margin), budget)
+        } else if self.range_fits_at(current_scroll, row, row_height, budget) {
+            return None;
+        } else {
+            self.fit_scroll_before(row, row_height, current_scroll, budget)
+        }
+        .min(self.max_scroll());
+        (target != current_scroll).then_some(target)
+    }
+
     pub fn scroll_to_editor(&self, current_scroll: usize) -> Option<usize> {
         let anchor = self.editor_anchor?;
         if self.viewport_height == 0 {

@@ -38,6 +38,12 @@ pub enum DiffFocus {
     Thread(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum LineSelectMode {
+    Cursor,
+    Range,
+}
+
 #[derive(Default, Clone, Copy, PartialEq, Eq)]
 pub enum PendingKey {
     #[default]
@@ -82,6 +88,7 @@ pub struct AppState {
     pub diff_reference: Option<String>,
     pub diff_panel_focus: DiffPanelFocus,
     pub selection: Selection,
+    pub line_select: Option<LineSelectMode>,
     pub is_dragging: bool,
     cached_diff: Option<ComputedDiff>,
     cached_highlighters: Option<(usize, FileHighlighter, FileHighlighter)>,
@@ -202,6 +209,7 @@ impl AppState {
             diff_reference: None,
             diff_panel_focus: DiffPanelFocus::default(),
             selection: Selection::default(),
+            line_select: None,
             is_dragging: false,
             cached_diff: None,
             cached_highlighters: None,
@@ -493,6 +501,9 @@ impl AppState {
         self.cached_trees.old_file_trees.clear();
         self.cached_trees.new_file_trees.clear();
         self.invalidate_cache();
+        if self.line_select.is_some() {
+            self.clear_selection();
+        }
 
         self.refresh_thread_anchors();
 
