@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.6](https://github.com/aduverger/lumiere/compare/v0.2.5...v0.2.6) - 2026-12-08
+
+### Added
+
+- *(pi-extension)* add lumiere_reply tool and natural/raw/off transcript display modes ([#141](https://github.com/aduverger/lumiere/pull/141))
+- *(ui)* emit OSC 7501 program status for unread thread replies ([#140](https://github.com/aduverger/lumiere/pull/140))
+- *(ui)* display agent harness colors, add unread tracking, and redesign threads inbox ([#138](https://github.com/aduverger/lumiere/pull/138))
+- *(ui)* standardize navigation keybindings, add line select mode, and tab help modal ([#135](https://github.com/aduverger/lumiere/pull/135))
+
+### Fixed
+
+- *(vcs)* support SHA-256 Git repositories and preserve discovery errors ([#142](https://github.com/aduverger/lumiere/pull/142))
+- *(ui)* unify visual scrolling via DiffViewport, cap inline annotations, and compact unviewed sidebar counter ([#139](https://github.com/aduverger/lumiere/pull/139))
+- *(deps)* bump serde_json to 1.0.157 for RUSTSEC advisories ([#134](https://github.com/aduverger/lumiere/pull/134))
+- *(diff)* omit zero-diff files and watch git refs during live reloads ([#133](https://github.com/aduverger/lumiere/pull/133))
+- *(agent)* detect parent workspace agent sessions in single-repo mode ([#128](https://github.com/aduverger/lumiere/pull/128))
+
+### Other
+
+- add strict Rust lints, complexity guardrails, and agent dev workflow ([#137](https://github.com/aduverger/lumiere/pull/137))
+- *(deps)* update yanked deps ([#136](https://github.com/aduverger/lumiere/pull/136))
+
 ## [0.2.5](https://github.com/aduverger/lumiere/compare/v0.2.4...v0.2.5) - 2026-12-07
 
 ### Other
