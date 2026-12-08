@@ -60,9 +60,9 @@ if (existsSync(rootLicenseUrl)) {
   }
 }
 
-const builtIndex = readFileSync(new URL("../dist/index.js", import.meta.url), "utf8");
-if (!builtIndex.includes("./review-display.js")) {
-  throw new Error("dist/index.js must import compiled ./review-display.js");
+const builtExtension = await import(new URL("../dist/index.js", import.meta.url));
+if (typeof builtExtension.default !== "function") {
+  throw new Error("dist/index.js must export a default Pi extension factory function");
 }
 
 const packageRoot = new URL("..", import.meta.url);
