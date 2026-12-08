@@ -3,6 +3,7 @@ pub mod editor;
 pub mod input;
 pub mod keybindings;
 pub mod markdown;
+mod program_status;
 pub mod spinner;
 pub mod state;
 pub mod theme;
@@ -46,6 +47,7 @@ use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
     agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
 };
+use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::views::{
@@ -80,6 +82,7 @@ fn open_tui_writer() -> Box<dyn Write + Send> {
 }
 
 fn restore_writer<W: Write>(writer: &mut W) {
+    let _ = program_status::write_clear(writer);
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
     let _ = execute!(
         writer,
@@ -334,6 +337,10 @@ impl<'a> App<'a> {
             Some(session) => session.queued_count(&self.state),
             None => self.state.queued_count(),
         }
+    }
+
+    fn program_status(&self) -> ProgramStatus {
+        ProgramStatus::from_unread_count(self.state.unread_thread_count())
     }
 
     pub fn send_queued(&mut self, only: Option<(&str, &str)>) -> Result<String, String> {
@@ -776,6 +783,7 @@ fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
 
 fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
     let mut guard = TerminalGuard::enter()?;
+    let mut status_tracker = ProgramStatusTracker::new();
 
     'main: loop {
         app.poll_background_updates();
@@ -784,6 +792,8 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
             app.draw(&mut guard.terminal)?;
             app.dirty = false;
         }
+
+        let _ = status_tracker.sync(guard.terminal.backend_mut(), app.program_status());
 
         if app.pending_events.is_empty() && event::poll(Duration::from_millis(50))? {
             app.pending_events.push_back(event::read()?);
@@ -800,6 +810,7 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
                 LoopAction::Quit => break 'main,
                 LoopAction::OpenExternalEditor => {
                     guard.suspend()?;
+                    status_tracker.reset();
                     app.run_external_editor();
                     guard.resume()?;
                     app.dirty = true;
