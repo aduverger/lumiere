@@ -17,7 +17,6 @@ import type {
 	ExtensionAPI,
 	ExtensionContext,
 	Theme,
-	ToolRenderContext,
 	ToolRenderResultOptions,
 } from "@earendil-works/pi-coding-agent";
 import { getLanguageFromPath, getMarkdownTheme } from "@earendil-works/pi-coding-agent";
@@ -60,8 +59,8 @@ interface LumiereReviewDetails {
 export interface ParsedLumierePrompt {
 	lumiereBin: string;
 	repoPath: string;
-	author?: string;
-	earlierCommentsHint?: string;
+	author?: string | undefined;
+	earlierCommentsHint?: string | undefined;
 	commentsMarkdown: string;
 	naturalMarkdown: string;
 	threads: ParsedThreadMeta[];
@@ -71,14 +70,18 @@ interface LumiereReplyDetails {
 	threadId: string;
 	repo: string;
 	body: string;
-	location?: string;
+	location?: string | undefined;
 }
 
-interface LumiereReplyParams {
-	thread_id: string;
-	body: string;
-	repo?: string;
-}
+const LUMIERE_REPLY_PARAMETERS = Type.Object({
+	thread_id: Type.String({ description: "Lumiere thread ID to reply to (for example `cd21bcf3`)." }),
+	body: Type.String({ description: "Markdown reply text to post in the thread." }),
+	repo: Type.Optional(
+		Type.String({
+			description: "Repository or workspace path for the review (defaults to the current working directory).",
+		}),
+	),
+});
 
 function unescapeSingleQuoted(value: string): string {
 	return value.replace(/'\\''/g, "'");
@@ -91,9 +94,10 @@ function parseThreadHeader(rawHeader: string): {
 	naturalHeading: string;
 } | undefined {
 	const match = THREAD_HEADER_PATTERN.exec(rawHeader);
-	if (!match) return undefined;
-	const id = match[1];
-	const parts = match[2].split(" · ");
+	const id = match?.[1];
+	const rest = match?.[2];
+	if (!id || !rest) return undefined;
+	const parts = rest.split(" · ");
 	const targetPart = parts[0] ?? "";
 	const flags = parts.slice(1);
 
@@ -102,7 +106,7 @@ function parseThreadHeader(rawHeader: string): {
 	let sideSuffix = "";
 
 	const lineMatch = LINE_REF_PATTERN.exec(targetPart);
-	if (lineMatch) {
+	if (lineMatch?.[1] && lineMatch[2] && lineMatch[3]) {
 		filename = lineMatch[1];
 		const rawLines = lineMatch[2];
 		const side = lineMatch[3];
@@ -153,7 +157,7 @@ export function formatNaturalReviewMarkdown(
 	let hasThreadInSection = false;
 
 	for (let i = 0; i < lines.length; i++) {
-		const line = lines[i];
+		const line = lines[i] ?? "";
 
 		if (inAnchorCode) {
 			out.push(line);
@@ -250,17 +254,26 @@ export function parseLumiereReviewPrompt(
 		return undefined;
 	}
 
-	const replyMatch = REPLY_LINE_PATTERN.exec(headerLines[1].trim());
+	const replyLine = headerLines[1];
+	if (!replyLine) {
+		return undefined;
+	}
+
+	const replyMatch = REPLY_LINE_PATTERN.exec(replyLine.trim());
 	if (!replyMatch) {
 		return undefined;
 	}
 
 	const lumiereBin = replyMatch[1] ? unescapeSingleQuoted(replyMatch[1]) : replyMatch[2];
-	const repoPath = unescapeSingleQuoted(replyMatch[3]);
+	const rawRepoPath = replyMatch[3];
+	if (!lumiereBin || rawRepoPath === undefined) {
+		return undefined;
+	}
+	const repoPath = unescapeSingleQuoted(rawRepoPath);
 	const author = replyMatch[4] ? unescapeSingleQuoted(replyMatch[4]) : replyMatch[5];
 	const guidanceLine = headerLines.slice(2).join(" ");
 	const earlierMatch = EARLIER_COMMENTS_PATTERN.exec(guidanceLine);
-	const earlierCommentsHint = earlierMatch ? earlierMatch[1].trim() : undefined;
+	const earlierCommentsHint = earlierMatch?.[1] ? earlierMatch[1].trim() : undefined;
 
 	const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
 	return {
@@ -296,7 +309,7 @@ export function isLumiereDisplayMode(value: string): value is LumiereDisplayMode
 
 function nextDisplayMode(mode: LumiereDisplayMode): LumiereDisplayMode {
 	const index = LUMIERE_DISPLAY_MODES.indexOf(mode);
-	return LUMIERE_DISPLAY_MODES[(index + 1) % LUMIERE_DISPLAY_MODES.length];
+	return LUMIERE_DISPLAY_MODES[(index + 1) % LUMIERE_DISPLAY_MODES.length] ?? DEFAULT_DISPLAY_MODE;
 }
 
 function toolBgToken(isPartial: boolean, isError: boolean): "toolPendingBg" | "toolErrorBg" | "toolSuccessBg" {
@@ -350,14 +363,14 @@ abstract class CachedModeComponent implements Component {
 	private cachedWidth = -1;
 	private cachedMode: LumiereDisplayMode | undefined;
 	private cachedRevision = -1;
-	private cachedLines: string[] | undefined;
+	private cachedLines: readonly string[] | undefined;
 	protected revision = 0;
 
 	constructor(getMode: () => LumiereDisplayMode) {
 		this.getMode = getMode;
 	}
 
-	protected abstract renderUncached(width: number, mode: LumiereDisplayMode): string[];
+	protected abstract renderUncached(width: number, mode: LumiereDisplayMode): readonly string[];
 
 	protected markDirty(): void {
 		this.revision += 1;
@@ -368,7 +381,7 @@ abstract class CachedModeComponent implements Component {
 		this.cachedLines = undefined;
 	}
 
-	render(width: number): string[] {
+	render(width: number): readonly string[] {
 		const mode = this.getMode();
 		if (
 			this.cachedLines !== undefined &&
@@ -415,7 +428,7 @@ class LumiereReviewMessageComponent extends CachedModeComponent {
 		this.rawBoxComponent = undefined;
 	}
 
-	protected renderUncached(width: number, mode: LumiereDisplayMode): string[] {
+	protected renderUncached(width: number, mode: LumiereDisplayMode): readonly string[] {
 		if (mode === "off") {
 			return [];
 		}
@@ -454,9 +467,9 @@ class LumiereReviewMessageComponent extends CachedModeComponent {
 
 interface ReplyCallSnapshot {
 	threadId: string;
-	repo?: string;
+	repo: string | undefined;
 	body: string;
-	location?: string;
+	location: string | undefined;
 	expanded: boolean;
 	isPartial: boolean;
 	isError: boolean;
@@ -503,7 +516,7 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		this.naturalBodyText = undefined;
 	}
 
-	private renderNatural(width: number): string[] {
+	private renderNatural(width: number): readonly string[] {
 		const { body, location, threadId, outputPad, theme } = this.snapshot;
 		const trimmedBody = body.trim();
 		const targetLabel = location ?? (threadId ? `thread ${threadId}` : "Lumiere thread");
@@ -526,7 +539,7 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		return container.render(width);
 	}
 
-	private renderRaw(width: number): string[] {
+	private renderRaw(width: number): readonly string[] {
 		const { threadId, repo, body, expanded, isPartial, isError, outputPad, theme } = this.snapshot;
 		const bgToken = toolBgToken(isPartial, isError);
 		const box = new Box(outputPad, isPartial ? 1 : 0, (text) => theme.bg(bgToken, text));
@@ -555,7 +568,7 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		return box.render(width);
 	}
 
-	protected renderUncached(width: number, mode: LumiereDisplayMode): string[] {
+	protected renderUncached(width: number, mode: LumiereDisplayMode): readonly string[] {
 		if (mode === "off") {
 			return [];
 		}
@@ -599,7 +612,7 @@ class LumiereReplyResultComponent extends CachedModeComponent {
 		this.markDirty();
 	}
 
-	protected renderUncached(width: number, mode: LumiereDisplayMode): string[] {
+	protected renderUncached(width: number, mode: LumiereDisplayMode): readonly string[] {
 		const { outputText, isError, isPartial, durationMs, outputPad, theme } = this.snapshot;
 
 		if (isError) {
@@ -748,10 +761,9 @@ export function registerLumiereReviewDisplay(
 				display: true,
 				details,
 			},
-			{
-				triggerTurn: true,
-				deliverAs: event.streamingBehavior,
-			},
+			event.streamingBehavior
+				? { triggerTurn: true, deliverAs: event.streamingBehavior }
+				: { triggerTurn: true },
 		);
 		return { action: "handled" };
 	});
@@ -772,20 +784,12 @@ export function registerLumiereReviewDisplay(
 		},
 	);
 
-	pi.registerTool({
+	pi.registerTool<typeof LUMIERE_REPLY_PARAMETERS, LumiereReplyDetails>({
 		name: LUMIERE_REPLY_TOOL_NAME,
 		label: "Lumiere Reply",
 		description:
 			"Post a Markdown reply to a Lumiere review thread. Use this instead of running `lumiere thread reply` via bash when answering Lumiere review comments.",
-		parameters: Type.Object({
-			thread_id: Type.String({ description: "Lumiere thread ID to reply to (for example `cd21bcf3`)." }),
-			body: Type.String({ description: "Markdown reply text to post in the thread." }),
-			repo: Type.Optional(
-				Type.String({
-					description: "Repository or workspace path for the review (defaults to the current working directory).",
-				}),
-			),
-		}),
+		parameters: LUMIERE_REPLY_PARAMETERS,
 		annotations: {
 			readOnlyHint: false,
 			destructiveHint: false,
@@ -793,7 +797,7 @@ export function registerLumiereReviewDisplay(
 			openWorldHint: false,
 		},
 		renderShell: "self",
-		async execute(_toolCallId, params: LumiereReplyParams, signal, _onUpdate, ctx) {
+		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const repo = params.repo?.trim() || ctx.cwd;
 			const bin = lastLumiereBin || defaultLumiereBin;
 			const args = [
@@ -805,7 +809,7 @@ export function registerLumiereReviewDisplay(
 				"pi",
 				`--body=${params.body}`,
 			];
-			const execResult = await pi.exec(bin, args, { cwd: ctx.cwd, signal });
+			const execResult = await pi.exec(bin, args, signal ? { cwd: ctx.cwd, signal } : { cwd: ctx.cwd });
 			const stdout = sanitizeCliOutput(execResult.stdout);
 			const stderr = sanitizeCliError(execResult.stderr);
 
@@ -831,7 +835,7 @@ export function registerLumiereReviewDisplay(
 				details,
 			};
 		},
-		renderCall(args: Partial<LumiereReplyParams>, theme: Theme, context: ToolRenderContext) {
+		renderCall(args, theme, context) {
 			toolInvalidators.set(context.toolCallId, context.invalidate);
 			const threadId = typeof args?.thread_id === "string" ? args.thread_id : "";
 			const body = typeof args?.body === "string" ? args.body : "";
@@ -854,12 +858,7 @@ export function registerLumiereReviewDisplay(
 			}
 			return new LumiereReplyCallComponent(() => displayMode, snapshot);
 		},
-		renderResult(
-			result: AgentToolResult<LumiereReplyDetails>,
-			options: ToolRenderResultOptions,
-			theme: Theme,
-			context: ToolRenderContext,
-		) {
+		renderResult(result, options: ToolRenderResultOptions, theme: Theme, context) {
 			toolInvalidators.set(context.toolCallId, context.invalidate);
 			if (result.details?.threadId && result.details?.location) {
 				threadLocations.set(result.details.threadId, result.details.location);
@@ -913,10 +912,7 @@ export function registerLumiereReviewDisplay(
 				display: true,
 				details,
 			},
-			{
-				triggerTurn: true,
-				deliverAs: options?.deliverAs,
-			},
+			options?.deliverAs ? { triggerTurn: true, deliverAs: options.deliverAs } : { triggerTurn: true },
 		);
 	};
 

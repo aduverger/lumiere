@@ -1,11 +1,67 @@
 {
-  "name": "pi-lumiere",
-  "private": true,
+  "name": "@aduverger/pi-lumiere",
   "version": "0.1.0",
-  "description": "Pi extension: /lumiere opens a Lumiere review and sends the annotations to the agent",
+  "description": "Pi extension for Lumiere: /lumiere opens a diff review and formats review threads in the transcript.",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/aduverger/lumiere.git",
+    "directory": "pi-extension"
+  },
+  "homepage": "https://github.com/aduverger/lumiere/tree/main/pi-extension#readme",
+  "bugs": {
+    "url": "https://github.com/aduverger/lumiere/issues"
+  },
   "type": "module",
   "license": "MIT",
+  "author": "Alexandre Duverger",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "lumiere",
+    "code-review",
+    "diff"
+  ],
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "exports": {
+    ".": "./dist/index.js"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
   "pi": {
-    "extensions": ["./index.ts"]
+    "extensions": [
+      "./dist/index.js"
+    ]
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@earendil-works/pi-tui": "*",
+    "typebox": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.8.0",
+    "@earendil-works/pi-tui": "^1.8.0",
+    "@types/node": "^24.10.0",
+    "typebox": "^1.3.7",
+    "typescript": "^5.9.3"
+  },
+  "scripts": {
+    "clean": "rm -rf dist",
+    "build": "npm run clean && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test review-display.test.ts",
+    "verify:package": "node scripts/verify-package.mjs",
+    "pack:check": "npm_config_cache=.npm-cache npm pack --dry-run && npm run verify:package",
+    "check": "npm run typecheck && npm test && npm run build && npm run verify:package",
+    "prepack": "npm run check"
   }
 }

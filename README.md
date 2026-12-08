@@ -230,10 +230,19 @@ lumiere diff origin/main...-
 
 ### `pi` command (`/lumiere`)
 
-[`pi-extension/`](pi-extension/) adds `/lumiere` to [pi](https://github.com/earendil-works/pi). Symlink it once from a checkout and run `/reload` in pi:
+[`@aduverger/pi-lumiere`](pi-extension/) adds `/lumiere` to [pi](https://github.com/earendil-works/pi). Install it from npm:
 
 ```bash
-ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
+pi install npm:@aduverger/pi-lumiere
+```
+
+Or install from a local checkout:
+
+```bash
+cd pi-extension
+npm install
+npm run build
+pi install .
 ```
 
 ```text

@@ -6,9 +6,10 @@ import type {
 	MessageRenderer,
 	Theme,
 	ToolDefinition,
-	ToolRenderContext,
 } from "@earendil-works/pi-coding-agent";
 import { initTheme, Theme as PiTheme } from "@earendil-works/pi-coding-agent";
+
+type ToolRenderContext = Parameters<NonNullable<ToolDefinition["renderCall"]>>[2];
 import {
 	buildToolPromptContent,
 	formatNaturalReviewMarkdown,
@@ -153,7 +154,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 		},
 	} as unknown as ExtensionAPI;
 
-	const notifications: Array<{ msg: string; type?: string }> = [];
+	const notifications: Array<{ msg: string; type?: string | undefined }> = [];
 	const branchEntries: any[] = [];
 	const fakeCtx = {
 		cwd: "/home/ubuntu/code/lumiere",
@@ -189,17 +190,18 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 		{ action: "handled" },
 	);
 	assert.equal(sentMessages.length, 1);
-	assert.equal(sentMessages[0].message.customType, LUMIERE_REVIEW_MESSAGE_TYPE);
-	assert.equal(sentMessages[0].options.triggerTurn, true);
-	assert.equal(sentMessages[0].options.deliverAs, "followUp");
-	assert.ok(sentMessages[0].message.content.includes("`lumiere_reply`"));
+	const firstSent = sentMessages[0]!;
+	assert.equal(firstSent.message.customType, LUMIERE_REVIEW_MESSAGE_TYPE);
+	assert.equal(firstSent.options.triggerTurn, true);
+	assert.equal(firstSent.options.deliverAs, "followUp");
+	assert.ok(firstSent.message.content.includes("`lumiere_reply`"));
 
 	// When lumiere_reply is inactive, original bash prompt is preserved.
 	activeTools = ["bash"];
 	assert.deepEqual(inputHandler({ type: "input", text: SAMPLE_LIVE_PROMPT, source: "interactive" }, fakeCtx), {
 		action: "handled",
 	});
-	assert.equal(sentMessages[1].message.content, SAMPLE_LIVE_PROMPT);
+	assert.equal(sentMessages[1]!.message.content, SAMPLE_LIVE_PROMPT);
 	activeTools = [LUMIERE_REPLY_TOOL_NAME, "bash"];
 
 	// Execute lumiere_reply with a Markdown body starting with `-` (must use `--body=...`).
@@ -212,8 +214,9 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 		fakeCtx as any,
 	);
 	assert.equal(execCalls.length, 1);
-	assert.equal(execCalls[0].bin, "/tmp/my bin/lumiere");
-	assert.deepEqual(execCalls[0].args, [
+	const firstExec = execCalls[0]!;
+	assert.equal(firstExec.bin, "/tmp/my bin/lumiere");
+	assert.deepEqual(firstExec.args, [
 		"thread",
 		"reply",
 		"cd21bcf3",
@@ -243,7 +246,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	// Render custom review message across modes & check O(1) cache reference identity.
 	const theme = createFakeTheme();
 	const reviewComponent = messageRenderer!(
-		sentMessages[0].message,
+		firstSent.message,
 		{ expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" },
 		theme,
 	)!;
