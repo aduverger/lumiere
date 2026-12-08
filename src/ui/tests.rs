@@ -2149,8 +2149,8 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
     tty.clear();
     tracker.sync(&mut tty, app.program_status()).unwrap();
     assert_eq!(
-        String::from_utf8(tty.clone()).unwrap(),
-        ProgramStatus::UnreadReplies(1).format_osc_7501()
+        tty,
+        b"\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
     );
 
     // Opening the thread via `I` -> Enter marks it read and transitions back to idle.

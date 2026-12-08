@@ -93,103 +93,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_base64_matches_rfc_4648_and_spec_example() {
-        assert_eq!(encode_base64(b""), "");
-        assert_eq!(encode_base64(b"f"), "Zg==");
-        assert_eq!(encode_base64(b"fo"), "Zm8=");
-        assert_eq!(encode_base64(b"foo"), "Zm9v");
-        assert_eq!(encode_base64(b"foob"), "Zm9vYg==");
-        assert_eq!(encode_base64(b"fooba"), "Zm9vYmE=");
-        assert_eq!(encode_base64(b"foobar"), "Zm9vYmFy");
-        assert_eq!(
-            encode_base64(b"Apply 3 to add, 1 to change, 0 to destroy?"),
-            "QXBwbHkgMyB0byBhZGQsIDEgdG8gY2hhbmdlLCAwIHRvIGRlc3Ryb3k/"
-        );
-    }
-
-    #[test]
-    fn test_format_osc_7501_states() {
+    fn test_format_osc_7501_wire_sequences() {
         assert_eq!(
             ProgramStatus::from_unread_count(0).format_osc_7501(),
             "\x1b]7501;state=idle:app=lumiere\x1b\\"
         );
+        // Covers all three RFC 4648 base64 padding remainders (len % 3 == 2, 1, 0).
         assert_eq!(
             ProgramStatus::from_unread_count(1).format_osc_7501(),
-            format!(
-                "\x1b]7501;state=done:app=lumiere:msg={}\x1b\\",
-                encode_base64(b"1 unread reply")
-            )
+            "\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
         );
         assert_eq!(
             ProgramStatus::from_unread_count(3).format_osc_7501(),
-            format!(
-                "\x1b]7501;state=done:app=lumiere:msg={}\x1b\\",
-                encode_base64(b"3 unread replies")
-            )
+            "\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
         );
-    }
-
-    #[test]
-    fn test_tracker_deduplicates_and_reemits_after_reset() {
-        let mut buf: Vec<u8> = Vec::new();
-        let mut tracker = ProgramStatusTracker::new();
-
-        tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
-        let after_first = buf.len();
-        assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
-
-        // Repeating the same state writes nothing.
-        tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
-        assert_eq!(buf.len(), after_first);
-
-        // Transitioning to unread replies emits done, and count changes re-emit.
-        buf.clear();
-        tracker
-            .sync(&mut buf, ProgramStatus::UnreadReplies(1))
-            .unwrap();
         assert_eq!(
-            String::from_utf8(buf.clone()).unwrap(),
-            ProgramStatus::UnreadReplies(1).format_osc_7501()
+            ProgramStatus::from_unread_count(100).format_osc_7501(),
+            "\x1b]7501;state=done:app=lumiere:msg=MTAwIHVucmVhZCByZXBsaWVz\x1b\\"
         );
 
-        buf.clear();
-        tracker
-            .sync(&mut buf, ProgramStatus::UnreadReplies(1))
-            .unwrap();
-        assert!(buf.is_empty());
-
-        tracker
-            .sync(&mut buf, ProgramStatus::UnreadReplies(2))
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(buf.clone()).unwrap(),
-            ProgramStatus::UnreadReplies(2).format_osc_7501()
-        );
-
-        // Resetting (e.g. after $EDITOR suspend/resume) forces re-emission.
-        buf.clear();
-        tracker.reset();
-        tracker
-            .sync(&mut buf, ProgramStatus::UnreadReplies(2))
-            .unwrap();
-        assert_eq!(
-            String::from_utf8(buf.clone()).unwrap(),
-            ProgramStatus::UnreadReplies(2).format_osc_7501()
-        );
-
-        // Returning to 0 unread emits idle.
-        buf.clear();
-        tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
-        assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
-
-        // Clear emits the spec clear sequence.
-        buf.clear();
+        let mut buf = Vec::new();
         write_clear(&mut buf).unwrap();
         assert_eq!(buf, b"\x1b]7501;state=clear\x1b\\");
     }
 
     #[test]
-    fn test_tracker_does_not_cache_status_when_write_fails() {
+    fn test_tracker_deduplicates_retries_failed_writes_and_reemits_after_reset() {
         struct FailingWriter;
         impl Write for FailingWriter {
             fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
@@ -206,6 +135,50 @@ mod tests {
             .is_err());
 
         let mut buf = Vec::new();
+        // A failed write must not suppress the subsequent retry.
+        tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
+        assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+
+        // Repeating the same state writes nothing.
+        buf.clear();
+        tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
+        assert!(buf.is_empty());
+
+        // Transitioning to unread replies emits done; unchanged count stays silent; new count re-emits.
+        tracker
+            .sync(&mut buf, ProgramStatus::UnreadReplies(1))
+            .unwrap();
+        assert_eq!(
+            buf,
+            b"\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
+        );
+
+        buf.clear();
+        tracker
+            .sync(&mut buf, ProgramStatus::UnreadReplies(1))
+            .unwrap();
+        assert!(buf.is_empty());
+
+        tracker
+            .sync(&mut buf, ProgramStatus::UnreadReplies(3))
+            .unwrap();
+        assert_eq!(
+            buf,
+            b"\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
+        );
+
+        // Resetting (after $EDITOR suspend/resume) forces re-emission of the same status.
+        buf.clear();
+        tracker.reset();
+        tracker
+            .sync(&mut buf, ProgramStatus::UnreadReplies(3))
+            .unwrap();
+        assert_eq!(
+            buf,
+            b"\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
+        );
+
+        buf.clear();
         tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
         assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
     }
