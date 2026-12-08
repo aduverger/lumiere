@@ -89,10 +89,16 @@ pub fn help_sections() -> Vec<KeyBindSection> {
             title: "Threads",
             bindings: vec![
                 bind("i", "Comment on selection / hunk / file, or reply"),
-                bind("enter", "Open thread (or resume draft; send when typing)"),
+                bind(
+                    "enter",
+                    "Open thread ([/] switch, or resume draft; send when typing)",
+                ),
                 bind("d", "Discard draft on focused thread"),
                 bind("x", "Resolve / reopen the thread here"),
-                bind("I", "Open threads inbox (Open / Unread / Resolved)"),
+                bind(
+                    "I",
+                    "Threads inbox (tab/1-3 tabs, enter open, g jump, x resolve, m read, d del)",
+                ),
                 bind("s", "Send queued comments (exports if no agent)"),
                 bind("alt+enter / ctrl+s", "In a comment: save and queue"),
                 bind("shift+enter / ctrl+j", "In a comment: new line"),

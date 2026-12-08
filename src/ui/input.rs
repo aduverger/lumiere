@@ -826,18 +826,6 @@ impl App<'_> {
                 show_thread(&mut self.state, &annotation_id);
                 self.active_modal = None;
             }
-            ModalResult::AnnotationEdit { annotation_id } => {
-                self.state
-                    .ensure_thread_file_loaded(&annotation_id, self.backend);
-                if show_thread(&mut self.state, &annotation_id) {
-                    self.annotation_editor = self
-                        .state
-                        .thread_by_id(&annotation_id)
-                        .map(AnnotationEditor::for_thread);
-                }
-                self.active_modal = None;
-                self.ensure_editor_visible(term_size);
-            }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
                 if self.state.threads.is_empty() {

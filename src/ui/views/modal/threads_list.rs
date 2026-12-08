@@ -15,7 +15,7 @@ use crate::ui::views::modal::{rounded_block, ModalResult};
 
 const CARD_HEIGHT: usize = 2;
 const CARD_STRIDE: usize = 3;
-const CHROME_ROWS: u16 = 4;
+const CHROME_ROWS: u16 = 2;
 const MAX_DEFAULT_CARDS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl ThreadsListState {
         let body_rows = (cards * CARD_STRIDE).saturating_sub(1).max(3) as u16;
         let height = (body_rows + CHROME_ROWS + 2)
             .min(area.height * 80 / 100)
-            .max(10)
+            .max(8)
             .min(area.height);
         (width, height)
     }
@@ -237,9 +237,6 @@ impl ThreadsListState {
             KeyCode::Char('g') if !ctrl && !alt => Some(ModalResult::AnnotationJump {
                 annotation_id: selected_id,
             }),
-            KeyCode::Char('e') if !ctrl && !alt => Some(ModalResult::AnnotationEdit {
-                annotation_id: selected_id,
-            }),
             KeyCode::Char('x') if !ctrl && !alt => {
                 self.fallback_index = current_idx;
                 Some(ModalResult::AnnotationToggleResolved {
@@ -281,11 +278,11 @@ impl ThreadsListState {
 
     pub fn render(&self, frame: &mut Frame, area: Rect, threads: &[Thread]) {
         let t = theme::get();
-        let block = rounded_block("Threads", true);
+        let block = rounded_block("Threads");
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        if inner.height < 5 || inner.width < 10 {
+        if inner.height < 3 || inner.width < 10 {
             self.last_visible_cards.set(1);
             self.last_max_scroll.set(0);
             return;
@@ -297,12 +294,9 @@ impl ThreadsListState {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
             ])
             .split(inner);
-        let (tab_area, top_rule, body_area, bottom_rule, footer_area) =
-            (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+        let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[2]);
 
         render_tab_bar(frame, tab_area, self.active_tab, threads, t);
 
@@ -310,15 +304,12 @@ impl ThreadsListState {
             "─".repeat(inner.width as usize),
             Style::default().fg(t.ui.border),
         ));
-        frame.render_widget(rule.clone(), top_rule);
-        frame.render_widget(rule, bottom_rule);
+        frame.render_widget(rule, top_rule);
 
         let listed = ordered_threads_for_tab(threads, self.active_tab);
         let selected_idx = self.resolve_selected_index(&listed);
-        let selected_thread = selected_idx.and_then(|idx| listed.get(idx).copied());
 
         self.render_cards(frame, body_area, threads, &listed, selected_idx, t);
-        render_footer_hints(frame, footer_area, selected_thread, t);
     }
 
     fn render_cards(
@@ -426,53 +417,6 @@ fn render_tab_bar(
         spans.push(Span::styled(label, style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), tab_area);
-}
-
-fn render_footer_hints(
-    frame: &mut Frame,
-    footer_area: Rect,
-    selected_thread: Option<&Thread>,
-    t: &Theme,
-) {
-    let muted = Style::default().fg(t.ui.text_muted);
-    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
-    let read_action = if selected_thread
-        .is_some_and(|thread| !thread.has_unread() && !thread.resolved && thread.has_agent_reply())
-    {
-        " unread  "
-    } else {
-        " read  "
-    };
-    let footer_text = Line::from(vec![
-        Span::styled("enter", muted),
-        Span::styled(" open  ", muted),
-        sep.clone(),
-        Span::styled("g", muted),
-        Span::styled(" jump  ", muted),
-        sep.clone(),
-        Span::styled("e", muted),
-        Span::styled(" reply  ", muted),
-        sep.clone(),
-        Span::styled("x", muted),
-        Span::styled(
-            if selected_thread.is_some_and(|thread| thread.resolved) {
-                " reopen  "
-            } else {
-                " resolve  "
-            },
-            muted,
-        ),
-        sep.clone(),
-        Span::styled("m", muted),
-        Span::styled(read_action, muted),
-        sep,
-        Span::styled("d", muted),
-        Span::styled(" del", muted),
-    ]);
-    frame.render_widget(
-        Paragraph::new(footer_text).alignment(Alignment::Center),
-        footer_area,
-    );
 }
 
 fn first_non_empty_line(text: &str) -> &str {

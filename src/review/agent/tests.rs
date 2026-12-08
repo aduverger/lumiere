@@ -147,8 +147,10 @@ fn test_message_earlier_comments_and_command_resolution() {
     let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
     let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
     assert!(!message_for_agent(Path::new("/work"), first, Some("pi")).contains("thread show"));
-    assert!(message_for_agent(Path::new("/work"), first, Some("agy"))
-        .contains("--author antigravity --body"));
+    assert!(
+        message_for_agent(Path::new("/work"), first, Some("antigravity"))
+            .contains("--author agy --body")
+    );
     assert!(!message_for_agent(Path::new("/work"), first, None).contains("--author"));
     assert!(message_for_agent(Path::new("/work"), follow_up, None)
         .contains("thread show <thread-id> --repo '/work'"));

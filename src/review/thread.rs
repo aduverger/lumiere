@@ -776,7 +776,7 @@ fn delta() -> Option<i32> {
         assert!(!human.unread);
         assert!(!serde_json::to_string(&human).unwrap().contains("unread"));
 
-        let agent = Comment::agent("answer".to_string(), "antigravity".to_string());
+        let agent = Comment::agent("answer".to_string(), "agy".to_string());
         assert!(agent.unread);
         assert!(serde_json::to_string(&agent)
             .unwrap()

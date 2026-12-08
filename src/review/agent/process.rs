@@ -12,8 +12,8 @@ const KNOWN_AGENTS: &[(&str, &str, bool)] = &[
     ("pi-coding-agent", "pi", true),
     ("claude", "claude-code", false),
     ("claude-code", "claude-code", true),
-    ("agy", "antigravity", false),
-    ("antigravity", "antigravity", true),
+    ("agy", "agy", false),
+    ("antigravity", "agy", true),
     ("codex", "codex", true),
     ("opencode", "opencode", true),
     ("hermes", "hermes", true),
@@ -504,7 +504,7 @@ mod tests {
 ",
         );
         assert_eq!(nested.ancestor_agent(11), Some("claude-code"));
-        assert_eq!(nested.ancestor_agent(40), Some("antigravity"));
+        assert_eq!(nested.ancestor_agent(40), Some("agy"));
         assert_eq!(nested.ancestor_agent(50), None);
     }
 

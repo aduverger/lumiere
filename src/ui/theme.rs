@@ -213,7 +213,7 @@ impl Theme {
         }
         match crate::review::agent::canonical_agent_name(trimmed) {
             Some("pi") => self.ui.added,
-            Some("antigravity") => self.syntax.function,
+            Some("agy") => self.syntax.attribute,
             Some("claude-code") => self.syntax.label,
             Some("codex") => self.syntax.function_macro,
             Some("opencode") => self.syntax.string,
@@ -1373,13 +1373,15 @@ mod tests {
     fn test_agent_colors_resolve_aliases_and_stay_rgb_across_modes() {
         let dark = Theme::lumiere_dark();
         assert_eq!(dark.agent_color("agy"), dark.agent_color("antigravity"));
+        assert_eq!(dark.agent_color("agy"), dark.syntax.attribute);
         assert_eq!(dark.agent_color("claude"), dark.agent_color("claude-code"));
-        assert_ne!(dark.agent_color("pi"), dark.agent_color("antigravity"));
+        assert_ne!(dark.agent_color("pi"), dark.agent_color("agy"));
         assert_ne!(dark.agent_color("pi"), dark.agent_color("claude-code"));
-        assert_ne!(dark.agent_color("codex"), dark.agent_color("antigravity"));
+        assert_ne!(dark.agent_color("codex"), dark.agent_color("agy"));
         for theme in [Theme::lumiere_dark(), Theme::lumiere_light()] {
             for name in [
                 "pi",
+                "agy",
                 "antigravity",
                 "claude-code",
                 "codex",

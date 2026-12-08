@@ -1005,18 +1005,17 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     assert_eq!(grown_rect.height, grown_height);
     assert!(diff_inner_bottom.saturating_sub(grown_rect.y + grown_rect.height) >= 4);
 
-    // 3. Save thread, scroll back to top, then edit via Threads modal (`I` -> `e`): scrolls editor into view.
+    // 3. Save thread, scroll back to top, then reopen the thread inline (`i`): scrolls editor into view.
     app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
     assert!(app.annotation_editor.is_none());
     app.state.scroll = 0;
-    app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
-    app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     assert!(app.annotation_editor.is_some());
     app.draw(&mut terminal).unwrap();
     let edit_rect = app
         .state
         .editor_rect
-        .expect("editor opened via I->e must be visible");
+        .expect("reopened inline editor must be visible");
     assert_eq!(edit_rect.height, grown_height);
 
     // Cancel edit and clear thread so we can test EOF selection with zero saved threads.
@@ -1872,7 +1871,7 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
             .unwrap();
     };
     add_reply(&t1, "Reply one", "pi", 2_000_000_000);
-    add_reply(&t2, "Reply two", "antigravity", 2_000_000_100);
+    add_reply(&t2, "Reply two", "agy", 2_000_000_100);
     app.poll_background_updates();
     assert_eq!(app.state.unread_thread_count(), 2);
 
@@ -1885,7 +1884,7 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
     assert!(inbox.contains("Open (2)"));
     assert!(inbox.contains("Unread (2)"));
     assert!(inbox.contains("Second question"));
-    assert!(inbox.contains("antigravity: Reply two"));
+    assert!(inbox.contains("agy: Reply two"));
 
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(matches!(

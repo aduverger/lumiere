@@ -87,9 +87,6 @@ pub enum ModalResult {
     AnnotationJump {
         annotation_id: String,
     },
-    AnnotationEdit {
-        annotation_id: String,
-    },
     AnnotationDelete {
         annotation_id: String,
     },
@@ -112,7 +109,7 @@ pub enum ModalResult {
 }
 
 const KEYBINDINGS_GAP: &str = "   ";
-const KEYBINDINGS_CHROME_ROWS: u16 = 4;
+const KEYBINDINGS_CHROME_ROWS: u16 = 2;
 
 fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
     sections
@@ -140,22 +137,14 @@ fn keybindings_tab_bar_width(sections: &[KeyBindSection]) -> usize {
     tabs_width + gaps + 2
 }
 
-pub(super) fn rounded_block(title: &str, focused_border: bool) -> Block<'static> {
+pub(super) fn rounded_block(title: &str) -> Block<'static> {
     let t = theme::get();
-    let (title_style, border_color) = if focused_border {
-        (
-            Style::default().fg(t.ui.text_secondary),
-            t.ui.border_focused,
-        )
-    } else {
-        (Style::default().fg(t.ui.accent).bold(), t.ui.border)
-    };
     Block::default()
         .title(format!(" {title} "))
-        .title_style(title_style)
+        .title_style(Style::default().fg(t.ui.accent).bold())
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(border_color))
+        .border_style(Style::default().fg(t.ui.border))
         .style(Style::default().bg(t.ui.bg))
 }
 
@@ -685,7 +674,7 @@ fn handle_file_picker_input(
 
 fn render_info(frame: &mut Frame, area: Rect, title: &str, message: &str) {
     let t = theme::get();
-    let block = rounded_block(title, false);
+    let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -698,7 +687,7 @@ fn render_info(frame: &mut Frame, area: Rect, title: &str, message: &str) {
 
 fn render_confirm(frame: &mut Frame, area: Rect, title: &str, message: &str) {
     let t = theme::get();
-    let block = rounded_block(title, false);
+    let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -718,7 +707,7 @@ fn render_confirm(frame: &mut Frame, area: Rect, title: &str, message: &str) {
 
 fn render_select(frame: &mut Frame, area: Rect, title: &str, items: &[String], selected: usize) {
     let t = theme::get();
-    let block = rounded_block(title, false);
+    let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -754,7 +743,7 @@ fn render_keybindings(
     scroll: u16,
 ) {
     let t = theme::get();
-    let block = rounded_block(title, false);
+    let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -768,12 +757,9 @@ fn render_keybindings(
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Min(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
         ])
         .split(inner);
-    let (tab_area, top_rule, body_area, bottom_rule, footer_area) =
-        (chunks[0], chunks[1], chunks[2], chunks[3], chunks[4]);
+    let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[2]);
 
     let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
     for (i, section) in sections.iter().enumerate() {
@@ -796,8 +782,7 @@ fn render_keybindings(
         "─".repeat(inner.width as usize),
         Style::default().fg(t.ui.border),
     ));
-    frame.render_widget(rule.clone(), top_rule);
-    frame.render_widget(rule, bottom_rule);
+    frame.render_widget(rule, top_rule);
 
     let key_width = keybindings_key_width(sections);
     let lines: Vec<Line> = sections
@@ -844,34 +829,6 @@ fn render_keybindings(
                 .position(scroll as usize);
         frame.render_stateful_widget(scrollbar, body_area, &mut scrollbar_state);
     }
-
-    render_keybindings_footer(frame, footer_area, sections.len(), t);
-}
-
-fn render_keybindings_footer(
-    frame: &mut Frame,
-    footer_area: Rect,
-    section_count: usize,
-    t: &theme::Theme,
-) {
-    let muted = Style::default().fg(t.ui.text_muted);
-    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
-    let mut footer_spans = vec![
-        Span::styled("tab / h / l", muted),
-        Span::styled(" switch  ", muted),
-    ];
-    if section_count > 1 {
-        footer_spans.push(sep.clone());
-        footer_spans.push(Span::styled(format!("1-{section_count}"), muted));
-        footer_spans.push(Span::styled(" jump  ", muted));
-    }
-    footer_spans.push(sep);
-    footer_spans.push(Span::styled("esc", muted));
-    footer_spans.push(Span::styled(" close", muted));
-    frame.render_widget(
-        Paragraph::new(Line::from(footer_spans)).alignment(Alignment::Center),
-        footer_area,
-    );
 }
 
 fn render_file_picker(
@@ -884,7 +841,7 @@ fn render_file_picker(
     selected: usize,
 ) {
     let t = theme::get();
-    let block = rounded_block(title, false);
+    let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -1531,7 +1488,7 @@ mod tests {
         first.comments[0].created_at = 100;
         let mut reply = Comment::agent(
             "Converted to MWh before summing.".to_string(),
-            "antigravity".to_string(),
+            "agy".to_string(),
         );
         reply.created_at = 300;
         first.add_agent_reply(reply);
@@ -1579,7 +1536,7 @@ mod tests {
         assert!(screen.contains("ui/mod.rs:L10-14"));
         assert!(!screen.contains("[new]"));
         assert!(screen.contains("2 msgs"));
-        assert!(screen.contains("antigravity: Converted to MWh"));
+        assert!(screen.contains("agy: Converted to MWh"));
         assert!(screen.contains("diff/mod.rs:L4 [old]"));
         assert!(screen.contains("let stale = true;"));
 
@@ -1598,12 +1555,12 @@ mod tests {
         let bottom_row: String = (0..100u16)
             .map(|x| buf.cell((x, sel_y + 1)).unwrap().symbol())
             .collect();
-        let agy_col = bottom_row[..bottom_row.find("antigravity").expect("agent label")]
+        let agy_col = bottom_row[..bottom_row.find("agy").expect("agent label")]
             .chars()
             .count() as u16;
         assert_eq!(
             buf.cell((agy_col, sel_y + 1)).unwrap().fg,
-            t.agent_color("antigravity")
+            t.agent_color("agy")
         );
     }
 
