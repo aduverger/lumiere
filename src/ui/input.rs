@@ -26,7 +26,8 @@ use crate::ui::state::{
     DiffFocus, FocusedPanel, HunkThreads, LineSelectMode, PendingKey, SidebarItem,
 };
 use crate::ui::views::{
-    truncate_path, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent, ModalResult,
+    ordered_threads_for_tab, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent,
+    ModalResult, ThreadsTab,
 };
 use crate::ui::{App, LoopAction, Picker};
 
@@ -218,74 +219,8 @@ fn find_sbs_index_for_line(
         .position(|dl| dl.line_number(panel) == Some(line_num))
 }
 
-fn format_annotation_preview(thread: &Thread) -> String {
-    let Some(last_comment) = thread.comments.last() else {
-        return String::new();
-    };
-    let states = [
-        (thread.resolved, "resolved"),
-        (thread.outdated, "outdated"),
-        (thread.draft_count() > 0, "draft"),
-        (thread.queued_count() > 0, "queued"),
-        (thread.awaiting_agent(), "awaiting agent"),
-    ];
-    let mut preview = String::new();
-    for (_, state) in states.iter().filter(|(applies, _)| *applies) {
-        let _ = write!(preview, "[{state}] ");
-    }
-    let first_line = last_comment
-        .body
-        .lines()
-        .next()
-        .unwrap_or("")
-        .replace(" | ", " / ");
-    let _ = write!(preview, "{}: {first_line}", last_comment.author_name);
-    if preview.chars().count() > 60 {
-        preview = format!("{}...", preview.chars().take(60).collect::<String>());
-    }
-
-    let truncated_filename = truncate_path(&thread.filename, 30);
-    let line_display = thread.line_range_display();
-    let location = if line_display.is_empty() {
-        truncated_filename
-    } else {
-        format!("{truncated_filename}:{line_display}")
-    };
-    format!(
-        "{location} [{}] | {preview} | {}",
-        thread.target_label(),
-        last_comment.format_time()
-    )
-}
-
-pub fn threads_modal(
-    threads: &[Thread],
-    selected_thread: Option<&str>,
-    show_resolved: bool,
-) -> Modal {
-    let mut listed_threads: Vec<Thread> = threads
-        .iter()
-        .filter(|thread| show_resolved || !thread.resolved)
-        .cloned()
-        .collect();
-    listed_threads.sort_by_key(|thread| thread.created_at);
-    let items = listed_threads
-        .iter()
-        .map(format_annotation_preview)
-        .collect();
-    let selected = selected_thread
-        .and_then(|id| listed_threads.iter().position(|thread| thread.id == id))
-        .unwrap_or(0);
-    let hidden = threads.len() - listed_threads.len();
-    let title = if hidden > 0 {
-        format!(
-            "Threads ({}) · {hidden} resolved hidden",
-            listed_threads.len()
-        )
-    } else {
-        format!("Threads ({})", listed_threads.len())
-    };
-    Modal::annotations(title, items, listed_threads, selected)
+pub fn threads_modal(active_tab: ThreadsTab, selected_thread: Option<&str>) -> Modal {
+    Modal::annotations(active_tab, selected_thread.map(ToString::to_string))
 }
 
 pub fn agent_picker(agent: &AgentLink) -> Modal {
@@ -481,7 +416,6 @@ pub fn close_deleted_thread_modal(
     state: &AppState,
     active_modal: &mut Option<Modal>,
     annotation_editor: &mut Option<AnnotationEditor>,
-    show_resolved_threads: bool,
 ) -> bool {
     let Some(Modal {
         content: ModalContent::ThreadView(view),
@@ -493,8 +427,8 @@ pub fn close_deleted_thread_modal(
         return false;
     }
     let closed_id = view.thread_id.clone();
-    let reopen_list = view.return_to_list && !state.threads.is_empty();
-    *active_modal = reopen_list.then(|| threads_modal(&state.threads, None, show_resolved_threads));
+    let reopen_tab = view.return_to_tab.filter(|_| !state.threads.is_empty());
+    *active_modal = reopen_tab.map(|tab| threads_modal(tab, None));
     if annotation_editor
         .as_ref()
         .and_then(|e| e.thread_id.as_deref())
@@ -505,19 +439,16 @@ pub fn close_deleted_thread_modal(
     true
 }
 
-pub fn dismiss_modal(
-    state: &AppState,
-    active_modal: &mut Option<Modal>,
-    show_resolved_threads: bool,
-) {
-    let reopen_selected = match active_modal.as_ref() {
+pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
+    let reopen = match active_modal.as_ref() {
         Some(Modal {
             content: ModalContent::ThreadView(view),
-        }) if view.return_to_list && !state.threads.is_empty() => Some(view.thread_id.clone()),
+        }) if !state.threads.is_empty() => {
+            view.return_to_tab.map(|tab| (tab, view.thread_id.clone()))
+        }
         _ => None,
     };
-    *active_modal =
-        reopen_selected.map(|id| threads_modal(&state.threads, Some(&id), show_resolved_threads));
+    *active_modal = reopen.map(|(tab, id)| threads_modal(tab, Some(&id)));
 }
 
 impl App<'_> {
@@ -809,12 +740,50 @@ impl App<'_> {
         self.active_modal = None;
     }
 
+    fn open_thread_view(&mut self, thread_id: String, return_to_tab: Option<ThreadsTab>) {
+        if self.state.thread_by_id(&thread_id).is_none() {
+            return;
+        }
+        self.state.mark_thread_read(&thread_id);
+        self.active_modal = Some(Modal::thread_view(
+            thread_id,
+            self.state.settings.tab_width,
+            return_to_tab,
+        ));
+    }
+
+    fn switch_thread_view(&mut self, current_id: &str, forward: bool) {
+        let return_to_tab = match self.active_modal.as_ref() {
+            Some(Modal {
+                content: ModalContent::ThreadView(view),
+            }) => view.return_to_tab,
+            _ => None,
+        };
+        let list_tab = match return_to_tab {
+            Some(ThreadsTab::Resolved) => ThreadsTab::Resolved,
+            _ => ThreadsTab::Open,
+        };
+        let listed: Vec<String> = ordered_threads_for_tab(&self.state.threads, list_tab)
+            .into_iter()
+            .map(|thread| thread.id.clone())
+            .collect();
+        if listed.len() <= 1 {
+            return;
+        }
+        let next_idx = match listed.iter().position(|id| id == current_id) {
+            Some(idx) if forward => (idx + 1) % listed.len(),
+            Some(idx) => (idx + listed.len() - 1) % listed.len(),
+            None => 0,
+        };
+        self.open_thread_view(listed[next_idx].clone(), return_to_tab);
+    }
+
     fn handle_modal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
         let term_height = term_size.height;
         let Some(result) = self
             .active_modal
             .as_mut()
-            .and_then(|modal| modal.handle_input(key, term_height))
+            .and_then(|modal| modal.handle_input(key, term_height, &self.state.threads))
         else {
             return LoopAction::Continue;
         };
@@ -824,10 +793,8 @@ impl App<'_> {
                 self.focus_file_in_sidebar(file_index, term_height);
                 self.active_modal = None;
             }
-            ModalResult::AnnotationOpen { annotation_id } => {
-                self.active_modal = self.state.thread_by_id(&annotation_id).map(|thread| {
-                    Modal::thread_view(thread.id.clone(), self.state.settings.tab_width, true)
-                });
+            ModalResult::AnnotationOpen { annotation_id, tab } => {
+                self.open_thread_view(annotation_id, Some(tab));
             }
             ModalResult::AnnotationJump { annotation_id } => {
                 self.state
@@ -849,24 +816,15 @@ impl App<'_> {
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
-                self.active_modal = (!self.state.threads.is_empty())
-                    .then(|| threads_modal(&self.state.threads, None, self.show_resolved_threads));
+                if self.state.threads.is_empty() {
+                    self.active_modal = None;
+                }
             }
             ModalResult::AnnotationToggleResolved { annotation_id } => {
                 self.state.toggle_thread_resolved(&annotation_id);
-                self.active_modal = Some(threads_modal(
-                    &self.state.threads,
-                    Some(&annotation_id),
-                    self.show_resolved_threads,
-                ));
             }
-            ModalResult::AnnotationsToggleResolvedShown { selected_id } => {
-                self.show_resolved_threads = !self.show_resolved_threads;
-                self.active_modal = Some(threads_modal(
-                    &self.state.threads,
-                    selected_id.as_deref(),
-                    self.show_resolved_threads,
-                ));
+            ModalResult::AnnotationToggleRead { annotation_id } => {
+                self.state.toggle_thread_read(&annotation_id);
             }
             ModalResult::ThreadReply { thread_id } => {
                 if let Some(thread) = self.state.thread_by_id(&thread_id) {
@@ -875,6 +833,9 @@ impl App<'_> {
             }
             ModalResult::ThreadToggleResolved { thread_id } => {
                 self.state.toggle_thread_resolved(&thread_id);
+            }
+            ModalResult::ThreadSwitch { thread_id, forward } => {
+                self.switch_thread_view(&thread_id, forward);
             }
             ModalResult::Confirmed => {
                 self.send_annotations_on_exit = true;
@@ -892,11 +853,7 @@ impl App<'_> {
                 return self.handle_picker_selection(selected_index, term_size);
             }
             ModalResult::Dismissed => {
-                dismiss_modal(
-                    &self.state,
-                    &mut self.active_modal,
-                    self.show_resolved_threads,
-                );
+                dismiss_modal(&self.state, &mut self.active_modal);
                 self.open_picker = None;
             }
         }
@@ -1043,13 +1000,8 @@ impl App<'_> {
             .iter()
             .find(|hit| rect_contains(hit.area, mouse.column, mouse.row))
         {
-            if let Some(thread) = self.state.thread_by_id(&hit.thread_id) {
-                self.active_modal = Some(Modal::thread_view(
-                    thread.id.clone(),
-                    self.state.settings.tab_width,
-                    false,
-                ));
-            }
+            let thread_id = hit.thread_id.clone();
+            self.open_thread_view(thread_id, None);
             return;
         }
 
@@ -1406,11 +1358,7 @@ impl App<'_> {
             }
             self.ensure_editor_visible(term_size);
         } else {
-            self.active_modal = Some(Modal::thread_view(
-                thread_id,
-                self.state.settings.tab_width,
-                false,
-            ));
+            self.open_thread_view(thread_id, None);
         }
     }
 
@@ -1776,11 +1724,7 @@ impl App<'_> {
                 None => self.set_notice("no thread here"),
             },
             KeyCode::Char('I') if !self.state.threads.is_empty() => {
-                self.active_modal = Some(threads_modal(
-                    &self.state.threads,
-                    None,
-                    self.show_resolved_threads,
-                ));
+                self.active_modal = Some(threads_modal(ThreadsTab::Open, None));
             }
             KeyCode::Char('r') => self.state.needs_reload = true,
             KeyCode::Char('R') => {
@@ -2466,61 +2410,58 @@ mod tests {
             AnnotationTarget::File,
             "second".to_string(),
         );
-        let mut list = threads_modal(&state.threads, Some(&second_id), true);
+        let mut list = threads_modal(ThreadsTab::Open, Some(&second_id));
 
         let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         let Some(ModalResult::AnnotationToggleResolved { annotation_id }) =
-            list.handle_input(x, 40)
+            list.handle_input(x, 40, &state.threads)
         else {
             panic!("x resolves selected thread");
         };
         assert_eq!(annotation_id, second_id);
         state.toggle_thread_resolved(&annotation_id);
-        assert!(matches!(
-            threads_modal(&state.threads, Some(&annotation_id), true).content,
-            ModalContent::Annotations { selected: 1, .. }
-        ));
 
-        // Resolved threads stay hidden until `r` toggles them visible.
-        let mut open_only = threads_modal(&state.threads, None, false);
-        let ModalContent::Annotations {
-            title, annotations, ..
-        } = &open_only.content
-        else {
-            panic!("expected annotations modal");
-        };
-        assert_eq!(title, "Threads (1) · 1 resolved hidden");
-        assert_eq!(annotations.len(), 1);
-        assert_eq!(annotations[0].id, first_id);
+        // Open tab now lists only `first_id`, while Resolved tab lists `second_id`.
+        let open = ordered_threads_for_tab(&state.threads, ThreadsTab::Open);
+        assert_eq!(open.len(), 1);
+        assert_eq!(open[0].id, first_id);
+        let resolved = ordered_threads_for_tab(&state.threads, ThreadsTab::Resolved);
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].id, second_id);
 
-        let r = KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE);
-        let Some(ModalResult::AnnotationsToggleResolvedShown { selected_id }) =
-            open_only.handle_input(r, 40)
-        else {
-            panic!("r toggles resolved visibility");
-        };
-        let with_resolved = threads_modal(&state.threads, selected_id.as_deref(), true);
-        assert!(matches!(
-            with_resolved.content,
-            ModalContent::Annotations { selected: 0, ref annotations, .. } if annotations.len() == 2
-        ));
-
-        // Enter opens thread view, g jumps, y/o are unbound.
+        // Enter opens thread view with current tab, g jumps, m toggles read, y/o are unbound.
+        let mut open_modal = threads_modal(ThreadsTab::Open, None);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
-            open_only.handle_input(enter, 40),
-            Some(ModalResult::AnnotationOpen { ref annotation_id }) if annotation_id == &first_id
+            open_modal.handle_input(enter, 40, &state.threads),
+            Some(ModalResult::AnnotationOpen {
+                ref annotation_id,
+                tab: ThreadsTab::Open,
+            }) if annotation_id == &first_id
         ));
         let g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
         assert!(matches!(
-            open_only.handle_input(g, 40),
+            open_modal.handle_input(g, 40, &state.threads),
             Some(ModalResult::AnnotationJump { ref annotation_id }) if annotation_id == &first_id
         ));
-        assert!(open_only
-            .handle_input(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE), 40)
+        let m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
+        assert!(matches!(
+            open_modal.handle_input(m, 40, &state.threads),
+            Some(ModalResult::AnnotationToggleRead { ref annotation_id }) if annotation_id == &first_id
+        ));
+        assert!(open_modal
+            .handle_input(
+                KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
+                40,
+                &state.threads
+            )
             .is_none());
-        assert!(open_only
-            .handle_input(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE), 40)
+        assert!(open_modal
+            .handle_input(
+                KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
+                40,
+                &state.threads
+            )
             .is_none());
     }
 
@@ -2566,20 +2507,29 @@ mod tests {
             "second".to_string(),
         );
 
-        let mut from_diff = Some(Modal::thread_view(second_id.clone(), 4, false));
-        dismiss_modal(&state, &mut from_diff, false);
+        let mut from_diff = Some(Modal::thread_view(second_id.clone(), 4, None));
+        dismiss_modal(&state, &mut from_diff);
         assert!(from_diff.is_none());
 
-        let mut from_list = Some(Modal::thread_view(second_id.clone(), 4, true));
-        dismiss_modal(&state, &mut from_list, false);
+        let mut from_list = Some(Modal::thread_view(
+            second_id.clone(),
+            4,
+            Some(ThreadsTab::Unread),
+        ));
+        dismiss_modal(&state, &mut from_list);
         assert!(matches!(
             from_list,
             Some(Modal {
-                content: ModalContent::Annotations { selected: 1, .. }
-            })
+                content: ModalContent::Annotations(ref list)
+            }) if list.active_tab == ThreadsTab::Unread
+                && list.selected_id.as_deref() == Some(second_id.as_str())
         ));
 
-        let mut active_modal = Some(Modal::thread_view(second_id.clone(), 4, true));
+        let mut active_modal = Some(Modal::thread_view(
+            second_id.clone(),
+            4,
+            Some(ThreadsTab::Open),
+        ));
         let mut editor = Some(AnnotationEditor::for_thread(
             state.thread_by_id(&second_id).unwrap(),
         ));
@@ -2588,19 +2538,22 @@ mod tests {
             &state,
             &mut active_modal,
             &mut editor,
-            false
         ));
         assert!(editor.is_none());
         assert!(matches!(
             active_modal,
             Some(Modal {
-                content: ModalContent::Annotations { ref annotations, .. }
-            }) if annotations.len() == 1 && annotations[0].id == first_id
+                content: ModalContent::Annotations(ref list)
+            }) if list.active_tab == ThreadsTab::Open && list.selected_id.is_none()
         ));
 
-        let mut last_modal = Some(Modal::thread_view(first_id.clone(), 4, true));
+        let mut last_modal = Some(Modal::thread_view(
+            first_id.clone(),
+            4,
+            Some(ThreadsTab::Open),
+        ));
         state.remove_thread(&first_id);
-        close_deleted_thread_modal(&state, &mut last_modal, &mut editor, false);
+        close_deleted_thread_modal(&state, &mut last_modal, &mut editor);
         assert!(last_modal.is_none());
     }
 }

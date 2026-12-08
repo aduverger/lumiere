@@ -92,7 +92,7 @@ pub fn help_sections() -> Vec<KeyBindSection> {
                 bind("enter", "Open thread (or resume draft; send when typing)"),
                 bind("d", "Discard draft on focused thread"),
                 bind("x", "Resolve / reopen the thread here"),
-                bind("I", "List threads"),
+                bind("I", "Open threads inbox (Open / Unread / Resolved)"),
                 bind("s", "Send queued comments (exports if no agent)"),
                 bind("alt+enter / ctrl+s", "In a comment: save and queue"),
                 bind("shift+enter / ctrl+j", "In a comment: new line"),

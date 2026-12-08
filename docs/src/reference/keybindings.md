@@ -68,10 +68,10 @@ Press <kbd>?</kbd> anywhere inside Lumiere to open the tabbed interactive shortc
 | Key | Action |
 |---|---|
 | <kbd>i</kbd> | Comment on selection, hunk, or file, or reply / edit a draft or queued comment |
-| <kbd>Enter</kbd> | Open thread at cursor in focused Thread View modal, or resume a draft-only thread inline |
+| <kbd>Enter</kbd> | Open thread at cursor in focused Thread View modal (<kbd>[</kbd>/<kbd>]</kbd> switches threads), or resume a draft-only thread inline |
 | <kbd>d</kbd> | Discard the draft on the focused thread |
 | <kbd>x</kbd> | Resolve or reopen the thread at cursor |
-| <kbd>I</kbd> | Open Threads list (<kbd>Enter</kbd> opens, <kbd>g</kbd> jumps, <kbd>e</kbd> edits or replies, <kbd>x</kbd> resolves, <kbd>r</kbd> toggles resolved, <kbd>d</kbd> deletes) |
+| <kbd>I</kbd> | Open Threads inbox (<kbd>Tab</kbd>/<kbd>h</kbd>/<kbd>l</kbd>/<kbd>1</kbd>–<kbd>3</kbd> switch Open / Unread / Resolved, <kbd>Enter</kbd> opens, <kbd>g</kbd> jumps, <kbd>e</kbd> replies, <kbd>x</kbd> resolves, <kbd>m</kbd> toggles read/unread, <kbd>d</kbd> deletes) |
 | <kbd>s</kbd> | Send all queued comments (excludes drafts; exports to stdout when no agent is attached) |
 | <kbd>Enter</kbd> *(in editor)* | Save comment and send right away to the attached agent |
 | <kbd>Alt+Enter</kbd> / <kbd>Ctrl+S</kbd> *(in editor)* | Save comment as queued |

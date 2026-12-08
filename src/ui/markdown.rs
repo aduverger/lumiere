@@ -124,7 +124,7 @@ pub fn render_comment_rows(
     let width = width.max(1);
     let name_color = match comment.author {
         Author::Human => t.ui.accent,
-        Author::Agent => t.ui.added,
+        Author::Agent => t.agent_color(&comment.author_name),
     };
     let body_color = t.ui.text_primary;
     let muted = Style::default().fg(t.ui.text_muted);

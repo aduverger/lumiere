@@ -1444,6 +1444,7 @@ mod tests {
             agent: "pi idle",
             queued_comments: state.queued_count(),
             draft_comments: state.draft_count(),
+            unread_threads: state.unread_thread_count(),
             notice: None,
         };
         let mut output = DiffRenderOutput::default();
@@ -1602,6 +1603,7 @@ mod tests {
             agent: "none",
             queued_comments: 0,
             draft_comments: 0,
+            unread_threads: 0,
             notice: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();

@@ -1,5 +1,6 @@
 mod global_search;
 pub mod thread;
+pub mod threads_list;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -16,10 +17,10 @@ use crate::search::global::GlobalSearchState;
 use crate::search::{erase_word_backward, MatchPanel};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
-use crate::ui::markdown::truncate_with_ellipsis;
 use crate::ui::theme;
 
 pub use thread::ThreadViewState;
+pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
 
 #[derive(Clone)]
 pub struct FilePickerItem {
@@ -56,12 +57,7 @@ pub enum ModalContent {
         query: String,
         selected: usize,
     },
-    Annotations {
-        title: String,
-        items: Vec<String>,
-        annotations: Vec<Thread>,
-        selected: usize,
-    },
+    Annotations(ThreadsListState),
     ThreadView(ThreadViewState),
     GlobalSearch {
         title: String,
@@ -86,6 +82,7 @@ pub enum ModalResult {
     },
     AnnotationOpen {
         annotation_id: String,
+        tab: ThreadsTab,
     },
     AnnotationJump {
         annotation_id: String,
@@ -99,14 +96,18 @@ pub enum ModalResult {
     AnnotationToggleResolved {
         annotation_id: String,
     },
-    AnnotationsToggleResolvedShown {
-        selected_id: Option<String>,
+    AnnotationToggleRead {
+        annotation_id: String,
     },
     ThreadReply {
         thread_id: String,
     },
     ThreadToggleResolved {
         thread_id: String,
+    },
+    ThreadSwitch {
+        thread_id: String,
+        forward: bool,
     },
 }
 
@@ -139,7 +140,7 @@ fn keybindings_tab_bar_width(sections: &[KeyBindSection]) -> usize {
     tabs_width + gaps + 2
 }
 
-fn rounded_block(title: &str, focused_border: bool) -> Block<'static> {
+pub(super) fn rounded_block(title: &str, focused_border: bool) -> Block<'static> {
     let t = theme::get();
     let (title_style, border_color) = if focused_border {
         (
@@ -239,28 +240,22 @@ impl Modal {
         }
     }
 
-    pub fn annotations(
-        title: impl Into<String>,
-        items: Vec<String>,
-        annotations: Vec<Thread>,
-        selected: usize,
-    ) -> Self {
+    pub fn annotations(active_tab: ThreadsTab, selected_id: Option<String>) -> Self {
         Self {
-            content: ModalContent::Annotations {
-                title: title.into(),
-                items,
-                annotations,
-                selected,
-            },
+            content: ModalContent::Annotations(ThreadsListState::new(active_tab, selected_id)),
         }
     }
 
-    pub fn thread_view(thread_id: String, tab_width: usize, return_to_list: bool) -> Self {
+    pub fn thread_view(
+        thread_id: String,
+        tab_width: usize,
+        return_to_tab: Option<ThreadsTab>,
+    ) -> Self {
         Self {
             content: ModalContent::ThreadView(ThreadViewState::new(
                 thread_id,
                 tab_width,
-                return_to_list,
+                return_to_tab,
             )),
         }
     }
@@ -291,7 +286,7 @@ impl Modal {
         }
     }
 
-    fn modal_dimensions(&self, area: Rect) -> (u16, u16) {
+    fn modal_dimensions(&self, area: Rect, threads: &[Thread]) -> (u16, u16) {
         match &self.content {
             ModalContent::Info { message, .. } => {
                 let width = 80.min(area.width.saturating_sub(4));
@@ -334,12 +329,7 @@ impl Modal {
                 let height = (items_count + 5).min(area.height * 80 / 100).max(8);
                 (width, height)
             }
-            ModalContent::Annotations { items, .. } => {
-                let width = 100.min(area.width.saturating_sub(4));
-                let items_count = items.len().min(12) as u16;
-                let height = (items_count + 4).min(area.height * 80 / 100).max(8);
-                (width, height)
-            }
+            ModalContent::Annotations(_) => ThreadsListState::modal_dimensions(area, threads),
             ModalContent::ThreadView(_) => {
                 let width = (area.width * 85 / 100)
                     .max(50)
@@ -362,7 +352,7 @@ impl Modal {
             return;
         }
 
-        let (modal_width, modal_height) = self.modal_dimensions(area);
+        let (modal_width, modal_height) = self.modal_dimensions(area, threads);
 
         let modal_x = area.width.saturating_sub(modal_width) / 2;
         let modal_y = area.height.saturating_sub(modal_height) / 2;
@@ -410,13 +400,8 @@ impl Modal {
                     *selected,
                 );
             }
-            ModalContent::Annotations {
-                title,
-                items,
-                selected,
-                ..
-            } => {
-                render_annotations(frame, modal_area, title, items, *selected);
+            ModalContent::Annotations(list) => {
+                list.render(frame, modal_area, threads);
             }
             ModalContent::ThreadView(view) => {
                 if let Some(thread) = threads.iter().find(|t| t.id == view.thread_id) {
@@ -463,6 +448,7 @@ impl Modal {
                     _ => false,
                 }
             }
+            ModalContent::Annotations(list) => list.handle_mouse(mouse),
             ModalContent::ThreadView(view) => view.handle_mouse(mouse),
             ModalContent::GlobalSearch { state, .. } => global_search::handle_global_search_mouse(
                 state,
@@ -474,7 +460,12 @@ impl Modal {
         }
     }
 
-    pub fn handle_input(&mut self, key: KeyEvent, terminal_height: u16) -> Option<ModalResult> {
+    pub fn handle_input(
+        &mut self,
+        key: KeyEvent,
+        terminal_height: u16,
+        threads: &[Thread],
+    ) -> Option<ModalResult> {
         if !matches!(
             self.content,
             ModalContent::FilePicker { .. } | ModalContent::GlobalSearch { .. }
@@ -508,12 +499,7 @@ impl Modal {
                 selected,
                 ..
             } => handle_file_picker_input(key, items, filtered_indices, query, selected),
-            ModalContent::Annotations {
-                items,
-                annotations,
-                selected,
-                ..
-            } => handle_annotations_input(key, items, annotations, selected),
+            ModalContent::Annotations(list) => list.handle_input(key, threads),
             ModalContent::ThreadView(view) => view.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => {
                 global_search::handle_global_search_input(state, key, terminal_height)
@@ -685,57 +671,6 @@ fn handle_file_picker_input(
             update_filtered_indices(items, query, filtered_indices, selected);
             None
         }
-        _ => None,
-    }
-}
-
-fn handle_annotations_input(
-    key: KeyEvent,
-    items: &[String],
-    annotations: &[Thread],
-    selected: &mut usize,
-) -> Option<ModalResult> {
-    match key.code {
-        KeyCode::Down | KeyCode::Char('j') => {
-            if *selected < items.len().saturating_sub(1) {
-                *selected += 1;
-            }
-            None
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            *selected = selected.saturating_sub(1);
-            None
-        }
-        KeyCode::Enter => annotations
-            .get(*selected)
-            .map(|ann| ModalResult::AnnotationOpen {
-                annotation_id: ann.id.clone(),
-            }),
-        KeyCode::Char('g') => annotations
-            .get(*selected)
-            .map(|ann| ModalResult::AnnotationJump {
-                annotation_id: ann.id.clone(),
-            }),
-        KeyCode::Char('e') => annotations
-            .get(*selected)
-            .map(|ann| ModalResult::AnnotationEdit {
-                annotation_id: ann.id.clone(),
-            }),
-        KeyCode::Char('d') => annotations
-            .get(*selected)
-            .map(|ann| ModalResult::AnnotationDelete {
-                annotation_id: ann.id.clone(),
-            }),
-        KeyCode::Char('x') => {
-            annotations
-                .get(*selected)
-                .map(|ann| ModalResult::AnnotationToggleResolved {
-                    annotation_id: ann.id.clone(),
-                })
-        }
-        KeyCode::Char('r') => Some(ModalResult::AnnotationsToggleResolvedShown {
-            selected_id: annotations.get(*selected).map(|ann| ann.id.clone()),
-        }),
         _ => None,
     }
 }
@@ -1019,135 +954,6 @@ fn render_file_picker(
     frame.render_widget(List::new(list_items), chunks[2]);
 }
 
-fn build_annotation_list_item<'a>(
-    item: &str,
-    is_selected: bool,
-    available_width: usize,
-    t: &theme::Theme,
-) -> ListItem<'a> {
-    let parts: Vec<&str> = item.splitn(3, " | ").collect();
-    let location = parts.first().copied().unwrap_or("");
-    let preview = parts.get(1).copied().unwrap_or("");
-    let time = parts.get(2).copied().unwrap_or("");
-
-    let time_width = Span::raw(time).width() + 2;
-    let content_width = available_width.saturating_sub(time_width + 4);
-    let location_max = (content_width * 45 / 100)
-        .max(20)
-        .min(content_width.saturating_sub(20));
-    let preview_max = content_width.saturating_sub(location_max);
-
-    let truncated_location = if location_max > 3 {
-        truncate_with_ellipsis(location, location_max)
-    } else {
-        location.to_string()
-    };
-    let truncated_preview = if preview_max > 3 {
-        truncate_with_ellipsis(preview, preview_max)
-    } else {
-        preview.to_string()
-    };
-
-    let used_width = Span::raw(&truncated_location).width()
-        + 2
-        + Span::raw(&truncated_preview).width()
-        + 1
-        + time_width;
-    let padding = available_width.saturating_sub(used_width);
-
-    let row_bg = is_selected.then_some(t.ui.selection_bg);
-    let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
-    let (location_style, preview_style) = if is_selected {
-        (
-            with_bg(Style::default().fg(t.ui.text_primary).bold()),
-            with_bg(Style::default().fg(t.ui.text_secondary).italic()),
-        )
-    } else {
-        (
-            Style::default().fg(t.ui.text_secondary),
-            Style::default().fg(t.ui.text_muted).italic(),
-        )
-    };
-    let spans = vec![
-        if is_selected {
-            Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
-        } else {
-            Span::raw(" ")
-        },
-        Span::styled(format!("{truncated_location} "), location_style),
-        Span::styled(format!(" {truncated_preview}"), preview_style),
-        Span::styled(" ".repeat(padding), with_bg(Style::default())),
-        Span::styled(
-            format!(" {time} "),
-            with_bg(Style::default().fg(t.ui.text_muted)),
-        ),
-    ];
-    ListItem::new(Line::from(spans))
-}
-
-fn render_annotations(
-    frame: &mut Frame,
-    area: Rect,
-    title: &str,
-    items: &[String],
-    selected: usize,
-) {
-    let t = theme::get();
-    let block = rounded_block(title, true);
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(1), Constraint::Length(1)])
-        .split(inner);
-    let (list_area, footer_area) = (chunks[0], chunks[1]);
-
-    let visible_count = list_area.height as usize;
-    let scroll_offset = if selected >= visible_count {
-        selected - visible_count + 1
-    } else {
-        0
-    };
-
-    let available_width = list_area.width as usize;
-    let list_items: Vec<ListItem> = items
-        .iter()
-        .enumerate()
-        .skip(scroll_offset)
-        .take(visible_count)
-        .map(|(i, item)| build_annotation_list_item(item, i == selected, available_width, t))
-        .collect();
-
-    frame.render_widget(List::new(list_items), list_area);
-
-    let muted = Style::default().fg(t.ui.text_muted);
-    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
-    let footer_text = Line::from(vec![
-        Span::styled("enter", muted),
-        Span::styled(" open  ", muted),
-        sep.clone(),
-        Span::styled("g", muted),
-        Span::styled(" jump  ", muted),
-        sep.clone(),
-        Span::styled("e", muted),
-        Span::styled(" edit/reply  ", muted),
-        sep.clone(),
-        Span::styled("x", muted),
-        Span::styled(" resolve  ", muted),
-        sep.clone(),
-        Span::styled("r", muted),
-        Span::styled(" resolved  ", muted),
-        sep,
-        Span::styled("d", muted),
-        Span::styled(" del", muted),
-    ]);
-    frame.render_widget(
-        Paragraph::new(footer_text).alignment(Alignment::Center),
-        footer_area,
-    );
-}
-
 fn update_filtered_indices(
     items: &[FilePickerItem],
     query: &str,
@@ -1257,7 +1063,7 @@ mod tests {
         assert!(general_screen.contains("Quit"));
         assert!(!general_screen.contains(description));
 
-        help.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20);
+        help.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20, &[]);
         let threads_screen = drawn_with_editor(&help, &[], None, 120, 20);
         assert!(threads_screen.contains(description));
         assert!(!threads_screen.contains("Quit"));
@@ -1271,12 +1077,20 @@ mod tests {
     )]
     fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
         let mut select = Modal::select("Pick", vec!["a".into(), "b".into(), "c".into()], 0);
-        select.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
+        select.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            20,
+            &[],
+        );
         assert!(matches!(
             select.content,
             ModalContent::Select { selected: 1, .. }
         ));
-        select.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 20);
+        select.handle_input(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            20,
+            &[],
+        );
         assert!(matches!(
             select.content,
             ModalContent::Select { selected: 0, .. }
@@ -1299,27 +1113,56 @@ mod tests {
                 },
             ],
         );
-        picker.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 20);
+        picker.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            20,
+            &[],
+        );
         assert!(matches!(
             picker.content,
             ModalContent::FilePicker { selected: 1, .. }
         ));
-        picker.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL), 20);
+        picker.handle_input(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            20,
+            &[],
+        );
         assert!(matches!(
             picker.content,
             ModalContent::FilePicker { selected: 0, .. }
         ));
 
-        let mut list = Modal::annotations("Threads (2)", vec!["a".into(), "b".into()], vec![], 0);
-        list.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 20);
+        let t1 = Thread::new(
+            "src/a.rs".into(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("first".into(), CommentState::Sent),
+        );
+        let t2 = Thread::new(
+            "src/b.rs".into(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("second".into(), CommentState::Sent),
+        );
+        let list_threads = vec![t1.clone(), t2.clone()];
+        let mut list = Modal::annotations(ThreadsTab::Open, None);
+        list.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            20,
+            &list_threads,
+        );
         assert!(matches!(
-            list.content,
-            ModalContent::Annotations { selected: 1, .. }
+            &list.content,
+            ModalContent::Annotations(state) if state.selected_id.as_deref() == Some(t1.id.as_str())
         ));
-        list.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 20);
+        list.handle_input(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            20,
+            &list_threads,
+        );
         assert!(matches!(
-            list.content,
-            ModalContent::Annotations { selected: 0, .. }
+            &list.content,
+            ModalContent::Annotations(state) if state.selected_id.as_deref() == Some(t2.id.as_str())
         ));
 
         let mut gs_lines = String::new();
@@ -1336,24 +1179,44 @@ mod tests {
             &crate::diff::DiffViewSettings::default(),
         );
         let mut search = Modal::global_search("Search", gs);
-        search.handle_input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), 24);
-        search.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL), 24);
+        search.handle_input(
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+            24,
+            &[],
+        );
+        search.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            24,
+            &[],
+        );
         assert!(matches!(
             &search.content,
             ModalContent::GlobalSearch { state, .. } if state.selected == 1
         ));
-        search.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL), 24);
+        search.handle_input(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
+            24,
+            &[],
+        );
         assert!(matches!(
             &search.content,
             ModalContent::GlobalSearch { state, .. } if state.selected == 0
         ));
-        search.handle_input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 24);
+        search.handle_input(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            24,
+            &[],
+        );
         let gs_half = match &search.content {
             ModalContent::GlobalSearch { state, .. } => state.selected,
             _ => unreachable!(),
         };
-        search.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
-        search.handle_input(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 24);
+        search.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
+        search.handle_input(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            24,
+            &[],
+        );
         let gs_full = match &search.content {
             ModalContent::GlobalSearch { state, .. } => state.selected,
             _ => unreachable!(),
@@ -1378,23 +1241,39 @@ mod tests {
         thread
             .comments
             .push(Comment::agent("end".into(), "pi".into()));
-        let mut modal = Modal::thread_view(thread.id.clone(), 4, false);
+        let mut modal = Modal::thread_view(thread.id.clone(), 4, None);
         drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
-        modal.handle_input(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE), 24);
+        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+            24,
+            &[],
+        );
         let after_j = match &modal.content {
             ModalContent::ThreadView(v) => v.scroll,
             _ => unreachable!(),
         };
         assert_eq!(after_j, 1);
-        modal.handle_input(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE), 24);
-        modal.handle_input(KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL), 24);
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
+            24,
+            &[],
+        );
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
+            24,
+            &[],
+        );
         let after_half = match &modal.content {
             ModalContent::ThreadView(v) => v.scroll,
             _ => unreachable!(),
         };
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24);
-        modal.handle_input(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE), 24);
+        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
+        modal.handle_input(
+            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
+            24,
+            &[],
+        );
         let after_full = match &modal.content {
             ModalContent::ThreadView(v) => v.scroll,
             _ => unreachable!(),
@@ -1432,7 +1311,7 @@ mod tests {
             ));
         }
 
-        let mut modal = Modal::thread_view(thread.id.clone(), 4, false);
+        let mut modal = Modal::thread_view(thread.id.clone(), 4, None);
 
         let initial = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
         assert!(initial.contains("src/app.rs:L10-19 [new] · 8 comments"));
@@ -1450,14 +1329,18 @@ mod tests {
         );
         assert_eq!(modal.thread_reply_hit(0, 0), None);
 
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 20);
+        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 20, &[]);
         let at_top = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
         assert!(at_top.contains("let v1 = 1;"));
         assert!(at_top.contains("let v8 = 8;"));
         assert!(!at_top.contains("let v9 = 9;"));
         assert!(at_top.contains("⋯ 2 more anchored lines"));
 
-        modal.handle_input(KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE), 20);
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
+            20,
+            &[],
+        );
         let back_at_bottom = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
         assert!(back_at_bottom.contains("comment-08 body line"));
 
@@ -1471,24 +1354,22 @@ mod tests {
         let scrolled_up = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
         assert!(!scrolled_up.contains("second line 8"));
 
+        let press =
+            |m: &mut Modal, code| m.handle_input(KeyEvent::new(code, KeyModifiers::NONE), 20, &[]);
+        assert!(
+            matches!(press(&mut modal, KeyCode::Char('i')), Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id)
+        );
+        assert!(
+            matches!(press(&mut modal, KeyCode::Enter), Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id)
+        );
+        assert!(
+            matches!(press(&mut modal, KeyCode::Char('x')), Some(ModalResult::ThreadToggleResolved { ref thread_id }) if thread_id == &thread.id)
+        );
+        assert!(
+            matches!(press(&mut modal, KeyCode::Char('g')), Some(ModalResult::AnnotationJump { ref annotation_id }) if annotation_id == &thread.id)
+        );
         assert!(matches!(
-            modal.handle_input(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE), 20),
-            Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id
-        ));
-        assert!(matches!(
-            modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20),
-            Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id
-        ));
-        assert!(matches!(
-            modal.handle_input(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE), 20),
-            Some(ModalResult::ThreadToggleResolved { ref thread_id }) if thread_id == &thread.id
-        ));
-        assert!(matches!(
-            modal.handle_input(KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE), 20),
-            Some(ModalResult::AnnotationJump { ref annotation_id }) if annotation_id == &thread.id
-        ));
-        assert!(matches!(
-            modal.handle_input(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE), 20),
+            press(&mut modal, KeyCode::Esc),
             Some(ModalResult::Dismissed)
         ));
 
@@ -1527,7 +1408,7 @@ mod tests {
             None,
             Comment::human("hello".to_string(), CommentState::Sent),
         );
-        let modal = Modal::thread_view(thread.id.clone(), 4, false);
+        let modal = Modal::thread_view(thread.id.clone(), 4, None);
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
         terminal
             .draw(|frame| {
@@ -1576,7 +1457,7 @@ mod tests {
             .comments
             .push(Comment::agent("second turn".to_string(), "pi".to_string()));
 
-        let modal = Modal::thread_view(thread.id.clone(), 4, false);
+        let modal = Modal::thread_view(thread.id.clone(), 4, None);
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
         terminal
             .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
@@ -1627,37 +1508,130 @@ mod tests {
             .expect("narrow draw");
     }
 
+    fn sample_inbox_threads() -> Vec<Thread> {
+        let mut first = Thread::new(
+            "src/ui/mod.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 10,
+                end_line: 14,
+            },
+            Some("fn render_card()".to_string()),
+            Comment::human("Normalize unit conversion?".to_string(), CommentState::Sent),
+        );
+        first.created_at = 100;
+        first.comments[0].created_at = 100;
+        let mut reply = Comment::agent(
+            "Converted to MWh before summing.".to_string(),
+            "antigravity".to_string(),
+        );
+        reply.created_at = 300;
+        first.add_agent_reply(reply);
+
+        let mut second = Thread::new(
+            "src/diff/mod.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::Old,
+                start_line: 4,
+                end_line: 4,
+            },
+            Some("let stale = true;".to_string()),
+            Comment::human("Remove old flag".to_string(), CommentState::Sent),
+        );
+        second.created_at = 200;
+        second.comments[0].created_at = 200;
+
+        let mut resolved = Thread::new(
+            "a/b/c/manufacturing.py".to_string(),
+            AnnotationTarget::File,
+            None,
+            Comment::human("Done item".to_string(), CommentState::Sent),
+        );
+        resolved.resolved = true;
+
+        vec![second, first, resolved]
+    }
+
     #[test]
-    fn test_threads_list_modal_highlights_selected_row_with_accent_bar_and_preserves_columns() {
+    fn test_threads_inbox_renders_two_line_cards_disambiguated_paths_and_harness_colors() {
         let t = theme::get();
-        let items = vec![
-            "src/app.rs:L10 [new] | you: first preview | 18:00".to_string(),
-            "src/lib.rs:L20 [new] | pi: second preview | 18:05".to_string(),
-        ];
-        let modal = Modal::annotations("Threads (2)", items, Vec::new(), 0);
-        let mut terminal = Terminal::new(TestBackend::new(90, 16)).expect("terminal");
+        let threads = sample_inbox_threads();
+        let modal = Modal::annotations(ThreadsTab::Open, None);
+        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
         terminal
-            .draw(|frame| modal.render(frame, &[], None))
+            .draw(|frame| modal.render(frame, &threads, None))
             .expect("draw");
         let buf = terminal.backend().buffer();
+        let screen: String = buf.content.iter().map(buffer::Cell::symbol).collect();
 
-        let (sel_x, sel_y) = (0..16u16)
+        assert!(screen.contains("Open (2)"));
+        assert!(screen.contains("Unread (1)"));
+        assert!(screen.contains("Resolved (1)"));
+        assert!(screen.contains("Normalize unit conversion?"));
+        assert!(screen.contains("ui/mod.rs:L10-14"));
+        assert!(!screen.contains("[new]"));
+        assert!(screen.contains("2 msgs"));
+        assert!(screen.contains("antigravity: Converted to MWh"));
+        assert!(screen.contains("diff/mod.rs:L4 [old]"));
+        assert!(screen.contains("let stale = true;"));
+
+        let (sel_x, sel_y) = (0..20u16)
             .find_map(|y| {
-                (0..90u16).find_map(|x| (buf.cell((x, y))?.symbol() == "▌").then_some((x, y)))
+                (0..100u16).find_map(|x| (buf.cell((x, y))?.symbol() == "▌").then_some((x, y)))
             })
-            .expect("selected row accent bar");
+            .expect("selected card accent bar");
         let bar = buf.cell((sel_x, sel_y)).unwrap();
         assert_eq!(bar.fg, t.ui.accent);
         assert_eq!(bar.bg, t.ui.selection_bg);
+        let dot = buf.cell((sel_x + 1, sel_y)).unwrap();
+        assert_eq!(dot.symbol(), "●");
+        assert_eq!(dot.fg, t.ui.accent);
 
-        let loc_cell = buf.cell((sel_x + 1, sel_y)).unwrap();
-        assert_eq!(loc_cell.symbol(), "s");
-        assert_eq!(loc_cell.fg, t.ui.text_primary);
-        assert_eq!(loc_cell.bg, t.ui.selection_bg);
+        let bottom_row: String = (0..100u16)
+            .map(|x| buf.cell((x, sel_y + 1)).unwrap().symbol())
+            .collect();
+        let agy_col = bottom_row[..bottom_row.find("antigravity").expect("agent label")]
+            .chars()
+            .count() as u16;
+        assert_eq!(
+            buf.cell((agy_col, sel_y + 1)).unwrap().fg,
+            t.agent_color("antigravity")
+        );
+    }
 
-        let unsel_cell = buf.cell((sel_x + 1, sel_y + 1)).unwrap();
-        assert_eq!(unsel_cell.symbol(), "s");
-        assert_eq!(unsel_cell.fg, t.ui.text_secondary);
-        assert_eq!(unsel_cell.bg, t.ui.bg);
+    #[test]
+    fn test_threads_inbox_tab_filtering_and_thread_view_switch_keys() {
+        let threads = sample_inbox_threads();
+        let first_id = threads[1].id.clone();
+        let mut modal = Modal::annotations(ThreadsTab::Open, None);
+
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
+            20,
+            &threads,
+        );
+        let unread_screen = drawn_with_editor(&modal, &threads, None, 100, 20);
+        assert!(unread_screen.contains("Normalize unit conversion?"));
+        assert!(!unread_screen.contains("Remove old flag"));
+
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+            20,
+            &threads,
+        );
+        let resolved_screen = drawn_with_editor(&modal, &threads, None, 100, 20);
+        assert!(resolved_screen.contains("Done item"));
+        assert!(resolved_screen.contains("manufacturing.py [file]"));
+        assert!(!resolved_screen.contains("a/b/c/"));
+
+        let mut view = Modal::thread_view(first_id.clone(), 4, Some(ThreadsTab::Open));
+        assert!(matches!(
+            view.handle_input(KeyEvent::new(KeyCode::Char('['), KeyModifiers::NONE), 20, &threads),
+            Some(ModalResult::ThreadSwitch { ref thread_id, forward: false }) if thread_id == &first_id
+        ));
+        assert!(matches!(
+            view.handle_input(KeyEvent::new(KeyCode::Char(']'), KeyModifiers::NONE), 20, &threads),
+            Some(ModalResult::ThreadSwitch { ref thread_id, forward: true }) if thread_id == &first_id
+        ));
     }
 }

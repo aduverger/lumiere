@@ -35,6 +35,14 @@ pub fn is_known_agent(app: &str) -> bool {
     process::is_known_agent(app)
 }
 
+pub fn canonical_agent_name(raw: &str) -> Option<&'static str> {
+    process::canonical_agent_name(raw)
+}
+
+pub fn detect_calling_agent() -> Option<&'static str> {
+    process::detect_calling_agent()
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AgentState {
     Idle,
@@ -588,9 +596,26 @@ fn command_for(executable: &Path, path_variable: Option<&std::ffi::OsStr>) -> St
     }
 }
 
-fn message_for_agent(review_path: &Path, comments: &str) -> String {
+fn author_flag(author: Option<&str>) -> String {
+    let Some(raw) = author.map(str::trim).filter(|value| !value.is_empty()) else {
+        return String::new();
+    };
+    let name = canonical_agent_name(raw).unwrap_or(raw);
+    let safe_bare = name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
+    if safe_bare {
+        format!(" --author {name}")
+    } else {
+        let escaped = name.replace('\'', "'\\''");
+        format!(" --author '{escaped}'")
+    }
+}
+
+fn message_for_agent(review_path: &Path, comments: &str, author: Option<&str>) -> String {
     let lumiere = lumiere_command();
     let path = review_path.display();
+    let author_arg = author_flag(author);
     let continues_a_thread = comments
         .lines()
         .any(|line| line.starts_with("## Thread ") && line.contains(EARLIER_COMMENTS_LABEL));
@@ -601,7 +626,7 @@ fn message_for_agent(review_path: &Path, comments: &str) -> String {
     };
     let message = format!(
         "Lumiere review comments. Answer each thread below with:\n\
-         {lumiere} thread reply <thread-id> --repo '{path}' --body '<reply>'\n\
+         {lumiere} thread reply <thread-id> --repo '{path}'{author_arg} --body '<reply>'\n\
          Reply in the thread first, saying whether you agree and what \
          you would change. That command is your whole answer: write nothing after it. \
          Edit code only after I approve in that thread.\
@@ -737,7 +762,11 @@ impl AgentLink {
         if target.status.state.is_blocked() {
             return Err(format!("{agent} is waiting for you"));
         }
-        let message = message_for_agent(&self.review_path, comments);
+        let message = message_for_agent(
+            &self.review_path,
+            comments,
+            Some(target.status.app.as_str()),
+        );
         self.host.send_message(&target.id, &message)
     }
 }

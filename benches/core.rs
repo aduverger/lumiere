@@ -186,6 +186,7 @@ fn bench_render_diff_frame(mut fixture: RenderFixture) -> usize {
         agent: "",
         queued_comments: 0,
         draft_comments: 0,
+        unread_threads: 0,
         notice: None,
     };
     let input = DiffRenderInput {

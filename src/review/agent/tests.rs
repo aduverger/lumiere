@@ -126,6 +126,7 @@ fn test_label_lifecycle_and_send_safety() {
     assert_eq!(link.send_comments(comments), Ok(()));
     let sent = host.sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
+    assert!(sent[0].1.contains("--author codex --body"));
     assert!(sent[0]
         .1
         .ends_with("## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?[201~"));
@@ -145,8 +146,11 @@ fn test_label_lifecycle_and_send_safety() {
 fn test_message_earlier_comments_and_command_resolution() {
     let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
     let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
-    assert!(!message_for_agent(Path::new("/work"), first).contains("thread show"));
-    assert!(message_for_agent(Path::new("/work"), follow_up)
+    assert!(!message_for_agent(Path::new("/work"), first, Some("pi")).contains("thread show"));
+    assert!(message_for_agent(Path::new("/work"), first, Some("agy"))
+        .contains("--author antigravity --body"));
+    assert!(!message_for_agent(Path::new("/work"), first, None).contains("--author"));
+    assert!(message_for_agent(Path::new("/work"), follow_up, None)
         .contains("thread show <thread-id> --repo '/work'"));
 
     let installed = tempfile::tempdir().unwrap();

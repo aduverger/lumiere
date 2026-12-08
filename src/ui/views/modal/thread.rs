@@ -13,14 +13,14 @@ use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::markdown::{render_code_snippet, render_comment_rows, truncate_with_ellipsis};
 use crate::ui::theme;
-use crate::ui::views::modal::ModalResult;
+use crate::ui::views::modal::{ModalResult, ThreadsTab};
 
 const MAX_ANCHOR_PREVIEW_LINES: usize = 8;
 
 pub struct ThreadViewState {
     pub thread_id: String,
     pub tab_width: usize,
-    pub return_to_list: bool,
+    pub return_to_tab: Option<ThreadsTab>,
     pub scroll: usize,
     pub pinned_to_bottom: bool,
     pub last_max_scroll: Cell<usize>,
@@ -30,11 +30,11 @@ pub struct ThreadViewState {
 }
 
 impl ThreadViewState {
-    pub fn new(thread_id: String, tab_width: usize, return_to_list: bool) -> Self {
+    pub fn new(thread_id: String, tab_width: usize, return_to_tab: Option<ThreadsTab>) -> Self {
         Self {
             thread_id,
             tab_width,
-            return_to_list,
+            return_to_tab,
             scroll: 0,
             pinned_to_bottom: true,
             last_max_scroll: Cell::new(0),
@@ -108,6 +108,14 @@ impl ThreadViewState {
                 self.pinned_to_bottom = true;
                 None
             }
+            KeyCode::Char('[') => Some(ModalResult::ThreadSwitch {
+                thread_id: self.thread_id.clone(),
+                forward: false,
+            }),
+            KeyCode::Char(']') => Some(ModalResult::ThreadSwitch {
+                thread_id: self.thread_id.clone(),
+                forward: true,
+            }),
             KeyCode::Char('i') | KeyCode::Enter => Some(ModalResult::ThreadReply {
                 thread_id: self.thread_id.clone(),
             }),
@@ -338,6 +346,9 @@ fn render_thread_footer(frame: &mut Frame, footer_area: Rect, resolved: bool, t:
     let footer_text = Line::from(vec![
         Span::styled("j/k", muted),
         Span::styled(" scroll  ", muted),
+        sep.clone(),
+        Span::styled("[/]", muted),
+        Span::styled(" switch  ", muted),
         sep.clone(),
         Span::styled("i/enter", muted),
         Span::styled(" reply  ", muted),

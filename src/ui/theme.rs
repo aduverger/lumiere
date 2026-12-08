@@ -206,6 +206,36 @@ impl Theme {
         resolve_canvas(self.ui.bg, self.mode)
     }
 
+    pub fn agent_color(&self, author_name: &str) -> Color {
+        let trimmed = author_name.trim();
+        let canonical = crate::review::agent::canonical_agent_name(trimmed);
+        let lowered = canonical.map_or_else(|| trimmed.to_ascii_lowercase(), str::to_string);
+        match lowered.as_str() {
+            "" | "agent" | "pi" => self.ui.added,
+            "antigravity" => self.syntax.function,
+            "claude-code" => self.syntax.label,
+            "codex" => self.syntax.function_macro,
+            "opencode" => self.syntax.string,
+            "hermes" => self.syntax.keyword,
+            "grok" | "grok-build" => self.syntax.number,
+            other => {
+                let palette = [
+                    self.ui.added,
+                    self.syntax.function,
+                    self.syntax.label,
+                    self.syntax.function_macro,
+                    self.syntax.string,
+                    self.syntax.keyword,
+                    self.syntax.number,
+                ];
+                let hash = other.bytes().fold(0usize, |acc, byte| {
+                    acc.wrapping_mul(31).wrapping_add(usize::from(byte))
+                });
+                palette[hash % palette.len()]
+            }
+        }
+    }
+
     fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxColors) -> Self {
         let canvas = resolve_canvas(p.bg, p.mode);
         let selection_alpha = match p.mode {
@@ -1335,5 +1365,29 @@ mod tests {
         assert_eq!(light.ui.bg, rgb(0xF5F3ED));
         assert_eq!(light.ui.text_primary, rgb(0x292D30));
         assert_eq!(light.ui.border_focused, rgb(0xB67B15));
+    }
+
+    #[test]
+    fn test_agent_colors_resolve_aliases_and_stay_rgb_across_modes() {
+        let dark = Theme::lumiere_dark();
+        assert_eq!(dark.agent_color("agy"), dark.agent_color("antigravity"));
+        assert_eq!(dark.agent_color("claude"), dark.agent_color("claude-code"));
+        assert_ne!(dark.agent_color("pi"), dark.agent_color("antigravity"));
+        assert_ne!(dark.agent_color("pi"), dark.agent_color("claude-code"));
+        assert_ne!(dark.agent_color("codex"), dark.agent_color("antigravity"));
+        for theme in [Theme::lumiere_dark(), Theme::lumiere_light()] {
+            for name in [
+                "pi",
+                "antigravity",
+                "claude-code",
+                "codex",
+                "opencode",
+                "hermes",
+                "grok",
+                "custom-bot",
+            ] {
+                assert!(matches!(theme.agent_color(name), Color::Rgb(_, _, _)));
+            }
+        }
     }
 }

@@ -13,7 +13,7 @@ Each review session is stored as a `Review` record scoped to `(repository_common
   - **`target`:** Either `AnnotationTarget::File` or `AnnotationTarget::LineRange { panel: Old | New, start_line, end_line }` (1-indexed inclusive).
   - **`anchor_text` / `context_before` / `context_after`:** Exact text of the anchored lines plus up to 2 surrounding lines on the same side, used to relocate threads across edits (including disambiguating duplicate lines) and provide context to agents.
   - **`outdated` / `resolved`:** Lifecycle flags.
-  - **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, state: Draft | Queued | Sent }`.
+  - **`comments`:** Ordered list of `Comment { id, author: Human | Agent, author_name, body, created_at, state: Draft | Queued | Sent, unread }`. New agent replies default to `unread: true` (omitted when `false` for v2 compatibility) and carry the calling harness name via `--author` or parent-process detection.
 - **`ViewedState`:**
   - **`files` (`BTreeMap<path, ViewedFileState>`):** Stores a length-prefixed SHA-256 `fingerprint` of `(old_content, new_content)`, a `viewed` boolean, and a `BTreeSet<HunkFingerprint>` (`{ change, context }` text-only hashes without line numbers).
   - **`commits`:** Per-commit map used by `--stacked` so each commit SHA tracks its own viewed files and hunks independently inside the branch's review.

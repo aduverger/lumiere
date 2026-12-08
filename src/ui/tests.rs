@@ -165,7 +165,6 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         pending_watch_event: None,
         pending_events: VecDeque::new(),
         send_annotations_on_exit: false,
-        show_resolved_threads: false,
         watch_handle: None,
         watch_rx: None,
         stats_tx,
@@ -1343,7 +1342,7 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     assert_eq!(persisted.threads[0].comments[0].state, CommentState::Draft);
     assert_eq!(persisted.threads[0].comments[0].body, "check edge case");
 
-    // Inline box and footer show draft status; `I` modal tags it `[draft]`.
+    // Inline box and footer show draft status; `I` modal tags it `draft`.
     let screen_text = draw_text(&mut app, &mut terminal);
     assert!(screen_text.contains("· draft"), "{screen_text}");
     assert!(screen_text.contains("· 1 draft"), "{screen_text}");
@@ -1351,7 +1350,7 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
 
     app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
     let modal_text = draw_text(&mut app, &mut terminal);
-    assert!(modal_text.contains("[draft]"), "{modal_text}");
+    assert!(modal_text.contains(" draft "), "{modal_text}");
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
 
     // 2. `s` does not send drafts, and `q` exits cleanly without a queued-comments prompt.
@@ -1820,4 +1819,101 @@ fn test_help_modal_opens_on_context_tab_and_switches_categories() {
     app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
     assert_eq!(active_tab_title(&app), "Sidebar");
+}
+
+#[test]
+fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() {
+    use crate::review::{Comment, CommentState, ReviewStore, ReviewTarget};
+
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let state_dir = TempDir::new().unwrap();
+    let store = ReviewStore::in_state_dir(
+        state_dir.path(),
+        backend.repository_common_dir(),
+        ReviewTarget::branch("main"),
+    );
+    app.state.open_review_store(store.clone(), Some(&backend));
+    let screen = Rect::new(0, 0, 110, 28);
+    let mut terminal = Terminal::new(TestBackend::new(110, 28)).unwrap();
+
+    let (t1, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::File,
+        "First question".into(),
+        CommentState::Sent,
+    );
+    let (t2, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::LineRange {
+            panel: crate::diff::DiffPanelFocus::New,
+            start_line: 5,
+            end_line: 5,
+        },
+        "Second question".into(),
+        CommentState::Sent,
+    );
+
+    let add_reply = |thread_id: &str, body: &str, author: &str, ts: u64| {
+        store
+            .update(None, |review| {
+                let mut reply = Comment::agent(body.into(), author.into());
+                reply.created_at = ts;
+                review
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == thread_id)
+                    .unwrap()
+                    .add_agent_reply(reply);
+            })
+            .unwrap();
+    };
+    add_reply(&t1, "Reply one", "pi", 2_000_000_000);
+    add_reply(&t2, "Reply two", "antigravity", 2_000_000_100);
+    app.poll_background_updates();
+    assert_eq!(app.state.unread_thread_count(), 2);
+
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("· 2 unread"));
+
+    app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let inbox = terminal_text(&terminal);
+    assert!(inbox.contains("Open (2)"));
+    assert!(inbox.contains("Unread (2)"));
+    assert!(inbox.contains("Second question"));
+    assert!(inbox.contains("antigravity: Reply two"));
+
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(matches!(
+        &app.active_modal,
+        Some(Modal { content: ModalContent::ThreadView(view) }) if view.thread_id == t2
+    ));
+    assert_eq!(app.state.unread_thread_count(), 1);
+
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        &app.active_modal,
+        Some(Modal { content: ModalContent::ThreadView(view) }) if view.thread_id == t1
+    ));
+    assert_eq!(app.state.unread_thread_count(), 0);
+
+    add_reply(&t1, "Follow-up", "claude-code", 2_000_000_200);
+    app.poll_background_updates();
+    assert_eq!(app.state.unread_thread_count(), 0);
+
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(matches!(
+        &app.active_modal,
+        Some(Modal { content: ModalContent::Annotations(list) })
+            if list.active_tab == views::ThreadsTab::Open
+                && list.selected_id.as_deref() == Some(t1.as_str())
+    ));
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.unread_thread_count(), 1);
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.unread_thread_count(), 0);
 }

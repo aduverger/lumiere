@@ -207,9 +207,9 @@ pub enum ThreadAction {
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
 
-        /// Name shown as the author of the reply
-        #[arg(long, value_name = "NAME", default_value = "agent")]
-        author: String,
+        /// Name shown as the author of the reply (auto-detected from the calling agent if omitted)
+        #[arg(long, value_name = "NAME")]
+        author: Option<String>,
     },
 }
 
@@ -244,6 +244,24 @@ mod tests {
         assert!(parse(&["--body", "text", "--stdin"]).is_err());
         assert!(parse(&["--stdin"]).is_ok());
         assert!(parse(&["--body", "text"]).is_ok());
+
+        let omitted = parse(&["--body", "text"]).unwrap();
+        assert!(matches!(
+            omitted.command,
+            Commands::Thread {
+                action: ThreadAction::Reply { author: None, .. }
+            }
+        ));
+        let explicit = parse(&["--body", "text", "--author", "pi"]).unwrap();
+        assert!(matches!(
+            explicit.command,
+            Commands::Thread {
+                action: ThreadAction::Reply {
+                    author: Some(ref name),
+                    ..
+                }
+            } if name == "pi"
+        ));
     }
 
     #[test]
