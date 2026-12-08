@@ -43,7 +43,11 @@
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = [
             pkgs.cargo
+            pkgs.cargo-audit
+            pkgs.cargo-machete
+            pkgs.cargo-nextest
             pkgs.clippy
+            pkgs.just
             pkgs.rust-analyzer
             pkgs.rustc
             pkgs.rustfmt
