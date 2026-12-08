@@ -17,6 +17,12 @@ import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, wri
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import {
+	isLumiereDisplayMode,
+	LUMIERE_DISPLAY_MODES,
+	registerLumiereReviewDisplay,
+	type ReviewDisplayController,
+} from "./review-display.ts";
 
 const LUMIERE_BIN = process.env.LUMIERE_BIN ?? "lumiere";
 const DEFAULT_REVIEW_ARGS = ["diff", "origin/main...-", "--watch"];
@@ -794,6 +800,7 @@ async function runInPlace(
 async function runReview(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
+	display: ReviewDisplayController,
 	mux: DetectedMux | undefined,
 	reviewArgs: string[],
 ): Promise<void> {
@@ -831,18 +838,80 @@ async function runReview(
 			return;
 		}
 
-		const message = `${REVIEW_PROMPT}\n\n${annotations}`;
-		if (ctx.isIdle()) {
-			pi.sendUserMessage(message);
-		} else {
-			pi.sendUserMessage(message, { deliverAs: "followUp" });
-		}
+		display.sendStandaloneReview(
+			REVIEW_PROMPT,
+			annotations,
+			ctx.isIdle() ? undefined : { deliverAs: "followUp" },
+		);
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}
 }
 
-async function review(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: string): Promise<void> {
+const DISPLAY_MODE_DESCRIPTIONS: Record<(typeof LUMIERE_DISPLAY_MODES)[number], string> = {
+	natural: "Show review comments and replies as a normal conversation",
+	raw: "Show raw Lumiere prompts and tool call details",
+	off: "Hide Lumiere review comments and replies from the transcript",
+};
+
+function getLumiereArgumentCompletions(argumentPrefix: string) {
+	const trimmed = argumentPrefix.trimStart();
+	if (trimmed === "" || "display".startsWith(trimmed)) {
+		return [
+			{
+				value: "display ",
+				label: "display",
+				description: "Set or cycle Lumiere transcript display mode (natural | raw | off)",
+			},
+		];
+	}
+	if (trimmed.startsWith("display ")) {
+		const modePrefix = trimmed.slice("display".length).trimStart();
+		const matches = LUMIERE_DISPLAY_MODES.filter((mode) => mode.startsWith(modePrefix));
+		if (matches.length === 0) return null;
+		return matches.map((mode) => ({
+			value: `display ${mode}`,
+			label: `display ${mode}`,
+			description: DISPLAY_MODE_DESCRIPTIONS[mode],
+		}));
+	}
+	return null;
+}
+
+function handleDisplaySubcommand(
+	display: ReviewDisplayController,
+	ctx: ExtensionCommandContext,
+	args: string,
+): boolean {
+	const trimmed = args.trim();
+	if (trimmed !== "display" && !trimmed.startsWith("display ")) {
+		return false;
+	}
+	const modeArg = trimmed.slice("display".length).trim();
+	if (!modeArg) {
+		display.cycleMode(ctx);
+		return true;
+	}
+	if (!isLumiereDisplayMode(modeArg)) {
+		ctx.ui.notify(
+			`Unknown Lumiere display mode "${modeArg}". Use: /lumiere display [${LUMIERE_DISPLAY_MODES.join("|")}]`,
+			"warning",
+		);
+		return true;
+	}
+	display.setMode(modeArg, ctx);
+	return true;
+}
+
+async function review(
+	pi: ExtensionAPI,
+	ctx: ExtensionCommandContext,
+	display: ReviewDisplayController,
+	args: string,
+): Promise<void> {
+	if (handleDisplaySubcommand(display, ctx, args)) {
+		return;
+	}
 	if (ctx.mode !== "tui") {
 		ctx.ui.notify("/lumiere needs pi's interactive terminal UI", "warning");
 		return;
@@ -855,12 +924,12 @@ async function review(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: stri
 	const reviewArgs = args.trim() ? args.trim().split(/\s+/) : DEFAULT_REVIEW_ARGS;
 	const mux = await detectMux(pi);
 	if (!mux) {
-		await runReview(pi, ctx, undefined, reviewArgs);
+		await runReview(pi, ctx, display, undefined, reviewArgs);
 		return;
 	}
 	// Not awaited: pi delivers nothing to the agent while a command handler runs, and
 	// the agent has to receive comments and answer them while the review is open.
-	runReview(pi, ctx, mux, reviewArgs).catch((error: unknown) => {
+	runReview(pi, ctx, display, mux, reviewArgs).catch((error: unknown) => {
 		try {
 			ctx.ui.notify(`lumiere: ${error instanceof Error ? error.message : String(error)}`, "error");
 		} catch {
@@ -870,8 +939,10 @@ async function review(pi: ExtensionAPI, ctx: ExtensionCommandContext, args: stri
 }
 
 export default function (pi: ExtensionAPI) {
+	const display = registerLumiereReviewDisplay(pi, LUMIERE_BIN);
 	pi.registerCommand("lumiere", {
-		description: "Review changes in Lumiere and discuss the comments with the agent",
-		handler: (args, ctx) => review(pi, ctx, args),
+		description: "Review changes in Lumiere or switch transcript display (`/lumiere display [natural|raw|off]`)",
+		getArgumentCompletions: getLumiereArgumentCompletions,
+		handler: (args, ctx) => review(pi, ctx, display, args),
 	});
 }
