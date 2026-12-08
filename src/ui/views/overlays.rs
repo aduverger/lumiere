@@ -117,13 +117,15 @@ pub fn build_slots<'a, 'e>(
     slots
 }
 
+const MAX_INLINE_THREAD_ROWS: usize = 10;
+
 fn inline_thread_max_rows(
     visible_height: usize,
     file_level: bool,
     open_file_threads: usize,
     editor_height: Option<usize>,
 ) -> usize {
-    let base_cap = if file_level {
+    let viewport_cap = if file_level {
         (visible_height * 40 / 100 / open_file_threads.max(1)).max(6)
     } else {
         (visible_height * 60 / 100).max(6)
@@ -133,13 +135,13 @@ fn inline_thread_max_rows(
     match editor_height {
         Some(editor_h) => {
             let remaining_screen = visible_height.saturating_sub(editor_h);
-            base_cap
+            viewport_cap
                 .saturating_sub(editor_h)
-                .max(4)
+                .clamp(4, MAX_INLINE_THREAD_ROWS)
                 .min(remaining_screen)
                 .max(3)
         }
-        None => base_cap.max(3),
+        None => viewport_cap.clamp(3, MAX_INLINE_THREAD_ROWS),
     }
 }
 
@@ -586,7 +588,7 @@ mod tests {
 
         let without_editor = build_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
         assert_eq!(without_editor.len(), 1);
-        assert!(without_editor[0].height() <= visible_height * 40 / 100);
+        assert!(without_editor[0].height() <= MAX_INLINE_THREAD_ROWS);
 
         let editor = AnnotationEditor::for_thread(&thread);
         let with_editor = build_slots(
@@ -598,5 +600,39 @@ mod tests {
         assert_eq!(with_editor.len(), 2);
         let combined: usize = with_editor.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
+    }
+
+    #[test]
+    fn test_inline_thread_max_rows_caps_tall_viewports_and_scales_small_ones() {
+        assert_eq!(inline_thread_max_rows(60, false, 1, None), 10);
+        assert_eq!(inline_thread_max_rows(60, true, 1, None), 10);
+        assert_eq!(inline_thread_max_rows(60, false, 1, Some(6)), 10);
+        assert_eq!(inline_thread_max_rows(23, false, 1, Some(6)), 7);
+        assert_eq!(inline_thread_max_rows(50, true, 3, None), 6);
+        assert_eq!(inline_thread_max_rows(12, false, 1, None), 7);
+        assert_eq!(inline_thread_max_rows(5, false, 1, None), 5);
+
+        let t = theme::get();
+        let long_thread = Thread::new(
+            "src/app.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            None,
+            Comment::agent("line\n".repeat(40), "pi".to_string()),
+        );
+        let ctx = SlotBuildCtx {
+            filename: "src/app.rs",
+            file_level: false,
+            visible_height: 60,
+            tab_width: 4,
+            focused_thread_id: None,
+            theme: t,
+        };
+        let slots = build_slots(std::slice::from_ref(&long_thread), None, &ctx, &|_| 60);
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].height(), MAX_INLINE_THREAD_ROWS);
     }
 }
