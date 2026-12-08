@@ -53,14 +53,19 @@ if npm view "$PACKAGE@$VERSION" version --registry="$NPM_REGISTRY" >/dev/null 2>
 fi
 
 cd "$PKG_DIR"
-npm version "$VERSION" --no-git-tag-version
+CURRENT_VERSION="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+if [[ "$CURRENT_VERSION" != "$VERSION" ]]; then
+  npm version "$VERSION" --no-git-tag-version
+fi
 npm run check
 npm run pack:check
 
 cd "$REPO_ROOT"
 git add pi-extension/package.json pi-extension/package-lock.json
-git commit -m "chore(pi-extension): release $VERSION"
-git push origin main
+if ! git diff --cached --quiet; then
+  git commit -m "chore(pi-extension): release $VERSION"
+  git push origin main
+fi
 
 cd "$PKG_DIR"
 npm publish --access public --tag "$NPM_TAG" --registry="$NPM_REGISTRY"

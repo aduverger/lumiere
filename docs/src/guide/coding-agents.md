@@ -87,7 +87,7 @@ echo "Multiline reply" | lumiere thread reply <thread-id> --stdin [--repo PATH]
 
 ## Using `/lumiere` in `pi`
 
-After symlinking `pi-extension/` to `~/.pi/agent/extensions/lumiere` and running `/reload` in `pi`:
+After installing `@aduverger/pi-lumiere` (see [Installing the `pi` extension](../getting-started/installation.md#installing-the-pi-extension)):
 
 ```text
 /lumiere                    # runs: lumiere diff origin/main...- --watch

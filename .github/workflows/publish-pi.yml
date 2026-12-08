@@ -36,12 +36,20 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 24.x
-          registry-url: https://registry.npmjs.org
           cache: npm
           cache-dependency-path: pi-extension/package-lock.json
       - run: npm ci
       - run: npm run check
       - run: npm run pack:check
+      - name: Validate npm dist-tag for package version
+        env:
+          NPM_TAG: ${{ inputs.tag }}
+        run: |
+          version="$(node -p 'JSON.parse(require("node:fs").readFileSync("package.json", "utf8")).version')"
+          if [[ "$version" == *-* && "$NPM_TAG" == "latest" ]]; then
+            echo "Prerelease version $version requires an npm tag other than latest" >&2
+            exit 1
+          fi
       - if: inputs.dry_run == false
         env:
           NPM_TAG: ${{ inputs.tag }}
