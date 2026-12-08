@@ -95,11 +95,23 @@ test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level t
 		"## Thread a1b2c3d4 · Cargo.toml · awaiting your reply",
 		"",
 		"you: Bump MSRV here too.",
+		"",
+		"# Repository: web (/work/web)",
+		"",
+		"## Thread e5f60718 · src/app.ts line 4 (RIGHT)",
+		"",
+		"you: Rename this prop.",
 	].join("\n");
 
 	const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(workspace);
-	assert.deepEqual(threads, [{ id: "a1b2c3d4", filename: "Cargo.toml", location: "Cargo.toml" }]);
-	assert.equal(naturalMarkdown, "### api\n\n**Cargo.toml**\n\nBump MSRV here too.");
+	assert.deepEqual(threads, [
+		{ id: "a1b2c3d4", filename: "Cargo.toml", location: "Cargo.toml" },
+		{ id: "e5f60718", filename: "src/app.ts", location: "src/app.ts:4" },
+	]);
+	assert.equal(
+		naturalMarkdown,
+		"### api\n\n**Cargo.toml**\n\nBump MSRV here too.\n\n### web\n\n**src/app.ts:4**\n\nRename this prop.",
+	);
 });
 
 test("extension intercepts input, executes lumiere_reply, caches renders, and switches display modes", async () => {
@@ -303,7 +315,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	assert.ok(callComponent.render(80).join("\n").includes("lumiere_reply cd21bcf3"));
 	assert.ok(resultComponent.render(80).join("\n").includes("Replied to thread cd21bcf3"));
 
-	// Session restore loads last persisted mode and thread locations.
+	// Session restore loads persisted mode and thread locations from review and toolResult entries.
 	branchEntries.push(
 		{
 			type: "custom",
@@ -318,13 +330,28 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 				lumiereBin: "/custom/lumiere",
 			},
 		},
+		{
+			type: "message",
+			message: {
+				role: "toolResult",
+				toolName: LUMIERE_REPLY_TOOL_NAME,
+				details: { threadId: "restored2", location: "src/main.rs:3" },
+			},
+		},
 	);
 	const sessionStart = handlers.get("session_start")?.[0];
 	assert.ok(sessionStart);
 	sessionStart({ type: "session_start", reason: "resume" }, fakeCtx);
 	assert.equal(controller.getMode(), "off");
 
-	// Cycling from `off` returns to `natural`.
+	// Cycling from `off` returns to `natural`, where restored thread locations render on first frame.
 	assert.equal(controller.cycleMode(fakeCtx), "natural");
 	assert.ok(notifications.some((n) => n.msg === "Lumiere display: natural"));
+
+	const restoredCall = registeredTool!.renderCall!(
+		{ thread_id: "restored2", body: "Done." },
+		theme,
+		makeToolContext({ toolCallId: "call-restored" }),
+	);
+	assert.ok(restoredCall.render(80).join("\n").includes("src/main.rs:3"));
 });
