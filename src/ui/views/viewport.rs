@@ -281,24 +281,94 @@ impl<'a> DiffViewport<'a> {
         self.fit_scroll_before(last_row, self.row_total_height(last_row), 0, budget)
     }
 
+    pub fn is_row_visible(&self, row: usize, current_scroll: usize) -> bool {
+        self.viewport_height > 0
+            && self.range_fits_at(
+                current_scroll,
+                row,
+                self.row_base_height(row),
+                self.viewport_height,
+            )
+    }
+
+    pub fn middle_visible_row(&self, current_scroll: usize) -> Option<usize> {
+        let total_rows = self.state.side_by_side_ref().len();
+        if total_rows == 0 || self.viewport_height == 0 {
+            return None;
+        }
+        let start = current_scroll.min(total_rows - 1);
+        let header = self.context_count_at(start) + self.file_slots_height;
+        let content_rows = self.viewport_height.saturating_sub(header);
+        let target_offset = content_rows / 2;
+        let mut used = 0usize;
+        let mut chosen = start;
+        for row in start..total_rows {
+            let row_h = self.row_base_height(row);
+            if used + row_h > content_rows && row > start {
+                break;
+            }
+            chosen = row;
+            let total_h = row_h + self.overlay_height_after(row);
+            if used + total_h > target_offset {
+                break;
+            }
+            used += total_h;
+        }
+        Some(chosen)
+    }
+
     pub fn scroll_to_row(&self, row: usize, current_scroll: usize) -> Option<usize> {
+        let usable = self.usable_content_height(row);
+        let margin = 3usize.min(usable / 4);
+        self.scroll_to_row_with_margins(row, current_scroll, margin, margin)
+    }
+
+    pub fn scroll_to_search_match(&self, row: usize, current_scroll: usize) -> Option<usize> {
+        let usable = self.usable_content_height(row);
+        let top_margin = 5usize.min(usable / 4);
+        let bottom_margin = 10usize.min(usable / 3);
+        self.scroll_to_row_with_margins(row, current_scroll, top_margin, bottom_margin)
+    }
+
+    pub fn scroll_to_hunk(&self, row: usize, current_scroll: usize) -> Option<usize> {
+        let usable = self.usable_content_height(row);
+        let top_margin = 5usize.min(usable / 4);
+        let bottom_margin = 25usize.min(usable * 2 / 3);
+        self.scroll_to_row_with_margins(row, current_scroll, top_margin, bottom_margin)
+    }
+
+    fn usable_content_height(&self, row: usize) -> usize {
+        let reserved =
+            self.file_slots_height + self.row_base_height(row) + self.context_count_at(row);
+        self.viewport_height.saturating_sub(reserved)
+    }
+
+    fn scroll_to_row_with_margins(
+        &self,
+        row: usize,
+        current_scroll: usize,
+        top_margin: usize,
+        bottom_margin: usize,
+    ) -> Option<usize> {
         if self.viewport_height == 0 {
             return None;
         }
         let row_height = self.row_base_height(row);
-        let margin = 3usize.min(
-            self.viewport_height
-                .saturating_sub(self.file_slots_height + row_height)
-                / 4,
-        );
-        let budget = self.viewport_height.saturating_sub(margin);
+        let budget = self.viewport_height.saturating_sub(bottom_margin);
 
-        let target = if row < current_scroll.saturating_add(margin) {
-            self.fit_scroll_before(row, row_height, row.saturating_sub(margin), budget)
-        } else if self.range_fits_at(current_scroll, row, row_height, budget) {
-            return None;
-        } else {
-            self.fit_scroll_before(row, row_height, current_scroll, budget)
+        let target = match self.visual_offset_from(current_scroll, row) {
+            Some(offset) if current_scroll == 0 || offset >= top_margin => {
+                let visual_bottom = self
+                    .file_slots_height
+                    .saturating_add(offset)
+                    .saturating_add(row_height)
+                    .saturating_add(self.context_count_at(current_scroll));
+                if visual_bottom <= budget {
+                    return None;
+                }
+                self.fit_scroll_before(row, row_height, current_scroll, budget)
+            }
+            _ => self.fit_scroll_with_top_margin(row, row_height, top_margin, budget),
         }
         .min(self.max_scroll());
         (target != current_scroll).then_some(target)
@@ -472,6 +542,51 @@ impl<'a> DiffViewport<'a> {
         }
     }
 
+    fn visual_offset_from(&self, scroll: usize, row: usize) -> Option<usize> {
+        if row < scroll {
+            return None;
+        }
+        let mut offset = 0usize;
+        for r in scroll..row {
+            offset = offset.saturating_add(self.row_total_height(r));
+            if offset >= self.viewport_height {
+                return Some(offset);
+            }
+        }
+        Some(offset)
+    }
+
+    fn fit_scroll_with_top_margin(
+        &self,
+        anchor_row: usize,
+        anchor_height: usize,
+        top_margin: usize,
+        budget: usize,
+    ) -> usize {
+        let mut scroll = anchor_row;
+        let mut used_above = 0usize;
+        let base_used = self.file_slots_height + anchor_height;
+
+        while scroll > 0 {
+            let prev_height = self.row_total_height(scroll - 1);
+            if used_above + prev_height > top_margin
+                || base_used + used_above + prev_height > budget
+            {
+                break;
+            }
+            used_above += prev_height;
+            scroll -= 1;
+        }
+
+        while scroll < anchor_row && base_used + used_above + self.context_count_at(scroll) > budget
+        {
+            used_above = used_above.saturating_sub(self.row_total_height(scroll));
+            scroll += 1;
+        }
+
+        scroll
+    }
+
     fn range_fits_at(
         &self,
         scroll: usize,
@@ -479,20 +594,14 @@ impl<'a> DiffViewport<'a> {
         anchor_height: usize,
         budget: usize,
     ) -> bool {
-        if end_row.saturating_sub(scroll) >= budget {
+        let Some(offset) = self.visual_offset_from(scroll, end_row) else {
             return false;
-        }
-        let mut used = self.file_slots_height + anchor_height;
-        if used > budget {
-            return false;
-        }
-        for row in scroll..end_row {
-            used += self.row_total_height(row);
-            if used > budget {
-                return false;
-            }
-        }
-        used + self.context_count_at(scroll) <= budget
+        };
+        self.file_slots_height
+            .saturating_add(offset)
+            .saturating_add(anchor_height)
+            .saturating_add(self.context_count_at(scroll))
+            <= budget
     }
 
     fn fit_scroll_before(
@@ -798,5 +907,73 @@ mod tests {
             .expect("offscreen thread should scroll into view");
         assert!(far_target <= 59);
         assert_eq!(vp.scroll_to_thread(&far_id, far_target), None);
+    }
+
+    #[test]
+    fn test_scroll_to_hunk_and_search_account_for_annotations_and_stay_idempotent() {
+        let text = numbered_lines(60);
+        let mut state = state_with_lines(&text, &text);
+        let screen = Rect::new(0, 0, 120, 43); // viewport_height = 40
+
+        // Without annotations, row 12 fits comfortably at scroll 0 for both hunk and search navigation.
+        let plain_vp = DiffViewport::new(&state, None, screen);
+        assert!(plain_vp.is_row_visible(12, 0));
+        assert_eq!(plain_vp.scroll_to_hunk(12, 0), None);
+        assert_eq!(plain_vp.scroll_to_search_match(12, 0), None);
+
+        // Adding a 10-row file annotation and two 10-row inline annotations above row 12 pushes
+        // row 12 past visual row 30 (and row 15 completely off-screen at visual row 45).
+        let tall_body = "note\n".repeat(12);
+        state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::File,
+            tall_body.clone(),
+        );
+        state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 4,
+                end_line: 4,
+            },
+            tall_body.clone(),
+        );
+        state.add_thread(
+            "src/lib.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 9,
+                end_line: 9,
+            },
+            tall_body,
+        );
+
+        let vp = DiffViewport::new(&state, None, screen);
+        assert!(!vp.is_row_visible(15, 0));
+        let mid = vp.middle_visible_row(0).unwrap();
+        assert!(vp.is_row_visible(mid, 0));
+
+        // Hunk navigation scrolls down so row 12 is comfortably visible, and stays idempotent.
+        let hunk_target = vp
+            .scroll_to_hunk(12, 0)
+            .expect("annotations above hunk should trigger scroll");
+        assert!(hunk_target > 0);
+        assert!(vp.is_row_visible(12, hunk_target));
+        assert_eq!(vp.scroll_to_hunk(12, hunk_target), None);
+
+        // Search navigation scrolls down so row 15 is visible, and stays idempotent.
+        let search_target = vp
+            .scroll_to_search_match(15, 0)
+            .expect("annotations above search match should trigger scroll");
+        assert!(search_target > 0);
+        assert!(vp.is_row_visible(15, search_target));
+        assert_eq!(vp.scroll_to_search_match(15, search_target), None);
+
+        // Scrolling UP to row 12 from below stops before the 10-row annotation at row 9 (line 9).
+        let up_target = vp
+            .scroll_to_hunk(12, 30)
+            .expect("scrolling up to row 12 should move viewport");
+        assert!(vp.is_row_visible(12, up_target));
+        assert_eq!(vp.scroll_to_hunk(12, up_target), None);
     }
 }

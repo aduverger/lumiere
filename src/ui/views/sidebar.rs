@@ -180,7 +180,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
     if state.unviewed_only {
         title_spans.push(Span::styled(
             format!(
-                "· {}/{} unviewed ",
+                "· {}/{} ",
                 state.unviewed_file_count(),
                 state.file_diffs.len()
             ),

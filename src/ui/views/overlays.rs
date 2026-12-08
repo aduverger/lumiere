@@ -117,13 +117,15 @@ pub fn build_slots<'a, 'e>(
     slots
 }
 
+const MAX_INLINE_THREAD_ROWS: usize = 10;
+
 fn inline_thread_max_rows(
     visible_height: usize,
     file_level: bool,
     open_file_threads: usize,
     editor_height: Option<usize>,
 ) -> usize {
-    let base_cap = if file_level {
+    let viewport_cap = if file_level {
         (visible_height * 40 / 100 / open_file_threads.max(1)).max(6)
     } else {
         (visible_height * 60 / 100).max(6)
@@ -133,13 +135,13 @@ fn inline_thread_max_rows(
     match editor_height {
         Some(editor_h) => {
             let remaining_screen = visible_height.saturating_sub(editor_h);
-            base_cap
+            viewport_cap
                 .saturating_sub(editor_h)
-                .max(4)
+                .clamp(4, MAX_INLINE_THREAD_ROWS)
                 .min(remaining_screen)
                 .max(3)
         }
-        None => base_cap.max(3),
+        None => viewport_cap.clamp(3, MAX_INLINE_THREAD_ROWS),
     }
 }
 
@@ -586,7 +588,7 @@ mod tests {
 
         let without_editor = build_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
         assert_eq!(without_editor.len(), 1);
-        assert!(without_editor[0].height() <= visible_height * 40 / 100);
+        assert!(without_editor[0].height() <= MAX_INLINE_THREAD_ROWS);
 
         let editor = AnnotationEditor::for_thread(&thread);
         let with_editor = build_slots(
@@ -598,5 +600,44 @@ mod tests {
         assert_eq!(with_editor.len(), 2);
         let combined: usize = with_editor.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
+
+        // Tall viewports cap both file-level and line-level inline boxes at MAX_INLINE_THREAD_ROWS,
+        // while small viewports still scale below the ceiling.
+        let long_line_thread = Thread::new(
+            "src/app.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            None,
+            Comment::agent("line\n".repeat(40), "pi".to_string()),
+        );
+        let tall_line_ctx = SlotBuildCtx {
+            file_level: false,
+            visible_height: 60,
+            ..ctx
+        };
+        let tall_line_slots = build_slots(
+            std::slice::from_ref(&long_line_thread),
+            None,
+            &tall_line_ctx,
+            &width_for,
+        );
+        assert_eq!(tall_line_slots.len(), 1);
+        assert_eq!(tall_line_slots[0].height(), MAX_INLINE_THREAD_ROWS);
+
+        let small_line_ctx = SlotBuildCtx {
+            visible_height: 8,
+            ..tall_line_ctx
+        };
+        let small_line_slots = build_slots(
+            std::slice::from_ref(&long_line_thread),
+            None,
+            &small_line_ctx,
+            &width_for,
+        );
+        assert!(small_line_slots[0].height() < MAX_INLINE_THREAD_ROWS);
+        assert!(small_line_slots[0].height() <= small_line_ctx.visible_height);
     }
 }

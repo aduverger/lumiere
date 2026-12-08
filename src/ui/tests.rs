@@ -844,7 +844,8 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     assert_eq!(current_name(&app), "dir/x.rs");
     app.draw(&mut terminal).unwrap();
     let rendered = buffer_text(&terminal);
-    assert!(rendered.contains("4/5 unviewed"), "{rendered}");
+    assert!(rendered.contains("· 4/5 "), "{rendered}");
+    assert!(!rendered.contains("4/5 unviewed"), "{rendered}");
 
     // Mark `dir/x.rs` viewed (`Space`): advances to `dir/y.rs` without skipping it.
     app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
@@ -896,7 +897,8 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     let empty_rendered = buffer_text(&terminal);
-    assert!(empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
+    assert!(empty_rendered.contains("· 0/5 "), "{empty_rendered}");
+    assert!(!empty_rendered.contains("0/5 unviewed"), "{empty_rendered}");
     assert!(
         empty_rendered.contains("All files viewed"),
         "{empty_rendered}"
@@ -2008,4 +2010,91 @@ fn test_thread_view_from_unread_tab_switches_only_within_unread_batch() {
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(open_id(&app), unread_a);
+}
+
+#[test]
+fn test_hunk_and_search_navigation_scroll_past_annotations() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init", "-b", "main"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base = numbered_lines("line", 50);
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let updated = base
+        .replace("line 3\n", "first_hunk_change\n")
+        .replace("line 18\n", "second_hunk_target\n");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 120, 32); // viewport_height = 29
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    // Full-file view so row indices match line numbers: without annotations, line 18 fits at scroll 0.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.state.scroll = 0;
+
+    // Add a file-level annotation and an inline annotation on line 3 (20 visual rows total),
+    // pushing line 18 (row 17) completely off the bottom of the 29-row viewport at scroll 0.
+    let tall_note = "detailed comment\n".repeat(12);
+    app.state
+        .add_thread("a.rs".into(), AnnotationTarget::File, tall_note.clone());
+    app.state.add_thread(
+        "a.rs".into(),
+        AnnotationTarget::LineRange {
+            panel: crate::diff::DiffPanelFocus::New,
+            start_line: 3,
+            end_line: 3,
+        },
+        tall_note,
+    );
+
+    app.draw(&mut terminal).unwrap();
+    assert!(
+        !terminal_text(&terminal).contains("second_hunk_target"),
+        "annotations should push second hunk off-screen at scroll 0"
+    );
+
+    // Stepping with `]` lands on the second hunk (after stepping past the inline thread) and scrolls it into view.
+    while app.state.focused_hunk() != Some(1) {
+        app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    }
+    assert!(app.state.scroll > 0);
+    app.draw(&mut terminal).unwrap();
+    assert!(
+        terminal_text(&terminal).contains("second_hunk_target"),
+        "second hunk must be scrolled onto screen despite annotations"
+    );
+
+    // Search with `/` + `Enter` from scroll 0 (without pre-refreshing matches) scrolls match onto screen.
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('/'), KeyModifiers::NONE), screen);
+    for c in "second_hunk_target".chars() {
+        app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.state.scroll > 0);
+    app.draw(&mut terminal).unwrap();
+    assert!(
+        terminal_text(&terminal).contains("second_hunk_target"),
+        "`/` + Enter must scroll match onto screen despite annotations"
+    );
+
+    // `n` stepping from scroll 0 to a match displaced by annotations also scrolls it onto screen.
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('n'), KeyModifiers::NONE), screen);
+    assert!(app.state.scroll > 0);
+    app.draw(&mut terminal).unwrap();
+    assert!(
+        terminal_text(&terminal).contains("second_hunk_target"),
+        "`n` must scroll match onto screen despite annotations"
+    );
 }

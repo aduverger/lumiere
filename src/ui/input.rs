@@ -22,8 +22,8 @@ use crate::ui::coordinates::{
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::{help_initial_tab, help_sections};
 use crate::ui::state::{
-    adjust_scroll_for_hunk, adjust_scroll_to_line, is_child_path, thread_row_span, AppState,
-    DiffFocus, FocusedPanel, HunkThreads, LineSelectMode, PendingKey, SidebarItem,
+    is_child_path, thread_row_span, AppState, DiffFocus, FocusedPanel, HunkThreads, LineSelectMode,
+    PendingKey, SidebarItem,
 };
 use crate::ui::views::{
     ordered_threads_for_tab, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent,
@@ -572,7 +572,7 @@ impl App<'_> {
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.dirty = true;
                 if self.state.search_state.is_active() {
-                    self.handle_search_key(key);
+                    self.handle_search_key(key, term_size);
                     LoopAction::Continue
                 } else if self.annotation_editor.is_some()
                     && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
@@ -596,7 +596,7 @@ impl App<'_> {
         }
     }
 
-    fn handle_search_key(&mut self, key: KeyEvent) {
+    fn handle_search_key(&mut self, key: KeyEvent, term_size: Rect) {
         match key.code {
             KeyCode::Esc => {
                 self.state.search_state.cancel();
@@ -605,12 +605,13 @@ impl App<'_> {
             KeyCode::Enter => {
                 self.state.search_state.confirm();
                 if self.state.search_state.has_query() {
+                    self.state.update_search_matches();
                     if let Some(line) = self
                         .state
                         .search_state
                         .jump_to_first_match(self.state.scroll as usize)
                     {
-                        self.state.scroll = line.saturating_sub(5) as u16;
+                        self.scroll_to_search_row(line, term_size);
                     }
                 }
             }
@@ -732,7 +733,11 @@ impl App<'_> {
             row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
             self.set_notice("full file: the match is outside the hunks");
         }
-        self.state.scroll = self.clamp_scroll(row.unwrap_or(0), term_size);
+        if let Some(target_row) = row {
+            self.scroll_to_search_row(target_row, term_size);
+        } else {
+            self.state.scroll = 0;
+        }
         self.active_modal = None;
     }
 
@@ -1590,8 +1595,8 @@ impl App<'_> {
                     self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
                 }
             }
-            KeyCode::Char(']') => self.step_focus(true, visible_height, term_size),
-            KeyCode::Char('[') => self.step_focus(false, visible_height, term_size),
+            KeyCode::Char(']') => self.step_focus(true, term_size),
+            KeyCode::Char('[') => self.step_focus(false, term_size),
             _ => return false,
         }
         true
@@ -1656,16 +1661,12 @@ impl App<'_> {
             }
             KeyCode::Char('n') if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_next() {
-                    let target =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
-                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
+                    self.scroll_to_search_row(line, term_size);
                 }
             }
             KeyCode::Char('N') if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_prev() {
-                    let target =
-                        adjust_scroll_to_line(line, self.state.scroll, visible_height, usize::MAX);
-                    self.state.scroll = self.clamp_scroll(target as usize, term_size);
+                    self.scroll_to_search_row(line, term_size);
                 }
             }
             KeyCode::Char('?') => {
@@ -1724,9 +1725,9 @@ impl App<'_> {
             KeyCode::Enter => self.handle_enter_key(term_size),
             KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
             KeyCode::Char('v' | 'V') if self.state.focused_panel == FocusedPanel::DiffView => {
-                self.enter_line_select(visible_height, term_size);
+                self.enter_line_select(term_size);
             }
-            KeyCode::Char('m') => self.toggle_hunk_viewed(visible_height, term_size),
+            KeyCode::Char('m') => self.toggle_hunk_viewed(term_size),
             KeyCode::Char('i') => self.handle_comment_key(term_size),
             KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
                 self.handle_discard_draft_key();
@@ -1768,6 +1769,23 @@ impl App<'_> {
         LoopAction::Continue
     }
 
+    fn scroll_to_hunk_row(&mut self, row: usize, term_size: Rect) {
+        let current = self.state.scroll as usize;
+        if let Some(target) = self.diff_viewport(term_size).scroll_to_hunk(row, current) {
+            self.state.scroll = target.min(u16::MAX as usize) as u16;
+        }
+    }
+
+    fn scroll_to_search_row(&mut self, row: usize, term_size: Rect) {
+        let current = self.state.scroll as usize;
+        if let Some(target) = self
+            .diff_viewport(term_size)
+            .scroll_to_search_match(row, current)
+        {
+            self.state.scroll = target.min(u16::MAX as usize) as u16;
+        }
+    }
+
     fn scroll_to_line_select_row(&mut self, row: usize, term_size: Rect) {
         let current = self.state.scroll as usize;
         if let Some(target) = self.diff_viewport(term_size).scroll_to_row(row, current) {
@@ -1775,7 +1793,7 @@ impl App<'_> {
         }
     }
 
-    fn enter_line_select(&mut self, visible_height: usize, term_size: Rect) {
+    fn enter_line_select(&mut self, term_size: Rect) {
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
             return;
         };
@@ -1790,7 +1808,7 @@ impl App<'_> {
         }
 
         let scroll = self.state.scroll as usize;
-        let visible_end = scroll.saturating_add(visible_height.max(1));
+        let viewport = DiffViewport::new(&self.state, self.inline_editor(), term_size);
 
         let preferred = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => self
@@ -1798,7 +1816,7 @@ impl App<'_> {
                 .hunks_ref()
                 .get(*hunk_idx)
                 .copied()
-                .filter(|&row| row >= scroll && row < visible_end)
+                .filter(|&row| viewport.is_row_visible(row, scroll))
                 .map(|row| {
                     let panel = hunk_comment_lines(rows, row, self.state.diff_fullscreen)
                         .map_or(DiffPanelFocus::New, |(p, _, _)| p);
@@ -1810,7 +1828,8 @@ impl App<'_> {
                     .and_then(|thread| match thread.target {
                         AnnotationTarget::LineRange { panel, .. } => {
                             let (start_row, _) = thread_row_span(rows, &thread.target)?;
-                            (start_row >= scroll && start_row < visible_end)
+                            viewport
+                                .is_row_visible(start_row, scroll)
                                 .then_some((panel, start_row))
                         }
                         AnnotationTarget::File => None,
@@ -1826,9 +1845,9 @@ impl App<'_> {
         };
         let target_row = preferred.map_or_else(
             || {
-                scroll
-                    .saturating_add(visible_height / 2)
-                    .min(rows.len() - 1)
+                viewport
+                    .middle_visible_row(scroll)
+                    .unwrap_or_else(|| scroll.min(rows.len() - 1))
             },
             |(_, row)| row,
         );
@@ -2180,7 +2199,7 @@ impl App<'_> {
         }
     }
 
-    fn step_focus(&mut self, forward: bool, visible_height: usize, term_size: Rect) {
+    fn step_focus(&mut self, forward: bool, term_size: Rect) {
         if self.state.file_diffs.is_empty() {
             return;
         }
@@ -2239,13 +2258,7 @@ impl App<'_> {
         match chosen.focus {
             DiffFocus::Hunk(_) => {
                 if let Some(hunk_row) = chosen.anchor_row {
-                    let next_scroll = adjust_scroll_for_hunk(
-                        hunk_row,
-                        self.state.scroll,
-                        visible_height,
-                        usize::MAX,
-                    );
-                    self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+                    self.scroll_to_hunk_row(hunk_row, term_size);
                 }
             }
             DiffFocus::Thread(ref thread_id) => {
@@ -2260,7 +2273,7 @@ impl App<'_> {
         }
     }
 
-    fn toggle_hunk_viewed(&mut self, visible_height: usize, term_size: Rect) {
+    fn toggle_hunk_viewed(&mut self, term_size: Rect) {
         if self.state.focused_panel != FocusedPanel::DiffView || self.state.file_diffs.is_empty() {
             return;
         }
@@ -2274,9 +2287,7 @@ impl App<'_> {
         if now_viewed && hunk_idx + 1 < hunks.len() {
             let next = hunk_idx + 1;
             self.state.diff_focus = Some(DiffFocus::Hunk(next));
-            let next_scroll =
-                adjust_scroll_for_hunk(hunks[next], self.state.scroll, visible_height, usize::MAX);
-            self.state.scroll = self.clamp_scroll(next_scroll as usize, term_size);
+            self.scroll_to_hunk_row(hunks[next], term_size);
         }
     }
 
