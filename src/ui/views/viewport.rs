@@ -282,15 +282,13 @@ impl<'a> DiffViewport<'a> {
     }
 
     pub fn is_row_visible(&self, row: usize, current_scroll: usize) -> bool {
-        if self.viewport_height == 0 || row < current_scroll {
-            return false;
-        }
-        self.range_fits_at(
-            current_scroll,
-            row,
-            self.row_base_height(row),
-            self.viewport_height,
-        )
+        self.viewport_height > 0
+            && self.range_fits_at(
+                current_scroll,
+                row,
+                self.row_base_height(row),
+                self.viewport_height,
+            )
     }
 
     pub fn middle_visible_row(&self, current_scroll: usize) -> Option<usize> {
@@ -360,7 +358,12 @@ impl<'a> DiffViewport<'a> {
 
         let target = match self.visual_offset_from(current_scroll, row) {
             Some(offset) if current_scroll == 0 || offset >= top_margin => {
-                if self.range_fits_at(current_scroll, row, row_height, budget) {
+                let visual_bottom = self
+                    .file_slots_height
+                    .saturating_add(offset)
+                    .saturating_add(row_height)
+                    .saturating_add(self.context_count_at(current_scroll));
+                if visual_bottom <= budget {
                     return None;
                 }
                 self.fit_scroll_before(row, row_height, current_scroll, budget)
@@ -591,20 +594,14 @@ impl<'a> DiffViewport<'a> {
         anchor_height: usize,
         budget: usize,
     ) -> bool {
-        if end_row.saturating_sub(scroll) >= budget {
+        let Some(offset) = self.visual_offset_from(scroll, end_row) else {
             return false;
-        }
-        let mut used = self.file_slots_height + anchor_height;
-        if used > budget {
-            return false;
-        }
-        for row in scroll..end_row {
-            used += self.row_total_height(row);
-            if used > budget {
-                return false;
-            }
-        }
-        used + self.context_count_at(scroll) <= budget
+        };
+        self.file_slots_height
+            .saturating_add(offset)
+            .saturating_add(anchor_height)
+            .saturating_add(self.context_count_at(scroll))
+            <= budget
     }
 
     fn fit_scroll_before(
