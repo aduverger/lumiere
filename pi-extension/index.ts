@@ -865,7 +865,7 @@ function getLumiereArgumentCompletions(argumentPrefix: string) {
 			},
 		];
 	}
-	if (trimmed === "display" || trimmed.startsWith("display ")) {
+	if (trimmed.startsWith("display ")) {
 		const modePrefix = trimmed.slice("display".length).trimStart();
 		const matches = LUMIERE_DISPLAY_MODES.filter((mode) => mode.startsWith(modePrefix));
 		if (matches.length === 0) return null;

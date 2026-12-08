@@ -27,7 +27,7 @@ import { Type } from "typebox";
 export type LumiereDisplayMode = "natural" | "raw" | "off";
 
 export const LUMIERE_DISPLAY_MODES: readonly LumiereDisplayMode[] = ["natural", "raw", "off"];
-export const DEFAULT_DISPLAY_MODE: LumiereDisplayMode = "natural";
+const DEFAULT_DISPLAY_MODE: LumiereDisplayMode = "natural";
 export const LUMIERE_REVIEW_MESSAGE_TYPE = "lumiere-review";
 export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
@@ -42,13 +42,13 @@ const LINE_REF_PATTERN = /^(.+?)\s+(lines?\s+\d+(?:-\d+)?)\s+\((LEFT|RIGHT)\)$/;
 const REPLY_STDOUT_PATTERN = /^Replied to thread (\S+) on (.+?)\.?$/;
 const MAX_RAW_BODY_PREVIEW_LINES = 6;
 
-export interface ParsedThreadMeta {
+interface ParsedThreadMeta {
 	id: string;
 	filename: string;
 	location: string;
 }
 
-export interface LumiereReviewDetails {
+interface LumiereReviewDetails {
 	rawContent: string;
 	naturalMarkdown: string;
 	repoPath?: string;
@@ -66,7 +66,7 @@ export interface ParsedLumierePrompt {
 	threads: ParsedThreadMeta[];
 }
 
-export interface LumiereReplyDetails {
+interface LumiereReplyDetails {
 	threadId: string;
 	repo: string;
 	body: string;
@@ -149,6 +149,7 @@ export function formatNaturalReviewMarkdown(
 	let awaitingAnchorFence = false;
 	let inAnchorCode = false;
 	let afterBlankOrHeader = true;
+	let hasThreadInSection = false;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i];
@@ -183,12 +184,13 @@ export function formatNaturalReviewMarkdown(
 			}
 			out.push(`### ${repoMatch[1]}`);
 			afterBlankOrHeader = true;
+			hasThreadInSection = false;
 			continue;
 		}
 
 		const thread = parseThreadHeader(line);
 		if (thread) {
-			if (threads.length > 0) {
+			if (hasThreadInSection) {
 				if (out.length > 0 && out[out.length - 1] !== "") {
 					out.push("");
 				}
@@ -202,6 +204,7 @@ export function formatNaturalReviewMarkdown(
 			currentFile = thread.filename;
 			awaitingAnchorFence = true;
 			afterBlankOrHeader = true;
+			hasThreadInSection = true;
 			out.push(thread.naturalHeading);
 			continue;
 		}
@@ -290,9 +293,15 @@ export function isLumiereDisplayMode(value: string): value is LumiereDisplayMode
 	return value === "natural" || value === "raw" || value === "off";
 }
 
-export function nextDisplayMode(mode: LumiereDisplayMode): LumiereDisplayMode {
+function nextDisplayMode(mode: LumiereDisplayMode): LumiereDisplayMode {
 	const index = LUMIERE_DISPLAY_MODES.indexOf(mode);
 	return LUMIERE_DISPLAY_MODES[(index + 1) % LUMIERE_DISPLAY_MODES.length];
+}
+
+function toolBgToken(isPartial: boolean, isError: boolean): "toolPendingBg" | "toolErrorBg" | "toolSuccessBg" {
+	if (isPartial) return "toolPendingBg";
+	if (isError) return "toolErrorBg";
+	return "toolSuccessBg";
 }
 
 function getMessageText(content: string | Array<{ type: string; text?: string }>): string {
@@ -323,7 +332,7 @@ function parseLocationFromReplyStdout(stdout: string): string | undefined {
 }
 
 /**
- * Per-component line cache keyed by `(width, mode, expanded, revision)`.
+ * Per-component line cache keyed by `(width, mode, revision)`.
  * Returning the cached `string[]` reference lets `@earendil-works/pi-tui`'s
  * `renderChildLines()` skip copying lines across every ancestor container on scroll.
  */
@@ -331,7 +340,6 @@ abstract class CachedModeComponent implements Component {
 	private readonly getMode: () => LumiereDisplayMode;
 	private cachedWidth = -1;
 	private cachedMode: LumiereDisplayMode | undefined;
-	private cachedExpanded: boolean | undefined;
 	private cachedRevision = -1;
 	private cachedLines: string[] | undefined;
 	protected revision = 0;
@@ -340,8 +348,7 @@ abstract class CachedModeComponent implements Component {
 		this.getMode = getMode;
 	}
 
-	protected abstract isExpanded(): boolean;
-	protected abstract renderUncached(width: number, mode: LumiereDisplayMode, expanded: boolean): string[];
+	protected abstract renderUncached(width: number, mode: LumiereDisplayMode): string[];
 
 	protected markDirty(): void {
 		this.revision += 1;
@@ -354,20 +361,17 @@ abstract class CachedModeComponent implements Component {
 
 	render(width: number): string[] {
 		const mode = this.getMode();
-		const expanded = this.isExpanded();
 		if (
 			this.cachedLines !== undefined &&
 			this.cachedWidth === width &&
 			this.cachedMode === mode &&
-			this.cachedExpanded === expanded &&
 			this.cachedRevision === this.revision
 		) {
 			return this.cachedLines;
 		}
-		const lines = this.renderUncached(width, mode, expanded);
+		const lines = this.renderUncached(width, mode);
 		this.cachedWidth = width;
 		this.cachedMode = mode;
-		this.cachedExpanded = expanded;
 		this.cachedRevision = this.revision;
 		this.cachedLines = lines;
 		return lines;
@@ -377,7 +381,6 @@ abstract class CachedModeComponent implements Component {
 class LumiereReviewMessageComponent extends CachedModeComponent {
 	private readonly naturalMarkdown: string;
 	private readonly rawContent: string;
-	private readonly expanded: boolean;
 	private readonly outputPad: number;
 	private readonly theme: Theme;
 	private naturalMarkdownComponent: Markdown | undefined;
@@ -387,20 +390,14 @@ class LumiereReviewMessageComponent extends CachedModeComponent {
 		getMode: () => LumiereDisplayMode,
 		naturalMarkdown: string,
 		rawContent: string,
-		expanded: boolean,
 		outputPad: number,
 		theme: Theme,
 	) {
 		super(getMode);
 		this.naturalMarkdown = naturalMarkdown;
 		this.rawContent = rawContent;
-		this.expanded = expanded;
 		this.outputPad = outputPad;
 		this.theme = theme;
-	}
-
-	protected isExpanded(): boolean {
-		return this.expanded;
 	}
 
 	invalidate(): void {
@@ -497,10 +494,6 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		this.naturalBodyText = undefined;
 	}
 
-	protected isExpanded(): boolean {
-		return this.snapshot.expanded;
-	}
-
 	private renderNatural(width: number): string[] {
 		const { body, location, threadId, outputPad, theme } = this.snapshot;
 		const trimmedBody = body.trim();
@@ -524,9 +517,9 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		return container.render(width);
 	}
 
-	private renderRaw(width: number, expanded: boolean): string[] {
-		const { threadId, repo, body, isPartial, isError, outputPad, theme } = this.snapshot;
-		const bgToken = isPartial ? "toolPendingBg" : isError ? "toolErrorBg" : "toolSuccessBg";
+	private renderRaw(width: number): string[] {
+		const { threadId, repo, body, expanded, isPartial, isError, outputPad, theme } = this.snapshot;
+		const bgToken = toolBgToken(isPartial, isError);
 		const box = new Box(outputPad, isPartial ? 1 : 0, (text) => theme.bg(bgToken, text));
 		if (!isPartial) {
 			box.addChild(new Text("", 0, 0));
@@ -553,14 +546,14 @@ class LumiereReplyCallComponent extends CachedModeComponent {
 		return box.render(width);
 	}
 
-	protected renderUncached(width: number, mode: LumiereDisplayMode, expanded: boolean): string[] {
+	protected renderUncached(width: number, mode: LumiereDisplayMode): string[] {
 		if (mode === "off") {
 			return [];
 		}
 		if (mode === "natural") {
 			return this.renderNatural(width);
 		}
-		return this.renderRaw(width, expanded);
+		return this.renderRaw(width);
 	}
 }
 
@@ -568,7 +561,6 @@ interface ReplyResultSnapshot {
 	outputText: string;
 	isError: boolean;
 	isPartial: boolean;
-	expanded: boolean;
 	durationMs: number | undefined;
 	outputPad: number;
 	theme: Theme;
@@ -588,7 +580,6 @@ class LumiereReplyResultComponent extends CachedModeComponent {
 			prev.outputText === next.outputText &&
 			prev.isError === next.isError &&
 			prev.isPartial === next.isPartial &&
-			prev.expanded === next.expanded &&
 			prev.durationMs === next.durationMs &&
 			prev.outputPad === next.outputPad &&
 			prev.theme === next.theme
@@ -597,10 +588,6 @@ class LumiereReplyResultComponent extends CachedModeComponent {
 		}
 		this.snapshot = next;
 		this.markDirty();
-	}
-
-	protected isExpanded(): boolean {
-		return this.snapshot.expanded;
 	}
 
 	protected renderUncached(width: number, mode: LumiereDisplayMode): string[] {
@@ -621,7 +608,7 @@ class LumiereReplyResultComponent extends CachedModeComponent {
 			return [];
 		}
 
-		const bgToken = isPartial ? "toolPendingBg" : "toolSuccessBg";
+		const bgToken = toolBgToken(isPartial, false);
 		const box = new Box(outputPad, 0, (text) => theme.bg(bgToken, text));
 		const duration = formatDurationMs(durationMs);
 		const suffix = duration ? theme.fg("muted", ` (${duration})`) : "";
@@ -703,12 +690,8 @@ export function registerLumiereReviewDisplay(
 	};
 
 	const invalidateTranscript = () => {
-		for (const [key, invalidate] of messageInvalidators) {
-			try {
-				invalidate();
-			} catch {
-				messageInvalidators.delete(key);
-			}
+		for (const invalidate of messageInvalidators.values()) {
+			invalidate();
 		}
 		for (const [toolCallId, invalidate] of toolInvalidators) {
 			try {
@@ -780,7 +763,6 @@ export function registerLumiereReviewDisplay(
 				() => displayMode,
 				naturalMarkdown,
 				rawContent,
-				options.expanded,
 				options.outputPad,
 				theme,
 			);
@@ -885,7 +867,6 @@ export function registerLumiereReviewDisplay(
 				outputText: getToolResultText(result),
 				isError: context.isError,
 				isPartial: options.isPartial,
-				expanded: options.expanded,
 				durationMs: context.durationMs,
 				outputPad: context.outputPad,
 				theme,
