@@ -4,7 +4,9 @@ use tempfile::TempDir;
 
 use super::*;
 use crate::diff::LineStats;
-use crate::review::{diff_fingerprint, AnnotationTarget, Comment, ReviewTarget, ViewedFileState};
+use crate::review::{
+    diff_fingerprint, AnnotationTarget, Comment, CommentState, ReviewTarget, ViewedFileState,
+};
 
 fn make_file_diff(filename: &str) -> FileDiff {
     FileDiff::from_contents(filename.to_string(), String::new(), "content\n".to_string())
@@ -69,7 +71,7 @@ fn test_new_comments_are_queued_until_marked_sent() {
         "a.rs".to_string(),
         AnnotationTarget::File,
         "unfinished draft".to_string(),
-        crate::review::CommentState::Draft,
+        CommentState::Draft,
     );
 
     assert_eq!(state.queued_count(), 2);
@@ -105,6 +107,55 @@ fn test_new_comments_are_queued_until_marked_sent() {
     assert_eq!(state.mark_sent(None), 1);
     assert_eq!(state.mark_sent(None), 0);
     assert_eq!(state.draft_count(), 1);
+}
+
+#[test]
+fn test_promoting_and_sending_older_draft_advances_latest_comment_past_agent_reply() {
+    let mut state = AppState::new(vec![make_file_diff("a.rs")], None);
+    let (thread_id, _) =
+        state.add_thread("a.rs".to_string(), line_target(1), "initial".to_string());
+    state.mark_sent(None);
+    state.threads[0].comments[0].created_at = 50;
+
+    let draft_id = state
+        .add_reply_with_state(
+            &thread_id,
+            "draft question".to_string(),
+            CommentState::Draft,
+        )
+        .expect("draft reply");
+    state.threads[0]
+        .comments
+        .iter_mut()
+        .find(|comment| comment.id == draft_id)
+        .expect("draft comment")
+        .created_at = 100;
+
+    let mut reply = Comment::agent("earlier answer".to_string(), "agy".to_string());
+    reply.created_at = 200;
+    state.threads[0].add_agent_reply(reply);
+    assert_eq!(
+        state.threads[0]
+            .latest_comment()
+            .map(|comment| comment.body.as_str()),
+        Some("earlier answer")
+    );
+
+    state.update_comment(
+        &thread_id,
+        &draft_id,
+        "final question",
+        CommentState::Queued,
+    );
+    assert_eq!(state.mark_sent(Some((&thread_id, &draft_id))), 1);
+
+    let thread = &state.threads[0];
+    assert!(thread.awaiting_agent());
+    assert_eq!(
+        thread.latest_comment().map(|comment| comment.body.as_str()),
+        Some("final question")
+    );
+    assert!(thread.last_activity_at() > 200);
 }
 
 #[test]

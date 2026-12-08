@@ -85,6 +85,10 @@ impl Comment {
         self.state == CommentState::Sent
     }
 
+    pub fn touch(&mut self) {
+        self.created_at = now_seconds();
+    }
+
     #[cfg(feature = "jj")]
     pub fn format_time(&self) -> String {
         let ts = jiff::Timestamp::from_second(self.created_at as i64)
@@ -251,6 +255,7 @@ impl Thread {
         for comment in &mut self.comments {
             if comment.is_queued() && only.is_none_or(|id| id == comment.id) {
                 comment.state = CommentState::Sent;
+                comment.touch();
                 sent += 1;
             }
         }

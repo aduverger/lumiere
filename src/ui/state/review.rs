@@ -397,6 +397,9 @@ impl AppState {
             if let Some(comment) = thread.comments.iter_mut().find(|c| c.id == comment_id) {
                 body.clone_into(&mut comment.body);
                 comment.state = state;
+                if state != CommentState::Draft {
+                    comment.touch();
+                }
             }
             if state != CommentState::Draft {
                 thread.mark_read();
