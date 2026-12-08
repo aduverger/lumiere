@@ -40,6 +40,7 @@ const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
 const REPO_HEADER_PATTERN = /^# Repository: (.+?) \((.+)\)$/;
 const LINE_REF_PATTERN = /^(.+?)\s+(lines?\s+\d+(?:-\d+)?)\s+\((LEFT|RIGHT)\)$/;
 const REPLY_STDOUT_PATTERN = /^Replied to thread (\S+) on (.+?)\.?$/;
+const ANSI_STYLE_PATTERN = /\x1b\[[0-9;]*m/g;
 const MAX_RAW_BODY_PREVIEW_LINES = 6;
 
 interface ParsedThreadMeta {
@@ -324,6 +325,14 @@ function formatDurationMs(durationMs: number | undefined): string {
 	if (durationMs === undefined || !Number.isFinite(durationMs)) return "";
 	if (durationMs < 1000) return `${Math.round(durationMs)}ms`;
 	return `${(durationMs / 1000).toFixed(1)}s`;
+}
+
+function sanitizeCliOutput(raw: string): string {
+	return raw.replace(ANSI_STYLE_PATTERN, "").replace(/\r/g, "").trim();
+}
+
+function sanitizeCliError(raw: string): string {
+	return sanitizeCliOutput(raw).replace(/^error:\s*/i, "");
 }
 
 function parseLocationFromReplyStdout(stdout: string): string | undefined {
@@ -644,7 +653,6 @@ export function registerLumiereReviewDisplay(
 	let displayMode: LumiereDisplayMode = DEFAULT_DISPLAY_MODE;
 	let lastLumiereBin = defaultLumiereBin;
 	const threadLocations = new Map<string, string>();
-	const messageInvalidators = new Map<object, () => void>();
 	const toolInvalidators = new Map<string, () => void>();
 
 	const recordThreads = (threads: ParsedThreadMeta[] | undefined, lumiereBin?: string) => {
@@ -661,7 +669,6 @@ export function registerLumiereReviewDisplay(
 		displayMode = DEFAULT_DISPLAY_MODE;
 		lastLumiereBin = defaultLumiereBin;
 		threadLocations.clear();
-		messageInvalidators.clear();
 		toolInvalidators.clear();
 
 		for (const entry of ctx.sessionManager.getBranch()) {
@@ -690,9 +697,6 @@ export function registerLumiereReviewDisplay(
 	};
 
 	const invalidateTranscript = () => {
-		for (const invalidate of messageInvalidators.values()) {
-			invalidate();
-		}
 		for (const [toolCallId, invalidate] of toolInvalidators) {
 			try {
 				invalidate();
@@ -711,7 +715,6 @@ export function registerLumiereReviewDisplay(
 	});
 
 	pi.on("session_shutdown", () => {
-		messageInvalidators.clear();
 		toolInvalidators.clear();
 	});
 
@@ -759,15 +762,13 @@ export function registerLumiereReviewDisplay(
 			const rawContent = message.details?.rawContent ?? getMessageText(message.content);
 			const naturalMarkdown =
 				message.details?.naturalMarkdown ?? formatNaturalReviewMarkdown(rawContent).naturalMarkdown;
-			const component = new LumiereReviewMessageComponent(
+			return new LumiereReviewMessageComponent(
 				() => displayMode,
 				naturalMarkdown,
 				rawContent,
 				options.outputPad,
 				theme,
 			);
-			messageInvalidators.set(message, () => component.invalidate());
-			return component;
 		},
 	);
 
@@ -805,11 +806,11 @@ export function registerLumiereReviewDisplay(
 				`--body=${params.body}`,
 			];
 			const execResult = await pi.exec(bin, args, { cwd: ctx.cwd, signal });
-			const stdout = execResult.stdout.trim();
-			const stderr = execResult.stderr.trim();
+			const stdout = sanitizeCliOutput(execResult.stdout);
+			const stderr = sanitizeCliError(execResult.stderr);
 
 			if (execResult.code !== 0) {
-				const reason = stderr || stdout || `${bin} exited with status ${execResult.code}`;
+				const reason = stderr || sanitizeCliError(stdout) || `${bin} exited with status ${execResult.code}`;
 				throw new Error(reason);
 			}
 

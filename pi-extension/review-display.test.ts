@@ -224,11 +224,20 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	]);
 	assert.equal((toolResult.details as any).location, "src/ui/mod.rs:342-345");
 
-	// Non-zero exit throws a clear error.
-	nextExecResult = { code: 1, stdout: "", stderr: "thread missing is resolved\n", killed: false };
+	// Non-zero exit strips Lumiere's ANSI SGR escapes, `\r`, and `error:` prefix before throwing.
+	nextExecResult = {
+		code: 1,
+		stdout: "",
+		stderr: "\x1b[91m\rerror:\x1b[0m thread missing is resolved\n",
+		killed: false,
+	};
 	await assert.rejects(
 		() => registeredTool!.execute("call-err", { thread_id: "missing", body: "hi" }, undefined, undefined, fakeCtx as any),
-		/thread missing is resolved/,
+		(error: unknown) => {
+			assert.ok(error instanceof Error);
+			assert.equal(error.message, "thread missing is resolved");
+			return true;
+		},
 	);
 
 	// Render custom review message across modes & check O(1) cache reference identity.
