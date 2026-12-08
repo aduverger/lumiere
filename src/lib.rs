@@ -144,6 +144,13 @@ fn run_thread_action(
                     buffer
                 }
             };
+            let author = author
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| {
+                    review::agent::detect_calling_agent()
+                        .unwrap_or("agent")
+                        .to_string()
+                });
             thread_cli::reply(&repositories, &thread_id, &body, &author)
         }
     };

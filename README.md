@@ -180,7 +180,7 @@ Select lines with `v` or the mouse, or focus a hunk with `[` / `]`. With neither
 | `Shift+Enter`, `Ctrl+J` | Insert a new line |
 | `s` | Send all queued comments together as one message |
 | `x` | Resolve or reopen a thread (replying to a resolved thread reopens it) |
-| `I` | Open the threads list (`x` resolves, `r` toggles resolved threads) |
+| `I` | Open the threads inbox (`Open` / `Unread` / `Resolved` tabs, `m` toggles read/unread, `x` resolves) |
 | `A` | Pick which coding agent to attach to (or `none`) |
 
 <table>

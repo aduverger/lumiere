@@ -376,6 +376,7 @@ impl AppState {
             let thread = threads.iter_mut().find(|thread| thread.id == thread_id)?;
             thread.comments.push(comment.clone());
             thread.resolved = false;
+            thread.mark_read();
             Some(())
         })?;
         self.reconcile_diff_focus();
@@ -390,14 +391,18 @@ impl AppState {
         state: CommentState,
     ) {
         self.change_threads(|threads| {
-            let comment = threads
-                .iter_mut()
-                .filter(|thread| thread.id == thread_id)
-                .flat_map(|thread| thread.comments.iter_mut())
-                .find(|comment| comment.id == comment_id);
-            if let Some(comment) = comment {
+            let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) else {
+                return;
+            };
+            if let Some(comment) = thread.comments.iter_mut().find(|c| c.id == comment_id) {
                 body.clone_into(&mut comment.body);
                 comment.state = state;
+                if state != CommentState::Draft {
+                    comment.touch();
+                }
+            }
+            if state != CommentState::Draft {
+                thread.mark_read();
             }
         });
     }
@@ -421,9 +426,58 @@ impl AppState {
         self.change_threads(|threads| {
             if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
                 thread.resolved = !thread.resolved;
+                if thread.resolved {
+                    thread.mark_read();
+                }
             }
         });
         self.reconcile_diff_focus();
+    }
+
+    pub fn unread_thread_count(&self) -> usize {
+        self.threads
+            .iter()
+            .filter(|thread| thread.has_unread())
+            .count()
+    }
+
+    pub fn mark_thread_read(&mut self, thread_id: &str) -> bool {
+        if self
+            .thread_by_id(thread_id)
+            .is_none_or(|thread| !thread.comments.iter().any(|comment| comment.unread))
+        {
+            return false;
+        }
+        self.change_threads(|threads| {
+            threads
+                .iter_mut()
+                .find(|thread| thread.id == thread_id)
+                .is_some_and(Thread::mark_read)
+        })
+    }
+
+    pub fn toggle_thread_read(&mut self, thread_id: &str) -> Option<bool> {
+        let should_mark_read = {
+            let thread = self.thread_by_id(thread_id)?;
+            if thread.has_unread() {
+                true
+            } else if !thread.resolved && thread.has_agent_reply() {
+                false
+            } else {
+                return None;
+            }
+        };
+        let changed = self.change_threads(|threads| {
+            let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) else {
+                return false;
+            };
+            if should_mark_read {
+                thread.mark_read()
+            } else {
+                thread.mark_latest_agent_unread()
+            }
+        });
+        changed.then_some(!should_mark_read)
     }
 
     pub fn draft_count(&self) -> usize {

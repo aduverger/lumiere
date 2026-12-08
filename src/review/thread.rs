@@ -44,6 +44,8 @@ pub struct Comment {
     pub body: String,
     pub created_at: u64,
     pub state: CommentState,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub unread: bool,
 }
 
 impl Comment {
@@ -55,6 +57,7 @@ impl Comment {
             body,
             created_at: now_seconds(),
             state,
+            unread: false,
         }
     }
 
@@ -66,6 +69,7 @@ impl Comment {
             body,
             created_at: now_seconds(),
             state: CommentState::Sent,
+            unread: true,
         }
     }
 
@@ -79,6 +83,10 @@ impl Comment {
 
     pub fn is_sent(&self) -> bool {
         self.state == CommentState::Sent
+    }
+
+    pub fn touch(&mut self) {
+        self.created_at = now_seconds();
     }
 
     #[cfg(feature = "jj")]
@@ -166,6 +174,56 @@ impl Thread {
                 .is_some_and(|comment| comment.author == Author::Human)
     }
 
+    pub fn has_unread(&self) -> bool {
+        !self.resolved && self.comments.iter().any(|comment| comment.unread)
+    }
+
+    pub fn has_agent_reply(&self) -> bool {
+        self.comments
+            .iter()
+            .any(|comment| comment.author == Author::Agent)
+    }
+
+    pub fn latest_comment(&self) -> Option<&Comment> {
+        self.comments
+            .iter()
+            .max_by_key(|comment| comment.created_at)
+    }
+
+    pub fn last_activity_at(&self) -> u64 {
+        self.latest_comment()
+            .map_or(self.created_at, |comment| comment.created_at)
+    }
+
+    pub fn mark_read(&mut self) -> bool {
+        let mut changed = false;
+        for comment in &mut self.comments {
+            if comment.unread {
+                comment.unread = false;
+                changed = true;
+            }
+        }
+        changed
+    }
+
+    pub fn mark_latest_agent_unread(&mut self) -> bool {
+        if self.resolved {
+            return false;
+        }
+        if let Some(comment) = self
+            .comments
+            .iter_mut()
+            .rev()
+            .find(|comment| comment.author == Author::Agent)
+        {
+            if !comment.unread {
+                comment.unread = true;
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn editable_comment(&self) -> Option<&Comment> {
         self.comments.last().filter(|comment| !comment.is_sent())
     }
@@ -197,6 +255,7 @@ impl Thread {
         for comment in &mut self.comments {
             if comment.is_queued() && only.is_none_or(|id| id == comment.id) {
                 comment.state = CommentState::Sent;
+                comment.touch();
                 sent += 1;
             }
         }
@@ -703,5 +762,46 @@ fn delta() -> Option<i32> {
                 .map(|c| (c.body.as_str(), c.state)),
             Some(("wip", CommentState::Draft))
         );
+    }
+
+    #[test]
+    fn test_unread_defaults_backwards_compat_and_toggle_helpers() {
+        let legacy_json = r#"{
+            "id": "abc12345",
+            "author": "agent",
+            "author_name": "pi",
+            "body": "old reply",
+            "created_at": 100,
+            "state": "sent"
+        }"#;
+        let legacy: Comment = serde_json::from_str(legacy_json).unwrap();
+        assert!(!legacy.unread);
+
+        let human = Comment::human("question".to_string(), CommentState::Sent);
+        assert!(!human.unread);
+        assert!(!serde_json::to_string(&human).unwrap().contains("unread"));
+
+        let agent = Comment::agent("answer".to_string(), "agy".to_string());
+        assert!(agent.unread);
+        assert!(serde_json::to_string(&agent)
+            .unwrap()
+            .contains("\"unread\":true"));
+
+        let mut thread = Thread::new("a.rs".to_string(), AnnotationTarget::File, None, human);
+        assert!(!thread.has_unread());
+        assert!(!thread.mark_latest_agent_unread());
+
+        thread.add_agent_reply(agent);
+        assert!(thread.has_unread());
+        assert!(thread.mark_read());
+        assert!(!thread.has_unread());
+        assert!(!thread.mark_read());
+
+        assert!(thread.mark_latest_agent_unread());
+        assert!(thread.has_unread());
+
+        thread.resolved = true;
+        assert!(!thread.has_unread());
+        assert!(!thread.mark_latest_agent_unread());
     }
 }

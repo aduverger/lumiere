@@ -200,7 +200,6 @@ pub struct App<'a> {
     pub pending_watch_event: Option<WatchEvent>,
     pub pending_events: VecDeque<Event>,
     pub send_annotations_on_exit: bool,
-    pub show_resolved_threads: bool,
     pub watch_handle: Option<WatchHandle>,
     pub watch_rx: Option<Receiver<WatchEvent>>,
     pub stats_tx: Sender<StatsUpdate>,
@@ -291,7 +290,6 @@ impl<'a> App<'a> {
             pending_watch_event: None,
             pending_events: VecDeque::new(),
             send_annotations_on_exit: false,
-            show_resolved_threads: false,
             watch_handle,
             watch_rx,
             stats_tx,
@@ -505,6 +503,13 @@ impl<'a> App<'a> {
             .state
             .reload_review_if_changed(Some(self.backend), self.pr_info.is_none())
         {
+            if let Some(Modal {
+                content: ModalContent::ThreadView(view),
+            }) = self.active_modal.as_ref()
+            {
+                let open_id = view.thread_id.clone();
+                self.state.mark_thread_read(&open_id);
+            }
             self.dirty = true;
         }
 
@@ -557,7 +562,6 @@ impl<'a> App<'a> {
             &self.state,
             &mut self.active_modal,
             &mut self.annotation_editor,
-            self.show_resolved_threads,
         ) {
             self.dirty = true;
         }
@@ -611,6 +615,7 @@ impl<'a> App<'a> {
             agent: &agent_label,
             queued_comments: self.queued_total(),
             draft_comments: self.draft_total(),
+            unread_threads: self.state.unread_thread_count(),
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
         };
 

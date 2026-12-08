@@ -11,6 +11,7 @@ pub struct ReviewStatus<'a> {
     pub agent: &'a str,
     pub queued_comments: usize,
     pub draft_comments: usize,
+    pub unread_threads: usize,
     pub notice: Option<&'a str>,
 }
 
@@ -372,6 +373,12 @@ fn footer_left_chrome<'a>(
             Style::default().fg(t.ui.text_secondary).bg(bg),
         ));
     }
+    if data.review.unread_threads > 0 {
+        suffix.push(Span::styled(
+            format!(" · {} unread", data.review.unread_threads),
+            Style::default().fg(t.ui.accent).bg(bg),
+        ));
+    }
     (prefix, suffix)
 }
 
@@ -476,6 +483,7 @@ mod tests {
             agent: "no agent",
             queued_comments: 0,
             draft_comments: 0,
+            unread_threads: 0,
             notice: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
@@ -523,6 +531,7 @@ mod tests {
             agent: "pi idle",
             queued_comments: 0,
             draft_comments: 0,
+            unread_threads: 0,
             notice: Some("saved"),
         };
 
@@ -633,6 +642,7 @@ mod tests {
             100,
         );
         assert!(!unselected.contains("i comment · y copy · esc clear"));
+        assert!(!unselected.contains("unread"));
         assert!(unselected.contains("n/N navigate"));
     }
 }

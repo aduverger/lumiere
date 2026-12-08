@@ -13,14 +13,15 @@ use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::markdown::{render_code_snippet, render_comment_rows, truncate_with_ellipsis};
 use crate::ui::theme;
-use crate::ui::views::modal::ModalResult;
+use crate::ui::views::modal::{ModalResult, ThreadsTab};
 
 const MAX_ANCHOR_PREVIEW_LINES: usize = 8;
 
 pub struct ThreadViewState {
     pub thread_id: String,
     pub tab_width: usize,
-    pub return_to_list: bool,
+    pub return_to_tab: Option<ThreadsTab>,
+    pub unread_queue: Vec<String>,
     pub scroll: usize,
     pub pinned_to_bottom: bool,
     pub last_max_scroll: Cell<usize>,
@@ -30,11 +31,12 @@ pub struct ThreadViewState {
 }
 
 impl ThreadViewState {
-    pub fn new(thread_id: String, tab_width: usize, return_to_list: bool) -> Self {
+    pub fn new(thread_id: String, tab_width: usize, return_to_tab: Option<ThreadsTab>) -> Self {
         Self {
             thread_id,
             tab_width,
-            return_to_list,
+            return_to_tab,
+            unread_queue: Vec::new(),
             scroll: 0,
             pinned_to_bottom: true,
             last_max_scroll: Cell::new(0),
@@ -108,6 +110,14 @@ impl ThreadViewState {
                 self.pinned_to_bottom = true;
                 None
             }
+            KeyCode::Char('[') => Some(ModalResult::ThreadSwitch {
+                thread_id: self.thread_id.clone(),
+                forward: false,
+            }),
+            KeyCode::Char(']') => Some(ModalResult::ThreadSwitch {
+                thread_id: self.thread_id.clone(),
+                forward: true,
+            }),
             KeyCode::Char('i') | KeyCode::Enter => Some(ModalResult::ThreadReply {
                 thread_id: self.thread_id.clone(),
             }),
@@ -142,7 +152,7 @@ impl ThreadViewState {
         thread: &Thread,
         docked_editor: Option<&AnnotationEditor>,
         t: &theme::Theme,
-    ) -> (Rect, Option<Rect>) {
+    ) -> Rect {
         if let Some(ed) = docked_editor {
             let max_editor_h = (inner.height / 2)
                 .max(4)
@@ -155,18 +165,14 @@ impl ThreadViewState {
             ed.render_inline(frame, chunks[1], t.ui.border_focused, t.ui.bg, false);
             self.last_editor_rect.set(Some(chunks[1]));
             self.last_reply_box_rect.set(None);
-            return (chunks[0], None);
+            return chunks[0];
         }
 
         self.last_editor_rect.set(None);
-        if inner.height >= 5 && inner.width >= 8 {
+        if inner.height >= 4 && inner.width >= 8 {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(3),
-                    Constraint::Length(1),
-                ])
+                .constraints([Constraint::Min(1), Constraint::Length(3)])
                 .split(inner);
             render_reply_placeholder(
                 frame,
@@ -174,14 +180,10 @@ impl ThreadViewState {
                 thread.editable_comment().map(|comment| comment.state),
             );
             self.last_reply_box_rect.set(Some(chunks[1]));
-            (chunks[0], Some(chunks[2]))
+            chunks[0]
         } else {
             self.last_reply_box_rect.set(None);
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(inner);
-            (chunks[0], Some(chunks[1]))
+            inner
         }
     }
 
@@ -282,8 +284,7 @@ impl ThreadViewState {
         }
 
         let docked_editor = editor.filter(|e| e.thread_id.as_deref() == Some(thread.id.as_str()));
-        let (comments_area, footer_area) =
-            self.render_bottom_chrome(frame, inner, thread, docked_editor, t);
+        let comments_area = self.render_bottom_chrome(frame, inner, thread, docked_editor, t);
 
         let text_width = comments_area.width.saturating_sub(5).max(1) as usize;
         let edited_comment_id = docked_editor.and_then(|e| e.comment_id.as_deref());
@@ -325,36 +326,7 @@ impl ThreadViewState {
             let mut scrollbar_state = ScrollbarState::new(max_scroll).position(effective_scroll);
             frame.render_stateful_widget(scrollbar, comments_area, &mut scrollbar_state);
         }
-
-        if let Some(footer_area) = footer_area {
-            render_thread_footer(frame, footer_area, thread.resolved, t);
-        }
     }
-}
-
-fn render_thread_footer(frame: &mut Frame, footer_area: Rect, resolved: bool, t: &theme::Theme) {
-    let sep = Span::styled("│  ", Style::default().fg(t.ui.border));
-    let muted = Style::default().fg(t.ui.text_muted);
-    let footer_text = Line::from(vec![
-        Span::styled("j/k", muted),
-        Span::styled(" scroll  ", muted),
-        sep.clone(),
-        Span::styled("i/enter", muted),
-        Span::styled(" reply  ", muted),
-        sep.clone(),
-        Span::styled("x", muted),
-        Span::styled(if resolved { " reopen  " } else { " resolve  " }, muted),
-        sep.clone(),
-        Span::styled("g", muted),
-        Span::styled(" jump  ", muted),
-        sep,
-        Span::styled("esc", muted),
-        Span::styled(" close", muted),
-    ]);
-    frame.render_widget(
-        Paragraph::new(footer_text).alignment(Alignment::Center),
-        footer_area,
-    );
 }
 
 fn build_title_line(thread: &Thread, max_width: usize, t: &theme::Theme) -> Line<'static> {

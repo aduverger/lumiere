@@ -124,7 +124,7 @@ pub fn render_comment_rows(
     let width = width.max(1);
     let name_color = match comment.author {
         Author::Human => t.ui.accent,
-        Author::Agent => t.ui.added,
+        Author::Agent => t.agent_color(&comment.author_name),
     };
     let body_color = t.ui.text_primary;
     let muted = Style::default().fg(t.ui.text_muted);
@@ -1132,5 +1132,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn test_comment_header_uses_harness_color_for_agent_replies() {
+        let t = theme::Theme::lumiere_dark();
+        let comment = Comment::agent("looks good".to_string(), "agy".to_string());
+        let rows = render_comment_rows(&comment, "src/a.rs", 40, 4, &t);
+        assert_eq!(rows[0][0].content, "agy");
+        assert_eq!(rows[0][0].style.fg, Some(t.agent_color("agy")));
+        assert_ne!(rows[0][0].style.fg, Some(t.ui.added));
     }
 }

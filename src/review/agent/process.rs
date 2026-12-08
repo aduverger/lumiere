@@ -12,8 +12,8 @@ const KNOWN_AGENTS: &[(&str, &str, bool)] = &[
     ("pi-coding-agent", "pi", true),
     ("claude", "claude-code", false),
     ("claude-code", "claude-code", true),
-    ("agy", "antigravity", false),
-    ("antigravity", "antigravity", true),
+    ("agy", "agy", false),
+    ("antigravity", "agy", true),
     ("codex", "codex", true),
     ("opencode", "opencode", true),
     ("hermes", "hermes", true),
@@ -30,6 +30,10 @@ pub(super) fn canonical_agent_name(raw: &str) -> Option<&'static str> {
     KNOWN_AGENTS
         .iter()
         .find_map(|(alias, canonical, _)| (*alias == base).then_some(*canonical))
+}
+
+pub(super) fn detect_calling_agent() -> Option<&'static str> {
+    ProcessSnapshot::capture().ancestor_agent(std::process::id())
 }
 
 fn canonical_package_dir_name(component: &str) -> Option<&'static str> {
@@ -275,6 +279,25 @@ impl ProcessSnapshot {
         None
     }
 
+    pub fn ancestor_agent(&self, start_pid: u32) -> Option<&'static str> {
+        let by_pid: HashMap<u32, &ProcessEntry> = self
+            .entries
+            .iter()
+            .map(|entry| (entry.pid, entry))
+            .collect();
+        let mut visited = HashSet::from([start_pid]);
+        let mut current = by_pid.get(&start_pid).map(|entry| entry.ppid)?;
+
+        while current > 0 && visited.insert(current) {
+            let entry = by_pid.get(&current)?;
+            if let Some(agent) = agent_from_cmdline(&entry.args) {
+                return Some(agent);
+            }
+            current = entry.ppid;
+        }
+        None
+    }
+
     fn descendant_pids(&self, root_pid: u32) -> HashSet<u32> {
         let mut pids = HashSet::from([root_pid]);
         loop {
@@ -463,6 +486,26 @@ mod tests {
         // Fallback by PID tree when TTY is absent.
         assert_eq!(snapshot.foreground_agent(Some(300), None), Some("codex"));
         assert_eq!(snapshot.foreground_agent(Some(200), None), None);
+
+        // Ancestor walk detects the calling harness through intermediate shells.
+        assert_eq!(snapshot.ancestor_agent(121), Some("pi"));
+        assert_eq!(snapshot.ancestor_agent(410), None);
+        assert_eq!(snapshot.ancestor_agent(999), None);
+
+        let nested = ProcessSnapshot::parse(
+            "\
+   1      0 pts/0    Ss+  claude --resume
+  10      1 pts/0    S+   /bin/bash -c lumiere thread reply
+  11     10 pts/0    R+   lumiere thread reply 1a2b --body ok
+  20     10 pts/0    Sl+  agy --session test
+  30     20 pts/0    S+   /bin/bash -c lumiere thread reply
+  40     30 pts/0    R+   lumiere thread reply 1a2b --body ok
+  50     50 pts/1    S    self-cycle
+",
+        );
+        assert_eq!(nested.ancestor_agent(11), Some("claude-code"));
+        assert_eq!(nested.ancestor_agent(40), Some("agy"));
+        assert_eq!(nested.ancestor_agent(50), None);
     }
 
     #[test]

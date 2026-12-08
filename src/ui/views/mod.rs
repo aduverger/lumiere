@@ -9,5 +9,7 @@ pub mod viewport;
 
 pub use diff::{render_diff, render_empty_state, DiffRenderInput, DiffRenderOutput};
 pub use footer::{truncate_path, ReviewStatus};
-pub use modal::{FilePickerItem, Modal, ModalContent, ModalResult};
+pub use modal::{
+    ordered_threads_for_tab, FilePickerItem, Modal, ModalContent, ModalResult, ThreadsTab,
+};
 pub use viewport::{DiffPaneGeometry, DiffViewport};
