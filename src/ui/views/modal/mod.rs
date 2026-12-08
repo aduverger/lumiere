@@ -6,7 +6,7 @@ use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKi
 use ratatui::{
     prelude::*,
     widgets::{
-        Block, BorderType, Borders, Clear, List, ListItem, Paragraph, Scrollbar,
+        Block, BorderType, Borders, Clear, List, ListItem, Padding, Paragraph, Scrollbar,
         ScrollbarOrientation, ScrollbarState,
     },
 };
@@ -109,7 +109,7 @@ pub enum ModalResult {
 }
 
 const KEYBINDINGS_GAP: &str = "   ";
-const KEYBINDINGS_CHROME_ROWS: u16 = 2;
+const KEYBINDINGS_CHROME_ROWS: u16 = 3;
 
 fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
     sections
@@ -134,7 +134,7 @@ fn keybindings_tab_bar_width(sections: &[KeyBindSection]) -> usize {
         .map(|section| section.title.chars().count() + 2)
         .sum();
     let gaps = sections.len().saturating_sub(1);
-    tabs_width + gaps + 2
+    tabs_width + gaps
 }
 
 pub(super) fn rounded_block(title: &str) -> Block<'static> {
@@ -743,7 +743,7 @@ fn render_keybindings(
     scroll: u16,
 ) {
     let t = theme::get();
-    let block = rounded_block(title);
+    let block = rounded_block(title).padding(Padding::new(1, 1, 0, 1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
@@ -761,14 +761,14 @@ fn render_keybindings(
         .split(inner);
     let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[2]);
 
-    let mut tab_spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut tab_spans: Vec<Span<'static>> = Vec::with_capacity(sections.len() * 2);
     for (i, section) in sections.iter().enumerate() {
         if i > 0 {
             tab_spans.push(Span::raw(" "));
         }
         let style = if i == active_tab {
             Style::default()
-                .fg(t.ui.accent)
+                .fg(t.ui.text_primary)
                 .bg(t.ui.selection_bg)
                 .bold()
         } else {
@@ -1548,9 +1548,15 @@ mod tests {
         let bar = buf.cell((sel_x, sel_y)).unwrap();
         assert_eq!(bar.fg, t.ui.accent);
         assert_eq!(bar.bg, t.ui.selection_bg);
+        assert_eq!(buf.cell((sel_x - 1, sel_y)).unwrap().symbol(), " ");
         let dot = buf.cell((sel_x + 1, sel_y)).unwrap();
         assert_eq!(dot.symbol(), "●");
         assert_eq!(dot.fg, t.ui.accent);
+
+        let open_tab_cell = buf.cell((sel_x + 1, sel_y - 2)).unwrap();
+        assert_eq!(open_tab_cell.symbol(), "O");
+        assert_eq!(open_tab_cell.fg, t.ui.text_primary);
+        assert_eq!(open_tab_cell.bg, t.ui.selection_bg);
 
         let bottom_row: String = (0..100u16)
             .map(|x| buf.cell((x, sel_y + 1)).unwrap().symbol())

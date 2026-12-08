@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
 };
 
 use crate::diff::DiffPanelFocus;
@@ -15,7 +15,7 @@ use crate::ui::views::modal::{rounded_block, ModalResult};
 
 const CARD_HEIGHT: usize = 2;
 const CARD_STRIDE: usize = 3;
-const CHROME_ROWS: u16 = 2;
+const CHROME_ROWS: u16 = 3;
 const MAX_DEFAULT_CARDS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,9 +74,9 @@ impl ThreadsTab {
 
     pub fn empty_message(self) -> &'static str {
         match self {
-            Self::Open => "  No open threads",
-            Self::Unread => "  All caught up — no unread replies",
-            Self::Resolved => "  No resolved threads",
+            Self::Open => " No open threads",
+            Self::Unread => " All caught up — no unread replies",
+            Self::Resolved => " No resolved threads",
         }
     }
 }
@@ -278,7 +278,7 @@ impl ThreadsListState {
 
     pub fn render(&self, frame: &mut Frame, area: Rect, threads: &[Thread]) {
         let t = theme::get();
-        let block = rounded_block("Threads");
+        let block = rounded_block("Threads").padding(Padding::new(1, 1, 0, 1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
@@ -397,7 +397,7 @@ fn render_tab_bar(
     threads: &[Thread],
     t: &Theme,
 ) {
-    let mut spans: Vec<Span<'static>> = vec![Span::raw(" ")];
+    let mut spans: Vec<Span<'static>> = Vec::with_capacity(ThreadsTab::ALL.len() * 2);
     for (idx, tab) in ThreadsTab::ALL.iter().copied().enumerate() {
         if idx > 0 {
             spans.push(Span::raw(" "));
@@ -406,7 +406,7 @@ fn render_tab_bar(
         let label = format!(" {} ({count}) ", tab.label());
         let style = if tab == active_tab {
             Style::default()
-                .fg(t.ui.accent)
+                .fg(t.ui.text_primary)
                 .bg(t.ui.selection_bg)
                 .bold()
         } else if tab == ThreadsTab::Unread && count > 0 {
