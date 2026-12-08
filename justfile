@@ -47,3 +47,15 @@ fix:
 # Run Gungraun micro-benchmarks
 bench:
     cargo bench --locked --bench core
+
+# Run Pi extension typecheck, tests, build, and package verification
+pi-check:
+    npm --prefix pi-extension run check
+
+# Dry-run npm pack and verify Pi extension package contents
+pi-pack-check:
+    npm --prefix pi-extension run pack:check
+
+# Release @aduverger/pi-lumiere independently to npm (e.g. `just pi-release 0.1.1` or `just pi-release 0.2.0-rc.1 next`)
+pi-release version npm_tag="latest":
+    bash pi-extension/scripts/release.sh "{{version}}" "{{npm_tag}}"

@@ -230,10 +230,19 @@ lumiere diff origin/main...-
 
 ### `pi` command (`/lumiere`)
 
-[`pi-extension/`](pi-extension/) adds `/lumiere` to [pi](https://github.com/earendil-works/pi). Symlink it once from a checkout and run `/reload` in pi:
+[`@aduverger/pi-lumiere`](pi-extension/) adds `/lumiere` to [pi](https://github.com/earendil-works/pi). Install it from npm:
 
 ```bash
-ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
+pi install npm:@aduverger/pi-lumiere
+```
+
+Or install from a local checkout:
+
+```bash
+cd pi-extension
+npm install
+npm run build
+pi install .
 ```
 
 ```text
@@ -246,7 +255,7 @@ ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
 - **Elsewhere:** suspends pi while Lumiere owns the terminal. Press `s` and `Enter` to send comments back, or `q` to cancel.
 - **Transcript display (`natural` by default):** strips Lumiere CLI boilerplate from incoming review prompts and renders agent replies via the `lumiere_reply` tool as normal assistant Markdown. Switch anytime with `/lumiere display` (cycles `natural` -> `raw` -> `off`).
 
-Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. Keep the extension and binary on the same version.
+Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. Keep both Lumiere and `@aduverger/pi-lumiere` up to date.
 
 ### Keybindings & settings
 

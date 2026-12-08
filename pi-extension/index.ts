@@ -422,11 +422,12 @@ async function detectZellij(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 
 					const newPaneId = split.stdout.trim();
 					const match = /^terminal_(\d+)$/.exec(newPaneId);
-					if (!match) {
+					const paneNum = match?.[1];
+					if (!paneNum) {
 						return { status: null, error: "zellij action new-pane did not return a pane ID" };
 					}
 					await ctx.pi.exec("zellij", ["action", "toggle-fullscreen", "-p", newPaneId]);
-					return { id: match[1] };
+					return { id: paneNum };
 				},
 				isAlive: async (paneNumStr) => {
 					const newPaneNum = Number.parseInt(paneNumStr, 10);
@@ -685,7 +686,7 @@ async function detectIterm2(pi: ExtensionAPI): Promise<DetectedMux | undefined> 
 		target: sessionId,
 		runSplit: (ctx) =>
 			runScriptSplit(ctx, {
-				scriptOptions: { cwd: ctx.cwd, path: process.env.PATH },
+				scriptOptions: process.env.PATH ? { cwd: ctx.cwd, path: process.env.PATH } : { cwd: ctx.cwd },
 				open: async (scriptPath) => {
 					const splitCommand = `/bin/sh ${iterm2QuoteCommandArg(scriptPath)}`;
 					const split = await ctx.pi.exec("osascript", [
