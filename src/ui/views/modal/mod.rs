@@ -109,7 +109,7 @@ pub enum ModalResult {
 }
 
 const KEYBINDINGS_GAP: &str = "   ";
-const KEYBINDINGS_CHROME_ROWS: u16 = 3;
+const KEYBINDINGS_CHROME_ROWS: u16 = 4;
 
 fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
     sections
@@ -747,7 +747,7 @@ fn render_keybindings(
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
-    if inner.height < 3 || inner.width == 0 {
+    if inner.height < 4 || inner.width == 0 {
         return;
     }
 
@@ -756,10 +756,11 @@ fn render_keybindings(
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
+            Constraint::Length(1),
             Constraint::Min(1),
         ])
         .split(inner);
-    let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[2]);
+    let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[3]);
 
     let mut tab_spans: Vec<Span<'static>> = Vec::with_capacity(sections.len() * 2);
     for (i, section) in sections.iter().enumerate() {
@@ -957,7 +958,7 @@ fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -
     let max_rows = keybindings_max_rows(sections);
     (max_rows + KEYBINDINGS_CHROME_ROWS + 2)
         .min(terminal_height * 80 / 100)
-        .max(8)
+        .max(9)
         .min(terminal_height)
 }
 
@@ -1553,7 +1554,8 @@ mod tests {
         assert_eq!(dot.symbol(), "●");
         assert_eq!(dot.fg, t.ui.accent);
 
-        let open_tab_cell = buf.cell((sel_x + 1, sel_y - 2)).unwrap();
+        assert_eq!(buf.cell((sel_x, sel_y - 1)).unwrap().symbol(), " ");
+        let open_tab_cell = buf.cell((sel_x + 1, sel_y - 3)).unwrap();
         assert_eq!(open_tab_cell.symbol(), "O");
         assert_eq!(open_tab_cell.fg, t.ui.text_primary);
         assert_eq!(open_tab_cell.bg, t.ui.selection_bg);

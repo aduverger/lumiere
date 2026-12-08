@@ -15,7 +15,7 @@ use crate::ui::views::modal::{rounded_block, ModalResult};
 
 const CARD_HEIGHT: usize = 2;
 const CARD_STRIDE: usize = 3;
-const CHROME_ROWS: u16 = 3;
+const CHROME_ROWS: u16 = 4;
 const MAX_DEFAULT_CARDS: usize = 5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -130,7 +130,7 @@ impl ThreadsListState {
         let body_rows = (cards * CARD_STRIDE).saturating_sub(1).max(3) as u16;
         let height = (body_rows + CHROME_ROWS + 2)
             .min(area.height * 80 / 100)
-            .max(8)
+            .max(9)
             .min(area.height);
         (width, height)
     }
@@ -282,7 +282,7 @@ impl ThreadsListState {
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
-        if inner.height < 3 || inner.width < 10 {
+        if inner.height < 4 || inner.width < 10 {
             self.last_visible_cards.set(1);
             self.last_max_scroll.set(0);
             return;
@@ -293,10 +293,11 @@ impl ThreadsListState {
             .constraints([
                 Constraint::Length(1),
                 Constraint::Length(1),
+                Constraint::Length(1),
                 Constraint::Min(1),
             ])
             .split(inner);
-        let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[2]);
+        let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[3]);
 
         render_tab_bar(frame, tab_area, self.active_tab, threads, t);
 
@@ -329,7 +330,7 @@ impl ThreadsListState {
                 self.active_tab.empty_message(),
                 Style::default().fg(t.ui.text_muted),
             ));
-            frame.render_widget(Paragraph::new(vec![Line::from(""), msg]), body_area);
+            frame.render_widget(Paragraph::new(msg), body_area);
             return;
         }
 
