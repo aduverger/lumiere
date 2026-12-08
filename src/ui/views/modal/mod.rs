@@ -260,6 +260,14 @@ impl Modal {
         }
     }
 
+    #[must_use]
+    pub fn with_unread_queue(mut self, queue: Vec<String>) -> Self {
+        if let ModalContent::ThreadView(view) = &mut self.content {
+            view.unread_queue = queue;
+        }
+        self
+    }
+
     pub fn is_thread_view(&self) -> bool {
         matches!(self.content, ModalContent::ThreadView(_))
     }

@@ -741,32 +741,60 @@ impl App<'_> {
     }
 
     fn open_thread_view(&mut self, thread_id: String, return_to_tab: Option<ThreadsTab>) {
+        let unread_queue = if return_to_tab == Some(ThreadsTab::Unread) {
+            ordered_threads_for_tab(&self.state.threads, ThreadsTab::Unread)
+                .into_iter()
+                .map(|thread| thread.id.clone())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        self.open_thread_view_with_queue(thread_id, return_to_tab, unread_queue);
+    }
+
+    fn open_thread_view_with_queue(
+        &mut self,
+        thread_id: String,
+        return_to_tab: Option<ThreadsTab>,
+        unread_queue: Vec<String>,
+    ) {
         if self.state.thread_by_id(&thread_id).is_none() {
             return;
         }
         self.state.mark_thread_read(&thread_id);
-        self.active_modal = Some(Modal::thread_view(
-            thread_id,
-            self.state.settings.tab_width,
-            return_to_tab,
-        ));
+        self.active_modal = Some(
+            Modal::thread_view(thread_id, self.state.settings.tab_width, return_to_tab)
+                .with_unread_queue(unread_queue),
+        );
     }
 
     fn switch_thread_view(&mut self, current_id: &str, forward: bool) {
-        let return_to_tab = match self.active_modal.as_ref() {
+        let (return_to_tab, prior_queue) = match self.active_modal.as_ref() {
             Some(Modal {
                 content: ModalContent::ThreadView(view),
-            }) => view.return_to_tab,
-            _ => None,
+            }) => (view.return_to_tab, view.unread_queue.clone()),
+            _ => (None, Vec::new()),
         };
-        let list_tab = match return_to_tab {
-            Some(ThreadsTab::Resolved) => ThreadsTab::Resolved,
-            _ => ThreadsTab::Open,
+        let (listed, next_queue) = if return_to_tab == Some(ThreadsTab::Unread) {
+            let ids: Vec<String> = ordered_threads_for_tab(&self.state.threads, ThreadsTab::Open)
+                .into_iter()
+                .filter(|thread| {
+                    thread.has_unread() || prior_queue.iter().any(|id| id == &thread.id)
+                })
+                .map(|thread| thread.id.clone())
+                .collect();
+            (ids.clone(), ids)
+        } else {
+            let list_tab = match return_to_tab {
+                Some(ThreadsTab::Resolved) => ThreadsTab::Resolved,
+                _ => ThreadsTab::Open,
+            };
+            let ids = ordered_threads_for_tab(&self.state.threads, list_tab)
+                .into_iter()
+                .map(|thread| thread.id.clone())
+                .collect();
+            (ids, Vec::new())
         };
-        let listed: Vec<String> = ordered_threads_for_tab(&self.state.threads, list_tab)
-            .into_iter()
-            .map(|thread| thread.id.clone())
-            .collect();
         if listed.len() <= 1 {
             return;
         }
@@ -775,7 +803,7 @@ impl App<'_> {
             Some(idx) => (idx + listed.len() - 1) % listed.len(),
             None => 0,
         };
-        self.open_thread_view(listed[next_idx].clone(), return_to_tab);
+        self.open_thread_view_with_queue(listed[next_idx].clone(), return_to_tab, next_queue);
     }
 
     fn handle_modal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {

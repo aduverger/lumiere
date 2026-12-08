@@ -1917,3 +1917,88 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.unread_thread_count(), 0);
 }
+
+#[test]
+fn test_thread_view_from_unread_tab_switches_only_within_unread_batch() {
+    use crate::review::{Comment, CommentState, ReviewStore, ReviewTarget};
+
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let state_dir = TempDir::new().unwrap();
+    let store = ReviewStore::in_state_dir(
+        state_dir.path(),
+        backend.repository_common_dir(),
+        ReviewTarget::branch("main"),
+    );
+    app.state.open_review_store(store.clone(), Some(&backend));
+    let screen = Rect::new(0, 0, 110, 28);
+
+    let (read_thread, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::File,
+        "Already read".into(),
+        CommentState::Sent,
+    );
+    let (unread_a, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::File,
+        "Unread A".into(),
+        CommentState::Sent,
+    );
+    let (unread_b, _) = app.state.add_thread_with_state(
+        "a.rs".into(),
+        AnnotationTarget::File,
+        "Unread B".into(),
+        CommentState::Sent,
+    );
+
+    let add_reply = |thread_id: &str, body: &str, ts: u64| {
+        store
+            .update(None, |review| {
+                let mut reply = Comment::agent(body.into(), "pi".into());
+                reply.created_at = ts;
+                review
+                    .threads
+                    .iter_mut()
+                    .find(|t| t.id == thread_id)
+                    .unwrap()
+                    .add_agent_reply(reply);
+            })
+            .unwrap();
+    };
+    add_reply(&unread_a, "reply a", 2_000_000_000);
+    add_reply(&unread_b, "reply b", 2_000_000_100);
+    app.poll_background_updates();
+
+    let open_id = |app: &App<'_>| match &app.active_modal {
+        Some(Modal {
+            content: ModalContent::ThreadView(view),
+        }) => view.thread_id.clone(),
+        _ => panic!("expected ThreadView"),
+    };
+
+    // Open `I` -> switch to Unread tab (`2`) -> Enter opens `unread_b` (newest unread).
+    app.handle_event(key(KeyCode::Char('I'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('2'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_b);
+
+    // `]` advances to `unread_a`, skipping `read_thread`; `[` steps back to `unread_b`.
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_a);
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_b);
+    app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), unread_a);
+    assert_ne!(open_id(&app), read_thread);
+
+    // A new reply arriving on `read_thread` mid-session joins the unread batch automatically.
+    add_reply(&read_thread, "fresh reply", 2_000_000_200);
+    app.poll_background_updates();
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(open_id(&app), read_thread);
+    assert_eq!(app.state.unread_thread_count(), 0);
+}
