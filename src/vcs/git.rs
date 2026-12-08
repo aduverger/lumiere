@@ -4,15 +4,24 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use git2::{
-    Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, FileMode, Patch, Repository, Status,
-    StatusOptions, Tree,
+    Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, ErrorCode, FileMode, ObjectFormat,
+    Patch, Repository, Status, StatusOptions, Tree,
 };
 
 use super::backend::{FileStatus, StackedCommitInfo, VcsBackend, VcsError};
 
-const GIT_EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const GIT_EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+const GIT_EMPTY_TREE_SHA256: &str =
+    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const MAX_WORKDIR_STATS_BYTES: u64 = 512 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8000;
+
+fn empty_tree_sha(format: ObjectFormat) -> &'static str {
+    match format {
+        ObjectFormat::Sha1 => GIT_EMPTY_TREE_SHA1,
+        ObjectFormat::Sha256 => GIT_EMPTY_TREE_SHA256,
+    }
+}
 
 pub struct GitBackend {
     repo: Repository,
@@ -22,7 +31,10 @@ pub struct GitBackend {
 
 impl GitBackend {
     pub fn new(path: &Path) -> Result<Self, VcsError> {
-        let repo = Repository::discover(path).map_err(|_| VcsError::NotARepository)?;
+        let repo = Repository::discover(path).map_err(|e| match e.code() {
+            ErrorCode::NotFound => VcsError::NotARepository,
+            _ => VcsError::Other(format!("failed to open git repository: {e}")),
+        })?;
         let working_tree_root = repo.workdir().unwrap_or_else(|| repo.path()).to_path_buf();
         let common_dir = repo.commondir().to_path_buf();
         Ok(Self {
@@ -141,7 +153,8 @@ pub fn compute_git_diff_stats(
             .tree()
             .ok()
     };
-    let old_tree = if old_ref.is_empty() || old_ref == GIT_EMPTY_TREE_SHA {
+    let empty_tree = empty_tree_sha(repo.object_format());
+    let old_tree = if old_ref.is_empty() || old_ref == empty_tree {
         None
     } else {
         tree_for(old_ref)
@@ -448,7 +461,7 @@ impl VcsBackend for GitBackend {
         if commit.parent_count() > 0 {
             Ok(format!("{}^", reference.trim()))
         } else {
-            Ok(GIT_EMPTY_TREE_SHA.to_string())
+            Ok(empty_tree_sha(self.repo.object_format()).to_string())
         }
     }
 
@@ -665,7 +678,7 @@ mod tests {
 
         assert_eq!(
             backend.get_parent_ref_or_empty("HEAD").unwrap(),
-            GIT_EMPTY_TREE_SHA
+            GIT_EMPTY_TREE_SHA1
         );
 
         fs::write(dir.path().join("README.md"), "second\n").unwrap();
@@ -720,7 +733,7 @@ mod tests {
         git(p, &["commit", "-m", "init"]);
 
         assert_eq!(
-            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA, Some("HEAD"), None),
+            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA1, Some("HEAD"), None),
             Some((5, 0))
         );
 
@@ -797,5 +810,96 @@ mod tests {
             polls += 1;
         }
         writer.join().unwrap();
+    }
+
+    #[test]
+    fn test_sha256_repository_operations() {
+        let dir = TempDir::new().expect("temp dir");
+        let p = dir.path();
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.object_format(ObjectFormat::Sha256);
+        Repository::init_opts(p, &init_opts).expect("init sha256 repo");
+        git(p, &["config", "user.email", "test@example.com"]);
+        git(p, &["config", "user.name", "Test User"]);
+        fs::create_dir_all(p.join("sub")).unwrap();
+        fs::write(p.join("sub/lib.rs"), "line 1\nline 2\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "init sha256"]);
+
+        let backend = GitBackend::new(&p.join("sub")).expect("discover sha256 repo from subdir");
+        let root_sha = backend.resolve_ref("HEAD").unwrap();
+        assert_eq!(root_sha.len(), 64);
+        assert!(root_sha.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(
+            backend.get_parent_ref_or_empty("HEAD").unwrap(),
+            GIT_EMPTY_TREE_SHA256
+        );
+        assert_eq!(
+            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA256, Some("HEAD"), None),
+            Some((2, 0))
+        );
+        assert_eq!(
+            backend
+                .get_file_content_at_ref("HEAD", Path::new("sub/lib.rs"))
+                .unwrap(),
+            "line 1\nline 2\n"
+        );
+
+        fs::write(p.join("sub/lib.rs"), "line 1\nline 2 updated\nline 3\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "second sha256"]);
+
+        assert_eq!(backend.get_parent_ref_or_empty("HEAD").unwrap(), "HEAD^");
+        let commits = backend.get_commits_in_range(&root_sha, "HEAD").unwrap();
+        assert_eq!(commits.len(), 1);
+        assert_eq!(commits[0].commit_id.len(), 64);
+        assert_eq!(commits[0].summary, "second sha256");
+
+        let merge_base = backend.get_merge_base(&root_sha, "HEAD").unwrap();
+        assert_eq!(merge_base, root_sha);
+
+        fs::write(
+            p.join("sub/lib.rs"),
+            "line 1\nline 2 updated\nline 3\nline 4\n",
+        )
+        .unwrap();
+        fs::write(p.join("untracked.txt"), "new\n").unwrap();
+        let mut wt_files = backend
+            .get_working_tree_changed_files_with_status()
+            .unwrap();
+        wt_files.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(
+            wt_files,
+            vec![
+                ("sub/lib.rs".to_string(), FileStatus::Modified),
+                ("untracked.txt".to_string(), FileStatus::Added),
+            ]
+        );
+        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((2, 0)));
+    }
+
+    #[test]
+    fn test_discover_preserves_non_not_found_repository_errors() {
+        let non_repo = TempDir::new().expect("temp dir");
+        assert!(matches!(
+            GitBackend::new(non_repo.path()),
+            Err(VcsError::NotARepository)
+        ));
+
+        let broken_repo = init_repo();
+        let config_path = broken_repo.path().join(".git/config");
+        fs::write(
+            &config_path,
+            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\tobjectformat = unknown-format\n",
+        )
+        .unwrap();
+
+        let Err(err) = GitBackend::new(broken_repo.path()) else {
+            panic!("opening repo with unknown objectformat should fail");
+        };
+        assert!(
+            matches!(err, VcsError::Other(ref msg) if msg.contains("unknown object format")),
+            "expected VcsError::Other preserving libgit2 error, got: {err:?}"
+        );
     }
 }
