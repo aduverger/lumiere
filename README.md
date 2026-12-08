@@ -237,12 +237,14 @@ ln -s "$(pwd)/pi-extension" ~/.pi/agent/extensions/lumiere
 ```
 
 ```text
-/lumiere                    review origin/main...- with watch mode on
-/lumiere diff HEAD~3..-     pass any lumiere arguments
+/lumiere                        review origin/main...- with watch mode on
+/lumiere diff HEAD~3..-         pass any lumiere arguments
+/lumiere display [natural|raw|off]  switch how Lumiere comments & replies appear in the transcript
 ```
 
 - **Inside a supported terminal or multiplexer:** opens Lumiere in a split pane beside pi (zoomed where supported), pre-attached to that session while pi keeps running.
 - **Elsewhere:** suspends pi while Lumiere owns the terminal. Press `s` and `Enter` to send comments back, or `q` to cancel.
+- **Transcript display (`natural` by default):** strips Lumiere CLI boilerplate from incoming review prompts and renders agent replies via the `lumiere_reply` tool as normal assistant Markdown. Switch anytime with `/lumiere display` (cycles `natural` -> `raw` -> `off`).
 
 Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. Keep the extension and binary on the same version.
 
