@@ -1650,4 +1650,109 @@ mod tests {
         let after_key = drawn_with_editor(&modal, &threads, None, 100, 14);
         assert!(after_key.contains("Topic 04"));
     }
+
+    fn long_preview_thread(
+        line: usize,
+        created_at: u64,
+        outdated: bool,
+        title: &str,
+        reply_body: &str,
+        reply_at: u64,
+    ) -> Thread {
+        let mut thread = Thread::new(
+            "src/concrete.py".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: line,
+                end_line: line,
+            },
+            None,
+            Comment::human(title.to_string(), CommentState::Sent),
+        );
+        thread.created_at = created_at;
+        thread.comments[0].created_at = created_at;
+        thread.outdated = outdated;
+        let mut reply = Comment::agent(reply_body.to_string(), "agy".to_string());
+        reply.created_at = reply_at;
+        thread.add_agent_reply(reply);
+        thread
+    }
+
+    #[test]
+    fn test_threads_inbox_caps_titles_aligns_bottom_margin_and_strips_markdown() {
+        let threads = vec![
+            long_preview_thread(
+                33,
+                200,
+                true,
+                "**First** I thought these 3 sub-categories were already defined somewhere as they are the only ones",
+                "In EMI-2874, generic `\"crane\"` scenario forms are hardcoded per element and should remain explicit.",
+                400,
+            ),
+            long_preview_thread(
+                71,
+                100,
+                false,
+                "Why do we need a `\"crane\"` default here when every caller already provides an explicit fallback value?",
+                "We need the `\"crane\"` default for two distinct backwards-compatibility reasons across legacy payloads.",
+                300,
+            ),
+        ];
+
+        let modal = Modal::annotations(ThreadsTab::Open, None);
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
+        terminal
+            .draw(|frame| modal.render(frame, &threads, None))
+            .expect("draw");
+        let buf = terminal.backend().buffer();
+        let rows: Vec<String> = (0..20u16)
+            .map(|y| {
+                (0..120u16)
+                    .map(|x| buf.cell((x, y)).unwrap().symbol())
+                    .collect()
+            })
+            .collect();
+
+        let first_title_y = rows
+            .iter()
+            .position(|row| row.contains("First I thought these 3 sub-categories"))
+            .expect("first card title row");
+        let second_title_y = rows
+            .iter()
+            .position(|row| row.contains("Why do we need a \"crane\" default"))
+            .expect("second card title row");
+
+        let screen = rows.join("\n");
+        assert!(!screen.contains("**First**"));
+        assert!(!screen.contains("`\"crane\"`"));
+
+        let first_top = &rows[first_title_y];
+        let first_ellipsis_x = first_top.chars().position(|c| c == '…').expect("title cap");
+        let outdated_x = first_top[..first_top.find("outdated").expect("outdated tag")]
+            .chars()
+            .count();
+
+        let second_ellipsis_x = rows[second_title_y]
+            .chars()
+            .position(|c| c == '…')
+            .expect("second title cap");
+        assert_eq!(first_ellipsis_x, second_ellipsis_x);
+
+        let first_bottom_ellipsis_x = rows[first_title_y + 1]
+            .chars()
+            .position(|c| c == '…')
+            .expect("first bottom ellipsis");
+        let second_bottom_ellipsis_x = rows[second_title_y + 1]
+            .chars()
+            .position(|c| c == '…')
+            .expect("second bottom ellipsis");
+        assert_eq!(first_bottom_ellipsis_x, second_bottom_ellipsis_x);
+        assert!(first_ellipsis_x < first_bottom_ellipsis_x);
+        assert!(first_bottom_ellipsis_x + 3 < outdated_x);
+
+        let mut narrow = Terminal::new(TestBackend::new(44, 16)).expect("narrow terminal");
+        narrow
+            .draw(|frame| modal.render(frame, &threads, None))
+            .expect("narrow draw");
+    }
 }
