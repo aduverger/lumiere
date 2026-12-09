@@ -517,6 +517,12 @@ impl CardCtx<'_> {
             Span::raw(" ")
         }
     }
+
+    fn bottom_limit(&self) -> usize {
+        let preferred = self.width.saturating_sub(BOTTOM_RIGHT_MARGIN);
+        let min_floor = self.width.saturating_sub(1).min(MIN_BOTTOM_CONTENT_WIDTH);
+        preferred.max(min_floor)
+    }
 }
 
 fn build_card_lines(
@@ -595,12 +601,6 @@ fn build_top_line(thread: &Thread, ctx: &CardCtx<'_>) -> Line<'static> {
     Line::from(spans)
 }
 
-fn bottom_content_limit(width: usize) -> usize {
-    let preferred = width.saturating_sub(BOTTOM_RIGHT_MARGIN);
-    let min_floor = width.saturating_sub(1).min(MIN_BOTTOM_CONTENT_WIDTH);
-    preferred.max(min_floor)
-}
-
 fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Line<'static> {
     let t = ctx.theme;
     let gutter = ctx.gutter();
@@ -611,7 +611,7 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
         muted
     };
 
-    let bottom_limit = bottom_content_limit(ctx.width);
+    let bottom_limit = ctx.bottom_limit();
     let mut used = gutter.width() + 2;
     let mut spans: Vec<Span<'static>> = vec![gutter, Span::styled("  ", muted)];
     let remaining = |used: usize| bottom_limit.saturating_sub(used);
@@ -630,7 +630,7 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
             used += count_w;
         }
         if let Some(latest) = thread.latest_comment() {
-            append_latest_reply(&mut spans, &mut used, bottom_limit, latest, ctx);
+            append_latest_reply(&mut spans, &mut used, latest, ctx);
         }
     } else if let Some(anchor) = thread
         .anchor_text
@@ -659,12 +659,12 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
 fn append_latest_reply(
     spans: &mut Vec<Span<'static>>,
     used: &mut usize,
-    limit: usize,
     last: &crate::review::Comment,
     ctx: &CardCtx<'_>,
 ) {
     let t = ctx.theme;
     let muted = ctx.style(Style::default().fg(t.ui.text_muted));
+    let limit = ctx.bottom_limit();
     let avail = limit.saturating_sub(*used);
     let sep = " · ";
     let sep_w = Span::raw(sep).width();
