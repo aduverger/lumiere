@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.7](https://github.com/aduverger/lumiere/compare/v0.2.6...v0.2.7) - 2026-12-09
+
+### Added
+
+- *(ui)* refine Threads modal card measure, right rail, and plain Markdown previews ([#145](https://github.com/aduverger/lumiere/pull/145))
+- *(pi-extension)* publish @aduverger/pi-lumiere independently to npm ([#144](https://github.com/aduverger/lumiere/pull/144))
+
+### Other
+
+- *(deps)* refresh cargo ([#146](https://github.com/aduverger/lumiere/pull/146))
+- Update description in README.md
+- Update README.md
+
 ## [0.2.6](https://github.com/aduverger/lumiere/compare/v0.2.5...v0.2.6) - 2026-12-08
 
 ### Added
