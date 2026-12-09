@@ -847,10 +847,6 @@ impl KeyMap {
     }
 }
 
-pub fn help_sections() -> Vec<KeyBindSection> {
-    KeyMap::default().help_sections()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -14,48 +14,15 @@ use crate::error::LumiereError;
 use crate::review::agent::AgentHostKind;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 
-const fn default_true() -> bool {
-    true
-}
-
-const fn default_tab_width() -> usize {
-    DEFAULT_TAB_WIDTH
-}
-
-const fn default_hunk_context() -> usize {
-    HUNK_CONTEXT_ROWS
-}
-
-const fn default_sticky_context_max_lines() -> usize {
-    5
-}
-
-const fn default_scroll_lines() -> usize {
-    DEFAULT_SCROLL_LINES
-}
-
-const fn default_max_inline_rows() -> usize {
-    DEFAULT_MAX_INLINE_THREAD_ROWS
-}
-
-const fn default_max_anchor_preview_lines() -> usize {
-    DEFAULT_MAX_ANCHOR_PREVIEW_LINES
-}
-
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DiffConfig {
     pub view: ViewMode,
     pub wrap: bool,
-    #[serde(default = "default_tab_width")]
     pub tab_width: usize,
-    #[serde(default = "default_hunk_context")]
     pub hunk_context: usize,
-    #[serde(default = "default_true")]
     pub sticky_context: bool,
-    #[serde(default = "default_sticky_context_max_lines")]
     pub sticky_context_max_lines: usize,
-    #[serde(default = "default_scroll_lines")]
     pub scroll_lines: usize,
 }
 
@@ -64,11 +31,11 @@ impl Default for DiffConfig {
         Self {
             view: ViewMode::Hunks,
             wrap: false,
-            tab_width: default_tab_width(),
-            hunk_context: default_hunk_context(),
+            tab_width: DEFAULT_TAB_WIDTH,
+            hunk_context: HUNK_CONTEXT_ROWS,
             sticky_context: true,
-            sticky_context_max_lines: default_sticky_context_max_lines(),
-            scroll_lines: default_scroll_lines(),
+            sticky_context_max_lines: 5,
+            scroll_lines: DEFAULT_SCROLL_LINES,
         }
     }
 }
@@ -76,17 +43,15 @@ impl Default for DiffConfig {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AnnotationsConfig {
-    #[serde(default = "default_max_inline_rows")]
     pub max_inline_rows: usize,
-    #[serde(default = "default_max_anchor_preview_lines")]
     pub max_anchor_preview_lines: usize,
 }
 
 impl Default for AnnotationsConfig {
     fn default() -> Self {
         Self {
-            max_inline_rows: default_max_inline_rows(),
-            max_anchor_preview_lines: default_max_anchor_preview_lines(),
+            max_inline_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
+            max_anchor_preview_lines: DEFAULT_MAX_ANCHOR_PREVIEW_LINES,
         }
     }
 }
@@ -97,7 +62,6 @@ struct RawConfig {
     theme: Option<String>,
     agent_host: Option<AgentHostKind>,
     watch: bool,
-    #[serde(default = "default_true")]
     sidebar: bool,
     diff: DiffConfig,
     annotations: AnnotationsConfig,
