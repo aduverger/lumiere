@@ -20,10 +20,10 @@ use crate::ui::coordinates::{
     extract_selected_text, rect_contains, CursorPosition, PanelLayout, SelectionMode,
 };
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
-use crate::ui::keybindings::{help_initial_tab, help_sections};
+use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{
     is_child_path, thread_row_span, AppState, DiffFocus, FocusedPanel, HunkThreads, LineSelectMode,
-    PendingKey, SidebarItem,
+    SidebarItem,
 };
 use crate::ui::views::{
     ordered_threads_for_tab, CompareModalInput, DiffPaneGeometry, DiffViewport, FilePickerItem,
@@ -764,7 +764,7 @@ impl App<'_> {
         }
         self.state.mark_thread_read(&thread_id);
         self.active_modal = Some(
-            Modal::thread_view(thread_id, self.state.settings.tab_width, return_to_tab)
+            Modal::thread_view(thread_id, &self.state.settings, return_to_tab)
                 .with_unread_queue(unread_queue),
         );
     }
@@ -1130,19 +1130,20 @@ impl App<'_> {
     }
 
     fn handle_vertical_scroll(&mut self, mouse: MouseEvent, term_size: Rect, sidebar_width: u16) {
+        let step = self.state.settings.scroll_lines.max(1) as i32;
         let mut scroll_delta: i32 = match mouse.kind {
-            MouseEventKind::ScrollDown => 3,
-            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => step,
+            MouseEventKind::ScrollUp => -step,
             _ => 0,
         };
         while let Some(Event::Mouse(next)) = self.pending_events.front() {
             match next.kind {
                 MouseEventKind::ScrollDown => {
-                    scroll_delta += 3;
+                    scroll_delta += step;
                     self.pending_events.pop_front();
                 }
                 MouseEventKind::ScrollUp => {
-                    scroll_delta -= 3;
+                    scroll_delta -= step;
                     self.pending_events.pop_front();
                 }
                 _ => break,
@@ -1558,22 +1559,16 @@ impl App<'_> {
         }
     }
 
-    fn handle_navigation_key(
+    fn handle_navigation_action(
         &mut self,
-        key: KeyEvent,
+        action: Action,
         visible_height: usize,
         term_size: Rect,
     ) -> bool {
-        match key.code {
-            KeyCode::Char('}') => self.select_adjacent_file(true, term_size.height),
-            KeyCode::Char('{') => self.select_adjacent_file(false, term_size.height),
-            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.select_adjacent_file(true, term_size.height);
-            }
-            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.select_adjacent_file(false, term_size.height);
-            }
-            KeyCode::Char('l') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+        match action {
+            Action::NextFile => self.select_adjacent_file(true, term_size.height),
+            Action::PrevFile => self.select_adjacent_file(false, term_size.height),
+            Action::NextCommit => {
                 if self.state.stacked_mode
                     && self.state.current_commit_index
                         < self.state.stacked_commits.len().saturating_sub(1)
@@ -1581,59 +1576,35 @@ impl App<'_> {
                     self.navigate_stacked_commit(self.state.current_commit_index + 1);
                 }
             }
-            KeyCode::Char('h') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::PrevCommit => {
                 if self.state.stacked_mode && self.state.current_commit_index > 0 {
                     self.navigate_stacked_commit(self.state.current_commit_index - 1);
                 }
             }
-            KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::HalfPageDown => {
                 let target =
                     (self.state.scroll as usize).saturating_add(visible_height.div_ceil(2));
                 self.state.scroll = self.clamp_scroll(target, term_size);
             }
-            KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::HalfPageUp => {
                 let half_screen = visible_height.div_ceil(2) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(half_screen);
             }
-            KeyCode::Down | KeyCode::Char('j')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.handle_vertical_step_key(true, term_size);
-            }
-            KeyCode::Up | KeyCode::Char('k')
-                if !key
-                    .modifiers
-                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
-            {
-                self.handle_vertical_step_key(false, term_size);
-            }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.handle_horizontal_scroll_key(false, term_size.width);
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.handle_horizontal_scroll_key(true, term_size.width);
-            }
-            KeyCode::PageDown => {
+            Action::ScrollDown => self.handle_vertical_step_key(true, term_size),
+            Action::ScrollUp => self.handle_vertical_step_key(false, term_size),
+            Action::ScrollLeft => self.handle_horizontal_scroll_key(false, term_size.width),
+            Action::ScrollRight => self.handle_horizontal_scroll_key(true, term_size.width),
+            Action::PageDown => {
                 let full_page = visible_height.saturating_sub(2).max(1);
                 let target = (self.state.scroll as usize).saturating_add(full_page);
                 self.state.scroll = self.clamp_scroll(target, term_size);
             }
-            KeyCode::PageUp => {
+            Action::PageUp => {
                 let full_page = visible_height.saturating_sub(2).max(1) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(full_page);
             }
-            KeyCode::Home => self.jump_to_top(term_size.height),
-            KeyCode::Char('g') => {
-                if self.state.pending_key == PendingKey::G {
-                    self.jump_to_top(term_size.height);
-                    self.state.pending_key = PendingKey::None;
-                } else {
-                    self.state.pending_key = PendingKey::G;
-                }
-            }
-            KeyCode::End | KeyCode::Char('G') => {
+            Action::JumpTop => self.jump_to_top(term_size.height),
+            Action::JumpBottom => {
                 if self.state.focused_panel == FocusedPanel::Sidebar {
                     self.state.sidebar_selected =
                         self.state.sidebar_visible_len().saturating_sub(1);
@@ -1645,38 +1616,36 @@ impl App<'_> {
                     self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
                 }
             }
-            KeyCode::Char(']') => self.step_focus(true, term_size),
-            KeyCode::Char('[') => self.step_focus(false, term_size),
+            Action::NextHunk => self.step_focus(true, term_size),
+            Action::PrevHunk => self.step_focus(false, term_size),
             _ => return false,
         }
         true
     }
 
-    fn handle_view_and_search_key(
+    fn handle_view_and_search_action(
         &mut self,
-        key: KeyEvent,
+        action: Action,
         visible_height: usize,
         term_size: Rect,
     ) -> bool {
-        match key.code {
-            KeyCode::Char('1') => self.focus_sidebar_panel(),
-            KeyCode::Char('2') => self.state.focused_panel = FocusedPanel::DiffView,
-            KeyCode::Tab => {
+        match action {
+            Action::FocusSidebar => self.focus_sidebar_panel(),
+            Action::FocusDiff => self.state.focused_panel = FocusedPanel::DiffView,
+            Action::ToggleSidebar => {
                 self.state.show_sidebar = !self.state.show_sidebar;
                 if !self.state.show_sidebar {
                     self.state.focused_panel = FocusedPanel::DiffView;
                 }
             }
-            KeyCode::Char('p') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.open_file_picker();
-            }
-            KeyCode::Char('-') => self.toggle_diff_fullscreen(DiffFullscreen::NewOnly),
-            KeyCode::Char('0') => self.toggle_diff_fullscreen(DiffFullscreen::OldOnly),
-            KeyCode::Char('=') => {
+            Action::FilePicker => self.open_file_picker(),
+            Action::NewOnly => self.toggle_diff_fullscreen(DiffFullscreen::NewOnly),
+            Action::OldOnly => self.toggle_diff_fullscreen(DiffFullscreen::OldOnly),
+            Action::SideBySide => {
                 self.state.diff_fullscreen = DiffFullscreen::None;
                 self.state.mark_search_dirty();
             }
-            KeyCode::Char('z') => {
+            Action::ToggleHunksOnly => {
                 let hunks_only = !self.state.settings.hunks_only;
                 self.state.set_hunks_only(hunks_only, visible_height);
                 self.set_notice(if hunks_only {
@@ -1685,7 +1654,7 @@ impl App<'_> {
                     "full file"
                 });
             }
-            KeyCode::Char('u') => {
+            Action::ToggleUnviewedOnly => {
                 let unviewed_only = !self.state.unviewed_only;
                 self.state.set_unviewed_only(unviewed_only);
                 ensure_sidebar_visible(
@@ -1699,30 +1668,30 @@ impl App<'_> {
                     "all files"
                 });
             }
-            KeyCode::Char('w') => self.toggle_watching(),
-            KeyCode::Char('/') => {
+            Action::ToggleWatch => self.toggle_watching(),
+            Action::Search => {
                 self.state.search_state.start_forward();
                 self.state.mark_search_dirty();
             }
-            KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Action::GlobalSearch => {
                 self.state.ensure_all_loaded(self.backend);
                 let gs = GlobalSearchState::build(&self.state.file_diffs, &self.state.settings);
                 self.active_modal = Some(Modal::global_search("Search", gs));
             }
-            KeyCode::Char('n') if self.state.search_state.has_query() => {
+            Action::NextMatch if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_next() {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
-            KeyCode::Char('N') if self.state.search_state.has_query() => {
+            Action::PrevMatch if self.state.search_state.has_query() => {
                 if let Some(line) = self.state.search_state.find_prev() {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
-            KeyCode::Char('?') => {
+            Action::Help => {
                 self.active_modal = Some(Modal::keybindings(
                     "Keybindings",
-                    help_sections(),
+                    self.keymap.help_sections(),
                     help_initial_tab(self.state.focused_panel),
                 ));
             }
@@ -1731,67 +1700,84 @@ impl App<'_> {
         true
     }
 
+    fn clear_active_transient_state(&mut self) -> bool {
+        if self.state.selection.is_active() {
+            self.state.clear_selection();
+            true
+        } else if self.state.search_state.has_query() {
+            self.state.search_state.clear();
+            self.state.mark_search_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
     fn handle_normal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
         let visible_height =
             DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
+        let in_line_select =
+            self.state.line_select.is_some() && self.state.focused_panel == FocusedPanel::DiffView;
 
-        if key.code != KeyCode::Char('g') {
-            self.state.pending_key = PendingKey::None;
+        if in_line_select && self.handle_line_select_raw_key(key, term_size) {
+            self.state.pending_key = None;
+            return LoopAction::Continue;
         }
 
-        if self.state.line_select.is_some()
-            && self.state.focused_panel == FocusedPanel::DiffView
-            && self.handle_line_select_key(key, visible_height, term_size)
+        let Some(action) = self.keymap.resolve(&mut self.state.pending_key, key) else {
+            return LoopAction::Continue;
+        };
+
+        if in_line_select && self.handle_line_select_action(action, visible_height, term_size) {
+            return LoopAction::Continue;
+        }
+
+        if self.handle_navigation_action(action, visible_height, term_size)
+            || self.handle_view_and_search_action(action, visible_height, term_size)
         {
             return LoopAction::Continue;
         }
 
-        if self.handle_navigation_key(key, visible_height, term_size)
-            || self.handle_view_and_search_key(key, visible_height, term_size)
-        {
-            return LoopAction::Continue;
-        }
+        self.dispatch_normal_action(action, key, term_size)
+    }
 
-        match key.code {
-            KeyCode::Esc | KeyCode::Char('c')
-                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
-                    && self.state.selection.is_active() =>
-            {
-                self.state.clear_selection();
+    fn dispatch_normal_action(
+        &mut self,
+        action: Action,
+        key: KeyEvent,
+        term_size: Rect,
+    ) -> LoopAction {
+        match action {
+            Action::Clear => {
+                self.clear_active_transient_state();
             }
-            KeyCode::Esc | KeyCode::Char('c')
-                if (key.code == KeyCode::Esc || key.modifiers.contains(KeyModifiers::CONTROL))
-                    && self.state.search_state.has_query() =>
-            {
-                self.state.search_state.clear();
-                self.state.mark_search_dirty();
+            Action::Quit => {
+                let is_ctrl_c =
+                    key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL);
+                if !(is_ctrl_c && self.clear_active_transient_state()) {
+                    return self.handle_quit_key();
+                }
             }
-            KeyCode::Char('q' | 'c')
-                if key.code == KeyCode::Char('q')
-                    || key.modifiers.contains(KeyModifiers::CONTROL) =>
-            {
-                return self.handle_quit_key();
-            }
-            KeyCode::Enter => self.handle_enter_key(term_size),
-            KeyCode::Char(' ') => self.handle_toggle_viewed(term_size),
-            KeyCode::Char('v' | 'V') if self.state.focused_panel == FocusedPanel::DiffView => {
+            Action::Open => self.handle_enter_key(term_size),
+            Action::ToggleViewed => self.handle_toggle_viewed(term_size),
+            Action::LineSelect if self.state.focused_panel == FocusedPanel::DiffView => {
                 self.enter_line_select(term_size);
             }
-            KeyCode::Char('m') => self.toggle_hunk_viewed(term_size),
-            KeyCode::Char('i') => self.handle_comment_key(term_size),
-            KeyCode::Char('d') if self.state.focused_panel == FocusedPanel::DiffView => {
+            Action::ToggleHunkViewed => self.toggle_hunk_viewed(term_size),
+            Action::Comment => self.handle_comment_key(term_size),
+            Action::DiscardDraft if self.state.focused_panel == FocusedPanel::DiffView => {
                 self.handle_discard_draft_key();
             }
-            KeyCode::Char('x') => match thread_id_at_cursor(&mut self.state) {
+            Action::ResolveThread => match thread_id_at_cursor(&mut self.state) {
                 Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
                 None => self.set_notice("no thread here"),
             },
-            KeyCode::Char('I') if !self.state.threads.is_empty() => {
+            Action::ThreadsInbox if !self.state.threads.is_empty() => {
                 self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
             }
-            KeyCode::Char('r') => self.state.needs_reload = true,
-            KeyCode::Char('C') => self.open_compare_modal(),
-            KeyCode::Char('R') => {
+            Action::Refresh => self.state.needs_reload = true,
+            Action::Compare => self.open_compare_modal(),
+            Action::SwitchRepo => {
                 if let Some(session) = &self.workspace_session {
                     self.active_modal = Some(Modal::select(
                         "Repositories",
@@ -1801,19 +1787,19 @@ impl App<'_> {
                     self.open_picker = Some(Picker::Repository);
                 }
             }
-            KeyCode::Char('A') => {
+            Action::ChooseAgent => {
                 self.active_modal = Some(agent_picker(&self.agent));
                 self.open_picker = Some(Picker::Agent);
                 self.agent_worker.request(AgentRequest::FindCandidates {
                     scope: self.review_scope.clone(),
                 });
             }
-            KeyCode::Char('s') => self.handle_send_key(),
-            KeyCode::Char('y') => self.handle_copy_key(),
-            KeyCode::Char('e') if !self.state.file_diffs.is_empty() => {
+            Action::SendComments => self.handle_send_key(),
+            Action::Copy => self.handle_copy_key(),
+            Action::EditFile if !self.state.file_diffs.is_empty() => {
                 return LoopAction::OpenExternalEditor;
             }
-            KeyCode::Char('o') => self.open_current_file_in_pr(),
+            Action::OpenInBrowser => self.open_current_file_in_pr(),
             _ => {}
         }
 
@@ -1992,19 +1978,46 @@ impl App<'_> {
         }
     }
 
-    fn handle_line_select_key(
-        &mut self,
-        key: KeyEvent,
-        visible_height: usize,
-        term_size: Rect,
-    ) -> bool {
-        let panel = self.state.selection.panel;
+    fn handle_line_select_raw_key(&mut self, key: KeyEvent, term_size: Rect) -> bool {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-
+        if ctrl || alt {
+            return false;
+        }
         match key.code {
-            KeyCode::Char('v' | 'V') => {
+            KeyCode::Down if shift => {
+                self.step_line_select(1, true, term_size);
+                true
+            }
+            KeyCode::Up if shift => {
+                self.step_line_select(-1, true, term_size);
+                true
+            }
+            KeyCode::Char('J') => {
+                self.step_line_select(1, true, term_size);
+                true
+            }
+            KeyCode::Char('K') => {
+                self.step_line_select(-1, true, term_size);
+                true
+            }
+            KeyCode::Tab => {
+                let other = other_diff_panel(self.state.selection.panel);
+                self.switch_line_select_panel(other, term_size)
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_line_select_action(
+        &mut self,
+        action: Action,
+        visible_height: usize,
+        term_size: Rect,
+    ) -> bool {
+        match action {
+            Action::LineSelect => {
                 match self.state.line_select {
                     Some(LineSelectMode::Cursor) => {
                         self.state.line_select = Some(LineSelectMode::Range);
@@ -2018,69 +2031,44 @@ impl App<'_> {
                 }
                 true
             }
-            KeyCode::Down | KeyCode::Char('j') if !alt && !ctrl => {
-                self.step_line_select(1, shift, term_size);
+            Action::ScrollDown => {
+                self.step_line_select(1, false, term_size);
                 true
             }
-            KeyCode::Up | KeyCode::Char('k') if !alt && !ctrl => {
-                self.step_line_select(-1, shift, term_size);
+            Action::ScrollUp => {
+                self.step_line_select(-1, false, term_size);
                 true
             }
-            KeyCode::Char('J') if !alt && !ctrl => {
-                self.step_line_select(1, true, term_size);
-                true
-            }
-            KeyCode::Char('K') if !alt && !ctrl => {
-                self.step_line_select(-1, true, term_size);
-                true
-            }
-            KeyCode::Char('d') if ctrl => {
+            Action::HalfPageDown => {
                 let step = visible_height.div_ceil(2) as isize;
                 self.step_line_select(step, false, term_size);
                 true
             }
-            KeyCode::Char('u') if ctrl => {
+            Action::HalfPageUp => {
                 let step = -(visible_height.div_ceil(2) as isize);
                 self.step_line_select(step, false, term_size);
                 true
             }
-            KeyCode::PageDown => {
+            Action::PageDown => {
                 let step = visible_height.saturating_sub(2).max(1) as isize;
                 self.step_line_select(step, false, term_size);
                 true
             }
-            KeyCode::PageUp => {
+            Action::PageUp => {
                 let step = -(visible_height.saturating_sub(2).max(1) as isize);
                 self.step_line_select(step, false, term_size);
                 true
             }
-            KeyCode::Home => {
+            Action::JumpTop => {
                 self.jump_line_select_to_edge(true, term_size);
                 true
             }
-            KeyCode::End | KeyCode::Char('G') => {
+            Action::JumpBottom => {
                 self.jump_line_select_to_edge(false, term_size);
                 true
             }
-            KeyCode::Char('g') => {
-                if self.state.pending_key == PendingKey::G {
-                    self.state.pending_key = PendingKey::None;
-                    self.jump_line_select_to_edge(true, term_size);
-                } else {
-                    self.state.pending_key = PendingKey::G;
-                }
-                true
-            }
-            KeyCode::Tab => {
-                let other = other_diff_panel(panel);
-                self.switch_line_select_panel(other, term_size)
-            }
-            KeyCode::Char('h') | KeyCode::Left if !ctrl && !alt => {
-                self.switch_line_select_panel(DiffPanelFocus::Old, term_size)
-            }
-            KeyCode::Char('l') | KeyCode::Right if !ctrl && !alt => {
-                self.switch_line_select_panel(DiffPanelFocus::New, term_size)
-            }
+            Action::ScrollLeft => self.switch_line_select_panel(DiffPanelFocus::Old, term_size),
+            Action::ScrollRight => self.switch_line_select_panel(DiffPanelFocus::New, term_size),
             _ => false,
         }
     }
@@ -2581,13 +2569,14 @@ mod tests {
             "second".to_string(),
         );
 
-        let mut from_diff = Some(Modal::thread_view(second_id.clone(), 4, None));
+        let settings = crate::diff::DiffViewSettings::default();
+        let mut from_diff = Some(Modal::thread_view(second_id.clone(), &settings, None));
         dismiss_modal(&state, &mut from_diff);
         assert!(from_diff.is_none());
 
         let mut from_list = Some(Modal::thread_view(
             second_id.clone(),
-            4,
+            &settings,
             Some(ThreadsTab::Unread),
         ));
         dismiss_modal(&state, &mut from_list);
@@ -2601,7 +2590,7 @@ mod tests {
 
         let mut active_modal = Some(Modal::thread_view(
             second_id.clone(),
-            4,
+            &settings,
             Some(ThreadsTab::Open),
         ));
         let mut editor = Some(AnnotationEditor::for_thread(
@@ -2623,7 +2612,7 @@ mod tests {
 
         let mut last_modal = Some(Modal::thread_view(
             first_id.clone(),
-            4,
+            &settings,
             Some(ThreadsTab::Open),
         ));
         state.remove_thread(&first_id);

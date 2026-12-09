@@ -48,6 +48,7 @@ use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
     agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
 };
+use crate::ui::keybindings::{Action, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
@@ -195,6 +196,7 @@ pub enum LoopAction {
 pub struct App<'a> {
     pub state: AppState,
     pub options: DiffOptions,
+    pub keymap: KeyMap,
     pub pr_info: Option<PrInfo>,
     pub backend: &'a dyn VcsBackend,
     pub workspace_session: Option<WorkspaceSession<'a>>,
@@ -285,6 +287,7 @@ impl<'a> App<'a> {
         let mut app = Self {
             state,
             options,
+            keymap: KeyMap::default(),
             pr_info,
             backend,
             workspace_session,
@@ -310,6 +313,12 @@ impl<'a> App<'a> {
         };
         app.start_stats_job();
         app
+    }
+
+    #[must_use]
+    pub fn with_keymap(mut self, keymap: KeyMap) -> Self {
+        self.keymap = keymap;
+        self
     }
 
     pub fn start_stats_job(&mut self) {
@@ -668,12 +677,18 @@ impl<'a> App<'a> {
                 .workspace_session
                 .as_ref()
                 .map(WorkspaceSession::active_name);
+            let compare_key = self
+                .pr_info
+                .is_none()
+                .then(|| self.keymap.primary_key(Action::Compare))
+                .flatten();
             terminal.draw(|frame| {
                 render_empty_state(
                     frame,
                     self.state.watching,
                     repo_name,
                     self.state.diff_reference.as_deref(),
+                    compare_key.as_deref(),
                 );
                 if let Some(ref modal) = self.active_modal {
                     modal.render(frame, &self.state.threads, self.annotation_editor.as_ref());
@@ -932,6 +947,7 @@ fn fetch_pr_with_spinner(pr_input: &str, origin: Option<&str>) -> Result<PrInfo,
 
 pub fn run_workspace_diff_ui(
     options: DiffOptions,
+    keymap: KeyMap,
     workspace: &Workspace,
 ) -> Result<(), LumiereError> {
     if options.pr.is_some() || options.detect_pr || options.stacked {
@@ -958,11 +974,16 @@ pub fn run_workspace_diff_ui(
         None,
         backend,
         Some(session),
-    );
+    )
+    .with_keymap(keymap);
     run_loop(app)
 }
 
-pub fn run_diff_ui(mut options: DiffOptions, backend: &dyn VcsBackend) -> Result<(), LumiereError> {
+pub fn run_diff_ui(
+    mut options: DiffOptions,
+    keymap: KeyMap,
+    backend: &dyn VcsBackend,
+) -> Result<(), LumiereError> {
     if options.detect_pr && options.pr.is_none() {
         let mut spinner = Spinner::new("Detecting PR for current branch");
         match detect_current_branch_pr() {
@@ -998,7 +1019,8 @@ pub fn run_diff_ui(mut options: DiffOptions, backend: &dyn VcsBackend) -> Result
             None,
             backend,
             None,
-        );
+        )
+        .with_keymap(keymap);
         return run_loop(app);
     }
 
@@ -1038,13 +1060,15 @@ pub fn run_diff_ui(mut options: DiffOptions, backend: &dyn VcsBackend) -> Result
             Some(entries),
             backend,
             None,
-        );
+        )
+        .with_keymap(keymap);
         return run_loop(app);
     }
 
     theme::init(options.theme.as_deref());
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-    let app = App::new(options, None, file_diffs, diff_source, None, backend, None);
+    let app =
+        App::new(options, None, file_diffs, diff_source, None, backend, None).with_keymap(keymap);
     run_loop(app)
 }
 

@@ -23,7 +23,6 @@ pub use algo::{
 pub use context::ContextConfig;
 pub use github::PrInfo;
 
-#[derive(Default)]
 pub struct DiffOptions {
     pub reference: Option<CommitReference>,
     pub pr: Option<String>,
@@ -34,10 +33,30 @@ pub struct DiffOptions {
     pub stacked: bool,
     pub focus: Option<String>,
     pub origin: Option<String>,
-    pub wrap: bool,
-    pub hunks_only: bool,
+    pub show_sidebar: bool,
+    pub settings: DiffViewSettings,
     pub agent_host: Option<AgentHostKind>,
     pub agent_target: Option<String>,
+}
+
+impl Default for DiffOptions {
+    fn default() -> Self {
+        Self {
+            reference: None,
+            pr: None,
+            detect_pr: false,
+            file: None,
+            watch: false,
+            theme: None,
+            stacked: false,
+            focus: None,
+            origin: None,
+            show_sidebar: true,
+            settings: DiffViewSettings::default(),
+            agent_host: None,
+            agent_target: None,
+        }
+    }
 }
 
 pub struct FileDiff {
@@ -166,21 +185,34 @@ pub fn expand_tabs(s: &str, tab_width: usize) -> String {
     result
 }
 
-#[derive(Clone)]
+pub const DEFAULT_TAB_WIDTH: usize = 4;
+pub const DEFAULT_SCROLL_LINES: usize = 3;
+pub const DEFAULT_MAX_INLINE_THREAD_ROWS: usize = 10;
+pub const DEFAULT_MAX_ANCHOR_PREVIEW_LINES: usize = 8;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DiffViewSettings {
     pub context: ContextConfig,
     pub tab_width: usize,
+    pub hunk_context: usize,
     pub wrap: bool,
     pub hunks_only: bool,
+    pub scroll_lines: usize,
+    pub max_inline_thread_rows: usize,
+    pub max_anchor_preview_lines: usize,
 }
 
 impl Default for DiffViewSettings {
     fn default() -> Self {
         Self {
             context: ContextConfig::default(),
-            tab_width: 4,
+            tab_width: DEFAULT_TAB_WIDTH,
+            hunk_context: HUNK_CONTEXT_ROWS,
             wrap: false,
             hunks_only: true,
+            scroll_lines: DEFAULT_SCROLL_LINES,
+            max_inline_thread_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
+            max_anchor_preview_lines: DEFAULT_MAX_ANCHOR_PREVIEW_LINES,
         }
     }
 }
@@ -276,7 +308,7 @@ impl ComputedDiff {
             compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
         let stats = compute_line_stats(&rows);
         if settings.hunks_only {
-            rows = hide_unchanged_rows(rows, HUNK_CONTEXT_ROWS, |row| {
+            rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
                 pinned_ranges.iter().any(|(panel, lines)| {
                     row.line_number(*panel)
                         .is_some_and(|line| lines.contains(&line))
@@ -788,7 +820,6 @@ mod tests {
     fn options_for(reference: Option<CommitReference>) -> DiffOptions {
         DiffOptions {
             reference,
-            hunks_only: true,
             ..DiffOptions::default()
         }
     }

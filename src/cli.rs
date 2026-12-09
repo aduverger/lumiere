@@ -42,7 +42,7 @@ const VERSION: &str = match option_env!("LUMIERE_VERSION") {
 #[command(about = "Review diffs in the terminal and discuss them with your coding agent", long_about = None)]
 #[command(version = VERSION)]
 pub struct Cli {
-    /// Path to a JSON config file (e.g. ./lumiere.config.json)
+    /// Path to a TOML config file (default: ~/.config/lumiere/config.toml)
     #[arg(long)]
     pub config: Option<String>,
 

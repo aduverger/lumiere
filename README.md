@@ -279,6 +279,7 @@ Press `?` inside Lumiere for the full keybinding sheet.
 | `z` | Toggle hunks-only / full file |
 | `e` | Open current file in `EDITOR` |
 | `y` | Copy selection, or current file path |
+| `C` | Compare branches, ranges, or commits |
 | `R` | Switch repository in a workspace |
 | `q` | Quit |
 
@@ -286,15 +287,31 @@ Press `?` inside Lumiere for the full keybinding sheet.
 
 </details>
 
-Lumiere reads `~/.config/lumiere/lumiere.config.json` (or `--config PATH` passed before `diff`):
+Lumiere reads `~/.config/lumiere/config.toml` (or `--config PATH` passed before `diff`). Every section and field is optional; unknown keys fail fast at startup:
 
-```json
-{
-  "theme": "catppuccin-mocha",
-  "wrap": true,
-  "view": "hunks",
-  "agent_host": "auto"
-}
+```toml
+theme = "catppuccin-mocha"
+agent_host = "auto"
+watch = false
+sidebar = true
+
+[diff]
+view = "hunks"
+wrap = false
+tab_width = 4
+hunk_context = 3
+sticky_context = true
+sticky_context_max_lines = 5
+scroll_lines = 3
+
+[annotations]
+max_inline_rows = 10
+max_anchor_preview_lines = 8
+
+[keys]
+compare = "C"
+next_file = ["}", "alt+down"]
+prev_file = ["{", "alt+up"]
 ```
 
 Theme precedence: `--theme` -> config file -> `LUMIERE_THEME` -> terminal background auto-detection.
@@ -308,7 +325,7 @@ Lumiere started as a fork of [Lumen](https://github.com/jnsahaj/lumen) v2.32.0 b
 - Replaces Lumen's one-way annotations with live two-way review threads backed by a coding agent.
 - Adds hunks-only view by default, multi-repository workspace reviews, the `A...-` reference, and the `pi` extension.
 - Removes Lumen's standalone LLM subcommands (`draft`, `explain`, `operate`, `list`, `configure`).
-- Uses `lumiere`, `lumiere.config.json`, and `LUMIERE_THEME` (Lumen's config and environment variables are not read).
+- Uses `lumiere`, `config.toml`, and `LUMIERE_THEME` (Lumen's config and environment variables are not read).
 
 ## Development
 

@@ -47,6 +47,7 @@ pub struct SlotBuildCtx<'a> {
     pub file_level: bool,
     pub visible_height: usize,
     pub tab_width: usize,
+    pub max_inline_rows: usize,
     pub focused_thread_id: Option<&'a str>,
     pub theme: &'a theme::Theme,
 }
@@ -88,6 +89,7 @@ pub fn build_slots<'a, 'e>(
             ctx.file_level,
             open_file_threads,
             editor_in_thread.map(AnnotationEditor::desired_height),
+            ctx.max_inline_rows,
         );
         let focused = ctx.focused_thread_id == Some(thread.id.as_str());
         let rows = thread_rows(
@@ -117,14 +119,14 @@ pub fn build_slots<'a, 'e>(
     slots
 }
 
-const MAX_INLINE_THREAD_ROWS: usize = 10;
-
 fn inline_thread_max_rows(
     visible_height: usize,
     file_level: bool,
     open_file_threads: usize,
     editor_height: Option<usize>,
+    max_inline_rows: usize,
 ) -> usize {
+    let max_rows = max_inline_rows.max(3);
     let viewport_cap = if file_level {
         (visible_height * 40 / 100 / open_file_threads.max(1)).max(6)
     } else {
@@ -135,13 +137,14 @@ fn inline_thread_max_rows(
     match editor_height {
         Some(editor_h) => {
             let remaining_screen = visible_height.saturating_sub(editor_h);
+            let floor = 4.min(max_rows);
             viewport_cap
                 .saturating_sub(editor_h)
-                .clamp(4, MAX_INLINE_THREAD_ROWS)
+                .clamp(floor, max_rows)
                 .min(remaining_screen)
                 .max(3)
         }
-        None => viewport_cap.clamp(3, MAX_INLINE_THREAD_ROWS),
+        None => viewport_cap.clamp(3, max_rows),
     }
 }
 
@@ -564,6 +567,8 @@ mod tests {
 
     #[test]
     fn test_build_slots_reserves_height_for_editor_and_caps_file_threads() {
+        use crate::diff::DEFAULT_MAX_INLINE_THREAD_ROWS;
+
         let t = theme::get();
         let mut thread = Thread::new(
             "src/app.rs".to_string(),
@@ -582,13 +587,14 @@ mod tests {
             file_level: true,
             visible_height,
             tab_width: 4,
+            max_inline_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
             focused_thread_id: None,
             theme: t,
         };
 
         let without_editor = build_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
         assert_eq!(without_editor.len(), 1);
-        assert!(without_editor[0].height() <= MAX_INLINE_THREAD_ROWS);
+        assert!(without_editor[0].height() <= DEFAULT_MAX_INLINE_THREAD_ROWS);
 
         let editor = AnnotationEditor::for_thread(&thread);
         let with_editor = build_slots(
@@ -601,8 +607,6 @@ mod tests {
         let combined: usize = with_editor.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
 
-        // Tall viewports cap both file-level and line-level inline boxes at MAX_INLINE_THREAD_ROWS,
-        // while small viewports still scale below the ceiling.
         let long_line_thread = Thread::new(
             "src/app.rs".to_string(),
             AnnotationTarget::LineRange {
@@ -625,7 +629,19 @@ mod tests {
             &width_for,
         );
         assert_eq!(tall_line_slots.len(), 1);
-        assert_eq!(tall_line_slots[0].height(), MAX_INLINE_THREAD_ROWS);
+        assert_eq!(tall_line_slots[0].height(), DEFAULT_MAX_INLINE_THREAD_ROWS);
+
+        let custom_cap_ctx = SlotBuildCtx {
+            max_inline_rows: 16,
+            ..tall_line_ctx
+        };
+        let custom_cap_slots = build_slots(
+            std::slice::from_ref(&long_line_thread),
+            None,
+            &custom_cap_ctx,
+            &width_for,
+        );
+        assert_eq!(custom_cap_slots[0].height(), 16);
 
         let small_line_ctx = SlotBuildCtx {
             visible_height: 8,
@@ -637,7 +653,7 @@ mod tests {
             &small_line_ctx,
             &width_for,
         );
-        assert!(small_line_slots[0].height() < MAX_INLINE_THREAD_ROWS);
+        assert!(small_line_slots[0].height() < DEFAULT_MAX_INLINE_THREAD_ROWS);
         assert!(small_line_slots[0].height() <= small_line_ctx.visible_height);
     }
 }

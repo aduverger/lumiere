@@ -12,7 +12,7 @@ use ratatui::{
     },
 };
 
-use crate::diff::FileStatus;
+use crate::diff::{DiffViewSettings, FileStatus};
 use crate::review::Thread;
 use crate::search::global::GlobalSearchState;
 use crate::search::{erase_word_backward, MatchPanel};
@@ -124,7 +124,7 @@ fn keybindings_key_width(sections: &[KeyBindSection]) -> usize {
     sections
         .iter()
         .flat_map(|section| section.bindings.iter())
-        .map(|bind| bind.key.len())
+        .map(|bind| bind.key.chars().count())
         .max()
         .unwrap_or(0)
 }
@@ -246,13 +246,13 @@ impl Modal {
 
     pub fn thread_view(
         thread_id: String,
-        tab_width: usize,
+        settings: &DiffViewSettings,
         return_to_tab: Option<ThreadsTab>,
     ) -> Self {
         Self {
             content: ModalContent::ThreadView(ThreadViewState::new(
                 thread_id,
-                tab_width,
+                settings,
                 return_to_tab,
             )),
         }
@@ -1031,7 +1031,7 @@ mod tests {
             KeyBindSection {
                 title: "General",
                 bindings: vec![KeyBind {
-                    key: "q",
+                    key: "q".to_string(),
                     description: "Quit",
                 }],
             },
@@ -1039,11 +1039,11 @@ mod tests {
                 title: "Threads",
                 bindings: vec![
                     KeyBind {
-                        key: "{ / } or opt+up/down",
+                        key: "{ / } or opt+up/down".to_string(),
                         description,
                     },
                     KeyBind {
-                        key: "i",
+                        key: "i".to_string(),
                         description: "Reply",
                     },
                 ],
@@ -1169,7 +1169,7 @@ mod tests {
                 String::new(),
                 gs_lines,
             )],
-            &crate::diff::DiffViewSettings::default(),
+            &DiffViewSettings::default(),
         );
         let mut search = Modal::global_search("Search", gs);
         search.handle_input(
@@ -1234,7 +1234,7 @@ mod tests {
         thread
             .comments
             .push(Comment::agent("end".into(), "pi".into()));
-        let mut modal = Modal::thread_view(thread.id.clone(), 4, None);
+        let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
         drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
         modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
         modal.handle_input(
@@ -1304,7 +1304,7 @@ mod tests {
             ));
         }
 
-        let mut modal = Modal::thread_view(thread.id.clone(), 4, None);
+        let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
 
         let initial = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
         assert!(initial.contains("src/app.rs:L10-19 [new] · 8 comments"));
@@ -1401,7 +1401,7 @@ mod tests {
             None,
             Comment::human("hello".to_string(), CommentState::Sent),
         );
-        let modal = Modal::thread_view(thread.id.clone(), 4, None);
+        let modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
         terminal
             .draw(|frame| {
@@ -1450,7 +1450,7 @@ mod tests {
             .comments
             .push(Comment::agent("second turn".to_string(), "pi".to_string()));
 
-        let modal = Modal::thread_view(thread.id.clone(), 4, None);
+        let modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
         terminal
             .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))

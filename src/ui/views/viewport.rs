@@ -180,6 +180,7 @@ fn collect_viewport_overlays(
         file_level: true,
         visible_height: viewport_height,
         tab_width: state.settings.tab_width,
+        max_inline_rows: state.settings.max_inline_thread_rows,
         focused_thread_id: None,
         theme: t,
     };
