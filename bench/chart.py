@@ -9,7 +9,7 @@ from pathlib import Path
 
 RESULTS = Path(__file__).resolve().parent / "results"
 ROOT = Path(__file__).resolve().parent.parent
-ASSET_DIRS = [ROOT / "assets", ROOT / "docs" / "src" / "assets"]
+ASSET_DIRS = [ROOT / "assets"]
 
 SERIES = [
     ("lumiere", "Lumiere (0.2.0)"),

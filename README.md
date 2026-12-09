@@ -78,7 +78,7 @@ brew install aduverger/tap/lumiere
 cargo install lumiere-cli --locked
 ```
 
-See the [installation guide](https://lumiere.computer/getting-started/installation.html) for `cargo-binstall`, `mise`, Nix, pre-built release archives, custom install paths, and building without Jujutsu (`--no-default-features`).
+See the [installation guide](https://lumiere.computer/docs/getting-started/installation/) for `cargo-binstall`, `mise`, Nix, pre-built release archives, custom install paths, and building without Jujutsu (`--no-default-features`).
 
 ## Quick start
 
@@ -94,7 +94,7 @@ Inside the viewer: press `[` / `]` to jump between hunks, `i` to comment, `Enter
 
 ## Comparison
 
-How Lumiere compares to other interactive terminal code-review tools on features and measured performance. See the [full comparison guide](docs/src/comparison.md) for `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics.
+How Lumiere compares to other interactive terminal code-review tools on features and measured performance. See [lumiere.computer](https://lumiere.computer) and [bench/README.md](bench/README.md) for `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics.
 
 ### Features
 
@@ -125,7 +125,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`bench/bench.py`](bench/ben
   </picture>
 </p>
 
-<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>168.3 ms</strong> (33.4x faster than lumen, skipped by hunk), and toggles full-file view in <strong>110.1 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a> and <a href="docs/src/comparison.md">docs/src/comparison.md</a>.</sub>
+<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>168.3 ms</strong> (33.4x faster than lumen, skipped by hunk), and toggles full-file view in <strong>110.1 ms</strong> (capped at 5 MiB in plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="bench/README.md#measured-results">bench/README.md</a>.</sub>
 
 ---
 
@@ -319,11 +319,7 @@ cargo test
 cargo test --no-default-features
 ```
 
-Lumiere is organized around five core modules (`vcs`, `diff`, `review`, `search`, `ui`) documented in [Architecture & Internals](docs/src/architecture/overview.md). Preview the documentation site locally with [mdBook](https://rust-lang.github.io/mdBook/):
-
-```bash
-mdbook serve docs --open
-```
+Lumiere is organized around five core modules (`vcs`, `diff`, `review`, `search`, `ui`) documented at [lumiere.computer](https://lumiere.computer).
 
 `bench/` measures startup, memory, navigation, and watch latency across changes. See [bench/README.md](bench/README.md).
 

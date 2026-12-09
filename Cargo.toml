@@ -13,7 +13,6 @@ categories = ["command-line-interface", "command-line-utilities"]
 exclude = [
   "assets/",
   "bench/",
-  "docs/",
   "pi-extension/",
   "plan-*.md",
   "flake.nix",
