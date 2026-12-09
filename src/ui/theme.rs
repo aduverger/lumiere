@@ -214,11 +214,11 @@ impl Theme {
         match crate::review::agent::canonical_agent_name(trimmed) {
             Some("pi") => self.ui.added,
             Some("agy") => self.syntax.attribute,
-            Some("claude-code") => self.syntax.label,
+            Some("claude") => self.syntax.label,
             Some("codex") => self.syntax.function_macro,
             Some("opencode") => self.syntax.string,
             Some("hermes") => self.syntax.keyword,
-            Some("grok" | "grok-build") => self.syntax.number,
+            Some("grok") => self.syntax.number,
             _ => {
                 let palette = [
                     self.ui.added,
@@ -1375,14 +1375,17 @@ mod tests {
         assert_eq!(dark.agent_color("agy"), dark.agent_color("antigravity"));
         assert_eq!(dark.agent_color("agy"), dark.syntax.attribute);
         assert_eq!(dark.agent_color("claude"), dark.agent_color("claude-code"));
+        assert_eq!(dark.agent_color("claude"), dark.syntax.label);
+        assert_eq!(dark.agent_color("grok"), dark.agent_color("grok-build"));
         assert_ne!(dark.agent_color("pi"), dark.agent_color("agy"));
-        assert_ne!(dark.agent_color("pi"), dark.agent_color("claude-code"));
+        assert_ne!(dark.agent_color("pi"), dark.agent_color("claude"));
         assert_ne!(dark.agent_color("codex"), dark.agent_color("agy"));
         for theme in [Theme::lumiere_dark(), Theme::lumiere_light()] {
             for name in [
                 "pi",
                 "agy",
                 "antigravity",
+                "claude",
                 "claude-code",
                 "codex",
                 "opencode",

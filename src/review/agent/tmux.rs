@@ -427,7 +427,7 @@ mod tests {
 
         assert_eq!(link.host_name(), "tmux");
         assert_eq!(link.attached_id(), Some("%2"));
-        assert_eq!(link.label(), "claude-code");
+        assert_eq!(link.label(), "claude");
         let ids: Vec<&str> = link
             .known_candidates()
             .iter()
@@ -436,7 +436,7 @@ mod tests {
         assert_eq!(ids, vec!["%2", "%1"]);
         assert_eq!(
             link.known_candidates()[0].picker_label(),
-            "claude-code · work:dev · /work"
+            "claude · work:dev · /work"
         );
         assert_eq!(
             link.known_candidates()[1].picker_label(),

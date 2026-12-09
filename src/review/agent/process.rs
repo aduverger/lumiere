@@ -10,15 +10,15 @@ use super::{run_cli_output, CLI_TIMEOUT};
 const KNOWN_AGENTS: &[(&str, &str, bool)] = &[
     ("pi", "pi", false),
     ("pi-coding-agent", "pi", true),
-    ("claude", "claude-code", false),
-    ("claude-code", "claude-code", true),
+    ("claude", "claude", false),
+    ("claude-code", "claude", true),
     ("agy", "agy", false),
     ("antigravity", "agy", true),
     ("codex", "codex", true),
     ("opencode", "opencode", true),
     ("hermes", "hermes", true),
     ("grok", "grok", false),
-    ("grok-build", "grok-build", true),
+    ("grok-build", "grok", true),
 ];
 
 pub(super) fn is_known_agent(app: &str) -> bool {
@@ -392,7 +392,7 @@ mod tests {
 
     #[test]
     fn test_agent_from_cmdline_handles_native_runtime_wrappers_and_rejects_noise() {
-        assert_eq!(agent_from_cmdline("claude --resume"), Some("claude-code"));
+        assert_eq!(agent_from_cmdline("claude --resume"), Some("claude"));
         assert_eq!(agent_from_cmdline("/opt/homebrew/bin/codex"), Some("codex"));
         assert_eq!(
             agent_from_cmdline("node /usr/local/bin/pi --model opus"),
@@ -402,7 +402,7 @@ mod tests {
             agent_from_cmdline(
                 "node --enable-source-maps /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"
             ),
-            Some("claude-code")
+            Some("claude")
         );
         assert_eq!(
             agent_from_cmdline(
@@ -412,11 +412,12 @@ mod tests {
         );
         assert_eq!(
             agent_from_cmdline("env NODE_ENV=production node /usr/local/bin/claude"),
-            Some("claude-code")
+            Some("claude")
         );
         assert_eq!(agent_from_cmdline("python3 -m hermes"), Some("hermes"));
+        assert_eq!(agent_from_cmdline("grok-build --resume"), Some("grok"));
         assert_eq!(agent_from_cmdline("npx @foo/bar"), None);
-        assert_eq!(agent_from_cmdline("npx claude"), Some("claude-code"));
+        assert_eq!(agent_from_cmdline("npx claude"), Some("claude"));
 
         // Non-wrapper commands and bare shells must never false-positive.
         assert_eq!(agent_from_cmdline("-zsh"), None);
@@ -503,7 +504,7 @@ mod tests {
   50     50 pts/1    S    self-cycle
 ",
         );
-        assert_eq!(nested.ancestor_agent(11), Some("claude-code"));
+        assert_eq!(nested.ancestor_agent(11), Some("claude"));
         assert_eq!(nested.ancestor_agent(40), Some("agy"));
         assert_eq!(nested.ancestor_agent(50), None);
     }

@@ -547,7 +547,7 @@ mod tests {
         );
         assert_eq!(
             named_link.known_candidates()[0].picker_label(),
-            "claude-code · work / backend · /work"
+            "claude · work / backend · /work"
         );
         assert_eq!(named_link.send_comments("you: hi"), Ok(()));
         let sent = named_host.transport.sent.lock().unwrap();

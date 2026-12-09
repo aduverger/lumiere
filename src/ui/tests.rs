@@ -1902,7 +1902,7 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
     ));
     assert_eq!(app.state.unread_thread_count(), 0);
 
-    add_reply(&t1, "Follow-up", "claude-code", 2_000_000_200);
+    add_reply(&t1, "Follow-up", "claude", 2_000_000_200);
     app.poll_background_updates();
     assert_eq!(app.state.unread_thread_count(), 0);
 

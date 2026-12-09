@@ -151,6 +151,14 @@ fn test_message_earlier_comments_and_command_resolution() {
         message_for_agent(Path::new("/work"), first, Some("antigravity"))
             .contains("--author agy --body")
     );
+    assert!(
+        message_for_agent(Path::new("/work"), first, Some("claude-code"))
+            .contains("--author claude --body")
+    );
+    assert!(
+        message_for_agent(Path::new("/work"), first, Some("grok-build"))
+            .contains("--author grok --body")
+    );
     assert!(!message_for_agent(Path::new("/work"), first, None).contains("--author"));
     assert!(message_for_agent(Path::new("/work"), follow_up, None)
         .contains("thread show <thread-id> --repo '/work'"));

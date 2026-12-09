@@ -145,12 +145,21 @@ fn run_thread_action(
                 }
             };
             let author = author
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| {
-                    review::agent::detect_calling_agent()
-                        .unwrap_or("agent")
-                        .to_string()
-                });
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || {
+                        review::agent::detect_calling_agent()
+                            .unwrap_or("agent")
+                            .to_string()
+                    },
+                    |name| {
+                        review::agent::canonical_agent_name(name)
+                            .unwrap_or(name)
+                            .to_string()
+                    },
+                );
             thread_cli::reply(&repositories, &thread_id, &body, &author)
         }
     };

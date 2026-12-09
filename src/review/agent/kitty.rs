@@ -729,7 +729,7 @@ mod tests {
         let found = host.list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]));
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].id, "8");
-        assert_eq!(found[0].status.app, "claude-code");
+        assert_eq!(found[0].status.app, "claude");
         assert_eq!(found[0].status.state, AgentState::Unknown);
     }
 
@@ -784,7 +784,7 @@ mod tests {
         }];
         assert_eq!(
             running_agent(&omitted_app),
-            Some(AgentStatus::new("claude-code", AgentState::Blocked))
+            Some(AgentStatus::new("claude", AgentState::Blocked))
         );
 
         // 3. Wrapped/SSH agent (`fg == None`) with coexisting live `working` and unseen `done`:
