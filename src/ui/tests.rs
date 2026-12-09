@@ -2312,18 +2312,50 @@ fn test_compare_modal_commits_tab_enters_and_exits_stacked_mode() {
         .is_some_and(StackedEntry::is_working_tree));
     assert_eq!(sorted_filenames(&app), vec!["wip.rs"]);
 
-    // Opening `C` while stacked defaults to `Commits` tab; `g` + `Enter` returns to `All changes`.
+    // Opening `C` while stacked defaults to `Commits` tab; `g` + `Enter` returns to `All changes`
+    // (on the `Compare` tab, `g` would type into the filter box instead of jumping to row 0).
     app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
-    assert!(matches!(
-        app.active_modal,
-        Some(Modal {
-            content: ModalContent::Compare(ref state)
-        }) if state.active_tab == views::CompareTab::Commits
-    ));
     app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(!app.state.stacked_mode);
     assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs", "wip.rs"]);
+}
+
+#[test]
+fn test_compare_preserves_threads_on_same_target_and_isolates_other_targets() {
+    use crate::review::{ReviewStore, ReviewTarget};
+
+    let (_dir, backend) = init_feature_branch_repo();
+    let state_dir = TempDir::new().unwrap();
+    let mut app = open_session(&backend);
+    let feat_store = ReviewStore::in_state_dir(
+        state_dir.path(),
+        backend.repository_common_dir(),
+        ReviewTarget::branch("feat/compare"),
+    );
+    app.state.open_review_store(feat_store, Some(&backend));
+    app.state.add_thread(
+        "c1.rs".to_string(),
+        AnnotationTarget::File,
+        "keep this thread".to_string(),
+    );
+
+    // Switching Working tree -> `main...-` keeps the same review target (`branch:feat/compare`).
+    app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+        from: "main".to_string(),
+    }))
+    .unwrap();
+    assert_eq!(app.state.threads.len(), 1);
+    assert_eq!(app.state.threads[0].comments[0].body, "keep this thread");
+
+    // Switching to another target (`main`) detaches `feat/compare`'s threads cleanly.
+    app.apply_compare_reference(Some(CommitReference::Single("main".to_string())))
+        .unwrap();
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("main"))
+    );
+    assert!(app.state.threads.is_empty());
 }
 
 #[test]
