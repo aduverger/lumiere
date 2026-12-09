@@ -466,12 +466,7 @@ impl<'a> App<'a> {
                 let (file_diffs, diff_source) =
                     load_lazy_stacked_entry_diffs(&entry, &self.options.file, self.backend);
                 let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
-                self.state.reload_lazy(
-                    file_diffs,
-                    diff_source,
-                    watch_changes.as_ref(),
-                    self.backend,
-                );
+                self.reload_with_review_target(file_diffs, diff_source, watch_changes.as_ref());
                 self.state.refresh_branch(self.backend);
                 self.state.load_stacked_viewed_files();
                 self.start_stats_job();

@@ -129,31 +129,34 @@ impl CompareModalState {
     fn rebuild_filtered_rows(&mut self) {
         let trimmed = self.query.trim();
         let query_lower = trimmed.to_lowercase();
-        let mut rows: Vec<CompareRow> = self
-            .presets
-            .iter()
-            .enumerate()
-            .filter(|(_, preset)| {
-                fuzzy_match(&preset.label.to_lowercase(), &query_lower)
-                    || fuzzy_match(&preset.detail.to_lowercase(), &query_lower)
-            })
-            .map(|(idx, _)| CompareRow::Preset(idx))
-            .collect();
+        let mut exact_rows = Vec::new();
+        let mut fuzzy_rows = Vec::new();
 
-        if !trimmed.is_empty() {
-            let exact_preset = self.presets.iter().any(|preset| {
-                preset.label.eq_ignore_ascii_case(trimmed)
-                    || preset
-                        .reference
-                        .as_ref()
-                        .is_some_and(|r| r.to_string() == trimmed)
-            });
-            if !exact_preset {
-                if trimmed.contains("..") {
-                    rows.insert(0, CompareRow::Custom(trimmed.to_string()));
-                } else {
-                    rows.push(CompareRow::Custom(trimmed.to_string()));
-                }
+        for (idx, preset) in self.presets.iter().enumerate() {
+            let ref_str = preset.reference.as_ref().map(ToString::to_string);
+            let is_exact = !trimmed.is_empty()
+                && (preset.label.eq_ignore_ascii_case(trimmed)
+                    || ref_str.as_deref() == Some(trimmed));
+            if is_exact {
+                exact_rows.push(CompareRow::Preset(idx));
+            } else if fuzzy_match(&preset.label.to_lowercase(), &query_lower)
+                || ref_str
+                    .as_deref()
+                    .is_some_and(|r| fuzzy_match(&r.to_lowercase(), &query_lower))
+            {
+                fuzzy_rows.push(CompareRow::Preset(idx));
+            }
+        }
+
+        let has_exact_preset = !exact_rows.is_empty();
+        let mut rows = exact_rows;
+        rows.extend(fuzzy_rows);
+
+        if !trimmed.is_empty() && !has_exact_preset {
+            if trimmed.contains("..") {
+                rows.insert(0, CompareRow::Custom(trimmed.to_string()));
+            } else {
+                rows.push(CompareRow::Custom(trimmed.to_string()));
             }
         }
 
@@ -312,26 +315,32 @@ impl CompareModalState {
         }
         match key.code {
             KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
+                self.error = None;
                 self.commit_selected = step_index(self.commit_selected, 1, len);
                 None
             }
             KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
+                self.error = None;
                 self.commit_selected = step_index(self.commit_selected, -1, len);
                 None
             }
             KeyCode::Char('d') if ctrl => {
+                self.error = None;
                 self.commit_selected = step_index(self.commit_selected, 5, len);
                 None
             }
             KeyCode::Char('u') if ctrl => {
+                self.error = None;
                 self.commit_selected = step_index(self.commit_selected, -5, len);
                 None
             }
             KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => {
+                self.error = None;
                 self.commit_selected = 0;
                 None
             }
             KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => {
+                self.error = None;
                 self.commit_selected = len - 1;
                 None
             }
@@ -489,6 +498,21 @@ impl CompareModalState {
     }
 
     fn render_commits_tab(&self, frame: &mut Frame, area: Rect, t: &Theme) {
+        let body_area = if let Some(error) = &self.error {
+            let chunks = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(1), Constraint::Min(1)])
+                .split(area);
+            let err_text = truncate_with_ellipsis(error, chunks[0].width as usize);
+            frame.render_widget(
+                Paragraph::new(Span::styled(err_text, Style::default().fg(t.ui.deleted))),
+                chunks[0],
+            );
+            chunks[1]
+        } else {
+            area
+        };
+
         if self.commits.is_empty() {
             let message = match &self.current_reference {
                 None => {
@@ -503,11 +527,11 @@ impl CompareModalState {
                 .lines()
                 .map(|line| Line::from(Span::styled(line, Style::default().fg(t.ui.text_muted))))
                 .collect();
-            frame.render_widget(Paragraph::new(lines), area);
+            frame.render_widget(Paragraph::new(lines), body_area);
             return;
         }
 
-        let visible_count = area.height as usize;
+        let visible_count = body_area.height as usize;
         if visible_count == 0 {
             return;
         }
@@ -515,7 +539,7 @@ impl CompareModalState {
         let scroll_offset = self
             .commit_selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = area.width as usize;
+        let row_width = body_area.width as usize;
 
         let commit_count = self.commits.iter().filter(|e| !e.is_working_tree()).count();
         let has_wt = self.commits.iter().any(StackedEntry::is_working_tree);
@@ -551,8 +575,15 @@ impl CompareModalState {
             })
             .collect();
 
-        frame.render_widget(List::new(items), area);
-        render_scrollbar(frame, area, total_rows, visible_count, scroll_offset, t);
+        frame.render_widget(List::new(items), body_area);
+        render_scrollbar(
+            frame,
+            body_area,
+            total_rows,
+            visible_count,
+            scroll_offset,
+            t,
+        );
     }
 }
 

@@ -2359,6 +2359,93 @@ fn test_compare_preserves_threads_on_same_target_and_isolates_other_targets() {
 }
 
 #[test]
+fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijack_head() {
+    let (dir, _backend) = init_feature_branch_repo();
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let main_oid = repo.revparse_single("main").unwrap().id();
+    repo.reference("refs/remotes/origin/main", main_oid, true, "remote main")
+        .unwrap();
+    repo.reference_symbolic(
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        true,
+        "origin HEAD",
+    )
+    .unwrap();
+    drop(repo);
+
+    let backend = GitBackend::new(dir.path()).unwrap();
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut app = open_session(&backend);
+
+    // Exact `main` ranks ahead of `origin/main`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "main", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+
+    // Canonical `<branch>...-` query matches its preset and submits on Enter.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "origin/main...-", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("origin/main...-"));
+
+    // Typing `HEAD` applies single commit `HEAD`, not `Working tree`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "HEAD", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("HEAD"));
+}
+
+#[test]
+fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review_target() {
+    use crate::review::ReviewTarget;
+
+    let (dir, backend) = init_feature_branch_repo();
+    let wip_path = dir.path().join("wip.rs");
+    std::fs::write(&wip_path, "fn wip() {}\n").unwrap();
+
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    let mut app = open_session(&backend);
+    app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+        from: "main".to_string(),
+    }))
+    .unwrap();
+
+    // Open `Commits` tab with dirty working tree, remove the file externally, then select stale `workdir`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    std::fs::remove_file(&wip_path).unwrap();
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_some());
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("commit is no longer in the active range"));
+
+    // Select commit 1 (`g` -> `j` -> `Enter`) to enter stacked mode, then switch branch and reload.
+    app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.state.stacked_mode);
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("feat/compare"))
+    );
+
+    git(dir.path(), &["checkout", "-b", "feat/switched"]);
+    app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
+    app.poll_background_updates();
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("feat/switched"))
+    );
+}
+
+#[test]
 fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
     let (_dir, backend) = init_repo_with_diff();
     let mut app = open_session(&backend);
