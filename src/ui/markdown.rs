@@ -1101,7 +1101,7 @@ mod tests {
             .any(|s| s.style.bg == Some(t.ui.surface_code)));
 
         assert!(
-            !rows.iter().any(|r| row_text(r).trim() == "▎ rust"),
+            !rows.iter().any(|r| row_text(r).contains("rust")),
             "fenced code block should not emit a standalone language label row"
         );
 
