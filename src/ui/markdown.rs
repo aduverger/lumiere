@@ -80,6 +80,58 @@ pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
     out
 }
 
+pub fn plain_preview_line(body: &str) -> String {
+    let options = Options::ENABLE_STRIKETHROUGH | Options::ENABLE_TASKLISTS;
+    let mut out = String::new();
+
+    for event in Parser::new_ext(body, options) {
+        match event {
+            Event::Text(text) | Event::Html(text) | Event::InlineHtml(text) => {
+                if append_preview_text(&mut out, &text) {
+                    break;
+                }
+            }
+            Event::Code(code) => {
+                let normalized = code.replace("\r\n", " ").replace('\n', " ");
+                out.push_str(&normalized);
+            }
+            Event::SoftBreak | Event::HardBreak | Event::Rule => {
+                if !out.trim().is_empty() {
+                    break;
+                }
+            }
+            Event::End(
+                TagEnd::Paragraph
+                | TagEnd::Heading(_)
+                | TagEnd::Item
+                | TagEnd::CodeBlock
+                | TagEnd::HtmlBlock
+                | TagEnd::BlockQuote(_),
+            ) if !out.trim().is_empty() => break,
+            _ => {}
+        }
+    }
+
+    out.trim().to_string()
+}
+
+fn append_preview_text(out: &mut String, text: &str) -> bool {
+    let mut parts = text.split('\n').peekable();
+    while let Some(raw) = parts.next() {
+        let has_more = parts.peek().is_some();
+        let line = raw.trim_end_matches('\r');
+        if !out.trim().is_empty() {
+            out.push_str(line);
+            return has_more;
+        }
+        if !line.trim().is_empty() {
+            out.push_str(line.trim_start());
+            return has_more;
+        }
+    }
+    false
+}
+
 pub fn render_markdown(
     body: &str,
     width: usize,
@@ -1142,5 +1194,32 @@ mod tests {
         assert_eq!(rows[0][0].content, "agy");
         assert_eq!(rows[0][0].style.fg, Some(t.agent_color("agy")));
         assert_ne!(rows[0][0].style.fg, Some(t.ui.added));
+    }
+
+    #[test]
+    fn test_plain_preview_line_strips_markdown_and_takes_first_non_empty_line() {
+        assert_eq!(
+            plain_preview_line(
+                "We need the `\"crane\"` default with **bold**, *italic*, ~~old~~, and [docs](https://example.com).\nSecond line"
+            ),
+            "We need the \"crane\" default with bold, italic, old, and docs."
+        );
+        assert_eq!(
+            plain_preview_line("Check foo_bar_baz with <thread-id>\nnext"),
+            "Check foo_bar_baz with <thread-id>"
+        );
+        assert_eq!(plain_preview_line("## Heading\n\nBody"), "Heading");
+        assert_eq!(plain_preview_line("- first item\n- second"), "first item");
+        assert_eq!(plain_preview_line("- [x] done task\n- next"), "done task");
+        assert_eq!(plain_preview_line("> quoted note\nsecond"), "quoted note");
+        assert_eq!(
+            plain_preview_line("\n\n---\n\nFirst real line\nSecond"),
+            "First real line"
+        );
+        assert_eq!(
+            plain_preview_line("```rust\nfn main() {}\nlet x = 1;\n```"),
+            "fn main() {}"
+        );
+        assert_eq!(plain_preview_line("   \n\n  "), "");
     }
 }

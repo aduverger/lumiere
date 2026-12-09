@@ -9,7 +9,7 @@ use ratatui::{
 
 use crate::diff::DiffPanelFocus;
 use crate::review::{AnnotationTarget, Author, Thread};
-use crate::ui::markdown::truncate_with_ellipsis;
+use crate::ui::markdown::{plain_preview_line, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{rounded_block, ModalResult};
 
@@ -17,6 +17,11 @@ const CARD_HEIGHT: usize = 2;
 const CARD_STRIDE: usize = 3;
 const CHROME_ROWS: u16 = 4;
 const MAX_DEFAULT_CARDS: usize = 5;
+const MODAL_MAX_WIDTH: u16 = 96;
+const MAX_SUBJECT_WIDTH: usize = 56;
+const TOP_METADATA_GAP: usize = 2;
+const BOTTOM_RIGHT_MARGIN: usize = 20;
+const MIN_BOTTOM_CONTENT_WIDTH: usize = 36;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThreadsTab {
@@ -120,7 +125,7 @@ impl ThreadsListState {
     }
 
     pub fn modal_dimensions(area: Rect, threads: &[Thread]) -> (u16, u16) {
-        let width = 104.min(area.width.saturating_sub(4));
+        let width = MODAL_MAX_WIDTH.min(area.width.saturating_sub(4));
         let max_tab_count = ThreadsTab::ALL
             .iter()
             .map(|&tab| threads.iter().filter(|t| tab.matches(t)).count())
@@ -569,12 +574,13 @@ fn build_top_line(thread: &Thread, ctx: &CardCtx<'_>) -> Line<'static> {
     let left_prefix_width = gutter.width() + Span::raw(glyph).width();
     let subject_budget = ctx
         .width
-        .saturating_sub(left_prefix_width + right_width + 1);
+        .saturating_sub(left_prefix_width + right_width + TOP_METADATA_GAP)
+        .min(MAX_SUBJECT_WIDTH);
     let raw_subject = thread
         .comments
         .first()
-        .map_or("", |comment| first_non_empty_line(&comment.body));
-    let subject = truncate_with_ellipsis(raw_subject, subject_budget);
+        .map_or_else(String::new, |comment| plain_preview_line(&comment.body));
+    let subject = truncate_with_ellipsis(&raw_subject, subject_budget);
 
     let used = left_prefix_width + Span::raw(&subject).width() + right_width;
     let pad = ctx.width.saturating_sub(used);
@@ -589,6 +595,12 @@ fn build_top_line(thread: &Thread, ctx: &CardCtx<'_>) -> Line<'static> {
     Line::from(spans)
 }
 
+fn bottom_content_limit(width: usize) -> usize {
+    let preferred = width.saturating_sub(BOTTOM_RIGHT_MARGIN);
+    let min_floor = width.saturating_sub(1).min(MIN_BOTTOM_CONTENT_WIDTH);
+    preferred.max(min_floor)
+}
+
 fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Line<'static> {
     let t = ctx.theme;
     let gutter = ctx.gutter();
@@ -599,12 +611,13 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
         muted
     };
 
+    let bottom_limit = bottom_content_limit(ctx.width);
     let mut used = gutter.width() + 2;
     let mut spans: Vec<Span<'static>> = vec![gutter, Span::styled("  ", muted)];
-    let remaining = |used: usize| ctx.width.saturating_sub(used + 1);
+    let remaining = |used: usize| bottom_limit.saturating_sub(used);
 
     let raw_loc = format_thread_location(thread, short_file);
-    let loc_cap = (ctx.width * 45 / 100).max(16).min(remaining(used));
+    let loc_cap = (bottom_limit * 45 / 100).max(16).min(remaining(used));
     let loc = truncate_with_ellipsis(&raw_loc, loc_cap);
     used += Span::raw(&loc).width();
     spans.push(Span::styled(loc, loc_style));
@@ -617,7 +630,7 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
             used += count_w;
         }
         if let Some(latest) = thread.latest_comment() {
-            append_latest_reply(&mut spans, &mut used, latest, ctx);
+            append_latest_reply(&mut spans, &mut used, bottom_limit, latest, ctx);
         }
     } else if let Some(anchor) = thread
         .anchor_text
@@ -646,12 +659,13 @@ fn build_bottom_line(thread: &Thread, short_file: &str, ctx: &CardCtx<'_>) -> Li
 fn append_latest_reply(
     spans: &mut Vec<Span<'static>>,
     used: &mut usize,
+    limit: usize,
     last: &crate::review::Comment,
     ctx: &CardCtx<'_>,
 ) {
     let t = ctx.theme;
     let muted = ctx.style(Style::default().fg(t.ui.text_muted));
-    let avail = ctx.width.saturating_sub(*used + 1);
+    let avail = limit.saturating_sub(*used);
     let sep = " · ";
     let sep_w = Span::raw(sep).width();
     if avail <= sep_w + 3 {
@@ -677,9 +691,10 @@ fn append_latest_reply(
     ));
     *used += sep_w + author_w;
 
-    let body_avail = ctx.width.saturating_sub(*used + 1);
+    let body_avail = limit.saturating_sub(*used);
     if body_avail > 0 {
-        let preview = truncate_with_ellipsis(first_non_empty_line(&last.body), body_avail);
+        let plain_body = plain_preview_line(&last.body);
+        let preview = truncate_with_ellipsis(&plain_body, body_avail);
         let preview_style = if ctx.is_selected {
             ctx.style(Style::default().fg(t.ui.text_secondary))
         } else {
