@@ -627,8 +627,8 @@ fn message_for_agent(review_path: &Path, comments: &str, author: Option<&str>) -
     let message = format!(
         "Lumiere review comments. Answer each thread below with:\n\
          {lumiere} thread reply <thread-id> --repo '{path}'{author_arg} --body '<reply>'\n\
-         Reply in the thread first, saying whether you agree and what \
-         you would change. That command is your whole answer: write nothing after it. \
+         Reply ONLY via that command (whether you agree and what you would change). \
+         Do not answer or summarize in chat; at most write \"Replied.\" \
          Edit code only after I approve in that thread.\
          {earlier_comments}\n\n\
          {comments}"
