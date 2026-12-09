@@ -147,14 +147,8 @@ impl<'a> WorkspaceSession<'a> {
             match self.parked_states[index].take() {
                 Some(mut parked) => {
                     let backend = self.workspace.backend(index)?;
-                    let check_options = DiffOptions {
-                        reference: parked.reference.clone(),
-                        stacked: parked.stacked,
-                        file: options.file.clone(),
-                        wrap: options.wrap,
-                        hunks_only: options.hunks_only,
-                        ..DiffOptions::default()
-                    };
+                    let check_options =
+                        repo_diff_options(options, parked.reference.clone(), parked.stacked);
                     let next_target = resolve_review_target(Some(&check_options), None, backend);
                     let target_changed = parked
                         .state
@@ -165,14 +159,8 @@ impl<'a> WorkspaceSession<'a> {
                     (backend, parked.state, parked.reference, parked.stacked)
                 }
                 None => {
-                    let initial_options = DiffOptions {
-                        reference: self.default_reference.clone(),
-                        stacked: false,
-                        file: options.file.clone(),
-                        wrap: options.wrap,
-                        hunks_only: options.hunks_only,
-                        ..DiffOptions::default()
-                    };
+                    let initial_options =
+                        repo_diff_options(options, self.default_reference.clone(), false);
                     let backend = self.workspace.reviewable_backend(index, &initial_options)?;
                     let (file_diffs, diff_source) = load_lazy_file_diffs(&initial_options, backend);
                     let mut review_state = AppState::for_repo_lazy(
@@ -216,6 +204,21 @@ impl<'a> WorkspaceSession<'a> {
             })
             .collect();
         format_repository_sections(&sections, only_queued)
+    }
+}
+
+fn repo_diff_options(
+    base: &DiffOptions,
+    reference: Option<CommitReference>,
+    stacked: bool,
+) -> DiffOptions {
+    DiffOptions {
+        reference,
+        stacked,
+        file: base.file.clone(),
+        wrap: base.wrap,
+        hunks_only: base.hunks_only,
+        ..DiffOptions::default()
     }
 }
 

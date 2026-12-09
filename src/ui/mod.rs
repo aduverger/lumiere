@@ -35,8 +35,9 @@ use crate::diff::github::{
 };
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
-    load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
-    validate_reference, DiffOptions, DiffRefs, DiffSource, FileDiff, StatsUpdate,
+    load_lazy_file_diffs, load_lazy_file_diffs_with_warning, load_lazy_stacked_entry_diffs,
+    resolve_stacked_entries, spawn_stats_job, validate_reference, DiffOptions, DiffSource,
+    FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -479,45 +480,19 @@ impl<'a> App<'a> {
             }
         } else {
             let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
-            let next_target = resolve_review_target(Some(&self.options), None, self.backend);
-            let target_changed = self
-                .state
-                .review_target()
-                .is_some_and(|current| current != &next_target);
-            if target_changed {
-                self.state.detach_review_store();
-                self.state
-                    .reload_lazy(file_diffs, diff_source, None, self.backend);
-                self.state.attach_review_store(next_target, self.backend);
-            } else {
-                self.state.reload_lazy(
-                    file_diffs,
-                    diff_source,
-                    changed_files.as_ref(),
-                    self.backend,
-                );
-            }
+            self.reload_with_review_target(file_diffs, diff_source, changed_files.as_ref());
             self.state.refresh_branch(self.backend);
             self.start_stats_job();
         }
         self.dirty = true;
     }
 
-    pub fn apply_compare_reference(
+    fn reload_with_review_target(
         &mut self,
-        reference: Option<CommitReference>,
-    ) -> Result<(), String> {
-        validate_reference(reference.as_ref(), self.backend)?;
-        let (_, warning) = DiffRefs::resolve_with_warning(reference.as_ref(), self.backend);
-
-        self.state.save_stacked_viewed_files();
-        self.options.reference = reference;
-        self.options.stacked = false;
-        self.state.exit_stacked_mode();
-        self.state
-            .set_diff_reference(self.options.reference.as_ref().map(ToString::to_string));
-
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
+        file_diffs: Vec<FileDiff>,
+        diff_source: DiffSource,
+        changed_files: Option<&std::collections::HashSet<String>>,
+    ) {
         let next_target = resolve_review_target(Some(&self.options), None, self.backend);
         let target_changed = self
             .state
@@ -530,8 +505,26 @@ impl<'a> App<'a> {
             self.state.attach_review_store(next_target, self.backend);
         } else {
             self.state
-                .reload_lazy(file_diffs, diff_source, None, self.backend);
+                .reload_lazy(file_diffs, diff_source, changed_files, self.backend);
         }
+    }
+
+    pub fn apply_compare_reference(
+        &mut self,
+        reference: Option<CommitReference>,
+    ) -> Result<(), String> {
+        validate_reference(reference.as_ref(), self.backend)?;
+
+        self.state.save_stacked_viewed_files();
+        self.options.reference = reference;
+        self.options.stacked = false;
+        self.state.exit_stacked_mode();
+        self.state
+            .set_diff_reference(self.options.reference.as_ref().map(ToString::to_string));
+
+        let (file_diffs, diff_source, warning) =
+            load_lazy_file_diffs_with_warning(&self.options, self.backend);
+        self.reload_with_review_target(file_diffs, diff_source, None);
         self.state.refresh_branch(self.backend);
         self.pending_watch_event = None;
         self.start_stats_job();

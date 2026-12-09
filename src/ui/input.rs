@@ -870,37 +870,13 @@ impl App<'_> {
                 return self.handle_picker_selection(selected_index, term_size);
             }
             ModalResult::CompareSelect { reference } => {
-                match self.apply_compare_reference(reference) {
-                    Ok(()) => {
-                        self.active_modal = None;
-                        ensure_sidebar_visible(
-                            &mut self.state,
-                            term_size.height.saturating_sub(5) as usize,
-                        );
-                        clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                    }
-                    Err(error) => {
-                        if let Some(modal) = self.active_modal.as_mut() {
-                            modal.set_compare_error(error);
-                        }
-                    }
-                }
+                let result = self.apply_compare_reference(reference);
+                self.finish_compare_modal_action(result, term_size);
             }
-            ModalResult::CompareCommit { index } => match self.apply_commit_selection(index) {
-                Ok(()) => {
-                    self.active_modal = None;
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
-                    clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                }
-                Err(error) => {
-                    if let Some(modal) = self.active_modal.as_mut() {
-                        modal.set_compare_error(error);
-                    }
-                }
-            },
+            ModalResult::CompareCommit { index } => {
+                let result = self.apply_commit_selection(index);
+                self.finish_compare_modal_action(result, term_size);
+            }
             ModalResult::Dismissed => {
                 dismiss_modal(&self.state, &mut self.active_modal);
                 self.open_picker = None;
@@ -926,6 +902,24 @@ impl App<'_> {
             true
         } else {
             false
+        }
+    }
+
+    fn finish_compare_modal_action(&mut self, result: Result<(), String>, term_size: Rect) {
+        match result {
+            Ok(()) => {
+                self.active_modal = None;
+                ensure_sidebar_visible(
+                    &mut self.state,
+                    term_size.height.saturating_sub(5) as usize,
+                );
+                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+            }
+            Err(error) => {
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.set_compare_error(error);
+                }
+            }
         }
     }
 

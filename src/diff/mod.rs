@@ -647,15 +647,34 @@ fn pending_diffs_for_refs(
     (diffs, source)
 }
 
+fn load_lazy_for_refs(
+    refs: &DiffRefs,
+    file_filter: Option<&[String]>,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffSource) {
+    let (mut diffs, source) = pending_diffs_for_refs(refs, file_filter, backend);
+    if backend.name() != "git" {
+        load_all_file_contents(&mut diffs, &source, backend);
+        return (diffs, DiffSource::Eager);
+    }
+    (diffs, source)
+}
+
 pub fn load_lazy_file_diffs(
     options: &DiffOptions,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    if backend.name() != "git" {
-        return (load_file_diffs(options, backend), DiffSource::Eager);
-    }
     let refs = DiffRefs::from_options(options, backend);
-    pending_diffs_for_refs(&refs, options.file.as_deref(), backend)
+    load_lazy_for_refs(&refs, options.file.as_deref(), backend)
+}
+
+pub fn load_lazy_file_diffs_with_warning(
+    options: &DiffOptions,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffSource, Option<String>) {
+    let (refs, warning) = DiffRefs::resolve_with_warning(options.reference.as_ref(), backend);
+    let (diffs, source) = load_lazy_for_refs(&refs, options.file.as_deref(), backend);
+    (diffs, source, warning)
 }
 
 pub fn load_lazy_single_commit_diffs(
@@ -663,30 +682,11 @@ pub fn load_lazy_single_commit_diffs(
     file_filter: &Option<Vec<String>>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    if backend.name() != "git" {
-        return (
-            load_single_commit_diffs(commit_id, file_filter, backend),
-            DiffSource::Eager,
-        );
-    }
-    pending_diffs_for_refs(
+    load_lazy_for_refs(
         &DiffRefs::Single(commit_id.to_string()),
         file_filter.as_deref(),
         backend,
     )
-}
-
-pub fn load_lazy_working_tree_diffs(
-    file_filter: &Option<Vec<String>>,
-    backend: &dyn VcsBackend,
-) -> (Vec<FileDiff>, DiffSource) {
-    if backend.name() != "git" {
-        let (mut diffs, source) =
-            pending_diffs_for_refs(&DiffRefs::WorkingTree, file_filter.as_deref(), backend);
-        load_all_file_contents(&mut diffs, &source, backend);
-        return (diffs, DiffSource::Eager);
-    }
-    pending_diffs_for_refs(&DiffRefs::WorkingTree, file_filter.as_deref(), backend)
 }
 
 pub fn load_lazy_stacked_entry_diffs(
@@ -694,12 +694,11 @@ pub fn load_lazy_stacked_entry_diffs(
     file_filter: &Option<Vec<String>>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    match entry {
-        StackedEntry::Commit(commit) => {
-            load_lazy_single_commit_diffs(&commit.commit_id, file_filter, backend)
-        }
-        StackedEntry::WorkingTree => load_lazy_working_tree_diffs(file_filter, backend),
-    }
+    let refs = match entry {
+        StackedEntry::Commit(commit) => DiffRefs::Single(commit.commit_id.clone()),
+        StackedEntry::WorkingTree => DiffRefs::WorkingTree,
+    };
+    load_lazy_for_refs(&refs, file_filter.as_deref(), backend)
 }
 
 pub fn resolve_stacked_entries(

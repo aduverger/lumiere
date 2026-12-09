@@ -35,15 +35,15 @@ impl CompareTab {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ComparePreset {
-    pub label: String,
-    pub detail: String,
-    pub reference: Option<CommitReference>,
-    pub is_active: bool,
+struct ComparePreset {
+    label: String,
+    detail: String,
+    reference: Option<CommitReference>,
+    is_active: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CompareRow {
+enum CompareRow {
     Preset(usize),
     Custom(String),
 }
@@ -60,16 +60,16 @@ pub struct CompareModalInput<'a> {
 
 pub struct CompareModalState {
     pub active_tab: CompareTab,
-    pub presets: Vec<ComparePreset>,
-    pub filtered_rows: Vec<CompareRow>,
-    pub query: String,
-    pub compare_selected: usize,
-    pub commits: Vec<StackedEntry>,
-    pub stacked_mode: bool,
-    pub active_commit_index: usize,
-    pub commit_selected: usize,
-    pub current_reference: Option<CommitReference>,
-    pub error: Option<String>,
+    presets: Vec<ComparePreset>,
+    filtered_rows: Vec<CompareRow>,
+    query: String,
+    compare_selected: usize,
+    commits: Vec<StackedEntry>,
+    stacked_mode: bool,
+    active_commit_index: usize,
+    commit_selected: usize,
+    current_reference: Option<CommitReference>,
+    error: Option<String>,
 }
 
 impl CompareModalState {
@@ -105,11 +105,6 @@ impl CompareModalState {
             error: None,
         };
         state.rebuild_filtered_rows();
-        state.compare_selected = state
-            .filtered_rows
-            .iter()
-            .position(|row| matches!(row, CompareRow::Preset(idx) if *idx == compare_selected))
-            .unwrap_or(0);
         state
     }
 
@@ -229,22 +224,12 @@ impl CompareModalState {
     ) -> Option<ModalResult> {
         let len = self.filtered_rows.len();
         match key.code {
-            KeyCode::Down => {
+            KeyCode::Down | KeyCode::Char('j' | 'n') if ctrl || key.code == KeyCode::Down => {
                 self.error = None;
                 self.compare_selected = step_index(self.compare_selected, 1, len);
                 None
             }
-            KeyCode::Up => {
-                self.error = None;
-                self.compare_selected = step_index(self.compare_selected, -1, len);
-                None
-            }
-            KeyCode::Char('j' | 'n') if ctrl => {
-                self.error = None;
-                self.compare_selected = step_index(self.compare_selected, 1, len);
-                None
-            }
-            KeyCode::Char('k' | 'p') if ctrl => {
+            KeyCode::Up | KeyCode::Char('k' | 'p') if ctrl || key.code == KeyCode::Up => {
                 self.error = None;
                 self.compare_selected = step_index(self.compare_selected, -1, len);
                 None
