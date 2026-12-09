@@ -7,20 +7,32 @@ use std::path::{Path, PathBuf};
 use crate::diff::{load_lazy_file_diffs, DiffOptions};
 use crate::review::{resolve_review_target, Workspace};
 use crate::ui::state::AppState;
-use crate::vcs::VcsBackend;
+use crate::vcs::{CommitReference, VcsBackend};
+
+struct ParkedRepository {
+    state: AppState,
+    reference: Option<CommitReference>,
+    stacked: bool,
+}
 
 pub struct WorkspaceSession<'a> {
     workspace: &'a Workspace,
     active: usize,
-    parked_states: Vec<Option<AppState>>,
+    default_reference: Option<CommitReference>,
+    parked_states: Vec<Option<ParkedRepository>>,
 }
 
 impl<'a> WorkspaceSession<'a> {
-    pub fn new(workspace: &'a Workspace, active: usize) -> Self {
+    pub fn new(
+        workspace: &'a Workspace,
+        active: usize,
+        default_reference: Option<CommitReference>,
+    ) -> Self {
         let parked_states = workspace.repositories().iter().map(|_| None).collect();
         Self {
             workspace,
             active,
+            default_reference,
             parked_states,
         }
     }
@@ -37,7 +49,7 @@ impl<'a> WorkspaceSession<'a> {
         if index == self.active {
             Some(active_state)
         } else {
-            self.parked_states[index].as_ref()
+            self.parked_states[index].as_ref().map(|p| &p.state)
         }
     }
 
@@ -80,7 +92,7 @@ impl<'a> WorkspaceSession<'a> {
         self.parked_states
             .iter_mut()
             .flatten()
-            .map(|parked_state| parked_state.mark_sent(None))
+            .map(|parked| parked.state.mark_sent(None))
             .sum()
     }
 
@@ -124,39 +136,70 @@ impl<'a> WorkspaceSession<'a> {
     pub fn switch_to(
         &mut self,
         index: usize,
-        options: &DiffOptions,
+        options: &mut DiffOptions,
         state: &mut AppState,
     ) -> Result<&'a dyn VcsBackend, String> {
         if index == self.active {
             return self.workspace.backend(index);
         }
 
-        let (backend, mut next_state) = match self.parked_states[index].take() {
-            Some(mut parked_state) => {
-                let backend = self.workspace.backend(index)?;
-                let next_target = resolve_review_target(Some(options), None, backend);
-                let target_changed = parked_state
-                    .review_target()
-                    .is_some_and(|current| current != &next_target);
-                parked_state.needs_reload = state.watching || target_changed;
-                parked_state.refresh_branch(backend);
-                (backend, parked_state)
-            }
-            None => {
-                let backend = self.workspace.reviewable_backend(index, options)?;
-                let (file_diffs, diff_source) = load_lazy_file_diffs(options, backend);
-                let mut review_state =
-                    AppState::for_repo_lazy(options, file_diffs, diff_source, backend, None);
-                let review_target = resolve_review_target(Some(options), None, backend);
-                review_state.attach_review_store(review_target, backend);
-                (backend, review_state)
-            }
-        };
+        let (backend, mut next_state, next_reference, next_stacked) =
+            match self.parked_states[index].take() {
+                Some(mut parked) => {
+                    let backend = self.workspace.backend(index)?;
+                    let check_options = DiffOptions {
+                        reference: parked.reference.clone(),
+                        stacked: parked.stacked,
+                        file: options.file.clone(),
+                        wrap: options.wrap,
+                        hunks_only: options.hunks_only,
+                        ..DiffOptions::default()
+                    };
+                    let next_target = resolve_review_target(Some(&check_options), None, backend);
+                    let target_changed = parked
+                        .state
+                        .review_target()
+                        .is_some_and(|current| current != &next_target);
+                    parked.state.needs_reload = state.watching || target_changed;
+                    parked.state.refresh_branch(backend);
+                    (backend, parked.state, parked.reference, parked.stacked)
+                }
+                None => {
+                    let initial_options = DiffOptions {
+                        reference: self.default_reference.clone(),
+                        stacked: false,
+                        file: options.file.clone(),
+                        wrap: options.wrap,
+                        hunks_only: options.hunks_only,
+                        ..DiffOptions::default()
+                    };
+                    let backend = self.workspace.reviewable_backend(index, &initial_options)?;
+                    let (file_diffs, diff_source) = load_lazy_file_diffs(&initial_options, backend);
+                    let mut review_state = AppState::for_repo_lazy(
+                        &initial_options,
+                        file_diffs,
+                        diff_source,
+                        backend,
+                        None,
+                    );
+                    let review_target =
+                        resolve_review_target(Some(&initial_options), None, backend);
+                    review_state.attach_review_store(review_target, backend);
+                    (backend, review_state, initial_options.reference, false)
+                }
+            };
         next_state.watching = state.watching;
         next_state.set_hunks_only(state.settings.hunks_only, 0);
         next_state.set_unviewed_only(state.unviewed_only);
 
-        self.parked_states[self.active] = Some(std::mem::replace(state, next_state));
+        let prev_reference = std::mem::replace(&mut options.reference, next_reference);
+        let prev_stacked = std::mem::replace(&mut options.stacked, next_stacked);
+        let prev_state = std::mem::replace(state, next_state);
+        self.parked_states[self.active] = Some(ParkedRepository {
+            state: prev_state,
+            reference: prev_reference,
+            stacked: prev_stacked,
+        });
         self.active = index;
         Ok(backend)
     }
@@ -244,7 +287,10 @@ mod tests {
         let backend = workspace.backend(0).expect("backend");
         let (file_diffs, diff_source) = load_lazy_file_diffs(options, backend);
         let state = AppState::for_repo_lazy(options, file_diffs, diff_source, backend, None);
-        (WorkspaceSession::new(workspace, 0), state)
+        (
+            WorkspaceSession::new(workspace, 0, options.reference.clone()),
+            state,
+        )
     }
 
     fn annotate(state: &mut AppState, filename: &str, content: &str) {
@@ -264,7 +310,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         create_repository(root.path(), "api");
         create_repository(root.path(), "web");
-        let options = options_for(None);
+        let mut options = options_for(None);
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
         let (mut session, mut state) = open_session(&workspace, &options);
         state.set_unviewed_only(true);
@@ -276,7 +322,9 @@ mod tests {
             crate::review::CommentState::Draft,
         );
 
-        let web_backend = session.switch_to(1, &options, &mut state).expect("switch");
+        let web_backend = session
+            .switch_to(1, &mut options, &mut state)
+            .expect("switch");
         assert!(state.unviewed_only);
         assert_eq!(session.active_name(), "web");
         assert_eq!(filenames(&state), vec!["web.txt"]);
@@ -290,7 +338,7 @@ mod tests {
         assert!(!text_for_agent.contains("api draft"));
 
         session
-            .switch_to(0, &options, &mut state)
+            .switch_to(0, &mut options, &mut state)
             .expect("switch back");
         assert_eq!(session.active_name(), "api");
         assert_eq!(filenames(&state), vec!["api.txt"]);
@@ -304,14 +352,14 @@ mod tests {
         let api = create_repository(root.path(), "api");
         git(&api, &["checkout", "-b", "only-in-api"]);
         create_repository(root.path(), "web");
-        let options = options_for(Some(CommitReference::RangeToWorkingTree {
+        let mut options = options_for(Some(CommitReference::RangeToWorkingTree {
             from: "only-in-api".to_string(),
         }));
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
         let (mut session, mut state) = open_session(&workspace, &options);
 
         let error = session
-            .switch_to(1, &options, &mut state)
+            .switch_to(1, &mut options, &mut state)
             .err()
             .expect("web lacks branch");
         assert_eq!(error, "web: invalid reference: only-in-api");
@@ -357,7 +405,7 @@ mod tests {
         let root = TempDir::new().unwrap();
         let api_dir = create_repository(root.path(), "api");
         create_repository(root.path(), "web");
-        let options = options_for(None);
+        let mut options = options_for(None);
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
 
         {
@@ -369,13 +417,15 @@ mod tests {
                 resolve_review_target(Some(&options), None, backend),
                 backend,
             );
-            let mut session = WorkspaceSession::new(&workspace, 0);
+            let mut session = WorkspaceSession::new(&workspace, 0, options.reference.clone());
 
             state.set_files_viewed(&[0], true, Some(backend));
             annotate(&mut state, "api.txt", "workspace note");
             assert!(state.viewed_files.contains(&0));
 
-            let web_backend = session.switch_to(1, &options, &mut state).expect("switch");
+            let web_backend = session
+                .switch_to(1, &mut options, &mut state)
+                .expect("switch");
             assert!(state.viewed_files.is_empty());
             assert!(state.threads.is_empty());
             state.set_files_viewed(&[0], true, Some(web_backend));
@@ -404,9 +454,9 @@ mod tests {
             resolve_review_target(Some(&options), None, api_backend),
             api_backend,
         );
-        let mut session = WorkspaceSession::new(&workspace, 0);
+        let mut session = WorkspaceSession::new(&workspace, 0, options.reference.clone());
         session
-            .switch_to(1, &options, &mut reopened)
+            .switch_to(1, &mut options, &mut reopened)
             .expect("switch to web");
         assert!(reopened.viewed_files.contains(&0));
         assert!(reopened.threads.is_empty());
@@ -415,9 +465,41 @@ mod tests {
         // so `poll_background_updates` reloads diffs and switches `review_store` to the new branch.
         git(&api_dir, &["checkout", "-b", "feat/other"]);
         session
-            .switch_to(0, &options, &mut reopened)
+            .switch_to(0, &mut options, &mut reopened)
             .expect("switch back to api");
         assert!(reopened.needs_reload);
         assert_eq!(reopened.current_branch, "feat/other");
+    }
+
+    #[test]
+    fn test_workspace_keeps_live_compare_reference_per_repository() {
+        let root = TempDir::new().unwrap();
+        let api_dir = create_repository(root.path(), "api");
+        fs::write(api_dir.join("extra.txt"), "v1\n").unwrap();
+        git(&api_dir, &["add", "."]);
+        git(&api_dir, &["commit", "-m", "second"]);
+        create_repository(root.path(), "web");
+
+        let mut options = options_for(None);
+        let workspace = Workspace::discover(root.path(), None).expect("workspace");
+        let (mut session, mut state) = open_session(&workspace, &options);
+
+        let api_ref = Some(CommitReference::RangeToWorkingTree {
+            from: "HEAD~1".to_string(),
+        });
+        options.reference = api_ref.clone();
+        state.set_diff_reference(api_ref.as_ref().map(ToString::to_string));
+
+        session
+            .switch_to(1, &mut options, &mut state)
+            .expect("switch to web");
+        assert_eq!(options.reference, None);
+        assert_eq!(state.diff_reference, None);
+
+        session
+            .switch_to(0, &mut options, &mut state)
+            .expect("switch back to api");
+        assert_eq!(options.reference, api_ref);
+        assert_eq!(state.diff_reference.as_deref(), Some("HEAD~1..-"));
     }
 }

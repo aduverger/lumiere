@@ -35,8 +35,8 @@ use crate::diff::github::{
 };
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
-    load_lazy_file_diffs, load_lazy_single_commit_diffs, spawn_stats_job, validate_reference,
-    DiffOptions, DiffSource, FileDiff, StatsUpdate,
+    load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
+    validate_reference, DiffOptions, DiffRefs, DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -54,7 +54,7 @@ use crate::ui::views::{
     render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, ReviewStatus,
 };
 use crate::ui::workspace::WorkspaceSession;
-use crate::vcs::{CommitReference, StackedCommitInfo, VcsBackend};
+use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
 const LARGE_FILE_NOTICE: &str = "large file: colours are approximate";
 
@@ -224,7 +224,7 @@ impl<'a> App<'a> {
         pr_info: Option<PrInfo>,
         file_diffs: Vec<FileDiff>,
         diff_source: DiffSource,
-        stacked_commits: Option<Vec<StackedCommitInfo>>,
+        stacked_commits: Option<Vec<StackedEntry>>,
         backend: &'a dyn VcsBackend,
         workspace_session: Option<WorkspaceSession<'a>>,
     ) -> Self {
@@ -460,17 +460,15 @@ impl<'a> App<'a> {
                 }
             }
         } else if self.state.stacked_mode {
-            if let Some(commit) = self.state.current_commit().cloned() {
+            if let Some(entry) = self.state.current_stacked_entry().cloned() {
                 self.state.save_stacked_viewed_files();
-                let (file_diffs, diff_source) = load_lazy_single_commit_diffs(
-                    &commit.commit_id,
-                    &self.options.file,
-                    self.backend,
-                );
+                let (file_diffs, diff_source) =
+                    load_lazy_stacked_entry_diffs(&entry, &self.options.file, self.backend);
+                let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
                 self.state.reload_lazy(
                     file_diffs,
                     diff_source,
-                    changed_files.as_ref(),
+                    watch_changes.as_ref(),
                     self.backend,
                 );
                 self.state.refresh_branch(self.backend);
@@ -503,6 +501,98 @@ impl<'a> App<'a> {
             self.start_stats_job();
         }
         self.dirty = true;
+    }
+
+    pub fn apply_compare_reference(
+        &mut self,
+        reference: Option<CommitReference>,
+    ) -> Result<(), String> {
+        validate_reference(reference.as_ref(), self.backend)?;
+        let (_, warning) = DiffRefs::resolve_with_warning(reference.as_ref(), self.backend);
+
+        self.state.save_stacked_viewed_files();
+        self.options.reference = reference;
+        self.options.stacked = false;
+        self.state.exit_stacked_mode();
+        self.state
+            .set_diff_reference(self.options.reference.as_ref().map(ToString::to_string));
+
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
+        let next_target = resolve_review_target(Some(&self.options), None, self.backend);
+        let target_changed = self
+            .state
+            .review_target()
+            .is_some_and(|current| current != &next_target);
+        if target_changed {
+            self.state.detach_review_store();
+            self.state
+                .reload_lazy(file_diffs, diff_source, None, self.backend);
+            self.state.attach_review_store(next_target, self.backend);
+        } else {
+            self.state
+                .reload_lazy(file_diffs, diff_source, None, self.backend);
+        }
+        self.state.refresh_branch(self.backend);
+        self.pending_watch_event = None;
+        self.start_stats_job();
+
+        let notice = warning.unwrap_or_else(|| match &self.options.reference {
+            Some(reference) => format!("comparing {reference}"),
+            None => "comparing working tree".to_string(),
+        });
+        self.set_notice(notice);
+        Ok(())
+    }
+
+    pub fn apply_commit_selection(&mut self, commit_index: Option<usize>) -> Result<(), String> {
+        match commit_index {
+            None => {
+                if !self.state.stacked_mode {
+                    return Ok(());
+                }
+                self.state.save_stacked_viewed_files();
+                self.options.stacked = false;
+                self.state.exit_stacked_mode();
+                let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options, self.backend);
+                self.state
+                    .reload_lazy(file_diffs, diff_source, None, self.backend);
+                self.state.refresh_branch(self.backend);
+                self.pending_watch_event = None;
+                self.start_stats_job();
+                self.set_notice("all changes");
+                Ok(())
+            }
+            Some(index) => {
+                let entries = resolve_stacked_entries(
+                    self.options.reference.as_ref(),
+                    self.options.file.as_deref(),
+                    self.backend,
+                )?;
+                let Some(entry) = entries.get(index).cloned() else {
+                    return Err("commit is no longer in the active range".to_string());
+                };
+                let total = entries.len();
+                self.state.save_stacked_viewed_files();
+                self.options.stacked = true;
+                self.state.enter_stacked_mode(entries, index);
+                let (file_diffs, diff_source) =
+                    load_lazy_stacked_entry_diffs(&entry, &self.options.file, self.backend);
+                self.state
+                    .reload_lazy(file_diffs, diff_source, None, self.backend);
+                self.state.refresh_branch(self.backend);
+                self.state.load_stacked_viewed_files();
+                self.pending_watch_event = None;
+                self.start_stats_job();
+                let label = match &entry {
+                    StackedEntry::Commit(c) => {
+                        format!("commit {}/{total} · {}", index + 1, c.short_id)
+                    }
+                    StackedEntry::WorkingTree => format!("working tree · {}/{total}", index + 1),
+                };
+                self.set_notice(label);
+                Ok(())
+            }
+        }
     }
 
     fn poll_background_updates(&mut self) {
@@ -591,7 +681,12 @@ impl<'a> App<'a> {
                 .as_ref()
                 .map(WorkspaceSession::active_name);
             terminal.draw(|frame| {
-                render_empty_state(frame, self.state.watching, repo_name);
+                render_empty_state(
+                    frame,
+                    self.state.watching,
+                    repo_name,
+                    self.state.diff_reference.as_deref(),
+                );
                 if let Some(ref modal) = self.active_modal {
                     modal.render(frame, &self.state.threads, self.annotation_editor.as_ref());
                 }
@@ -866,7 +961,7 @@ pub fn run_workspace_diff_ui(
         .map_err(LumiereError::CommandError)?;
     theme::init(options.theme.as_deref());
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-    let session = WorkspaceSession::new(workspace, initial_repository);
+    let session = WorkspaceSession::new(workspace, initial_repository, options.reference.clone());
     let app = App::new(
         options,
         None,
@@ -927,42 +1022,32 @@ pub fn run_diff_ui(mut options: DiffOptions, backend: &dyn VcsBackend) -> Result
     if options.stacked {
         let Some(ref reference) = options.reference else {
             return Err(LumiereError::CommandError(
-                "--stacked requires a range (e.g., main..feature)".to_string(),
+                "--stacked requires a range (e.g., main..feature or origin/main...-)".to_string(),
             ));
         };
-        let (from, to) = match reference {
-            CommitReference::Range { from, to } => (from.clone(), to.clone()),
-            CommitReference::TripleDots { from, to } => {
-                let merge_base = backend
-                    .get_merge_base(from, to)
-                    .unwrap_or_else(|_| from.clone());
-                (merge_base, to.clone())
-            }
-            CommitReference::Single(_)
-            | CommitReference::RangeToWorkingTree { .. }
-            | CommitReference::MergeBaseToWorkingTree { .. } => {
-                return Err(LumiereError::CommandError(
-                    "--stacked requires a range (e.g., main..feature)".to_string(),
-                ));
-            }
-        };
+        if matches!(reference, CommitReference::Single(_)) {
+            return Err(LumiereError::CommandError(
+                "--stacked requires a range (e.g., main..feature or origin/main...-)".to_string(),
+            ));
+        }
 
-        let commits = backend.get_commits_in_range(&from, &to)?;
-        if commits.is_empty() {
+        let entries = resolve_stacked_entries(Some(reference), options.file.as_deref(), backend)
+            .map_err(LumiereError::CommandError)?;
+        if entries.is_empty() {
             return Err(LumiereError::CommandError(format!(
-                "No commits found in range {from}..{to}"
+                "No commits found in range {reference}"
             )));
         }
 
         theme::init(options.theme.as_deref());
         let (file_diffs, diff_source) =
-            load_lazy_single_commit_diffs(&commits[0].commit_id, &options.file, backend);
+            load_lazy_stacked_entry_diffs(&entries[0], &options.file, backend);
         let app = App::new(
             options,
             None,
             file_diffs,
             diff_source,
-            Some(commits),
+            Some(entries),
             backend,
             None,
         );

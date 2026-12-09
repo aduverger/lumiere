@@ -33,7 +33,7 @@ use jj_lib::ui_path::RepoPathUiConverter;
 use jj_lib::workspace::{DefaultWorkspaceLoaderFactory, Workspace, WorkspaceLoaderFactory};
 use pollster::FutureExt;
 
-use super::backend::{StackedCommitInfo, VcsBackend, VcsError};
+use super::backend::{BranchRef, StackedCommitInfo, VcsBackend, VcsError};
 
 /// Files to exclude from diff output.
 const DIFF_EXCLUDED_FILES: &[&str] = &[
@@ -501,6 +501,48 @@ impl VcsBackend for JjBackend {
             .local_bookmarks()
             .find(|(name, _)| name.as_str() == reference)
             .map(|(name, _)| name.as_str().to_string())
+    }
+
+    fn list_branches(&self) -> Result<Vec<BranchRef>, VcsError> {
+        let current = self.get_current_branch().ok().flatten();
+        let mut list = Vec::new();
+        for (name, target) in self.repo.view().local_bookmarks() {
+            if target.is_absent() {
+                continue;
+            }
+            let name_str = name.as_str().to_string();
+            let is_current = current.as_deref() == Some(name_str.as_str());
+            list.push(BranchRef {
+                name: name_str,
+                is_remote: false,
+                is_current,
+            });
+        }
+        for (symbol, remote_ref) in self.repo.view().all_remote_bookmarks() {
+            if remote_ref.target.is_absent() || symbol.remote.as_str() == "git" {
+                continue;
+            }
+            list.push(BranchRef {
+                name: format!("{}@{}", symbol.name.as_str(), symbol.remote.as_str()),
+                is_remote: true,
+                is_current: false,
+            });
+        }
+        list.sort_by(|a, b| {
+            a.is_remote
+                .cmp(&b.is_remote)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(list)
+    }
+
+    fn default_base_branch(&self) -> Option<String> {
+        for candidate in ["main@origin", "master@origin", "main", "master"] {
+            if self.resolve_single_commit(candidate).is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+        None
     }
 
     fn working_copy_review_id(&self) -> Option<String> {

@@ -12,7 +12,7 @@ use std::sync::mpsc::Sender;
 use std::thread;
 
 use crate::review::agent::AgentHostKind;
-use crate::vcs::{compute_git_diff_stats, CommitReference, VcsBackend};
+use crate::vcs::{compute_git_diff_stats, CommitReference, StackedEntry, VcsBackend};
 
 pub use crate::vcs::FileStatus;
 pub use algo::{
@@ -332,42 +332,57 @@ pub enum DiffRefs {
 }
 
 impl DiffRefs {
-    pub fn from_options(options: &DiffOptions, backend: &dyn VcsBackend) -> Self {
-        match &options.reference {
-            None => Self::WorkingTree,
-            Some(CommitReference::Single(sha)) => Self::Single(sha.clone()),
-            Some(CommitReference::Range { from, to }) => Self::Range {
-                from: from.clone(),
-                to: to.clone(),
-            },
-            Some(CommitReference::TripleDots { from, to }) => {
-                let merge_base = backend.get_merge_base(from, to).unwrap_or_else(|e| {
-                    #[expect(
-                        clippy::print_stderr,
-                        reason = "startup fallback warning before TUI enters raw mode"
-                    )]
-                    {
-                        eprintln!(
-                            "Warning: failed to find merge-base for {from}...{to}: {e}. Using '{from}' as base."
-                        );
-                    }
-                    from.clone()
-                });
+    pub fn resolve_with_warning(
+        reference: Option<&CommitReference>,
+        backend: &dyn VcsBackend,
+    ) -> (Self, Option<String>) {
+        match reference {
+            None => (Self::WorkingTree, None),
+            Some(CommitReference::Single(sha)) => (Self::Single(sha.clone()), None),
+            Some(CommitReference::Range { from, to }) => (
                 Self::Range {
-                    from: merge_base,
+                    from: from.clone(),
                     to: to.clone(),
+                },
+                None,
+            ),
+            Some(CommitReference::TripleDots { from, to }) => {
+                match backend.get_merge_base(from, to) {
+                    Ok(merge_base) => (
+                        Self::Range {
+                            from: merge_base,
+                            to: to.clone(),
+                        },
+                        None,
+                    ),
+                    Err(e) => (
+                        Self::Range {
+                            from: from.clone(),
+                            to: to.clone(),
+                        },
+                        Some(format!(
+                            "no merge-base for {from}...{to} ({e}); using {from}"
+                        )),
+                    ),
                 }
             }
             Some(CommitReference::RangeToWorkingTree { from }) => {
-                Self::RangeToWorkingTree { from: from.clone() }
+                (Self::RangeToWorkingTree { from: from.clone() }, None)
             }
             Some(CommitReference::MergeBaseToWorkingTree { from }) => {
-                let merge_base = backend
-                    .get_merge_base(from, backend.working_copy_parent_ref())
-                    .unwrap_or_else(|_| from.clone());
-                Self::RangeToWorkingTree { from: merge_base }
+                match backend.get_merge_base(from, backend.working_copy_parent_ref()) {
+                    Ok(merge_base) => (Self::RangeToWorkingTree { from: merge_base }, None),
+                    Err(e) => (
+                        Self::RangeToWorkingTree { from: from.clone() },
+                        Some(format!("no merge-base for {from}...- ({e}); using {from}")),
+                    ),
+                }
             }
         }
+    }
+
+    pub fn from_options(options: &DiffOptions, backend: &dyn VcsBackend) -> Self {
+        Self::resolve_with_warning(options.reference.as_ref(), backend).0
     }
 }
 
@@ -659,6 +674,79 @@ pub fn load_lazy_single_commit_diffs(
         file_filter.as_deref(),
         backend,
     )
+}
+
+pub fn load_lazy_working_tree_diffs(
+    file_filter: &Option<Vec<String>>,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffSource) {
+    if backend.name() != "git" {
+        let (mut diffs, source) =
+            pending_diffs_for_refs(&DiffRefs::WorkingTree, file_filter.as_deref(), backend);
+        load_all_file_contents(&mut diffs, &source, backend);
+        return (diffs, DiffSource::Eager);
+    }
+    pending_diffs_for_refs(&DiffRefs::WorkingTree, file_filter.as_deref(), backend)
+}
+
+pub fn load_lazy_stacked_entry_diffs(
+    entry: &StackedEntry,
+    file_filter: &Option<Vec<String>>,
+    backend: &dyn VcsBackend,
+) -> (Vec<FileDiff>, DiffSource) {
+    match entry {
+        StackedEntry::Commit(commit) => {
+            load_lazy_single_commit_diffs(&commit.commit_id, file_filter, backend)
+        }
+        StackedEntry::WorkingTree => load_lazy_working_tree_diffs(file_filter, backend),
+    }
+}
+
+pub fn resolve_stacked_entries(
+    reference: Option<&CommitReference>,
+    file_filter: Option<&[String]>,
+    backend: &dyn VcsBackend,
+) -> Result<Vec<StackedEntry>, String> {
+    let Some(reference) = reference else {
+        return Ok(Vec::new());
+    };
+    let (from, to, include_working_tree) = match reference {
+        CommitReference::Single(_) => return Ok(Vec::new()),
+        CommitReference::Range { from, to } => (from.clone(), to.clone(), false),
+        CommitReference::TripleDots { from, to } => {
+            let base = backend
+                .get_merge_base(from, to)
+                .unwrap_or_else(|_| from.clone());
+            (base, to.clone(), false)
+        }
+        CommitReference::RangeToWorkingTree { from } => (
+            from.clone(),
+            backend.working_copy_parent_ref().to_string(),
+            true,
+        ),
+        CommitReference::MergeBaseToWorkingTree { from } => {
+            let head = backend.working_copy_parent_ref();
+            let base = backend
+                .get_merge_base(from, head)
+                .unwrap_or_else(|_| from.clone());
+            (base, head.to_string(), true)
+        }
+    };
+
+    let mut entries: Vec<StackedEntry> = backend
+        .get_commits_in_range(&from, &to)
+        .map_err(|e| e.to_string())?
+        .into_iter()
+        .map(StackedEntry::Commit)
+        .collect();
+
+    if include_working_tree
+        && !changed_files_with_status(&DiffRefs::WorkingTree, file_filter, backend).is_empty()
+    {
+        entries.push(StackedEntry::WorkingTree);
+    }
+
+    Ok(entries)
 }
 
 pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<FileDiff> {
@@ -967,6 +1055,58 @@ mod tests {
                 ("deleted_changed.txt".to_string(), FileStatus::Modified),
                 ("kept.txt".to_string(), FileStatus::Modified),
             ]
+        );
+    }
+
+    #[test]
+    fn test_resolve_stacked_entries_includes_working_tree_only_when_dirty() {
+        let dir = init_repo();
+        let p = dir.path();
+        fs::write(p.join("base.txt"), "base\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "base"]);
+        git(p, &["checkout", "-b", "trunk"]);
+
+        git(p, &["checkout", "-b", "feat"]);
+        fs::write(p.join("c1.txt"), "one\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "commit 1"]);
+
+        fs::write(p.join("c2.txt"), "two\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "commit 2"]);
+
+        let backend = GitBackend::new(p).unwrap();
+        let merge_base_ref = CommitReference::MergeBaseToWorkingTree {
+            from: "trunk".to_string(),
+        };
+
+        assert!(resolve_stacked_entries(None, None, &backend)
+            .unwrap()
+            .is_empty());
+        assert!(resolve_stacked_entries(
+            Some(&CommitReference::Single("HEAD".to_string())),
+            None,
+            &backend
+        )
+        .unwrap()
+        .is_empty());
+
+        let clean = resolve_stacked_entries(Some(&merge_base_ref), None, &backend).unwrap();
+        assert_eq!(clean.len(), 2);
+        assert!(clean.iter().all(|entry| !entry.is_working_tree()));
+
+        fs::write(p.join("dirty.txt"), "wip\n").unwrap();
+        let dirty = resolve_stacked_entries(Some(&merge_base_ref), None, &backend).unwrap();
+        assert_eq!(dirty.len(), 3);
+        assert!(dirty[2].is_working_tree());
+        assert_eq!(
+            dirty[0].commit().map(|c| c.summary.as_str()),
+            Some("commit 1")
+        );
+        assert_eq!(
+            dirty[1].commit().map(|c| c.summary.as_str()),
+            Some("commit 2")
         );
     }
 }

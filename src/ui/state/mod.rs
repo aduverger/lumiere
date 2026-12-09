@@ -15,7 +15,7 @@ use crate::diff::{
 use crate::review::{ReviewStore, StoreStamp, Thread, ViewedScope};
 use crate::search::SearchState;
 use crate::ui::coordinates::{Selection, ThreadHitRect};
-use crate::vcs::{StackedCommitInfo, VcsBackend};
+use crate::vcs::{StackedCommitInfo, StackedEntry, VcsBackend};
 
 pub use diff::{find_thread_anchor_row, thread_row_span, DiffNavStop, HunkThreads, TreeCache};
 pub use sidebar::{build_file_tree, is_child_path, SidebarItem};
@@ -77,7 +77,7 @@ pub struct AppState {
     pub review_store_error: Option<String>,
     last_seen_head: Option<String>,
     pub stacked_mode: bool,
-    pub stacked_commits: Vec<StackedCommitInfo>,
+    pub stacked_commits: Vec<StackedEntry>,
     pub current_commit_index: usize,
     stacked_viewed_files: HashMap<String, HashSet<String>>,
     pub vcs_name: &'static str,
@@ -330,30 +330,44 @@ impl AppState {
         self.diff_reference = reference;
     }
 
-    pub fn init_stacked_mode(&mut self, commits: Vec<StackedCommitInfo>) {
-        self.stacked_mode = true;
-        self.stacked_commits = commits;
+    pub fn init_stacked_mode(&mut self, entries: Vec<StackedEntry>) {
+        self.enter_stacked_mode(entries, 0);
+    }
+
+    pub fn enter_stacked_mode(&mut self, entries: Vec<StackedEntry>, index: usize) {
+        self.stacked_mode = !entries.is_empty();
+        self.current_commit_index = index.min(entries.len().saturating_sub(1));
+        self.stacked_commits = entries;
+    }
+
+    pub fn exit_stacked_mode(&mut self) {
+        self.stacked_mode = false;
+        self.stacked_commits.clear();
         self.current_commit_index = 0;
     }
 
-    pub fn current_commit(&self) -> Option<&StackedCommitInfo> {
+    pub fn current_stacked_entry(&self) -> Option<&StackedEntry> {
         self.stacked_mode
             .then(|| self.stacked_commits.get(self.current_commit_index))
             .flatten()
+    }
+
+    pub fn current_commit(&self) -> Option<&StackedCommitInfo> {
+        self.current_stacked_entry().and_then(StackedEntry::commit)
     }
 
     pub fn save_stacked_viewed_files(&mut self) {
         if !self.stacked_mode || self.review_store.is_some() {
             return;
         }
-        if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
+        if let Some(entry) = self.stacked_commits.get(self.current_commit_index) {
             let viewed_filenames: HashSet<String> = self
                 .viewed_files
                 .iter()
                 .filter_map(|&idx| self.file_diffs.get(idx).map(|f| f.filename.clone()))
                 .collect();
             self.stacked_viewed_files
-                .insert(commit.commit_id.clone(), viewed_filenames);
+                .insert(entry.viewed_key().to_string(), viewed_filenames);
         }
     }
 
@@ -361,8 +375,8 @@ impl AppState {
         if !self.stacked_mode || self.review_store.is_some() {
             return;
         }
-        if let Some(commit) = self.stacked_commits.get(self.current_commit_index) {
-            if let Some(viewed_filenames) = self.stacked_viewed_files.get(&commit.commit_id) {
+        if let Some(entry) = self.stacked_commits.get(self.current_commit_index) {
+            if let Some(viewed_filenames) = self.stacked_viewed_files.get(entry.viewed_key()) {
                 self.viewed_files = self
                     .file_diffs
                     .iter()
@@ -404,12 +418,20 @@ impl AppState {
         let head = backend
             .and_then(VcsBackend::working_copy_review_id)
             .or_else(|| self.last_seen_head.clone());
-        let result = match changed_files {
-            Some(changed) if !self.stacked_mode => store
+        let unmark_scope = if !self.stacked_mode {
+            Some(ViewedScope::Files)
+        } else if self
+            .current_stacked_entry()
+            .is_some_and(StackedEntry::is_working_tree)
+        {
+            Some(ViewedScope::Commit(StackedEntry::WORKING_TREE_VIEWED_KEY))
+        } else {
+            None
+        };
+        let result = match (changed_files, unmark_scope) {
+            (Some(changed), Some(scope)) => store
                 .update(head.as_deref(), |review| {
-                    review
-                        .viewed
-                        .unmark_files_viewed(ViewedScope::Files, changed.iter());
+                    review.viewed.unmark_files_viewed(scope, changed.iter());
                 })
                 .map(|(review, ())| (review, store.stamp())),
             _ => {

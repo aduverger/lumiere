@@ -68,7 +68,8 @@ impl AppState {
     }
 
     fn current_viewed_commit(&self) -> Option<String> {
-        self.current_commit().map(|c| c.commit_id.clone())
+        self.current_stacked_entry()
+            .map(|entry| entry.viewed_key().to_string())
     }
 
     fn hunk_fingerprints_for_file(&self, file_index: usize) -> Vec<HunkFingerprint> {

@@ -4,11 +4,11 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use git2::{
-    Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, ErrorCode, FileMode, ObjectFormat,
-    Patch, Repository, Status, StatusOptions, Tree,
+    BranchType, Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, ErrorCode, FileMode,
+    ObjectFormat, Patch, ReferenceType, Repository, Status, StatusOptions, Tree,
 };
 
-use super::backend::{FileStatus, StackedCommitInfo, VcsBackend, VcsError};
+use super::backend::{BranchRef, FileStatus, StackedCommitInfo, VcsBackend, VcsError};
 
 const GIT_EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const GIT_EMPTY_TREE_SHA256: &str =
@@ -536,6 +536,63 @@ impl VcsBackend for GitBackend {
             None
         }
     }
+
+    fn list_branches(&self) -> Result<Vec<BranchRef>, VcsError> {
+        let branches = self
+            .repo
+            .branches(None)
+            .map_err(|e| VcsError::Other(format!("failed to list branches: {e}")))?;
+
+        let mut list = Vec::new();
+        for entry in branches {
+            let Ok((branch, kind)) = entry else {
+                continue;
+            };
+            if kind == BranchType::Remote && branch.get().kind() == Some(ReferenceType::Symbolic) {
+                continue;
+            }
+            let Ok(Some(name)) = branch.name() else {
+                continue;
+            };
+            if kind == BranchType::Remote && name.ends_with("/HEAD") {
+                continue;
+            }
+            list.push(BranchRef {
+                name: name.to_string(),
+                is_remote: kind == BranchType::Remote,
+                is_current: kind == BranchType::Local && branch.is_head(),
+            });
+        }
+        list.sort_by(|a, b| {
+            a.is_remote
+                .cmp(&b.is_remote)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(list)
+    }
+
+    fn default_base_branch(&self) -> Option<String> {
+        let remote_head = self
+            .repo
+            .find_reference("refs/remotes/origin/HEAD")
+            .ok()
+            .and_then(|head_ref| {
+                head_ref
+                    .symbolic_target()
+                    .ok()
+                    .flatten()
+                    .and_then(|target| target.strip_prefix("refs/remotes/").map(str::to_string))
+            });
+        if let Some(short) = remote_head.filter(|s| self.resolve_commit(s).is_ok()) {
+            return Some(short);
+        }
+        for candidate in ["origin/main", "origin/master", "main", "master"] {
+            if self.resolve_commit(candidate).is_ok() {
+                return Some(candidate.to_string());
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -900,6 +957,63 @@ mod tests {
         assert!(
             matches!(err, VcsError::Other(ref msg) if msg.contains("unknown object format")),
             "expected VcsError::Other preserving libgit2 error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn test_list_branches_and_default_base_branch() {
+        let dir = TempDir::new().expect("temp dir");
+        let p = dir.path();
+        let mut init_opts = git2::RepositoryInitOptions::new();
+        init_opts.initial_head("main");
+        let repo = Repository::init_opts(p, &init_opts).expect("init repo");
+        git(p, &["config", "user.email", "test@example.com"]);
+        git(p, &["config", "user.name", "Test User"]);
+        fs::write(p.join("README.md"), "hello\n").expect("write README");
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "init"]);
+
+        let head_oid = repo.head().unwrap().target().unwrap();
+        repo.reference("refs/remotes/origin/main", head_oid, true, "remote main")
+            .unwrap();
+        repo.reference_symbolic(
+            "refs/remotes/origin/HEAD",
+            "refs/remotes/origin/main",
+            true,
+            "origin HEAD",
+        )
+        .unwrap();
+        drop(repo);
+
+        git(p, &["checkout", "-b", "feat/live-compare"]);
+
+        let backend = GitBackend::new(p).unwrap();
+        assert_eq!(
+            backend.default_base_branch().as_deref(),
+            Some("origin/main")
+        );
+
+        let branches = backend.list_branches().unwrap();
+        assert!(branches.iter().all(|b| b.name != "origin/HEAD"));
+        assert_eq!(
+            branches,
+            vec![
+                BranchRef {
+                    name: "feat/live-compare".to_string(),
+                    is_remote: false,
+                    is_current: true,
+                },
+                BranchRef {
+                    name: "main".to_string(),
+                    is_remote: false,
+                    is_current: false,
+                },
+                BranchRef {
+                    name: "origin/main".to_string(),
+                    is_remote: true,
+                    is_current: false,
+                },
+            ]
         );
     }
 }

@@ -1,3 +1,4 @@
+pub mod compare;
 mod global_search;
 pub mod thread;
 pub mod threads_list;
@@ -19,6 +20,7 @@ use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
 use crate::ui::theme;
 
+pub use compare::{CompareModalInput, CompareModalState, CompareTab};
 pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
 
@@ -59,6 +61,7 @@ pub enum ModalContent {
     },
     Annotations(ThreadsListState),
     ThreadView(ThreadViewState),
+    Compare(CompareModalState),
     GlobalSearch {
         title: String,
         state: Box<GlobalSearchState>,
@@ -105,6 +108,12 @@ pub enum ModalResult {
     ThreadSwitch {
         thread_id: String,
         forward: bool,
+    },
+    CompareSelect {
+        reference: Option<crate::vcs::CommitReference>,
+    },
+    CompareCommit {
+        index: Option<usize>,
     },
 }
 
@@ -249,6 +258,18 @@ impl Modal {
         }
     }
 
+    pub fn compare(input: CompareModalInput<'_>) -> Self {
+        Self {
+            content: ModalContent::Compare(CompareModalState::new(input)),
+        }
+    }
+
+    pub fn set_compare_error(&mut self, error: String) {
+        if let ModalContent::Compare(state) = &mut self.content {
+            state.set_error(error);
+        }
+    }
+
     #[must_use]
     pub fn with_unread_queue(mut self, queue: Vec<String>) -> Self {
         if let ModalContent::ThreadView(view) = &mut self.content {
@@ -336,6 +357,7 @@ impl Modal {
                     .min(area.height.saturating_sub(2));
                 (width, height)
             }
+            ModalContent::Compare(state) => state.modal_dimensions(area),
             ModalContent::GlobalSearch { .. } => (area.width, area.height),
         }
     }
@@ -410,6 +432,7 @@ impl Modal {
                     view.last_reply_box_rect.set(None);
                 }
             }
+            ModalContent::Compare(state) => state.render(frame, modal_area),
             ModalContent::GlobalSearch { .. } => {}
         }
     }
@@ -447,6 +470,7 @@ impl Modal {
             }
             ModalContent::Annotations(list) => list.handle_mouse(mouse),
             ModalContent::ThreadView(view) => view.handle_mouse(mouse),
+            ModalContent::Compare(state) => state.handle_mouse(mouse),
             ModalContent::GlobalSearch { state, .. } => global_search::handle_global_search_mouse(
                 state,
                 mouse,
@@ -465,7 +489,9 @@ impl Modal {
     ) -> Option<ModalResult> {
         if !matches!(
             self.content,
-            ModalContent::FilePicker { .. } | ModalContent::GlobalSearch { .. }
+            ModalContent::FilePicker { .. }
+                | ModalContent::GlobalSearch { .. }
+                | ModalContent::Compare(_)
         ) && (key.code == KeyCode::Esc
             || key.code == KeyCode::Char('q')
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
@@ -498,6 +524,7 @@ impl Modal {
             } => handle_file_picker_input(key, items, filtered_indices, query, selected),
             ModalContent::Annotations(list) => list.handle_input(key, threads),
             ModalContent::ThreadView(view) => view.handle_input(key),
+            ModalContent::Compare(state) => state.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => {
                 global_search::handle_global_search_input(state, key, terminal_height)
             }
@@ -938,7 +965,7 @@ fn update_filtered_indices(
     }
 }
 
-fn fuzzy_match(text: &str, pattern: &str) -> bool {
+pub(super) fn fuzzy_match(text: &str, pattern: &str) -> bool {
     if pattern.is_empty() {
         return true;
     }

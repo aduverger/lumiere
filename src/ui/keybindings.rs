@@ -38,6 +38,7 @@ pub fn help_sections() -> Vec<KeyBindSection> {
                 bind("ctrl+p", "Open file picker"),
                 bind("u", "Unviewed files only / all files"),
                 bind("r", "Refresh diff / PR"),
+                bind("C", "Compare branches / commits"),
                 bind("R", "Switch repository (workspace folder)"),
                 bind("A", "Choose the agent that answers comments"),
                 bind("e", "Edit file (at hunk line if focused)"),

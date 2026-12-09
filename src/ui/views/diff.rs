@@ -52,18 +52,40 @@ pub struct DiffRenderOutput {
     pub editor_rect: Option<Rect>,
 }
 
-pub fn render_empty_state(frame: &mut Frame, watching: bool, repository_name: Option<&str>) {
+pub fn render_empty_state(
+    frame: &mut Frame,
+    watching: bool,
+    repository_name: Option<&str>,
+    diff_reference: Option<&str>,
+) {
     let t = theme::get();
     let watch_hint = if watching {
         " (watching for changes...)"
     } else {
         ""
     };
-    let title = match repository_name {
-        Some(name) => format!(" Git Review · {name} "),
-        None => " Git Review ".to_string(),
+    let title = match (repository_name, diff_reference) {
+        (Some(name), Some(reference)) => format!(" Git Review · {name} · {reference} "),
+        (Some(name), None) => format!(" Git Review · {name} "),
+        (None, Some(reference)) => format!(" Git Review · {reference} "),
+        (None, None) => " Git Review ".to_string(),
     };
-    let msg = Paragraph::new(format!("No changes detected.{watch_hint}"))
+    let lines = vec![
+        Line::from(Span::styled(
+            format!("No changes detected.{watch_hint}"),
+            Style::default().fg(t.ui.text_secondary),
+        )),
+        Line::from(""),
+        Line::from(vec![
+            Span::styled("Press ", Style::default().fg(t.ui.text_muted)),
+            Span::styled("C", Style::default().fg(t.ui.accent).bold()),
+            Span::styled(
+                " to compare branches or commits.",
+                Style::default().fg(t.ui.text_muted),
+            ),
+        ]),
+    ];
+    let msg = Paragraph::new(lines)
         .style(Style::default().fg(t.ui.text_secondary).bg(t.ui.bg))
         .block(
             Block::default()
@@ -290,7 +312,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         render_stacked_header(
             frame,
             header_area,
-            state.current_commit(),
+            state.current_stacked_entry(),
             state.current_commit_index,
             state.stacked_commits.len(),
             state.vcs_name,
@@ -1559,7 +1581,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal
-            .draw(|frame| render_empty_state(frame, true, Some("api")))
+            .draw(|frame| render_empty_state(frame, true, Some("api"), None))
             .unwrap();
         let empty_screen: String = terminal
             .backend()
