@@ -3,14 +3,12 @@ name: Benchmarks
 on:
   pull_request:
     paths-ignore:
-      - "docs/**"
       - "assets/**"
       - "*.md"
       - "LICENSE"
   push:
     branches: [main]
     paths-ignore:
-      - "docs/**"
       - "assets/**"
       - "*.md"
       - "LICENSE"
