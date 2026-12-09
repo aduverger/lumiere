@@ -145,14 +145,7 @@ pub struct KeyChord {
 
 impl KeyChord {
     pub fn from_event(key: KeyEvent) -> Self {
-        let modifiers = match key.code {
-            KeyCode::Char(_) | KeyCode::BackTab => key.modifiers - KeyModifiers::SHIFT,
-            _ => key.modifiers,
-        };
-        Self {
-            code: key.code,
-            modifiers,
-        }
+        normalize_chord(key.code, key.modifiers)
     }
 
     pub fn parse(raw: &str) -> Result<Self, String> {
@@ -304,6 +297,9 @@ pub enum KeyBinding {
 
 impl KeyBinding {
     pub fn parse(raw: &str) -> Result<Self, String> {
+        if raw == " " {
+            return Err("use 'space' to bind the spacebar, or \"\" / [] to unbind".to_string());
+        }
         let trimmed = raw.trim();
         if trimmed.is_empty() {
             return Err("empty key binding".to_string());
@@ -356,7 +352,7 @@ impl KeyBindingSpec {
     pub fn parse(&self) -> Result<Vec<KeyBinding>, String> {
         match self {
             Self::Single(raw) => {
-                if raw.trim().is_empty() {
+                if raw.is_empty() {
                     Ok(Vec::new())
                 } else {
                     Ok(vec![KeyBinding::parse(raw)?])
@@ -880,6 +876,24 @@ mod tests {
         assert_eq!(
             KeyChord::parse("shift+tab").unwrap(),
             KeyChord::from_event(press(KeyCode::BackTab, KeyModifiers::SHIFT))
+        );
+        assert_eq!(
+            KeyChord::parse("shift+tab").unwrap(),
+            KeyChord::from_event(press(KeyCode::Tab, KeyModifiers::SHIFT))
+        );
+        assert_eq!(
+            KeyChord::parse("alt+A").unwrap(),
+            KeyChord::from_event(press(
+                KeyCode::Char('a'),
+                KeyModifiers::ALT | KeyModifiers::SHIFT
+            ))
+        );
+        assert_eq!(
+            KeyChord::parse("ctrl+c").unwrap(),
+            KeyChord::from_event(press(
+                KeyCode::Char('C'),
+                KeyModifiers::CONTROL | KeyModifiers::SHIFT
+            ))
         );
         assert_eq!(
             KeyChord::parse("ctrl++").unwrap(),

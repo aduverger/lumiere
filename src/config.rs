@@ -13,6 +13,7 @@ use crate::diff::{
 use crate::error::LumiereError;
 use crate::review::agent::AgentHostKind;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
+use crate::ui::theme::ThemePreset;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -134,6 +135,11 @@ impl LumiereConfig {
         let raw: RawConfig = toml::from_str(contents)
             .map_err(|error| LumiereError::InvalidConfiguration(error.to_string()))?;
 
+        if let Some(ref theme) = raw.theme {
+            theme
+                .parse::<ThemePreset>()
+                .map_err(LumiereError::InvalidConfiguration)?;
+        }
         if raw.diff.tab_width == 0 {
             return Err(LumiereError::InvalidConfiguration(
                 "diff.tab_width must be at least 1".to_string(),
@@ -298,10 +304,12 @@ next_file = ["}", "alt+down"]
     fn test_toml_rejects_unknown_fields_bad_values_and_invalid_keys() {
         for bad in [
             "wraap = true",
+            "theme = \"nonexistent\"",
             "[diff]\nunknown_option = 1",
             "[annotations]\nunknown_option = 1",
             "[keys]\nnonexistent_action = \"x\"",
             "[keys]\ncompare = \"not-a-key\"",
+            "[keys]\ntoggle_viewed = \" \"",
             "[keys]\ncompare = \"b\"\nrefresh = \"b\"",
             "agent_host = \"invalid\"",
             "[diff]\nview = \"unified\"",
