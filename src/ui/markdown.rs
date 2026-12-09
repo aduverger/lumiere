@@ -100,7 +100,16 @@ pub fn plain_preview_line(body: &str) -> String {
                     break;
                 }
             }
-            Event::End(
+            Event::Start(
+                Tag::Paragraph
+                | Tag::Heading { .. }
+                | Tag::BlockQuote(_)
+                | Tag::CodeBlock(_)
+                | Tag::HtmlBlock
+                | Tag::List(_)
+                | Tag::Item,
+            )
+            | Event::End(
                 TagEnd::Paragraph
                 | TagEnd::Heading(_)
                 | TagEnd::Item
@@ -1210,6 +1219,14 @@ mod tests {
         );
         assert_eq!(plain_preview_line("## Heading\n\nBody"), "Heading");
         assert_eq!(plain_preview_line("- first item\n- second"), "first item");
+        assert_eq!(
+            plain_preview_line("- Summary:\n  - Updated parser"),
+            "Summary:"
+        );
+        assert_eq!(
+            plain_preview_line("- Try:\n  ```rust\n  let x = 1;\n  ```"),
+            "Try:"
+        );
         assert_eq!(plain_preview_line("- [x] done task\n- next"), "done task");
         assert_eq!(plain_preview_line("> quoted note\nsecond"), "quoted note");
         assert_eq!(
