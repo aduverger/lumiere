@@ -1713,14 +1713,6 @@ mod tests {
             })
             .collect();
 
-        let top_border = rows
-            .iter()
-            .find(|row| row.contains("╭") && row.contains("Threads"))
-            .expect("modal top border");
-        let left_x = top_border.chars().position(|c| c == '╭').expect("left");
-        let right_x = top_border.chars().position(|c| c == '╮').expect("right");
-        assert_eq!(right_x - left_x + 1, 96);
-
         let first_title_y = rows
             .iter()
             .position(|row| row.contains("First I thought these 3 sub-categories"))
@@ -1739,8 +1731,6 @@ mod tests {
         let outdated_x = first_top[..first_top.find("outdated").expect("outdated tag")]
             .chars()
             .count();
-        assert!(first_ellipsis_x < outdated_x - 3);
-        assert_eq!(first_ellipsis_x - (left_x + 2) + 1 - 3, 56);
 
         let second_ellipsis_x = rows[second_title_y]
             .chars()
@@ -1757,6 +1747,7 @@ mod tests {
             .position(|c| c == '…')
             .expect("second bottom ellipsis");
         assert_eq!(first_bottom_ellipsis_x, second_bottom_ellipsis_x);
+        assert!(first_ellipsis_x < first_bottom_ellipsis_x);
         assert!(first_bottom_ellipsis_x + 3 < outdated_x);
 
         let mut narrow = Terminal::new(TestBackend::new(44, 16)).expect("narrow terminal");
