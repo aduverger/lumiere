@@ -592,19 +592,6 @@ impl MarkdownRenderer<'_> {
         let highlighted_lines =
             highlight_code_lines(code, buf.language.as_deref(), self.filename, code_style);
 
-        if let Some(language) = buf.language.as_deref() {
-            let (mut row, _) = self.take_prefixes();
-            row.push(Span::styled(
-                "▎ ",
-                Style::default().fg(self.theme.ui.border),
-            ));
-            row.push(Span::styled(
-                language.to_string(),
-                self.muted_style().italic(),
-            ));
-            self.rows.push(truncate_spans(&row, self.width));
-        }
-
         for line_spans in highlighted_lines {
             let (first_prefix, cont_prefix) = self.take_prefixes();
             let wrapped = wrap_code_line(
@@ -1113,13 +1100,10 @@ mod tests {
             .iter()
             .any(|s| s.style.bg == Some(t.ui.surface_code)));
 
-        let lang_row = rows
-            .iter()
-            .find(|r| row_text(r) == "▎ rust")
-            .expect("language header row");
-        assert!(lang_row
-            .iter()
-            .any(|s| s.content == "rust" && s.style.fg == Some(t.ui.text_muted)));
+        assert!(
+            !rows.iter().any(|r| row_text(r).trim() == "▎ rust"),
+            "fenced code block should not emit a standalone language label row"
+        );
 
         let fn_row = rows
             .iter()
