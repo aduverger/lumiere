@@ -250,6 +250,11 @@ next_file = ["}", "alt+down"]
         assert_eq!(view.max_inline_thread_rows, 16);
         assert_eq!(view.max_anchor_preview_lines, 4);
 
+        // CLI overrides take precedence over config file values.
+        let cli_overridden = config.diff_view_settings(true, Some(ViewMode::Hunks));
+        assert!(cli_overridden.hunks_only);
+        assert!(cli_overridden.wrap);
+
         let mut pending = None;
         assert_eq!(
             config.keymap.resolve(

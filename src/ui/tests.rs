@@ -2586,7 +2586,7 @@ max_anchor_preview_lines = 2
         "note".to_string(),
     );
     let thread = app.state.thread_by_id(&thread_id).unwrap().clone();
-    let modal = Modal::thread_view(thread_id, &app.state.settings, None);
+    let modal = Modal::thread_view(thread_id.clone(), &app.state.settings, None);
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal
         .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
@@ -2596,4 +2596,15 @@ max_anchor_preview_lines = 2
     assert!(text.contains("row 2"));
     assert!(!text.contains("row 3"));
     assert!(text.contains("⋯ 3 more anchored lines"));
+
+    // `max_anchor_preview_lines = 0` hides the anchored snippet entirely.
+    app.state.settings.max_anchor_preview_lines = 0;
+    let hidden_anchor_modal = Modal::thread_view(thread_id, &app.state.settings, None);
+    terminal
+        .draw(|frame| hidden_anchor_modal.render(frame, std::slice::from_ref(&thread), None))
+        .unwrap();
+    let hidden_text = terminal_text(&terminal);
+    assert!(!hidden_text.contains("row 1"));
+    assert!(!hidden_text.contains("more anchored"));
+    assert!(hidden_text.contains("note"));
 }
