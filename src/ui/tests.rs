@@ -40,21 +40,26 @@ fn open_session(backend: &GitBackend) -> App<'_> {
 }
 
 fn open_stacked(backend: &GitBackend) -> App<'_> {
-    let commits = backend.get_commits_in_range("HEAD~2", "HEAD").unwrap();
-    assert_eq!(commits.len(), 2);
+    let entries: Vec<StackedEntry> = backend
+        .get_commits_in_range("HEAD~2", "HEAD")
+        .unwrap()
+        .into_iter()
+        .map(StackedEntry::Commit)
+        .collect();
+    assert_eq!(entries.len(), 2);
     let options = DiffOptions {
         stacked: true,
         hunks_only: true,
         ..DiffOptions::default()
     };
     let (file_diffs, diff_source) =
-        load_lazy_single_commit_diffs(&commits[0].commit_id, &options.file, backend);
+        load_lazy_stacked_entry_diffs(&entries[0], &options.file, backend);
     App::new(
         options,
         None,
         file_diffs,
         diff_source,
-        Some(commits),
+        Some(entries),
         backend,
         None,
     )
@@ -2175,5 +2180,293 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
             .windows(b"\x1b]7501;state=clear\x1b\\".len())
             .any(|window| window == b"\x1b]7501;state=clear\x1b\\"),
         "expected OSC 7501 clear sequence during terminal restore"
+    );
+}
+
+fn type_text(app: &mut App<'_>, text: &str, screen: Rect) {
+    for ch in text.chars() {
+        app.handle_event(key(KeyCode::Char(ch), KeyModifiers::NONE), screen);
+    }
+}
+
+fn init_feature_branch_repo() -> (TempDir, GitBackend) {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    let mut init_opts = git2::RepositoryInitOptions::new();
+    init_opts.initial_head("main");
+    git2::Repository::init_opts(p, &init_opts).unwrap();
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::write(p.join("base.rs"), "fn base() {}\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "base"]);
+
+    git(p, &["checkout", "-b", "feat/compare"]);
+    std::fs::write(p.join("c1.rs"), "fn one() {}\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "first feature commit"]);
+
+    std::fs::write(p.join("c2.rs"), "fn two() {}\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "second feature commit"]);
+
+    let backend = GitBackend::new(p).unwrap();
+    (dir, backend)
+}
+
+fn sorted_filenames(app: &App<'_>) -> Vec<String> {
+    let mut names: Vec<String> = app
+        .state
+        .file_diffs
+        .iter()
+        .map(|d| d.filename.clone())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
+    let (_dir, backend) = init_feature_branch_repo();
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    let mut app = open_session(&backend);
+    assert!(app.state.file_diffs.is_empty());
+
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("Press C to compare branches or commits."));
+
+    // Open Compare modal with `C` from empty working tree and pick `main`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let modal_text = terminal_text(&terminal);
+    assert!(modal_text.contains("Working tree"));
+    assert!(modal_text.contains("main"));
+
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+    assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs"]);
+
+    // Invalid custom range keeps modal open with inline error, then valid custom range succeeds.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "missing_ref..HEAD", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_some());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("invalid reference"));
+
+    for _ in 0.."missing_ref..HEAD".len() {
+        app.handle_event(key(KeyCode::Backspace, KeyModifiers::NONE), screen);
+    }
+    type_text(&mut app, "HEAD~1..HEAD", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("HEAD~1..HEAD"));
+    assert_eq!(sorted_filenames(&app), vec!["c2.rs"]);
+}
+
+#[test]
+fn test_compare_modal_commits_tab_enters_and_exits_stacked_mode() {
+    let (dir, backend) = init_feature_branch_repo();
+    std::fs::write(dir.path().join("wip.rs"), "fn wip() {}\n").unwrap();
+
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    let mut app = open_session(&backend);
+    app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+        from: "main".to_string(),
+    }))
+    .unwrap();
+
+    // Open `C` -> `Tab` to `Commits` tab: 2 commits + trailing working tree.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let commits_text = terminal_text(&terminal);
+    assert!(commits_text.contains("Commits (3)"));
+    assert!(commits_text.contains("All changes"));
+    assert!(commits_text.contains("first feature commit"));
+    assert!(commits_text.contains("Uncommitted changes"));
+
+    // Select first commit (`Down`, `Enter`) -> enters stacked mode at 1/3.
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert!(app.state.stacked_mode);
+    assert_eq!(app.state.current_commit_index, 0);
+    assert_eq!(sorted_filenames(&app), vec!["c1.rs"]);
+
+    // Step twice with `ctrl+l` to reach the trailing working tree entry (3/3).
+    app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
+    assert_eq!(app.state.current_commit_index, 1);
+    assert_eq!(sorted_filenames(&app), vec!["c2.rs"]);
+
+    app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
+    assert_eq!(app.state.current_commit_index, 2);
+    assert!(app
+        .state
+        .current_stacked_entry()
+        .is_some_and(StackedEntry::is_working_tree));
+    assert_eq!(sorted_filenames(&app), vec!["wip.rs"]);
+
+    // Opening `C` while stacked defaults to `Commits` tab; `g` + `Enter` returns to `All changes`
+    // (on the `Compare` tab, `g` would type into the filter box instead of jumping to row 0).
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(!app.state.stacked_mode);
+    assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs", "wip.rs"]);
+}
+
+#[test]
+fn test_compare_preserves_threads_on_same_target_and_isolates_other_targets() {
+    use crate::review::{ReviewStore, ReviewTarget};
+
+    let (_dir, backend) = init_feature_branch_repo();
+    let state_dir = TempDir::new().unwrap();
+    let mut app = open_session(&backend);
+    let feat_store = ReviewStore::in_state_dir(
+        state_dir.path(),
+        backend.repository_common_dir(),
+        ReviewTarget::branch("feat/compare"),
+    );
+    app.state.open_review_store(feat_store, Some(&backend));
+    app.state.add_thread(
+        "c1.rs".to_string(),
+        AnnotationTarget::File,
+        "keep this thread".to_string(),
+    );
+
+    // Switching Working tree -> `main...-` keeps the same review target (`branch:feat/compare`).
+    app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+        from: "main".to_string(),
+    }))
+    .unwrap();
+    assert_eq!(app.state.threads.len(), 1);
+    assert_eq!(app.state.threads[0].comments[0].body, "keep this thread");
+
+    // Switching to another target (`main`) detaches `feat/compare`'s threads cleanly.
+    app.apply_compare_reference(Some(CommitReference::Single("main".to_string())))
+        .unwrap();
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("main"))
+    );
+    assert!(app.state.threads.is_empty());
+}
+
+#[test]
+fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijack_head() {
+    let (dir, _backend) = init_feature_branch_repo();
+    let repo = git2::Repository::open(dir.path()).unwrap();
+    let main_oid = repo.revparse_single("main").unwrap().id();
+    repo.reference("refs/remotes/origin/main", main_oid, true, "remote main")
+        .unwrap();
+    repo.reference_symbolic(
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        true,
+        "origin HEAD",
+    )
+    .unwrap();
+    drop(repo);
+
+    let backend = GitBackend::new(dir.path()).unwrap();
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut app = open_session(&backend);
+
+    // Exact `main` ranks ahead of `origin/main`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "main", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+
+    // Canonical `<branch>...-` query matches its preset and submits on Enter.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "origin/main...-", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("origin/main...-"));
+
+    // Typing `HEAD` applies single commit `HEAD`, not `Working tree`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    type_text(&mut app, "HEAD", screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.diff_reference.as_deref(), Some("HEAD"));
+}
+
+#[test]
+fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review_target() {
+    use crate::review::ReviewTarget;
+
+    let (dir, backend) = init_feature_branch_repo();
+    let wip_path = dir.path().join("wip.rs");
+    std::fs::write(&wip_path, "fn wip() {}\n").unwrap();
+
+    let screen = Rect::new(0, 0, 110, 30);
+    let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
+    let mut app = open_session(&backend);
+    app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+        from: "main".to_string(),
+    }))
+    .unwrap();
+
+    // Open `Commits` tab with dirty working tree, remove the file externally, then select stale `workdir`.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    std::fs::remove_file(&wip_path).unwrap();
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_some());
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("commit is no longer in the active range"));
+
+    // Select commit 1 (`g` -> `j` -> `Enter`) to enter stacked mode, then switch branch and reload.
+    app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.state.stacked_mode);
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("feat/compare"))
+    );
+
+    git(dir.path(), &["checkout", "-b", "feat/switched"]);
+    app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
+    app.poll_background_updates();
+    assert_eq!(
+        app.state.review_target(),
+        Some(&ReviewTarget::branch("feat/switched"))
+    );
+}
+
+#[test]
+fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
+    let (_dir, backend) = init_repo_with_diff();
+    let mut app = open_session(&backend);
+    app.pr_info = Some(PrInfo {
+        number: 42,
+        node_id: "PR_42".to_string(),
+        repo_owner: "owner".to_string(),
+        repo_name: "repo".to_string(),
+        base_ref: "main".to_string(),
+        head_ref: "feat".to_string(),
+        base_repo_owner: "owner".to_string(),
+        head_repo_owner: Some("owner".to_string()),
+    });
+
+    app.handle_event(
+        key(KeyCode::Char('C'), KeyModifiers::NONE),
+        Rect::new(0, 0, 100, 24),
+    );
+    assert!(app.active_modal.is_none());
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("compare is unavailable in PR mode")
     );
 }

@@ -9,8 +9,8 @@ use ratatui::layout::Rect;
 use crate::diff::github::{mark_file_as_viewed_async, unmark_file_as_viewed_async};
 use crate::diff::watcher::setup_watcher;
 use crate::diff::{
-    hunk_comment_lines, hunk_lines_on, load_lazy_single_commit_diffs, DiffFullscreen, DiffLine,
-    DiffPanelFocus,
+    hunk_comment_lines, hunk_lines_on, load_lazy_stacked_entry_diffs, resolve_stacked_entries,
+    DiffFullscreen, DiffLine, DiffPanelFocus,
 };
 use crate::review::agent::{AgentLink, AgentRequest, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
@@ -26,8 +26,8 @@ use crate::ui::state::{
     PendingKey, SidebarItem,
 };
 use crate::ui::views::{
-    ordered_threads_for_tab, DiffPaneGeometry, DiffViewport, FilePickerItem, Modal, ModalContent,
-    ModalResult, ThreadsTab,
+    ordered_threads_for_tab, CompareModalInput, DiffPaneGeometry, DiffViewport, FilePickerItem,
+    Modal, ModalContent, ModalResult, ThreadsTab,
 };
 use crate::ui::{App, LoopAction, Picker};
 
@@ -690,7 +690,7 @@ impl App<'_> {
         let Some(session) = self.workspace_session.as_mut() else {
             return;
         };
-        match session.switch_to(selected_index, &self.options, &mut self.state) {
+        match session.switch_to(selected_index, &mut self.options, &mut self.state) {
             Ok(repository_backend) => {
                 self.backend = repository_backend;
                 self.pending_watch_event = None;
@@ -869,6 +869,14 @@ impl App<'_> {
                 self.active_modal = None;
                 return self.handle_picker_selection(selected_index, term_size);
             }
+            ModalResult::CompareSelect { reference } => {
+                let result = self.apply_compare_reference(reference);
+                self.finish_compare_modal_action(result, term_size);
+            }
+            ModalResult::CompareCommit { index } => {
+                let result = self.apply_commit_selection(index);
+                self.finish_compare_modal_action(result, term_size);
+            }
             ModalResult::Dismissed => {
                 dismiss_modal(&self.state, &mut self.active_modal);
                 self.open_picker = None;
@@ -883,9 +891,9 @@ impl App<'_> {
         }
         self.state.save_stacked_viewed_files();
         self.state.current_commit_index = new_index;
-        if let Some(commit) = self.state.stacked_commits.get(new_index).cloned() {
+        if let Some(entry) = self.state.stacked_commits.get(new_index).cloned() {
             let (file_diffs, diff_source) =
-                load_lazy_single_commit_diffs(&commit.commit_id, &self.options.file, self.backend);
+                load_lazy_stacked_entry_diffs(&entry, &self.options.file, self.backend);
             self.state
                 .reload_lazy(file_diffs, diff_source, None, self.backend);
             self.state.refresh_branch(self.backend);
@@ -895,6 +903,48 @@ impl App<'_> {
         } else {
             false
         }
+    }
+
+    fn finish_compare_modal_action(&mut self, result: Result<(), String>, term_size: Rect) {
+        match result {
+            Ok(()) => {
+                self.active_modal = None;
+                ensure_sidebar_visible(
+                    &mut self.state,
+                    term_size.height.saturating_sub(5) as usize,
+                );
+                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+            }
+            Err(error) => {
+                if let Some(modal) = self.active_modal.as_mut() {
+                    modal.set_compare_error(error);
+                }
+            }
+        }
+    }
+
+    fn open_compare_modal(&mut self) {
+        if self.pr_info.is_some() {
+            self.set_notice("compare is unavailable in PR mode");
+            return;
+        }
+        let branches = self.backend.list_branches().unwrap_or_default();
+        let default_base = self.backend.default_base_branch();
+        let commits = resolve_stacked_entries(
+            self.options.reference.as_ref(),
+            self.options.file.as_deref(),
+            self.backend,
+        )
+        .unwrap_or_default();
+        self.active_modal = Some(Modal::compare(CompareModalInput {
+            current_reference: self.options.reference.as_ref(),
+            stacked_mode: self.state.stacked_mode,
+            current_commit_index: self.state.current_commit_index,
+            vcs_name: self.state.vcs_name,
+            branches,
+            default_base,
+            commits,
+        }));
     }
 
     fn focus_file_in_sidebar(&mut self, file_index: usize, term_height: u16) {
@@ -1740,6 +1790,7 @@ impl App<'_> {
                 self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
             }
             KeyCode::Char('r') => self.state.needs_reload = true,
+            KeyCode::Char('C') => self.open_compare_modal(),
             KeyCode::Char('R') => {
                 if let Some(session) = &self.workspace_session {
                     self.active_modal = Some(Modal::select(

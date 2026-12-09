@@ -51,7 +51,7 @@ pub enum VcsError {
 }
 
 /// Lightweight commit info for stacked diff navigation.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StackedCommitInfo {
     /// Full commit ID (git SHA or jj commit ID)
     pub commit_id: String,
@@ -61,6 +61,43 @@ pub struct StackedCommitInfo {
     pub change_id: Option<String>,
     /// First line of commit message
     pub summary: String,
+}
+
+/// A branch or bookmark reference offered by the live compare picker.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchRef {
+    pub name: String,
+    pub is_remote: bool,
+    pub is_current: bool,
+}
+
+/// One step in stacked diff navigation: either a commit or trailing uncommitted working-tree changes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StackedEntry {
+    Commit(StackedCommitInfo),
+    WorkingTree,
+}
+
+impl StackedEntry {
+    pub const WORKING_TREE_VIEWED_KEY: &'static str = "working-tree";
+
+    pub fn viewed_key(&self) -> &str {
+        match self {
+            Self::Commit(info) => info.commit_id.as_str(),
+            Self::WorkingTree => Self::WORKING_TREE_VIEWED_KEY,
+        }
+    }
+
+    pub fn commit(&self) -> Option<&StackedCommitInfo> {
+        match self {
+            Self::Commit(info) => Some(info),
+            Self::WorkingTree => None,
+        }
+    }
+
+    pub fn is_working_tree(&self) -> bool {
+        matches!(self, Self::WorkingTree)
+    }
 }
 
 /// Abstraction over git and jj backends.
@@ -180,6 +217,16 @@ pub trait VcsBackend {
 
     /// Resolve a user-supplied reference to a branch/bookmark name if it names one.
     fn resolve_branch_name(&self, _reference: &str) -> Option<String> {
+        None
+    }
+
+    /// List local and remote branches/bookmarks available for comparison.
+    fn list_branches(&self) -> Result<Vec<BranchRef>, VcsError> {
+        Ok(Vec::new())
+    }
+
+    /// Detect the repository's default base branch (e.g. `origin/main` or `main`), if any.
+    fn default_base_branch(&self) -> Option<String> {
         None
     }
 

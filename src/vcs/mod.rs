@@ -9,7 +9,7 @@ mod reference;
 #[cfg(test)]
 pub mod test_utils;
 
-pub use backend::{FileStatus, StackedCommitInfo, VcsBackend, VcsError};
+pub use backend::{BranchRef, FileStatus, StackedCommitInfo, StackedEntry, VcsBackend, VcsError};
 pub use detection::{detect_vcs_type, vcs_type_at, VcsType};
 pub use git::{compute_git_diff_stats, GitBackend};
 #[cfg(feature = "jj")]
