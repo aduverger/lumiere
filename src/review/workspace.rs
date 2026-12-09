@@ -125,7 +125,6 @@ mod tests {
     fn options_for(reference: Option<CommitReference>) -> DiffOptions {
         DiffOptions {
             reference,
-            hunks_only: true,
             ..DiffOptions::default()
         }
     }

@@ -20,7 +20,7 @@ use std::io::Read;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, ReviewAction, ThreadAction, ViewMode};
+use crate::cli::{Cli, Commands, ReviewAction, ThreadAction};
 use crate::config::LumiereConfig;
 use crate::diff::DiffOptions;
 use crate::error::LumiereError;
@@ -55,21 +55,21 @@ pub fn run() -> Result<(), LumiereError> {
                 pr,
                 detect_pr,
                 file,
-                watch,
+                watch: watch || config.watch,
                 theme: theme.or(config.theme.clone()),
                 stacked,
                 focus,
                 origin,
-                wrap: wrap || config.wrap.unwrap_or(false),
-                hunks_only: view.or(config.view) != Some(ViewMode::Full),
+                show_sidebar: config.sidebar,
+                settings: config.diff_view_settings(wrap, view),
                 agent_host: agent_host.or(config.agent_host),
                 agent_target,
             };
             match Workspace::discover(&cwd, vcs_override) {
-                Some(workspace) => ui::run_workspace_diff_ui(options, &workspace)?,
+                Some(workspace) => ui::run_workspace_diff_ui(options, config.keymap, &workspace)?,
                 None => {
                     let backend = vcs::get_backend(&cwd, vcs_override)?;
-                    ui::run_diff_ui(options, backend.as_ref())?;
+                    ui::run_diff_ui(options, config.keymap, backend.as_ref())?;
                 }
             }
         }

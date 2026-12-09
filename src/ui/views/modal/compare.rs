@@ -19,17 +19,17 @@ const COMMITS_CHROME_ROWS: u16 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CompareTab {
-    Compare,
+    Branches,
     Commits,
 }
 
 impl CompareTab {
-    const ALL: [Self; 2] = [Self::Compare, Self::Commits];
+    const ALL: [Self; 2] = [Self::Branches, Self::Commits];
 
     const fn toggle(self) -> Self {
         match self {
-            Self::Compare => Self::Commits,
-            Self::Commits => Self::Compare,
+            Self::Branches => Self::Commits,
+            Self::Commits => Self::Branches,
         }
     }
 }
@@ -84,7 +84,7 @@ impl CompareModalState {
         let active_tab = if input.stacked_mode && !input.commits.is_empty() {
             CompareTab::Commits
         } else {
-            CompareTab::Compare
+            CompareTab::Branches
         };
         let commit_selected = if input.stacked_mode && !input.commits.is_empty() {
             (input.current_commit_index + 1).min(input.commits.len())
@@ -181,7 +181,7 @@ impl CompareModalState {
             _ => return false,
         };
         match self.active_tab {
-            CompareTab::Compare => {
+            CompareTab::Branches => {
                 let len = self.filtered_rows.len();
                 if len == 0 {
                     return false;
@@ -214,7 +214,7 @@ impl CompareModalState {
         }
 
         match self.active_tab {
-            CompareTab::Compare => self.handle_compare_input(key, ctrl, alt),
+            CompareTab::Branches => self.handle_compare_input(key, ctrl, alt),
             CompareTab::Commits => self.handle_commits_input(key, ctrl, alt),
         }
     }
@@ -297,7 +297,7 @@ impl CompareModalState {
                 return None;
             }
             KeyCode::Char('1') if !ctrl && !alt => {
-                self.active_tab = CompareTab::Compare;
+                self.active_tab = CompareTab::Branches;
                 self.error = None;
                 return None;
             }
@@ -380,7 +380,7 @@ impl CompareModalState {
         frame.render_widget(rule, chunks[1]);
 
         match self.active_tab {
-            CompareTab::Compare => self.render_compare_tab(frame, chunks[3], t),
+            CompareTab::Branches => self.render_compare_tab(frame, chunks[3], t),
             CompareTab::Commits => self.render_commits_tab(frame, chunks[3], t),
         }
     }
@@ -392,7 +392,7 @@ impl CompareModalState {
                 spans.push(Span::raw(" "));
             }
             let label = match tab {
-                CompareTab::Compare => " Compare ".to_string(),
+                CompareTab::Branches => " Branches ".to_string(),
                 CompareTab::Commits if self.commits.is_empty() => " Commits ".to_string(),
                 CompareTab::Commits => format!(" Commits ({}) ", self.commits.len()),
             };
@@ -516,10 +516,10 @@ impl CompareModalState {
         if self.commits.is_empty() {
             let message = match &self.current_reference {
                 None => {
-                    " Viewing uncommitted working tree changes.\n Pick a base branch in Compare to browse commits."
+                    " Viewing uncommitted working tree changes.\n Pick a base branch in Branches to browse commits."
                 }
                 Some(CommitReference::Single(_)) => {
-                    " Viewing a single commit.\n Pick a range in Compare to browse multiple commits."
+                    " Viewing a single commit.\n Pick a range in Branches to browse multiple commits."
                 }
                 Some(_) => " No commits in the current range.",
             };

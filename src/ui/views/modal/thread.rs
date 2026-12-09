@@ -8,6 +8,7 @@ use ratatui::{
     },
 };
 
+use crate::diff::DiffViewSettings;
 use crate::review::{CommentState, Thread};
 use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
@@ -15,11 +16,11 @@ use crate::ui::markdown::{render_code_snippet, render_comment_rows, truncate_wit
 use crate::ui::theme;
 use crate::ui::views::modal::{ModalResult, ThreadsTab};
 
-const MAX_ANCHOR_PREVIEW_LINES: usize = 8;
-
 pub struct ThreadViewState {
     pub thread_id: String,
     pub tab_width: usize,
+    pub max_anchor_preview_lines: usize,
+    pub scroll_lines: usize,
     pub return_to_tab: Option<ThreadsTab>,
     pub unread_queue: Vec<String>,
     pub scroll: usize,
@@ -31,10 +32,16 @@ pub struct ThreadViewState {
 }
 
 impl ThreadViewState {
-    pub fn new(thread_id: String, tab_width: usize, return_to_tab: Option<ThreadsTab>) -> Self {
+    pub fn new(
+        thread_id: String,
+        settings: &DiffViewSettings,
+        return_to_tab: Option<ThreadsTab>,
+    ) -> Self {
         Self {
             thread_id,
-            tab_width,
+            tab_width: settings.tab_width,
+            max_anchor_preview_lines: settings.max_anchor_preview_lines,
+            scroll_lines: settings.scroll_lines.max(1),
             return_to_tab,
             unread_queue: Vec::new(),
             scroll: 0,
@@ -132,13 +139,14 @@ impl ThreadViewState {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let step = self.scroll_lines.max(1) as isize;
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                self.scroll_by(3);
+                self.scroll_by(step);
                 true
             }
             MouseEventKind::ScrollUp => {
-                self.scroll_by(-3);
+                self.scroll_by(-step);
                 true
             }
             _ => false,
@@ -202,9 +210,13 @@ impl ThreadViewState {
             Line::from(row)
         };
 
-        if let Some(anchor) = thread.anchor_text.as_deref().filter(|a| !a.is_empty()) {
+        let anchor = (self.max_anchor_preview_lines > 0)
+            .then_some(thread.anchor_text.as_deref())
+            .flatten()
+            .filter(|a| !a.is_empty());
+        if let Some(anchor) = anchor {
             let anchor_lines: Vec<&str> = anchor.split('\n').collect();
-            let shown_count = anchor_lines.len().min(MAX_ANCHOR_PREVIEW_LINES);
+            let shown_count = anchor_lines.len().min(self.max_anchor_preview_lines);
             let preview = anchor_lines[..shown_count].join("\n");
             for code_row in
                 render_code_snippet(&preview, &thread.filename, text_width, self.tab_width, t)

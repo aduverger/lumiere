@@ -57,6 +57,7 @@ pub fn render_empty_state(
     watching: bool,
     repository_name: Option<&str>,
     diff_reference: Option<&str>,
+    compare_key: Option<&str>,
 ) {
     let t = theme::get();
     let watch_hint = if watching {
@@ -70,21 +71,21 @@ pub fn render_empty_state(
         (None, Some(reference)) => format!(" Git Review · {reference} "),
         (None, None) => " Git Review ".to_string(),
     };
-    let lines = vec![
-        Line::from(Span::styled(
-            format!("No changes detected.{watch_hint}"),
-            Style::default().fg(t.ui.text_secondary),
-        )),
-        Line::from(""),
-        Line::from(vec![
+    let mut lines = vec![Line::from(Span::styled(
+        format!("No changes detected.{watch_hint}"),
+        Style::default().fg(t.ui.text_secondary),
+    ))];
+    if let Some(key) = compare_key {
+        lines.push(Line::from(""));
+        lines.push(Line::from(vec![
             Span::styled("Press ", Style::default().fg(t.ui.text_muted)),
-            Span::styled("C", Style::default().fg(t.ui.accent).bold()),
+            Span::styled(key.to_string(), Style::default().fg(t.ui.accent).bold()),
             Span::styled(
                 " to compare branches or commits.",
                 Style::default().fg(t.ui.text_muted),
             ),
-        ]),
-    ];
+        ]));
+    }
     let msg = Paragraph::new(lines)
         .style(Style::default().fg(t.ui.text_secondary).bg(t.ui.bg))
         .block(
@@ -243,6 +244,7 @@ fn build_diff_overlay_slots<'a>(
         file_level: true,
         visible_height,
         tab_width: state.settings.tab_width,
+        max_inline_rows: state.settings.max_inline_thread_rows,
         focused_thread_id: highlighted_thread_id,
         theme: t,
     };
@@ -1581,7 +1583,7 @@ mod tests {
 
         let mut terminal = Terminal::new(TestBackend::new(80, 10)).unwrap();
         terminal
-            .draw(|frame| render_empty_state(frame, true, Some("api"), None))
+            .draw(|frame| render_empty_state(frame, true, Some("api"), None, Some("C")))
             .unwrap();
         let empty_screen: String = terminal
             .backend()

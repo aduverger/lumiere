@@ -216,8 +216,8 @@ fn repo_diff_options(
         reference,
         stacked,
         file: base.file.clone(),
-        wrap: base.wrap,
-        hunks_only: base.hunks_only,
+        show_sidebar: base.show_sidebar,
+        settings: base.settings.clone(),
         ..DiffOptions::default()
     }
 }
@@ -257,7 +257,6 @@ mod tests {
     fn options_for(reference: Option<CommitReference>) -> DiffOptions {
         DiffOptions {
             reference,
-            hunks_only: true,
             ..DiffOptions::default()
         }
     }

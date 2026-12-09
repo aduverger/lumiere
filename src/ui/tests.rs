@@ -31,10 +31,7 @@ fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 fn open_session(backend: &GitBackend) -> App<'_> {
-    let options = DiffOptions {
-        hunks_only: true,
-        ..DiffOptions::default()
-    };
+    let options = DiffOptions::default();
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
     App::new(options, None, file_diffs, diff_source, None, backend, None)
 }
@@ -49,7 +46,6 @@ fn open_stacked(backend: &GitBackend) -> App<'_> {
     assert_eq!(entries.len(), 2);
     let options = DiffOptions {
         stacked: true,
-        hunks_only: true,
         ..DiffOptions::default()
     };
     let (file_diffs, diff_source) =
@@ -72,7 +68,6 @@ fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) 
             from: from.to_string(),
             to: to.to_string(),
         }),
-        hunks_only: true,
         ..DiffOptions::default()
     };
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
@@ -148,10 +143,7 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
 }
 
 fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) -> App<'a> {
-    let options = DiffOptions {
-        hunks_only: true,
-        ..DiffOptions::default()
-    };
+    let options = DiffOptions::default();
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
     let state = AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
     let review_scope = ReviewScope::direct(vec![root.to_path_buf()]);
@@ -161,6 +153,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
     App {
         state,
         options,
+        keymap: KeyMap::default(),
         pr_info: None,
         backend,
         workspace_session: None,
@@ -631,7 +624,6 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         let backend = GitBackend::new(&main_repo).unwrap();
         let options = DiffOptions {
             reference: Some(CommitReference::Single("HEAD".to_string())),
-            hunks_only: true,
             ..DiffOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
@@ -650,7 +642,6 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         let backend = GitBackend::new(&main_repo).unwrap();
         let options = DiffOptions {
             reference: Some(CommitReference::Single("HEAD".to_string())),
-            hunks_only: true,
             ..DiffOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
@@ -673,7 +664,6 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         let backend = GitBackend::new(&main_repo).unwrap();
         let options = DiffOptions {
             reference: Some(CommitReference::Single("HEAD".to_string())),
-            hunks_only: true,
             ..DiffOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
@@ -729,7 +719,6 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
         let backend = GitBackend::new(&wt_dir).unwrap();
         let options = DiffOptions {
             reference: Some(CommitReference::Single("HEAD".to_string())),
-            hunks_only: true,
             ..DiffOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
@@ -2469,4 +2458,153 @@ fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("compare is unavailable in PR mode")
     );
+}
+
+#[test]
+fn test_custom_toml_config_applies_settings_keybindings_and_branches_tab() {
+    let (_dir, backend) = init_feature_branch_repo();
+    let config = crate::config::LumiereConfig::parse_toml(
+        r#"
+sidebar = false
+
+[diff]
+hunk_context = 1
+scroll_lines = 5
+
+[annotations]
+max_anchor_preview_lines = 2
+
+[keys]
+compare = "B"
+toggle_sidebar = ""
+"#,
+    )
+    .expect("valid config");
+
+    let options = DiffOptions {
+        show_sidebar: config.sidebar,
+        settings: config.diff_view_settings(false, None),
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+    let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None)
+        .with_keymap(config.keymap);
+    assert!(!app.state.show_sidebar);
+
+    let screen = Rect::new(0, 0, 100, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("Press B to compare branches or commits."));
+
+    // Default `C` is unbound now; custom `B` opens Compare modal with the `Branches` tab.
+    app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    app.handle_event(key(KeyCode::Char('B'), KeyModifiers::SHIFT), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Compare(_)
+        })
+    ));
+    app.draw(&mut terminal).unwrap();
+    let compare_screen = terminal_text(&terminal);
+    assert!(compare_screen.contains(" Branches "));
+    assert!(!compare_screen.contains(" Compare  Commits"));
+
+    // Dismiss Compare, open `?` help modal, switch to General tab (1), and verify custom & unbound keys.
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    let help_screen = terminal_text(&terminal);
+    assert!(help_screen.contains("B   Compare branches / commits"));
+    assert!(help_screen.contains("(unbound)   Toggle sidebar"));
+}
+
+#[test]
+fn test_diff_settings_hunk_context_scroll_lines_and_anchor_preview_cap() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    let old = numbered_lines("row", 40);
+    let new = old.replace("row 20\n", "row 20 changed\n");
+    std::fs::write(p.join("big.txt"), &old).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("big.txt"), &new).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let config = crate::config::LumiereConfig::parse_toml(
+        r#"
+[diff]
+view = "full"
+hunk_context = 1
+scroll_lines = 5
+
+[annotations]
+max_anchor_preview_lines = 2
+"#,
+    )
+    .expect("valid config");
+
+    let options = DiffOptions {
+        settings: config.diff_view_settings(false, None),
+        ..DiffOptions::default()
+    };
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+    let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+    let screen = Rect::new(0, 0, 100, 20);
+
+    // Mouse wheel scrolls by configured `scroll_lines = 5`.
+    app.state.scroll = 0;
+    app.handle_event(
+        Event::Mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 50,
+            row: 5,
+            modifiers: KeyModifiers::NONE,
+        }),
+        screen,
+    );
+    assert_eq!(app.state.scroll, 5);
+
+    // Switching to hunks-only folds with `hunk_context = 1`: 1 context row above + 1 changed + 1 below + 2 separators = 5 rows.
+    app.state.set_hunks_only(true, 17);
+    assert_eq!(app.state.side_by_side_ref().len(), 5);
+
+    // Thread modal respects `max_anchor_preview_lines = 2`.
+    let (thread_id, _) = app.state.add_thread(
+        "big.txt".to_string(),
+        AnnotationTarget::LineRange {
+            panel: crate::diff::DiffPanelFocus::New,
+            start_line: 1,
+            end_line: 5,
+        },
+        "note".to_string(),
+    );
+    let thread = app.state.thread_by_id(&thread_id).unwrap().clone();
+    let modal = Modal::thread_view(thread_id.clone(), &app.state.settings, None);
+    let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
+    terminal
+        .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
+        .unwrap();
+    let text = terminal_text(&terminal);
+    assert!(text.contains("row 1"));
+    assert!(text.contains("row 2"));
+    assert!(!text.contains("row 3"));
+    assert!(text.contains("⋯ 3 more anchored lines"));
+
+    // `max_anchor_preview_lines = 0` hides the anchored snippet entirely.
+    app.state.settings.max_anchor_preview_lines = 0;
+    let hidden_anchor_modal = Modal::thread_view(thread_id, &app.state.settings, None);
+    terminal
+        .draw(|frame| hidden_anchor_modal.render(frame, std::slice::from_ref(&thread), None))
+        .unwrap();
+    let hidden_text = terminal_text(&terminal);
+    assert!(!hidden_text.contains("row 1"));
+    assert!(!hidden_text.contains("more anchored"));
+    assert!(hidden_text.contains("note"));
 }

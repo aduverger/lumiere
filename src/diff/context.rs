@@ -6,7 +6,7 @@ use tree_sitter::{Language, Point, Tree, TreeCursor};
 
 use super::expand_tabs;
 
-#[derive(Clone)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ContextConfig {
     pub enabled: bool,
     pub max_lines: usize,

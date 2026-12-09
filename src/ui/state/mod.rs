@@ -15,6 +15,7 @@ use crate::diff::{
 use crate::review::{ReviewStore, StoreStamp, Thread, ViewedScope};
 use crate::search::SearchState;
 use crate::ui::coordinates::{Selection, ThreadHitRect};
+use crate::ui::keybindings::KeyChord;
 use crate::vcs::{StackedCommitInfo, StackedEntry, VcsBackend};
 
 pub use diff::{find_thread_anchor_row, thread_row_span, DiffNavStop, HunkThreads, TreeCache};
@@ -41,13 +42,6 @@ pub enum LineSelectMode {
     Range,
 }
 
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub enum PendingKey {
-    #[default]
-    None,
-    G,
-}
-
 pub struct AppState {
     pub file_diffs: Vec<FileDiff>,
     pub sidebar_items: Vec<SidebarItem>,
@@ -67,7 +61,7 @@ pub struct AppState {
     pub settings: DiffViewSettings,
     pub diff_fullscreen: DiffFullscreen,
     pub search_state: SearchState,
-    pub pending_key: PendingKey,
+    pub pending_key: Option<KeyChord>,
     pub needs_reload: bool,
     pub watching: bool,
     pub diff_focus: Option<DiffFocus>,
@@ -194,7 +188,7 @@ impl AppState {
             settings,
             diff_fullscreen: DiffFullscreen::default(),
             search_state: SearchState::default(),
-            pending_key: PendingKey::default(),
+            pending_key: None,
             needs_reload: false,
             watching: false,
             diff_focus: None,
@@ -249,12 +243,13 @@ impl AppState {
         backend: &dyn VcsBackend,
         focus_file: Option<&str>,
     ) -> Self {
-        let settings = DiffViewSettings {
-            wrap: options.wrap,
-            hunks_only: options.hunks_only,
-            ..DiffViewSettings::default()
-        };
-        let mut state = Self::build_state(file_diffs, focus_file, settings, diff_source);
+        let mut state = Self::build_state(
+            file_diffs,
+            focus_file,
+            options.settings.clone(),
+            diff_source,
+        );
+        state.show_sidebar = options.show_sidebar;
         state.set_vcs_name(backend.name());
         state.refresh_branch(backend);
         state.set_diff_reference(options.reference.as_ref().map(ToString::to_string));
