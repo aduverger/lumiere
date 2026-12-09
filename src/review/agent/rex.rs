@@ -441,7 +441,7 @@ mod tests {
         );
         assert_eq!(
             link.known_candidates()[1].picker_label(),
-            "claude-code · label of s2 · idle · /work"
+            "claude · label of s2 · idle · /work"
         );
     }
 

@@ -145,12 +145,21 @@ fn run_thread_action(
                 }
             };
             let author = author
-                .filter(|name| !name.trim().is_empty())
-                .unwrap_or_else(|| {
-                    review::agent::detect_calling_agent()
-                        .unwrap_or("agent")
-                        .to_string()
-                });
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .map_or_else(
+                    || {
+                        review::agent::detect_calling_agent()
+                            .unwrap_or("agent")
+                            .to_string()
+                    },
+                    |name| {
+                        review::agent::canonical_agent_name(name)
+                            .unwrap_or(name)
+                            .to_string()
+                    },
+                );
             thread_cli::reply(&repositories, &thread_id, &body, &author)
         }
     };
@@ -164,4 +173,69 @@ fn repositories_at(
 ) -> Result<Vec<thread_cli::ReviewRepository>, LumiereError> {
     thread_cli::repositories_at(repo.unwrap_or(cwd), vcs_override)
         .map_err(LumiereError::CommandError)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::DiffPanelFocus;
+    use crate::review::{
+        current_review_target, AnnotationTarget, Comment, CommentState, ReviewStore, Thread,
+    };
+    use crate::vcs::{test_utils, GitBackend, VcsBackend};
+
+    #[test]
+    fn test_thread_reply_normalizes_known_author_aliases_and_preserves_custom_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        test_utils::git(root, &["init"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        test_utils::git(root, &["add", "."]);
+        test_utils::git(root, &["commit", "-m", "init"]);
+
+        let backend = GitBackend::new(root).unwrap();
+        let store = ReviewStore::for_repository(
+            backend.repository_common_dir(),
+            current_review_target(&backend),
+        )
+        .unwrap();
+        let thread = Thread::new(
+            "a.rs".to_string(),
+            AnnotationTarget::LineRange {
+                panel: DiffPanelFocus::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            Some("fn a() {}".to_string()),
+            Comment::human("question".to_string(), CommentState::Sent),
+        );
+        let thread_id = thread.id.clone();
+        store
+            .update(None, |review| review.threads.push(thread))
+            .unwrap();
+
+        for (raw_author, expected) in [
+            (" claude-code ", "claude"),
+            ("grok-build", "grok"),
+            (" custom-bot ", "custom-bot"),
+        ] {
+            let reply = ThreadAction::Reply {
+                thread_id: thread_id.clone(),
+                body: Some(format!("reply from {expected}")),
+                stdin: false,
+                repo: Some(root.to_path_buf()),
+                author: Some(raw_author.to_string()),
+            };
+            run_thread_action(reply, root, Some(VcsBackendType::Git)).unwrap();
+        }
+
+        let review = store.load().unwrap();
+        let authors: Vec<&str> = review.threads[0]
+            .comments
+            .iter()
+            .skip(1)
+            .map(|c| c.author_name.as_str())
+            .collect();
+        assert_eq!(authors, vec!["claude", "grok", "custom-bot"]);
+    }
 }

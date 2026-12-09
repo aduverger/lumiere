@@ -93,10 +93,9 @@ pub struct AgentStatus {
 
 impl AgentStatus {
     pub fn new(app: impl Into<String>, state: AgentState) -> Self {
-        Self {
-            app: app.into(),
-            state,
-        }
+        let raw = app.into();
+        let app = canonical_agent_name(&raw).map_or(raw, str::to_string);
+        Self { app, state }
     }
 
     pub fn unknown(app: impl Into<String>) -> Self {
@@ -627,8 +626,8 @@ fn message_for_agent(review_path: &Path, comments: &str, author: Option<&str>) -
     let message = format!(
         "Lumiere review comments. Answer each thread below with:\n\
          {lumiere} thread reply <thread-id> --repo '{path}'{author_arg} --body '<reply>'\n\
-         Reply in the thread first, saying whether you agree and what \
-         you would change. That command is your whole answer: write nothing after it. \
+         Reply ONLY via that command (whether you agree and what you would change). \
+         Do not answer or summarize in chat; at most write \"Replied.\" \
          Edit code only after I approve in that thread.\
          {earlier_comments}\n\n\
          {comments}"

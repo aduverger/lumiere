@@ -60,7 +60,7 @@ Inline thread boxes stay compact so the diff remains easy to scan:
 - Press <kbd>x</kbd> on a thread (in the diff view, the Thread View modal, or the Threads list) to **resolve** or **reopen** it. Resolved threads collapse to a single muted line (`✓ resolved · author: ...`). Replying to a resolved thread reopens it automatically.
 - Press <kbd>I</kbd> to open the **Threads inbox** for the current repository:
   - Updates live as agent replies arrive, ordered by latest activity with `Open`, `Unread`, and `Resolved` tabs (<kbd>Tab</kbd>/<kbd>Shift+Tab</kbd>, <kbd>h</kbd>/<kbd>l</kbd>, arrows, or <kbd>1</kbd>–<kbd>3</kbd>).
-  - Each thread card shows your opening question, a short file/line location, and the latest reply colored by agent harness (`pi`, `claude-code`, `agy`, `codex`, and so on).
+  - Each thread card shows your opening question, a short file/line location, and the latest reply colored by agent harness (`pi`, `claude`, `agy`, `codex`, and so on).
   - Agent replies start unread (`●` in the inbox and a subtle `· N unread` count in the footer) and are marked read automatically when you open the thread in Thread View, reply, or resolve it. Press <kbd>m</kbd> in the inbox to toggle read/unread manually.
   - Press <kbd>Enter</kbd> to open the Thread View modal (closing it returns to the same tab), <kbd>g</kbd> to jump to the thread's lines in the diff, <kbd>x</kbd> to resolve or reopen, or <kbd>d</kbd> to delete.
 
