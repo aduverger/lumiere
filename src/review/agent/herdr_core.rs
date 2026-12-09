@@ -334,7 +334,7 @@ mod tests {
         );
         assert_eq!(
             link.known_candidates()[1].picker_label(),
-            "claude-code · reviewer · working · /work/api"
+            "claude · reviewer · working · /work/api"
         );
     }
 

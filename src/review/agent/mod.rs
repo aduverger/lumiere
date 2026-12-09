@@ -93,10 +93,9 @@ pub struct AgentStatus {
 
 impl AgentStatus {
     pub fn new(app: impl Into<String>, state: AgentState) -> Self {
-        Self {
-            app: app.into(),
-            state,
-        }
+        let raw = app.into();
+        let app = canonical_agent_name(&raw).map_or(raw, str::to_string);
+        Self { app, state }
     }
 
     pub fn unknown(app: impl Into<String>) -> Self {
