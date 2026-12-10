@@ -390,6 +390,24 @@ fn attr_is_doc_hidden(tokens: &[Token], hash_idx: usize) -> bool {
     )
 }
 
+fn starts_declaration_item(tokens: &[Token], mut idx: usize) -> bool {
+    while let Some(TokenKind::Ident(word)) = tokens.get(idx).map(|t| &t.kind) {
+        match word.as_str() {
+            "pub" => {
+                idx += 1;
+                if tokens.get(idx).map(|t| &t.kind) == Some(&TokenKind::LParen) {
+                    idx = find_matching_close(tokens, idx);
+                }
+            }
+            "async" | "unsafe" | "default" => idx += 1,
+            "fn" | "mod" | "struct" | "enum" | "trait" | "impl" | "use" | "const" | "static"
+            | "type" | "extern" | "macro_rules" => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
 fn skip_annotated_item(tokens: &[Token], mut idx: usize) -> usize {
     while idx < tokens.len()
         && tokens[idx].kind == TokenKind::Hash
@@ -397,10 +415,19 @@ fn skip_annotated_item(tokens: &[Token], mut idx: usize) -> usize {
     {
         idx = find_matching_close(tokens, idx + 1);
     }
+    let is_decl = starts_declaration_item(tokens, idx);
     while idx < tokens.len() {
         match tokens[idx].kind {
             TokenKind::Semi => return idx + 1,
-            TokenKind::LBrace => return find_matching_close(tokens, idx),
+            TokenKind::Comma if !is_decl => return idx + 1,
+            TokenKind::RBrace if !is_decl => return idx,
+            TokenKind::LBrace => {
+                let end = find_matching_close(tokens, idx);
+                if !is_decl && tokens.get(end).map(|t| &t.kind) == Some(&TokenKind::Comma) {
+                    return end + 1;
+                }
+                return end;
+            }
             TokenKind::LParen | TokenKind::LBracket => {
                 idx = find_matching_close(tokens, idx);
             }
@@ -740,11 +767,16 @@ fn is_test_only_file(file: &Path) -> bool {
     )
 }
 
-/// Resolves a `crate::...` or `super::...` reference into a crate-relative module path.
+/// Resolves a `crate::...`, `self::...`, or `super::...` reference into a crate-relative module path.
 fn resolve_internal_path(file_module: &[String], segments: &[String]) -> Option<Vec<String>> {
     let first = segments.first()?.as_str();
     if first == "crate" {
         return Some(segments[1..].to_vec());
+    }
+    if first == "self" {
+        let mut resolved = file_module.to_vec();
+        resolved.extend_from_slice(&segments[1..]);
+        return Some(resolved);
     }
     if first == "super" {
         let mut up = 0usize;
@@ -759,6 +791,30 @@ fn resolve_internal_path(file_module: &[String], segments: &[String]) -> Option<
         return Some(resolved);
     }
     None
+}
+
+fn path_starts_with(path: &[String], prefix: &[&str]) -> bool {
+    path.len() >= prefix.len()
+        && path
+            .iter()
+            .zip(prefix.iter())
+            .all(|(a, b)| a.as_str() == *b)
+}
+
+fn matching_forbidden_prefix<'a>(
+    file_module: &[String],
+    segments: &[String],
+    forbidden_prefixes: &[&'a [&'a str]],
+) -> Option<&'a [&'a str]> {
+    let resolved = resolve_internal_path(file_module, segments).unwrap_or_else(|| {
+        let mut relative = file_module.to_vec();
+        relative.extend_from_slice(segments);
+        relative
+    });
+    forbidden_prefixes
+        .iter()
+        .copied()
+        .find(|prefix| path_starts_with(&resolved, prefix))
 }
 
 fn rel_display(src_root: &Path, file: &Path) -> String {
@@ -883,22 +939,14 @@ fn intra_ui_leaf_and_cycle_boundaries_hold() {
         let file_module = module_path_for_file(&src_root, &file);
 
         for reference in extract_references(&prod_tokens) {
-            let Some(resolved) = resolve_internal_path(&file_module, &reference.segments) else {
-                continue;
-            };
-            for &prefix in forbidden_prefixes {
-                if resolved.len() >= prefix.len()
-                    && resolved
-                        .iter()
-                        .zip(prefix.iter())
-                        .all(|(a, b)| a.as_str() == *b)
-                {
-                    violations.push(format!(
-                        "src/{rel_path}:{}: forbidden dependency on `crate::{}`",
-                        reference.line,
-                        prefix.join("::")
-                    ));
-                }
+            if let Some(prefix) =
+                matching_forbidden_prefix(&file_module, &reference.segments, forbidden_prefixes)
+            {
+                violations.push(format!(
+                    "src/{rel_path}:{}: forbidden dependency on `crate::{}`",
+                    reference.line,
+                    prefix.join("::")
+                ));
             }
         }
     }
@@ -1066,6 +1114,18 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
             let _ = crate::session::RepoSession::default();
         }
 
+        enum EnvMode {
+            Live,
+            #[cfg(test)]
+            Fixed(Option<String>),
+        }
+
+        impl EnvMode {
+            fn after_cfg_variant() {
+                let _ = crate::error::LumiereError::default();
+            }
+        }
+
         #[cfg(test)]
         mod tests {
             use crate::vcs::GitBackend;
@@ -1084,43 +1144,36 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
 
     let all_tokens = tokenize(sample);
     let prod_tokens = strip_cfg_test_items(&all_tokens);
-    let refs = extract_references(&prod_tokens);
-    let paths: Vec<Vec<String>> = refs.into_iter().map(|r| r.segments).collect();
+    let paths: Vec<Vec<String>> = extract_references(&prod_tokens)
+        .into_iter()
+        .map(|r| r.segments)
+        .collect();
+    let has_path = |expected: &[&str]| {
+        paths
+            .iter()
+            .any(|p| p.iter().map(String::as_str).eq(expected.iter().copied()))
+    };
 
-    assert!(paths.contains(&vec!["crate".into(), "diff".into(), "DiffLine".into()]));
-    assert!(paths.contains(&vec!["crate".into(), "ui".into()]));
-    assert!(paths.contains(&vec!["crate".into(), "ui".into(), "App".into()]));
-    assert!(paths.contains(&vec!["super".into(), "review".into(), "Thread".into()]));
-    assert!(paths.contains(&vec!["crossterm".into()]));
-    assert!(paths.contains(&vec![
-        "ratatui".into(),
-        "layout".into(),
-        "Rect".into(),
-        "default".into(),
-    ]));
-    assert!(paths.contains(&vec![
-        "crate".into(),
-        "session".into(),
-        "RepoSession".into(),
-        "default".into(),
-    ]));
+    for expected in [
+        &["crate", "diff", "DiffLine"][..],
+        &["crate", "ui"][..],
+        &["crate", "ui", "App"][..],
+        &["super", "review", "Thread"][..],
+        &["crossterm"][..],
+        &["ratatui", "layout", "Rect", "default"][..],
+        &["crate", "session", "RepoSession", "default"][..],
+        &["crate", "error", "LumiereError", "default"][..],
+    ] {
+        assert!(has_path(expected), "missing expected path {expected:?}");
+    }
 
     // Commented, stringified, and #[cfg(test)]-only references must not appear in prod refs.
-    assert!(!paths
-        .iter()
-        .any(|p| p.first().map(String::as_str) == Some("git2")));
-    assert!(!paths
-        .iter()
-        .any(|p| p.first().map(String::as_str) == Some("jj_lib")));
-    assert!(!paths
-        .iter()
-        .any(|p| p.last().map(String::as_str) == Some("Commented")));
-    assert!(!paths
-        .iter()
-        .any(|p| p.last().map(String::as_str) == Some("InString")));
-    assert!(!paths
-        .iter()
-        .any(|p| p.last().map(String::as_str) == Some("GitBackend")));
+    for forbidden in ["git2", "jj_lib", "Commented", "InString", "GitBackend"] {
+        assert!(
+            !paths.iter().any(|p| p.iter().any(|seg| seg == forbidden)),
+            "unexpected reference containing `{forbidden}`"
+        );
+    }
 
     // `super::review::Thread` inside `src/diff/mod.rs` resolves to `["review", "Thread"]`.
     let resolved = resolve_internal_path(
@@ -1128,6 +1181,16 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
         &["super".into(), "review".into(), "Thread".into()],
     );
     assert_eq!(resolved, Some(vec!["review".into(), "Thread".into()]));
+
+    // Both `self::input::...` and bare `input::...` inside `src/ui/mod.rs` match `ui::input`.
+    let ui_forbidden: &[&[&str]] = &[&["ui", "input"]];
+    for segs in [&["self", "input", "handle"][..], &["input", "handle"][..]] {
+        let owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
+        assert_eq!(
+            matching_forbidden_prefix(&["ui".into()], &owned, ui_forbidden),
+            Some(&["ui", "input"][..])
+        );
+    }
 
     let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&all_tokens)
         .into_iter()
