@@ -1,11 +1,11 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use git2::{
     BranchType, Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, ErrorCode, FileMode,
-    Patch, ReferenceType, Repository, Tree,
+    Patch, ReferenceType, Repository, Status, StatusOptions, Tree,
 };
 
 use super::backend::{
@@ -88,6 +88,65 @@ impl GitBackend {
             .collect())
     }
 
+    fn working_tree_status_files(&self) -> Result<Vec<ChangedFile>, VcsError> {
+        const INDEX_CHANGES: Status = Status::INDEX_NEW
+            .union(Status::INDEX_MODIFIED)
+            .union(Status::INDEX_DELETED)
+            .union(Status::INDEX_RENAMED)
+            .union(Status::INDEX_TYPECHANGE);
+        const WT_CHANGES: Status = Status::WT_NEW
+            .union(Status::WT_MODIFIED)
+            .union(Status::WT_DELETED)
+            .union(Status::WT_RENAMED)
+            .union(Status::WT_TYPECHANGE);
+
+        let mut opts = StatusOptions::new();
+        opts.include_untracked(true)
+            .recurse_untracked_dirs(true)
+            .exclude_submodules(true)
+            .include_ignored(false);
+
+        let statuses = self
+            .repo
+            .statuses(Some(&mut opts))
+            .map_err(|e| VcsError::Other(format!("failed to get status: {e}")))?;
+
+        let mut head_tree: Option<Option<Tree<'_>>> = None;
+        let mut files: HashMap<String, FileStatus> = HashMap::new();
+        for entry in statuses.iter() {
+            let Ok(path) = entry.path() else {
+                continue;
+            };
+            let st = entry.status();
+            let status = if !st.contains(Status::CONFLICTED)
+                && st.intersects(INDEX_CHANGES)
+                && st.intersects(WT_CHANGES)
+            {
+                let tree = head_tree.get_or_insert_with(|| {
+                    self.repo.head().ok().and_then(|h| h.peel_to_tree().ok())
+                });
+                let Some(net_status) =
+                    self.compare_tree_blob_with_workdir(tree.as_ref(), Path::new(path))
+                else {
+                    continue;
+                };
+                net_status
+            } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
+                FileStatus::Added
+            } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
+                FileStatus::Deleted
+            } else {
+                FileStatus::Modified
+            };
+            files.entry(path.to_string()).or_insert(status);
+        }
+
+        Ok(files
+            .into_iter()
+            .map(|(path, status)| ChangedFile { path, status })
+            .collect())
+    }
+
     fn diff_tree_to_working_tree(
         &self,
         from_tree: Option<&Tree<'_>>,
@@ -131,9 +190,7 @@ impl GitBackend {
         tree: Option<&Tree<'_>>,
         rel_path: &Path,
     ) -> Option<FileStatus> {
-        let old_blob = tree
-            .and_then(|t| t.get_path(rel_path).ok())
-            .and_then(|entry| self.repo.find_blob(entry.id()).ok());
+        let old_entry = tree.and_then(|t| t.get_path(rel_path).ok());
         let full_path = self.working_tree_root.join(rel_path);
         let meta = match fs::symlink_metadata(&full_path) {
             Ok(meta) => Some(meta),
@@ -146,19 +203,34 @@ impl GitBackend {
                 None
             }
             Err(_) => {
-                return Some(if old_blob.is_some() {
+                return Some(if old_entry.is_some() {
                     FileStatus::Modified
                 } else {
                     FileStatus::Added
                 });
             }
         };
-        match (old_blob, meta) {
+        match (old_entry, meta) {
             (None, None) => None,
             (None, Some(_)) => Some(FileStatus::Added),
             (Some(_), None) => Some(FileStatus::Deleted),
-            (Some(old), Some(meta)) => {
-                if !meta.is_file() || meta.len() != old.size() as u64 {
+            (Some(entry), Some(meta)) => {
+                if !meta.is_file() {
+                    return Some(FileStatus::Modified);
+                }
+                let header_size = self
+                    .repo
+                    .odb()
+                    .ok()
+                    .and_then(|odb| odb.read_header(entry.id()).ok())
+                    .map(|(size, _)| size as u64);
+                if header_size.is_some_and(|old_size| meta.len() != old_size) {
+                    return Some(FileStatus::Modified);
+                }
+                let Ok(old) = self.repo.find_blob(entry.id()) else {
+                    return Some(FileStatus::Modified);
+                };
+                if meta.len() != old.size() as u64 {
                     return Some(FileStatus::Modified);
                 }
                 match fs::read(&full_path) {
@@ -395,15 +467,13 @@ impl VcsBackend for GitBackend {
     }
 
     fn changed_files(&self, from: &TreeRef, to: &TreeRef) -> Result<Vec<ChangedFile>, VcsError> {
+        if matches!(to, TreeRef::WorkingTree)
+            && matches!(from, TreeRef::Commit(from_rev) if from_rev.trim() == "HEAD")
+        {
+            return self.working_tree_status_files();
+        }
         let from_tree = match from {
             TreeRef::Empty => None,
-            TreeRef::Commit(from_rev)
-                if matches!(to, TreeRef::WorkingTree)
-                    && from_rev.trim() == "HEAD"
-                    && is_unborn_head(&self.repo) =>
-            {
-                None
-            }
             TreeRef::Commit(from_rev) => Some(self.resolve_tree(from_rev)?),
             TreeRef::WorkingTree => {
                 return Err(VcsError::InvalidRef(
