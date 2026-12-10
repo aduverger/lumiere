@@ -2,14 +2,11 @@ use std::fmt::Write;
 use std::hint::black_box;
 
 use gungraun::prelude::*;
-use lumiere::diff::highlight::FileHighlighter;
-use lumiere::diff::{
-    compute_side_by_side, count_added_removed, hide_unchanged_rows, DiffViewSettings, FileDiff,
-    HUNK_CONTEXT_ROWS,
+use lumiere::bench_support::{
+    compute_side_by_side, count_added_removed, hide_unchanged_rows, render_diff, theme, AppState,
+    DiffRenderInput, DiffSettings, FileDiff, FileHighlighter, OverlayCache, ReviewStatus,
+    UiSettings, HUNK_CONTEXT_ROWS,
 };
-use lumiere::ui::state::AppState;
-use lumiere::ui::theme;
-use lumiere::ui::views::{render_diff, DiffRenderInput, OverlayCache, ReviewStatus};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -115,11 +112,11 @@ fn setup_render_fixture(large: bool) -> RenderFixture {
         ));
     }
 
-    let settings = DiffViewSettings {
+    let diff_settings = DiffSettings {
         hunks_only: !large,
-        ..DiffViewSettings::default()
+        ..DiffSettings::default()
     };
-    let mut state = AppState::new_with_settings(diffs, None, settings);
+    let mut state = AppState::new_with_settings(diffs, None, diff_settings, UiSettings::default());
     state.ensure_cache();
     if large {
         state.scroll = 500;
@@ -128,7 +125,7 @@ fn setup_render_fixture(large: bool) -> RenderFixture {
     let (old_highlighter, new_highlighter) = if large {
         (FileHighlighter::default(), FileHighlighter::default())
     } else {
-        let diff = &state.file_diffs[state.current_file];
+        let diff = &state.session.file_diffs[state.current_file];
         (
             FileHighlighter::new(&diff.old_content, &diff.filename),
             FileHighlighter::new(&diff.new_content, &diff.filename),

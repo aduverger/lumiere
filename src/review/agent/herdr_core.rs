@@ -186,6 +186,7 @@ impl<T> HerdrCoreHost<T> {
 }
 
 impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "herdr-core"
     }

@@ -264,7 +264,7 @@ impl AppState {
                 file_index, status, ..
             } = item
             {
-                if let Some(diff) = self.file_diffs.get(*file_index) {
+                if let Some(diff) = self.session.file_diffs.get(*file_index) {
                     *status = diff.status;
                 }
             }
@@ -294,9 +294,7 @@ impl AppState {
     }
 
     pub fn unviewed_file_count(&self) -> usize {
-        self.file_diffs
-            .len()
-            .saturating_sub(self.viewed_files.len())
+        self.session.unviewed_file_count()
     }
 
     pub fn sidebar_item_index_for_file(&self, file_index: usize) -> Option<usize> {
@@ -331,7 +329,7 @@ impl AppState {
         self.sidebar_visible = build_sidebar_visible_indices(
             &self.sidebar_items,
             &self.collapsed_dirs,
-            &self.viewed_files,
+            &self.session.viewed_files,
             self.unviewed_only,
         );
 
@@ -404,10 +402,10 @@ impl AppState {
     }
 
     pub fn reveal_file(&mut self, file_index: usize) {
-        if file_index >= self.file_diffs.len() {
+        if file_index >= self.session.file_diffs.len() {
             return;
         }
-        let path = self.file_diffs[file_index].filename.clone();
+        let path = self.session.file_diffs[file_index].filename.clone();
         let parts: Vec<&str> = path.split('/').collect();
         if parts.len() > 1 {
             for i in 0..parts.len() - 1 {

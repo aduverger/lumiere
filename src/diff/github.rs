@@ -12,7 +12,7 @@ use super::{DiffSide, FileDiff};
 /// 100-request secondary rate limit.
 const PR_FETCH_CONCURRENCY: usize = 8;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct PrInfo {
     pub number: u64,
     pub node_id: String,

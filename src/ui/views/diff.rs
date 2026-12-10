@@ -92,6 +92,7 @@ pub fn render_empty_state(
 fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, usize, DiffSide)> {
     let thread_id = state.focused_thread_id()?;
     let thread = state
+        .session
         .thread_by_id(thread_id)
         .filter(|t| t.filename == filename)?;
     let AnnotationTarget::LineRange { side, .. } = thread.target else {
@@ -110,12 +111,13 @@ fn footer_focus_for(state: &AppState, diff: &FileDiff) -> FooterFocus {
     }
     if state
         .focused_thread_id()
-        .and_then(|id| state.thread_by_id(id))
+        .and_then(|id| state.session.thread_by_id(id))
         .is_some_and(|thread| thread.resolved)
     {
         return FooterFocus::ResolvedThread;
     }
     if !state
+        .session
         .threads
         .iter()
         .any(|t| t.filename == diff.filename && !t.resolved)
@@ -210,12 +212,12 @@ fn build_diff_overlay_slots<'c, 'a>(
     let ctx = FileOverlayCtx {
         filename,
         visible_height,
-        tab_width: state.settings.tab_width,
-        max_inline_rows: state.settings.max_inline_thread_rows,
+        tab_width: state.session.diff_settings.tab_width,
+        max_inline_rows: state.ui_settings.max_inline_thread_rows,
         focused_thread_id: state.highlighted_thread_id(filename),
         theme: t,
     };
-    overlay_cache.build_file_slots(&state.threads, editor, &ctx, &slot_width)
+    overlay_cache.build_file_slots(&state.session.threads, editor, &ctx, &slot_width)
 }
 
 fn render_all_overlay_slots(
@@ -259,10 +261,10 @@ pub fn render_diff(
     overlay_cache: &mut OverlayCache,
 ) -> FrameHitMap {
     let state = input.state;
-    let diff = &state.file_diffs[state.current_file];
+    let diff = &state.session.file_diffs[state.current_file];
     let area = frame.area();
     let t = theme::get();
-    let h_scroll = if state.settings.wrap {
+    let h_scroll = if state.ui_settings.wrap {
         0
     } else {
         state.h_scroll
@@ -270,25 +272,26 @@ pub fn render_diff(
 
     let geometry = DiffPaneGeometry::calculate(
         area,
-        state.stacked_mode,
+        state.session.is_stacked(),
         state.show_sidebar,
         diff.effective_fullscreen(state.diff_fullscreen),
     );
-    if let Some(header_area) = geometry.header_area {
+    if let Some(header_area) = geometry.header {
+        let stacked = state.session.stacked();
         render_stacked_header(
             frame,
             header_area,
-            state.current_stacked_entry(),
-            state.current_commit_index,
-            state.stacked_commits.len(),
-            state.vcs_name,
+            state.session.current_stacked_entry(),
+            stacked.map_or(0, |s| s.index),
+            stacked.map_or(0, crate::session::StackedState::len),
+            state.session.vcs_name,
         );
     }
-    if let Some(sidebar_area) = geometry.sidebar_area {
+    if let Some(sidebar_area) = geometry.sidebar {
         render_sidebar(frame, sidebar_area, state);
     }
-    let main_area = geometry.main_area;
-    let footer_area = geometry.footer_area;
+    let main_area = geometry.main;
+    let footer_area = geometry.footer;
 
     let is_focused = state.focused_panel == FocusedPanel::DiffView;
     let border_style = Style::default().fg(if is_focused {
@@ -304,6 +307,7 @@ pub fn render_diff(
 
     let empty_viewed_hunks = HashSet::new();
     let viewed_hunks = state
+        .session
         .viewed_hunks
         .get(&diff.filename)
         .unwrap_or(&empty_viewed_hunks);
@@ -347,13 +351,13 @@ pub fn render_diff(
             filename: &diff.filename,
             commit_ref: input.commit_ref,
             pr_info: input.pr_info,
-            watching: state.watching,
+            watching: state.session.watching,
             current_file: state.current_file,
-            viewed_files: &state.viewed_files,
+            viewed_files: &state.session.viewed_files,
             line_stats_added: line_stats.added,
             line_stats_removed: line_stats.removed,
             focus: footer_focus_for(state, diff),
-            search_state: &state.search_state,
+            search_state: &state.session.search_state,
             selection,
             area_width: area.width,
             review: input.review,
@@ -473,6 +477,7 @@ fn render_panel_row(
     ));
 
     let search_matches = state
+        .session
         .search_state
         .get_matches_for_line(params.line_idx, params.side);
     let emphasis_storage = (matches!(params.change_type, ChangeType::Modified)
@@ -492,7 +497,7 @@ fn render_panel_row(
         search_matches,
         highlighter: Some(params.highlighter),
         line_number: Some(*num),
-        tab_width: state.settings.tab_width,
+        tab_width: state.session.diff_settings.tab_width,
     });
     let base_bg = params.line_bg.unwrap_or(bg);
     let content_spans = apply_selection_to_spans(content_spans, params.selection_range, base_bg);
@@ -507,7 +512,7 @@ fn render_panel_row(
         content_spans,
         params.row_target_width,
         row_bg,
-        state.settings.wrap,
+        state.ui_settings.wrap,
         wrap_spans,
     );
 }
@@ -634,7 +639,7 @@ fn render_diff_panel_pair(
     t: &theme::Theme,
 ) {
     let state = row_ctx.input.state;
-    let wrap = state.settings.wrap;
+    let wrap = state.ui_settings.wrap;
     let old_selection_range =
         get_selection_range_for_line(line_idx, DiffSide::Old, &state.selection);
     let new_selection_range =
@@ -733,7 +738,7 @@ fn push_diff_row<'s, 'c, 'a, 'e>(
 
     let old_start_len = buffers.old_lines.len();
     let new_start_len = buffers.new_lines.len();
-    if row_ctx.input.state.settings.wrap {
+    if row_ctx.input.state.ui_settings.wrap {
         buffers.scratch_old_wrap.clear();
         buffers.scratch_new_wrap.clear();
     }
@@ -752,7 +757,7 @@ fn push_diff_row<'s, 'c, 'a, 'e>(
         bg,
     );
 
-    if row_ctx.input.state.settings.wrap {
+    if row_ctx.input.state.ui_settings.wrap {
         for r in 0..row_count {
             let old = buffers
                 .scratch_old_wrap
@@ -940,16 +945,20 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
     let state = ctx.input.state;
     let diff = ctx.diff;
     let side_by_side = state.side_by_side_ref();
-    let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
+    let (old_area, new_area) = (ctx.geometry.old, ctx.geometry.new);
 
     let old_context = if old_area.is_some() {
         compute_context_lines(
             &diff.old_content,
             &diff.filename,
-            state.cached_trees.old_file_trees.get(&diff.filename),
+            state
+                .session
+                .cached_trees
+                .old_file_trees
+                .get(&diff.filename),
             top_line_position(side_by_side, scroll_usize, DiffSide::Old),
-            &state.settings.context,
-            state.settings.tab_width,
+            &state.ui_settings.context,
+            state.session.diff_settings.tab_width,
         )
     } else {
         Vec::new()
@@ -958,17 +967,21 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
         compute_context_lines(
             &diff.new_content,
             &diff.filename,
-            state.cached_trees.new_file_trees.get(&diff.filename),
+            state
+                .session
+                .cached_trees
+                .new_file_trees
+                .get(&diff.filename),
             top_line_position(side_by_side, scroll_usize, DiffSide::New),
-            &state.settings.context,
-            state.settings.tab_width,
+            &state.ui_settings.context,
+            state.session.diff_settings.tab_width,
         )
     } else {
         Vec::new()
     };
     let context_count = old_context.len().max(new_context.len());
 
-    if state.settings.context.enabled && context_count > 0 {
+    if state.ui_settings.context.enabled && context_count > 0 {
         if old_area.is_some() {
             render_context_lines(
                 &old_context,
@@ -976,7 +989,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 &mut buffers.old_lines,
                 &diff.filename,
                 ctx.input.old_highlighter,
-                state.settings.tab_width,
+                state.session.diff_settings.tab_width,
             );
         }
         if new_area.is_some() {
@@ -986,7 +999,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 &mut buffers.new_lines,
                 &diff.filename,
                 ctx.input.new_highlighter,
-                state.settings.tab_width,
+                state.session.diff_settings.tab_width,
             );
         }
         buffers.visual_rows.resize(
@@ -1029,7 +1042,7 @@ fn draw_diff_panes(
     new_lines: Vec<Line<'static>>,
     bg: Color,
 ) {
-    let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
+    let (old_area, new_area) = (ctx.geometry.old, ctx.geometry.new);
     let old_title = if ctx.diff.is_deleted_file() {
         " [2] Deleted File "
     } else {
@@ -1086,7 +1099,7 @@ fn render_diff_panes(
     let t = theme::get();
     let side_by_side = state.side_by_side_ref();
     let hunks = state.hunks_ref();
-    let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
+    let (old_area, new_area) = (ctx.geometry.old, ctx.geometry.new);
     let whole_file_single_panel = diff.is_new_file() || diff.is_deleted_file();
 
     let scroll_usize = state.scroll as usize;
@@ -1200,9 +1213,9 @@ mod tests {
         let (old_hl, new_hl) = state.highlighters_ref().unwrap();
         let review = ReviewStatus {
             agent: "pi idle",
-            queued_comments: state.queued_count(),
-            draft_comments: state.draft_count(),
-            unread_threads: state.unread_thread_count(),
+            queued_comments: state.session.queued_count(),
+            draft_comments: state.session.draft_count(),
+            unread_threads: state.session.unread_thread_count(),
             notice: None,
         };
         let mut output = FrameHitMap::default();
@@ -1261,7 +1274,7 @@ mod tests {
             },
             "check unicode café handling".into(),
         );
-        state.search_state.set_query("café");
+        state.session.search_state.set_query("café");
 
         let (screen, output) = render_state(&mut state, 120, 30);
         assert!(screen.contains("[1] Files"));
@@ -1343,7 +1356,7 @@ mod tests {
         );
         let (id, _) = state.add_thread("a.rs".into(), AnnotationTarget::File, "one".into());
         for i in 0..8 {
-            state.threads[0]
+            state.session.threads[0]
                 .comments
                 .push(Comment::agent(format!("reply {i}"), "pi".into()));
         }
@@ -1549,7 +1562,7 @@ mod tests {
             },
             "outdated check".into(),
         );
-        state.threads[0].outdated = true;
+        state.session.threads[0].outdated = true;
 
         // Focused on hunk in mixed file (1 hunk + 1 standalone thread): unified counter shows `(1/2 · hunk)`.
         let (hunk_screen, hunk_out) = render_state(&mut state, 100, 24);

@@ -2,9 +2,10 @@ use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
 use super::*;
-use crate::diff::DiffSide;
+use crate::diff::{DiffSide, DEFAULT_TAB_WIDTH};
 use crate::review::{AnnotationTarget, Comment, CommentState};
 use crate::ui::keybindings::KeyBind;
+use crate::ui::UiSettings;
 use crate::vcs::{BranchRef, CommitReference};
 
 fn drawn_with_editor(
@@ -203,7 +204,7 @@ fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
             String::new(),
             gs_lines,
         )],
-        &DiffViewSettings::default(),
+        DEFAULT_TAB_WIDTH,
     );
     let mut search = Modal::global_search("Search", gs);
     search.handle_input(
@@ -268,7 +269,12 @@ fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
     thread
         .comments
         .push(Comment::agent("end".into(), "pi".into()));
-    let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
+    let mut modal = Modal::thread_view(
+        thread.id.clone(),
+        DEFAULT_TAB_WIDTH,
+        &UiSettings::default(),
+        None,
+    );
     drawn_with_editor(&mut modal, std::slice::from_ref(&thread), None, 90, 24);
     modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
     modal.handle_input(
@@ -343,7 +349,12 @@ fn thread_view_fixture() -> Thread {
 fn test_thread_view_opens_at_bottom_scrolls_and_docks_editor() {
     let mut thread = thread_view_fixture();
 
-    let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
+    let mut modal = Modal::thread_view(
+        thread.id.clone(),
+        DEFAULT_TAB_WIDTH,
+        &UiSettings::default(),
+        None,
+    );
 
     let initial = drawn_with_editor(&mut modal, std::slice::from_ref(&thread), None, 90, 20);
     assert!(initial.contains("src/app.rs:L10-19 [new] · 8 comments"));
@@ -445,7 +456,12 @@ fn test_floating_modal_dims_backdrop_and_pads_thread_top() {
         None,
         Comment::human("hello".to_string(), CommentState::Sent),
     );
-    let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
+    let mut modal = Modal::thread_view(
+        thread.id.clone(),
+        DEFAULT_TAB_WIDTH,
+        &UiSettings::default(),
+        None,
+    );
     let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
     terminal
         .draw(|frame| {
@@ -494,7 +510,12 @@ fn test_thread_modal_colors_status_badges_separates_comments_and_pads_horizontal
         .comments
         .push(Comment::agent("second turn".to_string(), "pi".to_string()));
 
-    let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
+    let mut modal = Modal::thread_view(
+        thread.id.clone(),
+        DEFAULT_TAB_WIDTH,
+        &UiSettings::default(),
+        None,
+    );
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
     terminal
         .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))

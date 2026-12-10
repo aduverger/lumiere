@@ -1,19 +1,18 @@
-pub mod coordinates;
-pub mod editor;
-pub mod input;
-pub mod keybindings;
+mod coordinates;
+mod editor;
+mod input;
+pub(crate) mod keybindings;
 mod line_select;
-pub mod markdown;
+mod markdown;
 mod mouse;
 mod program_status;
-pub mod spinner;
-pub mod state;
-pub mod text;
-pub mod theme;
-pub mod views;
-pub mod workspace;
+mod spinner;
+pub(crate) mod state;
+mod text;
+pub(crate) mod theme;
+pub(crate) mod views;
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,31 +31,35 @@ use crossterm::{
 };
 use ratatui::prelude::*;
 
+use crate::config::{
+    CoreConfig, DEFAULT_MAX_ANCHOR_PREVIEW_LINES, DEFAULT_MAX_INLINE_THREAD_ROWS,
+    DEFAULT_SCROLL_LINES,
+};
 use crate::diff::github::{
-    detect_current_branch_pr, fetch_pr_info, fetch_viewed_files, is_pr_url, load_pr_file_diffs,
-    parse_pr_input, PrInfo, PrLoadProgress,
+    detect_current_branch_pr, fetch_pr_info, is_pr_url, load_pr_file_diffs, parse_pr_input, PrInfo,
+    PrLoadProgress,
 };
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
-    load_lazy_file_diffs, load_lazy_file_diffs_with_warning, load_lazy_stacked_entry_diffs,
-    resolve_stacked_entries, spawn_stats_job, validate_reference, DiffQuery, DiffSource,
-    DiffViewSettings, FileDiff, StatsUpdate,
+    load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
+    validate_reference, ContextConfig, DiffQuery, DiffSettings, DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, AgentTarget, ReviewScope};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
+use crate::session::{ReloadOutcome, RepoSession, ReviewSource, StackedState, WorkspaceSession};
 use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::keybindings::{Action, KeyMap};
+use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
+use crate::ui::theme::ThemePreset;
 use crate::ui::views::{
     render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, OverlayCache,
     PickerKind, ReviewStatus,
 };
-use crate::ui::workspace::WorkspaceSession;
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
 const LARGE_FILE_NOTICE: &str = "large file: colours are approximate";
@@ -182,6 +185,66 @@ impl Drop for TerminalGuard {
     }
 }
 
+/// UI-specific display and input settings (decoupled from diff-engine settings).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiSettings {
+    pub context: ContextConfig,
+    pub wrap: bool,
+    pub scroll_lines: usize,
+    pub max_inline_thread_rows: usize,
+    pub max_anchor_preview_lines: usize,
+}
+
+impl Default for UiSettings {
+    fn default() -> Self {
+        Self {
+            context: ContextConfig::default(),
+            wrap: false,
+            scroll_lines: DEFAULT_SCROLL_LINES,
+            max_inline_thread_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
+            max_anchor_preview_lines: DEFAULT_MAX_ANCHOR_PREVIEW_LINES,
+        }
+    }
+}
+
+/// TUI-specific configuration derived from [`CoreConfig`] (validated theme preset,
+/// parsed key bindings, and UI display settings).
+pub struct TuiConfig {
+    pub keymap: KeyMap,
+    pub ui_settings: UiSettings,
+}
+
+impl TuiConfig {
+    pub fn from_core(core: &CoreConfig, wrap_cli: bool) -> Result<Self, LumiereError> {
+        if let Some(ref theme) = core.theme {
+            theme
+                .parse::<ThemePreset>()
+                .map_err(LumiereError::InvalidConfiguration)?;
+        }
+        let raw_keys: BTreeMap<Action, KeyBindingSpec> = toml::Value::Table(core.raw_keys.clone())
+            .try_into()
+            .map_err(|error: toml::de::Error| {
+                LumiereError::InvalidConfiguration(error.to_string())
+            })?;
+        let keymap =
+            KeyMap::with_overrides(&raw_keys).map_err(LumiereError::InvalidConfiguration)?;
+        let ui_settings = UiSettings {
+            context: ContextConfig {
+                enabled: core.diff.sticky_context,
+                max_lines: core.diff.sticky_context_max_lines,
+            },
+            wrap: wrap_cli || core.diff.wrap,
+            scroll_lines: core.diff.scroll_lines,
+            max_inline_thread_rows: core.annotations.max_inline_rows,
+            max_anchor_preview_lines: core.annotations.max_anchor_preview_lines,
+        };
+        Ok(Self {
+            keymap,
+            ui_settings,
+        })
+    }
+}
+
 /// Startup options for launching the interactive diff TUI.
 pub struct UiLaunchOptions {
     pub query: DiffQuery,
@@ -192,7 +255,8 @@ pub struct UiLaunchOptions {
     pub focus: Option<String>,
     pub origin: Option<String>,
     pub show_sidebar: bool,
-    pub settings: DiffViewSettings,
+    pub diff_settings: DiffSettings,
+    pub ui_settings: UiSettings,
     pub agent_host: Option<AgentHostKind>,
     pub agent_target: Option<String>,
 }
@@ -208,7 +272,8 @@ impl Default for UiLaunchOptions {
             focus: None,
             origin: None,
             show_sidebar: true,
-            settings: DiffViewSettings::default(),
+            diff_settings: DiffSettings::default(),
+            ui_settings: UiSettings::default(),
             agent_host: None,
             agent_target: None,
         }
@@ -271,11 +336,13 @@ pub(crate) fn close_deleted_thread_modal(
     else {
         return false;
     };
-    if state.thread_by_id(&view.thread_id).is_some() {
+    if state.session.thread_by_id(&view.thread_id).is_some() {
         return false;
     }
     let closed_id = view.thread_id.clone();
-    let reopen_tab = view.return_to_tab.filter(|_| !state.threads.is_empty());
+    let reopen_tab = view
+        .return_to_tab
+        .filter(|_| !state.session.threads.is_empty());
     *active_modal = reopen_tab.map(|tab| Modal::annotations(tab, None));
     if annotation_editor
         .as_ref()
@@ -287,78 +354,72 @@ pub(crate) fn close_deleted_thread_modal(
     true
 }
 
-pub struct App<'a> {
-    pub state: AppState,
-    pub options: UiLaunchOptions,
-    pub keymap: KeyMap,
-    pub pr_info: Option<PrInfo>,
-    pub backend: &'a dyn VcsBackend,
-    pub workspace_session: Option<WorkspaceSession<'a>>,
-    pub active_modal: Option<Modal>,
-    pub annotation_editor: Option<AnnotationEditor>,
-    pub pending_watch_event: Option<WatchEvent>,
-    pub pending_events: VecDeque<Event>,
-    pub send_annotations_on_exit: bool,
-    pub watch_handle: Option<WatchHandle>,
-    pub watch_rx: Option<Receiver<WatchEvent>>,
-    pub stats_tx: Sender<StatsUpdate>,
-    pub stats_rx: Receiver<StatsUpdate>,
-    pub stats_generation: u64,
-    pub agent: AgentLink,
-    pub hit_map: FrameHitMap,
-    pub overlay_cache: OverlayCache,
-    pub notice: Option<(String, Instant)>,
-    pub noticed_file: Option<String>,
-    pub dirty: bool,
+pub(crate) struct App<'a> {
+    pub(crate) state: AppState,
+    pub(crate) keymap: KeyMap,
+    pub(crate) backend: &'a dyn VcsBackend,
+    pub(crate) workspace_session: Option<WorkspaceSession<'a>>,
+    pub(crate) active_modal: Option<Modal>,
+    pub(crate) annotation_editor: Option<AnnotationEditor>,
+    pub(crate) pending_watch_event: Option<WatchEvent>,
+    pub(crate) pending_events: VecDeque<Event>,
+    pub(crate) send_annotations_on_exit: bool,
+    pub(crate) watch_handle: Option<WatchHandle>,
+    pub(crate) watch_rx: Option<Receiver<WatchEvent>>,
+    pub(crate) stats_tx: Sender<StatsUpdate>,
+    pub(crate) stats_rx: Receiver<StatsUpdate>,
+    pub(crate) stats_generation: u64,
+    pub(crate) agent: AgentLink,
+    pub(crate) hit_map: FrameHitMap,
+    pub(crate) overlay_cache: OverlayCache,
+    pub(crate) notice: Option<(String, Instant)>,
+    pub(crate) noticed_file: Option<String>,
+    pub(crate) dirty: bool,
 }
 
 impl<'a> App<'a> {
     fn new(
         options: UiLaunchOptions,
-        pr_info: Option<PrInfo>,
+        source: ReviewSource,
         file_diffs: Vec<FileDiff>,
         diff_source: DiffSource,
-        stacked_commits: Option<Vec<StackedEntry>>,
         backend: &'a dyn VcsBackend,
         workspace_session: Option<WorkspaceSession<'a>>,
     ) -> Self {
-        let mut state = AppState::for_repo_lazy(
-            &options.query,
-            options.settings.clone(),
+        let is_pr = source.is_pr();
+        let review_target = resolve_review_target(source.query(), source.pr_info(), backend);
+        let mut session =
+            RepoSession::build(file_diffs, options.diff_settings, diff_source, source);
+        session.vcs_name = backend.name();
+        session.refresh_branch(backend);
+
+        let mut state = AppState::from_session_loaded(
+            session,
+            options.ui_settings,
             options.show_sidebar,
-            file_diffs,
-            diff_source,
-            backend,
             options.focus.as_deref(),
+            backend,
         );
-        if let Some(pr) = &pr_info {
-            state.set_diff_reference(Some(format!(
-                "PR #{} ({}...{})",
-                pr.number, pr.base_ref, pr.head_ref
-            )));
-        }
-        if let Some(commits) = stacked_commits {
-            state.init_stacked_mode(commits);
-        }
-        let review_target = resolve_review_target(Some(&options.query), pr_info.as_ref(), backend);
         state.attach_review_store(review_target, backend);
 
-        if let Some(ref pr) = pr_info {
+        if is_pr {
             let mut spinner = Spinner::new(format!(
                 "Syncing viewed status for {} files",
-                state.file_diffs.len()
+                state.session.file_diffs.len()
             ));
-            sync_viewed_files_from_github(pr, &mut state);
-            let viewed_count = state.viewed_files.len();
+            if state.session.sync_viewed_files_from_github() && state.unviewed_only {
+                state.rebuild_sidebar_visible();
+            }
+            let viewed_count = state.session.viewed_files.len();
             spinner.success(&format!("{viewed_count} files marked as viewed"));
         }
 
-        state.watching = options.watch && pr_info.is_none();
-        let (watch_handle, watch_rx) = if state.watching {
+        state.session.watching = options.watch && !is_pr;
+        let (watch_handle, watch_rx) = if state.session.watching {
             match setup_watcher(backend.watch_spec()) {
                 Some((handle, rx)) => (Some(handle), Some(rx)),
                 None => {
-                    state.watching = false;
+                    state.session.watching = false;
                     (None, None)
                 }
             }
@@ -369,19 +430,12 @@ impl<'a> App<'a> {
         let (review_scope, review_path) = resolve_review_scope(workspace_session.as_ref(), backend);
 
         let host = resolve_host(options.agent_host);
-        let agent = AgentLink::connect(
-            host,
-            review_scope,
-            review_path,
-            options.agent_target.clone(),
-        );
+        let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
             state,
-            options,
             keymap: KeyMap::default(),
-            pr_info,
             backend,
             workspace_session,
             active_modal: None,
@@ -413,13 +467,18 @@ impl<'a> App<'a> {
 
     pub fn start_stats_job(&mut self) {
         self.stats_generation = self.stats_generation.wrapping_add(1);
-        if self.state.stats_ready {
+        if self.state.session.stats_ready {
             return;
         }
+        let file_filter = self
+            .state
+            .session
+            .vcs_query()
+            .and_then(|query| query.file_filter.clone());
         spawn_stats_job(
             self.stats_generation,
-            &self.state.diff_source,
-            self.options.query.file_filter.clone(),
+            &self.state.session.diff_source,
+            file_filter,
             self.backend,
             self.stats_tx.clone(),
         );
@@ -427,34 +486,34 @@ impl<'a> App<'a> {
 
     pub fn draft_total(&self) -> usize {
         match &self.workspace_session {
-            Some(session) => session.draft_count(&self.state),
-            None => self.state.draft_count(),
+            Some(session) => session.draft_count(&self.state.session),
+            None => self.state.session.draft_count(),
         }
     }
 
     pub fn queued_total(&self) -> usize {
         match &self.workspace_session {
-            Some(session) => session.queued_count(&self.state),
-            None => self.state.queued_count(),
+            Some(session) => session.queued_count(&self.state.session),
+            None => self.state.session.queued_count(),
         }
     }
 
     fn program_status(&self) -> ProgramStatus {
-        ProgramStatus::from_unread_count(self.state.unread_thread_count())
+        ProgramStatus::from_unread_count(self.state.session.unread_thread_count())
     }
 
     pub fn send_queued(&mut self, only: Option<(&str, &str)>) -> Result<String, String> {
         let (comments, has_earlier_comments) = match &self.workspace_session {
-            Some(session) => session.queued_text_for_agent(&self.state, only),
-            None => self.state.queued_text_for_agent(only),
+            Some(session) => session.queued_text_for_agent(&self.state.session, only),
+            None => self.state.session.queued_text_for_agent(only),
         };
         self.agent
             .send_comments(&comments, has_earlier_comments)
             .map_err(|error| format!("{error}: still queued"))?;
         let sent = match only {
-            Some(_) => self.state.mark_sent(only),
+            Some(_) => self.state.session.mark_sent(only),
             None => {
-                self.state.mark_sent(None)
+                self.state.session.mark_sent(None)
                     + self
                         .workspace_session
                         .as_mut()
@@ -515,75 +574,41 @@ impl<'a> App<'a> {
         }
     }
 
+    pub(crate) fn reload_diff(
+        &mut self,
+        changed_files: Option<&HashSet<String>>,
+        save_stacked_before: bool,
+    ) -> Result<ReloadOutcome, String> {
+        let outcome =
+            self.state
+                .reload_from_source(self.backend, changed_files, save_stacked_before)?;
+        if outcome.should_start_stats {
+            self.start_stats_job();
+        }
+        if outcome.files_reloaded {
+            if let Some(Modal {
+                content: ModalContent::GlobalSearch { state, .. },
+            }) = self.active_modal.as_mut()
+            {
+                self.state.ensure_all_loaded(self.backend);
+                state.rebuild(
+                    &self.state.session.file_diffs,
+                    self.state.session.diff_settings.tab_width,
+                );
+            }
+        }
+        self.dirty = true;
+        Ok(outcome)
+    }
+
     fn reload_if_needed(&mut self) {
-        if !self.state.needs_reload {
+        if !self.state.session.needs_reload {
             return;
         }
         let changed_files = self.pending_watch_event.take().map(|e| e.changed_files);
-        self.backend.refresh();
-        if let Some(ref pr) = self.pr_info {
-            match load_pr_file_diffs(pr, |_| {}) {
-                Ok(file_diffs) => {
-                    self.state.reload(file_diffs, changed_files.as_ref());
-                    self.state.refresh_branch(self.backend);
-                    sync_viewed_files_from_github(pr, &mut self.state);
-                }
-                Err(e) => {
-                    self.state.needs_reload = false;
-                    self.set_notice(format!("reload failed: {e}"));
-                }
-            }
-        } else if self.state.stacked_mode {
-            if let Some(entry) = self.state.current_stacked_entry().cloned() {
-                self.state.save_stacked_viewed_files();
-                let (file_diffs, diff_source) = load_lazy_stacked_entry_diffs(
-                    &entry,
-                    self.options.query.file_filter.as_deref(),
-                    self.backend,
-                );
-                let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
-                self.reload_with_review_target(file_diffs, diff_source, watch_changes.as_ref());
-                self.state.refresh_branch(self.backend);
-                self.state.load_stacked_viewed_files();
-                self.start_stats_job();
-            } else {
-                self.state.needs_reload = false;
-            }
-        } else {
-            let (file_diffs, diff_source) = load_lazy_file_diffs(&self.options.query, self.backend);
-            self.reload_with_review_target(file_diffs, diff_source, changed_files.as_ref());
-            self.state.refresh_branch(self.backend);
-            self.start_stats_job();
-        }
-        if let Some(Modal {
-            content: ModalContent::GlobalSearch { state, .. },
-        }) = self.active_modal.as_mut()
-        {
-            self.state.ensure_all_loaded(self.backend);
-            state.rebuild(&self.state.file_diffs, self.state.settings.tab_width);
-        }
-        self.dirty = true;
-    }
-
-    fn reload_with_review_target(
-        &mut self,
-        file_diffs: Vec<FileDiff>,
-        diff_source: DiffSource,
-        changed_files: Option<&std::collections::HashSet<String>>,
-    ) {
-        let next_target = resolve_review_target(Some(&self.options.query), None, self.backend);
-        let target_changed = self
-            .state
-            .review_target()
-            .is_some_and(|current| current != &next_target);
-        if target_changed {
-            self.state.detach_review_store();
-            self.state
-                .reload_lazy(file_diffs, diff_source, None, self.backend);
-            self.state.attach_review_store(next_target, self.backend);
-        } else {
-            self.state
-                .reload_lazy(file_diffs, diff_source, changed_files, self.backend);
+        if let Err(error) = self.reload_diff(changed_files.as_ref(), true) {
+            self.set_notice(format!("reload failed: {error}"));
+            self.dirty = true;
         }
     }
 
@@ -594,28 +619,20 @@ impl<'a> App<'a> {
         self.backend.refresh();
         validate_reference(reference.as_ref(), self.backend)?;
 
-        self.state.save_stacked_viewed_files();
-        self.options.query.reference = reference;
-        self.options.query.stacked = false;
-        self.state.exit_stacked_mode();
-        self.state.set_diff_reference(
-            self.options
-                .query
-                .reference
-                .as_ref()
-                .map(ToString::to_string),
-        );
-
-        let (file_diffs, diff_source, warning) =
-            load_lazy_file_diffs_with_warning(&self.options.query, self.backend);
-        self.reload_with_review_target(file_diffs, diff_source, None);
-        self.state.refresh_branch(self.backend);
+        self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        self.start_stats_job();
+        let outcome = self.reload_diff(None, false)?;
 
-        let notice = warning.unwrap_or_else(|| match &self.options.query.reference {
-            Some(reference) => format!("comparing {reference}"),
-            None => "comparing working tree".to_string(),
+        let notice = outcome.warning.unwrap_or_else(|| {
+            match self
+                .state
+                .session
+                .vcs_query()
+                .and_then(|query| query.reference.as_ref())
+            {
+                Some(reference) => format!("comparing {reference}"),
+                None => "comparing working tree".to_string(),
+            }
         });
         self.set_notice(notice);
         Ok(())
@@ -625,46 +642,36 @@ impl<'a> App<'a> {
         self.backend.refresh();
         match commit_index {
             None => {
-                if !self.state.stacked_mode {
+                if !self.state.session.is_stacked() {
                     return Ok(());
                 }
-                self.state.save_stacked_viewed_files();
-                self.options.query.stacked = false;
-                self.state.exit_stacked_mode();
-                let (file_diffs, diff_source) =
-                    load_lazy_file_diffs(&self.options.query, self.backend);
-                self.state
-                    .reload_lazy(file_diffs, diff_source, None, self.backend);
-                self.state.refresh_branch(self.backend);
+                self.state.session.save_stacked_viewed_files();
+                self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.start_stats_job();
+                self.reload_diff(None, false)?;
                 self.set_notice("all changes");
                 Ok(())
             }
             Some(index) => {
+                let (reference, file_filter) = self
+                    .state
+                    .session
+                    .vcs_query()
+                    .map(|query| (query.reference.clone(), query.file_filter.clone()))
+                    .unwrap_or_default();
                 let entries = resolve_stacked_entries(
-                    self.options.query.reference.as_ref(),
-                    self.options.query.file_filter.as_deref(),
+                    reference.as_ref(),
+                    file_filter.as_deref(),
                     self.backend,
                 )?;
                 let Some(entry) = entries.get(index).cloned() else {
                     return Err("commit is no longer in the active range".to_string());
                 };
                 let total = entries.len();
-                self.state.save_stacked_viewed_files();
-                self.options.query.stacked = true;
-                self.state.enter_stacked_mode(entries, index);
-                let (file_diffs, diff_source) = load_lazy_stacked_entry_diffs(
-                    &entry,
-                    self.options.query.file_filter.as_deref(),
-                    self.backend,
-                );
-                self.state
-                    .reload_lazy(file_diffs, diff_source, None, self.backend);
-                self.state.refresh_branch(self.backend);
-                self.state.load_stacked_viewed_files();
+                self.state.session.save_stacked_viewed_files();
+                self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.start_stats_job();
+                self.reload_diff(None, false)?;
                 let label = match &entry {
                     StackedEntry::Commit(c) => {
                         format!("commit {}/{total} · {}", index + 1, c.short_id)
@@ -680,14 +687,14 @@ impl<'a> App<'a> {
     fn poll_background_updates(&mut self) {
         if self
             .state
-            .reload_review_if_changed(Some(self.backend), self.pr_info.is_none())
+            .reload_review_if_changed(Some(self.backend), !self.state.session.is_pr())
         {
             if let Some(Modal {
                 content: ModalContent::ThreadView(view),
             }) = self.active_modal.as_ref()
             {
                 let open_id = view.thread_id.clone();
-                self.state.mark_thread_read(&open_id);
+                self.state.session.mark_thread_read(&open_id);
             }
             self.dirty = true;
         }
@@ -704,7 +711,7 @@ impl<'a> App<'a> {
         }
 
         if self.active_modal.is_none() {
-            if let Some(error) = self.state.review_store_error.take() {
+            if let Some(error) = self.state.session.review_store_error.take() {
                 self.active_modal = Some(Modal::info(
                     "Review state is not saved",
                     format!(
@@ -717,16 +724,16 @@ impl<'a> App<'a> {
 
         while let Ok(update) = self.stats_rx.try_recv() {
             if update.generation == self.stats_generation {
-                self.state.total_added = update.added;
-                self.state.total_removed = update.removed;
-                self.state.stats_ready = true;
+                self.state.session.total_added = update.added;
+                self.state.session.total_removed = update.removed;
+                self.state.session.stats_ready = true;
                 self.dirty = true;
             }
         }
 
         if let Some(ref rx) = self.watch_rx {
             while let Ok(event) = rx.try_recv() {
-                self.state.needs_reload = true;
+                self.state.session.needs_reload = true;
                 match &mut self.pending_watch_event {
                     Some(existing) => existing.changed_files.extend(event.changed_files),
                     None => self.pending_watch_event = Some(event),
@@ -745,7 +752,7 @@ impl<'a> App<'a> {
             self.dirty = true;
         }
 
-        if let Some(diff) = self.state.file_diffs.get(self.state.current_file) {
+        if let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) {
             if self.noticed_file.as_deref() != Some(diff.filename.as_str()) {
                 self.noticed_file = Some(diff.filename.clone());
                 if self.state.current_file_is_too_large_to_parse() {
@@ -757,29 +764,27 @@ impl<'a> App<'a> {
     }
 
     fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
-        if self.state.file_diffs.is_empty() {
+        if self.state.session.file_diffs.is_empty() {
             let repo_name = self
                 .workspace_session
                 .as_ref()
                 .map(WorkspaceSession::active_name);
-            let compare_key = self
-                .pr_info
-                .is_none()
+            let compare_key = (!self.state.session.is_pr())
                 .then(|| self.keymap.primary_key(Action::Compare))
                 .flatten();
             terminal.draw(|frame| {
                 render_empty_state(
                     frame,
-                    self.state.watching,
+                    self.state.session.watching,
                     repo_name,
-                    self.state.diff_reference.as_deref(),
+                    self.state.session.diff_reference.as_deref(),
                     compare_key.as_deref(),
                 );
                 if let Some(ref mut modal) = self.active_modal {
                     modal.render(
                         frame,
-                        &self.state.file_diffs,
-                        &self.state.threads,
+                        &self.state.session.file_diffs,
+                        &self.state.session.threads,
                         self.annotation_editor.as_ref(),
                     );
                 }
@@ -799,9 +804,10 @@ impl<'a> App<'a> {
 
         let base_ref = self
             .state
+            .session
             .diff_reference
             .as_deref()
-            .unwrap_or(&self.state.current_branch);
+            .unwrap_or(&self.state.session.current_branch);
         let workspace_commit_ref = self
             .workspace_session
             .as_ref()
@@ -813,7 +819,7 @@ impl<'a> App<'a> {
             agent: &agent_label,
             queued_comments: self.queued_total(),
             draft_comments: self.draft_total(),
-            unread_threads: self.state.unread_thread_count(),
+            unread_threads: self.state.session.unread_thread_count(),
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
         };
 
@@ -829,7 +835,7 @@ impl<'a> App<'a> {
                 &DiffRenderInput {
                     state: &self.state,
                     commit_ref,
-                    pr_info: self.pr_info.as_ref(),
+                    pr_info: self.state.session.pr_info(),
                     old_highlighter: old_hl,
                     new_highlighter: new_hl,
                     editor: inline_editor,
@@ -841,8 +847,8 @@ impl<'a> App<'a> {
             if let Some(ref mut modal) = self.active_modal {
                 modal.render(
                     frame,
-                    &self.state.file_diffs,
-                    &self.state.threads,
+                    &self.state.session.file_diffs,
+                    &self.state.session.threads,
                     self.annotation_editor.as_ref(),
                 );
                 modal_editor_rect = modal.editor_rect();
@@ -857,7 +863,7 @@ impl<'a> App<'a> {
     }
 
     fn run_external_editor(&mut self) {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
         };
         let filename = diff.filename.clone();
@@ -878,14 +884,14 @@ impl<'a> App<'a> {
                             .or(dl.old_line.as_ref().map(|(n, _)| *n))
                     })
             }
-            Some(DiffFocus::Thread(thread_id)) => {
-                self.state
-                    .thread_by_id(thread_id)
-                    .and_then(|thread| match thread.target {
-                        AnnotationTarget::LineRange { start_line, .. } => Some(start_line),
-                        AnnotationTarget::File => None,
-                    })
-            }
+            Some(DiffFocus::Thread(thread_id)) => self
+                .state
+                .session
+                .thread_by_id(thread_id)
+                .and_then(|thread| match thread.target {
+                    AnnotationTarget::LineRange { start_line, .. } => Some(start_line),
+                    AnnotationTarget::File => None,
+                }),
             None => None,
         };
 
@@ -913,14 +919,14 @@ impl<'a> App<'a> {
 
     fn export_queued_to_stdout(&mut self) -> io::Result<()> {
         let formatted = match &self.workspace_session {
-            Some(session) => session.format_threads_for_export(&self.state, true),
-            None => self.state.format_threads_for_export(true),
+            Some(session) => session.format_threads_for_export(&self.state.session, true),
+            None => self.state.session.format_threads_for_export(true),
         };
         let stdout = io::stdout();
         let mut handle = stdout.lock();
         handle.write_all(formatted.as_bytes())?;
         handle.write_all(b"\n")?;
-        self.state.mark_sent(None);
+        self.state.session.mark_sent(None);
         if let Some(session) = self.workspace_session.as_mut() {
             session.mark_parked_sent();
         }
@@ -955,20 +961,6 @@ fn resolve_review_scope(
                 ReviewScope::for_single_repo(repo_root, launch_dir, home_dir.as_deref()),
                 review_path,
             )
-        }
-    }
-}
-
-fn sync_viewed_files_from_github(pr_info: &PrInfo, state: &mut AppState) {
-    if let Ok(viewed_paths) = fetch_viewed_files(pr_info) {
-        state.viewed_files.clear();
-        for (idx, diff) in state.file_diffs.iter().enumerate() {
-            if viewed_paths.contains(&diff.filename) {
-                state.viewed_files.insert(idx);
-            }
-        }
-        if state.unviewed_only {
-            state.rebuild_sidebar_visible();
         }
     }
 }
@@ -1100,17 +1092,13 @@ pub fn run_workspace_diff_ui(
         .map_err(LumiereError::CommandError)?;
     theme::init(options.theme.as_deref());
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let session = WorkspaceSession::new(
-        workspace,
-        initial_repository,
-        options.query.reference.clone(),
-    );
+    let session = WorkspaceSession::new(workspace, initial_repository, options.query.clone());
+    let source = ReviewSource::vcs(options.query.clone(), None);
     let app = App::new(
         options,
-        None,
+        source,
         file_diffs,
         diff_source,
-        None,
         backend,
         Some(session),
     )
@@ -1154,10 +1142,9 @@ pub fn run_diff_ui(
         let file_diffs = load_pr_diffs_with_spinner(&pr_info)?;
         let app = App::new(
             options,
-            Some(pr_info),
+            ReviewSource::GitHubPr(pr_info),
             file_diffs,
             DiffSource::Eager,
-            None,
             backend,
             None,
         )
@@ -1200,23 +1187,16 @@ pub fn run_diff_ui(
             options.query.file_filter.as_deref(),
             backend,
         );
-        let app = App::new(
-            options,
-            None,
-            file_diffs,
-            diff_source,
-            Some(entries),
-            backend,
-            None,
-        )
-        .with_keymap(keymap);
+        let source = ReviewSource::vcs(options.query.clone(), StackedState::new(entries, 0));
+        let app =
+            App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
         return run_loop(app);
     }
 
     theme::init(options.theme.as_deref());
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let app =
-        App::new(options, None, file_diffs, diff_source, None, backend, None).with_keymap(keymap);
+    let source = ReviewSource::vcs(options.query.clone(), None);
+    let app = App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
     run_loop(app)
 }
 

@@ -320,6 +320,7 @@ impl<T> Iterm2Host<T> {
 }
 
 impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "iterm2"
     }

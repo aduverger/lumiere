@@ -8,9 +8,9 @@ pub mod sidebar;
 pub mod viewport;
 
 pub use diff::{render_diff, render_empty_state, DiffRenderInput};
-pub use footer::{truncate_path, ReviewStatus};
+pub use footer::ReviewStatus;
 pub use modal::{
-    ordered_threads_for_tab, CompareModalInput, CompareTab, ConfirmAction, FilePickerItem,
+    ordered_threads_for_tab, CompareModalInput, ConfirmAction, FilePickerItem,
     GlobalSearchModalState, Modal, ModalContent, ModalResult, PickerKind, ThreadsTab,
 };
 pub use overlays::OverlayCache;

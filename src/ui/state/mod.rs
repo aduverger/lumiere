@@ -1,24 +1,20 @@
 mod diff;
-mod review;
 mod sidebar;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
-use crate::diff::highlight::FileHighlighter;
-use crate::diff::{
-    count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
-    load_selected_file_contents, ComputedDiff, DiffFullscreen, DiffQuery, DiffSide, DiffSource,
-    DiffViewSettings, FileDiff,
-};
-use crate::review::{ReviewStore, StoreStamp, Thread, ViewedScope};
-use crate::search::SearchState;
+use crate::diff::{DiffFullscreen, DiffSettings, DiffSide, DiffSource, FileDiff};
+use crate::review::{AnnotationTarget, CommentState, ReviewStore, ReviewTarget};
+use crate::session::{ReloadOutcome, RepoSession, ReviewSource};
 use crate::ui::coordinates::Selection;
 use crate::ui::keybindings::KeyChord;
-use crate::vcs::{StackedCommitInfo, StackedEntry, VcsBackend};
+use crate::ui::UiSettings;
+use crate::vcs::VcsBackend;
 
-pub use diff::{find_thread_anchor_row, thread_row_span, DiffNavStop, HunkThreads, TreeCache};
+pub use crate::session::{find_thread_anchor_row, thread_row_span};
+pub use diff::HunkThreads;
 pub use sidebar::{build_file_tree, is_child_path, SidebarItem};
 
 use sidebar::build_sidebar_visible_indices;
@@ -42,12 +38,18 @@ pub enum LineSelectMode {
     Range,
 }
 
+/// Interactive TUI state composed over a headless [`RepoSession`].
+///
+/// The sidebar is a pure navigation projection over `session.file_diffs` and
+/// `session.viewed_files`, keeping diff and review state independent of sidebar layout.
 pub struct AppState {
-    pub file_diffs: Vec<FileDiff>,
+    pub session: RepoSession,
+    pub ui_settings: UiSettings,
     pub sidebar_items: Vec<SidebarItem>,
     pub sidebar_visible: Vec<usize>,
     pub collapsed_dirs: HashSet<String>,
     pub unviewed_only: bool,
+    pub show_sidebar: bool,
     pub current_file: usize,
     pub sidebar_selected: usize,
     pub sidebar_scroll: usize,
@@ -55,92 +57,60 @@ pub struct AppState {
     pub scroll: u16,
     pub h_scroll: u16,
     pub focused_panel: FocusedPanel,
-    pub viewed_files: HashSet<usize>,
-    pub viewed_hunks: HashMap<String, HashSet<usize>>,
-    pub show_sidebar: bool,
-    pub settings: DiffViewSettings,
     pub diff_fullscreen: DiffFullscreen,
-    pub search_state: SearchState,
-    pub pending_key: Option<KeyChord>,
-    pub needs_reload: bool,
-    pub watching: bool,
     pub diff_focus: Option<DiffFocus>,
-    pub threads: Vec<Thread>,
-    review_store: Option<ReviewStore>,
-    review_store_stamp: Option<StoreStamp>,
-    pub review_store_error: Option<String>,
-    last_seen_head: Option<String>,
-    pub stacked_mode: bool,
-    pub stacked_commits: Vec<StackedEntry>,
-    pub current_commit_index: usize,
-    stacked_viewed_files: HashMap<String, HashSet<String>>,
-    pub vcs_name: &'static str,
-    pub current_branch: String,
-    pub diff_reference: Option<String>,
     pub diff_panel_focus: Option<DiffSide>,
     pub selection: Selection,
     pub line_select: Option<LineSelectMode>,
     pub is_dragging: bool,
-    cached_diff: Option<ComputedDiff>,
-    cached_highlighters: Option<(usize, FileHighlighter, FileHighlighter)>,
-    pub cached_trees: TreeCache,
-    pub total_added: usize,
-    pub total_removed: usize,
-    pub stats_ready: bool,
-    pub diff_source: DiffSource,
-}
-
-fn compute_total_line_stats(file_diffs: &[FileDiff]) -> (usize, usize) {
-    let mut added = 0usize;
-    let mut removed = 0usize;
-    for diff in file_diffs {
-        if diff.is_binary {
-            continue;
-        }
-        let (a, r) = count_added_removed(&diff.old_content, &diff.new_content);
-        added += a;
-        removed += r;
-    }
-    (added, removed)
-}
-
-fn initial_total_stats(file_diffs: &[FileDiff], diff_source: &DiffSource) -> (usize, usize, bool) {
-    if matches!(diff_source, DiffSource::Eager) {
-        let (added, removed) = compute_total_line_stats(file_diffs);
-        (added, removed, true)
-    } else {
-        (0, 0, file_diffs.is_empty())
-    }
+    pub pending_key: Option<KeyChord>,
 }
 
 impl AppState {
     pub fn new(file_diffs: Vec<FileDiff>, focus_file: Option<&str>) -> Self {
-        Self::new_with_settings(file_diffs, focus_file, DiffViewSettings::default())
+        Self::new_with_settings(
+            file_diffs,
+            focus_file,
+            DiffSettings::default(),
+            UiSettings::default(),
+        )
     }
 
     pub fn new_with_settings(
         file_diffs: Vec<FileDiff>,
         focus_file: Option<&str>,
-        settings: DiffViewSettings,
+        diff_settings: DiffSettings,
+        ui_settings: UiSettings,
     ) -> Self {
-        Self::build_state(file_diffs, focus_file, settings, DiffSource::Eager)
+        let session = RepoSession::build(
+            file_diffs,
+            diff_settings,
+            DiffSource::Eager,
+            ReviewSource::default(),
+        );
+        Self::from_session(session, ui_settings, true, focus_file)
     }
 
-    fn build_state(
-        file_diffs: Vec<FileDiff>,
+    pub fn from_session(
+        session: RepoSession,
+        ui_settings: UiSettings,
+        show_sidebar: bool,
         focus_file: Option<&str>,
-        settings: DiffViewSettings,
-        diff_source: DiffSource,
     ) -> Self {
-        let (total_added, total_removed, stats_ready) =
-            initial_total_stats(&file_diffs, &diff_source);
-        let sidebar_items = build_file_tree(&file_diffs);
+        let sidebar_items = build_file_tree(&session.file_diffs);
         let collapsed_dirs = HashSet::new();
-        let viewed_files = HashSet::new();
-        let sidebar_visible =
-            build_sidebar_visible_indices(&sidebar_items, &collapsed_dirs, &viewed_files, false);
+        let sidebar_visible = build_sidebar_visible_indices(
+            &sidebar_items,
+            &collapsed_dirs,
+            &session.viewed_files,
+            false,
+        );
         let (sidebar_selected, current_file) = if let Some(focus_path) = focus_file {
-            if let Some(file_idx) = file_diffs.iter().position(|f| f.filename == focus_path) {
+            if let Some(file_idx) = session
+                .file_diffs
+                .iter()
+                .position(|f| f.filename == focus_path)
+            {
                 let sidebar_idx = sidebar_visible
                     .iter()
                     .position(|&idx| {
@@ -165,11 +135,13 @@ impl AppState {
         };
 
         let mut state = Self {
-            file_diffs,
+            session,
+            ui_settings,
             sidebar_items,
             sidebar_visible,
             collapsed_dirs,
             unviewed_only: false,
+            show_sidebar,
             current_file,
             sidebar_selected,
             sidebar_scroll: 0,
@@ -177,81 +149,32 @@ impl AppState {
             scroll: 0,
             h_scroll: 0,
             focused_panel: FocusedPanel::default(),
-            viewed_files,
-            viewed_hunks: HashMap::new(),
-            show_sidebar: true,
-            settings,
             diff_fullscreen: DiffFullscreen::default(),
-            search_state: SearchState::default(),
-            pending_key: None,
-            needs_reload: false,
-            watching: false,
             diff_focus: None,
-            threads: Vec::new(),
-            review_store: None,
-            review_store_stamp: None,
-            review_store_error: None,
-            last_seen_head: None,
-            stacked_mode: false,
-            stacked_commits: Vec::new(),
-            current_commit_index: 0,
-            stacked_viewed_files: HashMap::new(),
-            vcs_name: "git",
-            current_branch: "unknown".to_string(),
-            diff_reference: None,
             diff_panel_focus: None,
             selection: Selection::default(),
             line_select: None,
             is_dragging: false,
-            cached_diff: None,
-            cached_highlighters: None,
-            cached_trees: TreeCache::default(),
-            total_added,
-            total_removed,
-            stats_ready,
-            diff_source,
+            pending_key: None,
         };
-        if current_file < state.file_diffs.len() && state.file_diffs[current_file].loaded {
+        if current_file < state.session.file_diffs.len()
+            && state.session.file_diffs[current_file].loaded
+        {
             state.select_file(current_file);
         }
         state
     }
 
-    pub fn for_repo(
-        query: &DiffQuery,
-        settings: DiffViewSettings,
+    pub fn from_session_loaded(
+        session: RepoSession,
+        ui_settings: UiSettings,
         show_sidebar: bool,
-        file_diffs: Vec<FileDiff>,
-        backend: &dyn VcsBackend,
         focus_file: Option<&str>,
-    ) -> Self {
-        Self::for_repo_lazy(
-            query,
-            settings,
-            show_sidebar,
-            file_diffs,
-            DiffSource::Eager,
-            backend,
-            focus_file,
-        )
-    }
-
-    pub fn for_repo_lazy(
-        query: &DiffQuery,
-        settings: DiffViewSettings,
-        show_sidebar: bool,
-        file_diffs: Vec<FileDiff>,
-        diff_source: DiffSource,
         backend: &dyn VcsBackend,
-        focus_file: Option<&str>,
     ) -> Self {
-        let mut state = Self::build_state(file_diffs, focus_file, settings, diff_source);
-        state.show_sidebar = show_sidebar;
-        state.set_vcs_name(backend.name());
-        state.refresh_branch(backend);
-        state.set_diff_reference(query.reference.as_ref().map(ToString::to_string));
-        if state.current_file < state.file_diffs.len()
-            && !state.file_diffs[state.current_file].loaded
+        let mut state = Self::from_session(session, ui_settings, show_sidebar, focus_file);
+        if state.current_file < state.session.file_diffs.len()
+            && !state.session.file_diffs[state.current_file].loaded
         {
             let current = state.current_file;
             state.select_file_loaded(current, backend);
@@ -260,40 +183,14 @@ impl AppState {
     }
 
     pub fn ensure_file_loaded(&mut self, file_index: usize, backend: &dyn VcsBackend) {
-        let Some(diff) = self.file_diffs.get_mut(file_index) else {
-            return;
-        };
-        if load_file_content(diff, &self.diff_source, backend) {
-            self.sync_sidebar_statuses();
-        }
-    }
-
-    pub fn ensure_files_loaded(&mut self, indices: &[usize], backend: &dyn VcsBackend) {
-        if load_selected_file_contents(&mut self.file_diffs, indices, &self.diff_source, backend) {
+        if self.session.ensure_file_loaded(file_index, backend) {
             self.sync_sidebar_statuses();
         }
     }
 
     pub fn ensure_all_loaded(&mut self, backend: &dyn VcsBackend) {
-        load_all_file_contents(&mut self.file_diffs, &self.diff_source, backend);
+        self.session.ensure_all_loaded(backend);
         self.sync_sidebar_statuses();
-    }
-
-    pub fn ensure_loaded_for_threads(&mut self, backend: &dyn VcsBackend) {
-        if self.threads.is_empty() || matches!(self.diff_source, DiffSource::Eager) {
-            return;
-        }
-        let thread_files: HashSet<String> =
-            self.threads.iter().map(|t| t.filename.clone()).collect();
-        let indices: Vec<usize> = self
-            .file_diffs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, d)| (!d.loaded && thread_files.contains(&d.filename)).then_some(i))
-            .collect();
-        for idx in indices {
-            self.ensure_file_loaded(idx, backend);
-        }
     }
 
     pub fn select_file_loaded(&mut self, file_index: usize, backend: &dyn VcsBackend) {
@@ -302,232 +199,154 @@ impl AppState {
     }
 
     pub fn ensure_thread_file_loaded(&mut self, thread_id: &str, backend: &dyn VcsBackend) {
-        let Some(filename) = self.thread_by_id(thread_id).map(|t| t.filename.as_str()) else {
-            return;
-        };
-        if let Some(idx) = self.file_diffs.iter().position(|f| f.filename == filename) {
-            self.ensure_file_loaded(idx, backend);
+        if self.session.ensure_thread_file_loaded(thread_id, backend) {
+            self.sync_sidebar_statuses();
         }
     }
 
-    pub fn refresh_branch(&mut self, backend: &dyn VcsBackend) {
-        self.current_branch = get_current_branch(backend);
-    }
-
-    pub fn set_vcs_name(&mut self, name: &'static str) {
-        self.vcs_name = name;
-    }
-
-    pub fn set_diff_reference(&mut self, reference: Option<String>) {
-        self.diff_reference = reference;
-    }
-
-    pub fn init_stacked_mode(&mut self, entries: Vec<StackedEntry>) {
-        self.enter_stacked_mode(entries, 0);
-    }
-
-    pub fn enter_stacked_mode(&mut self, entries: Vec<StackedEntry>, index: usize) {
-        self.stacked_mode = !entries.is_empty();
-        self.current_commit_index = index.min(entries.len().saturating_sub(1));
-        self.stacked_commits = entries;
-    }
-
-    pub fn exit_stacked_mode(&mut self) {
-        self.stacked_mode = false;
-        self.stacked_commits.clear();
-        self.current_commit_index = 0;
-    }
-
-    pub fn current_stacked_entry(&self) -> Option<&StackedEntry> {
-        self.stacked_mode
-            .then(|| self.stacked_commits.get(self.current_commit_index))
-            .flatten()
-    }
-
-    pub fn current_commit(&self) -> Option<&StackedCommitInfo> {
-        self.current_stacked_entry().and_then(StackedEntry::commit)
-    }
-
-    pub fn save_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode || self.review_store.is_some() {
-            return;
+    pub fn attach_review_store(&mut self, target: ReviewTarget, backend: &dyn VcsBackend) {
+        self.session.attach_review_store(target, backend);
+        self.sync_sidebar_statuses();
+        if self.unviewed_only {
+            self.rebuild_sidebar_visible();
         }
-        if let Some(entry) = self.stacked_commits.get(self.current_commit_index) {
-            let viewed_filenames: HashSet<String> = self
-                .viewed_files
-                .iter()
-                .filter_map(|&idx| self.file_diffs.get(idx).map(|f| f.filename.clone()))
-                .collect();
-            self.stacked_viewed_files
-                .insert(entry.viewed_key().to_string(), viewed_filenames);
+        self.reconcile_diff_focus();
+    }
+
+    pub fn open_review_store(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
+        self.session.open_review_store(store, backend);
+        self.sync_sidebar_statuses();
+        if self.unviewed_only {
+            self.rebuild_sidebar_visible();
+        }
+        self.reconcile_diff_focus();
+    }
+
+    pub fn set_files_viewed(
+        &mut self,
+        file_indices: &[usize],
+        viewed: bool,
+        backend: Option<&dyn VcsBackend>,
+    ) {
+        self.session.set_files_viewed(file_indices, viewed, backend);
+        if self.unviewed_only {
+            self.rebuild_sidebar_visible();
         }
     }
 
-    pub fn load_stacked_viewed_files(&mut self) {
-        if !self.stacked_mode || self.review_store.is_some() {
-            return;
+    pub fn reload_review_if_changed(
+        &mut self,
+        backend: Option<&dyn VcsBackend>,
+        sync_viewed_files: bool,
+    ) -> bool {
+        if !self
+            .session
+            .reload_review_if_changed(backend, sync_viewed_files)
+        {
+            return false;
         }
-        if let Some(entry) = self.stacked_commits.get(self.current_commit_index) {
-            if let Some(viewed_filenames) = self.stacked_viewed_files.get(entry.viewed_key()) {
-                self.viewed_files = self
-                    .file_diffs
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, f)| viewed_filenames.contains(&f.filename))
-                    .map(|(i, _)| i)
-                    .collect();
-            } else {
-                self.viewed_files.clear();
-            }
-            if self.unviewed_only {
-                self.rebuild_sidebar_visible();
-            }
+        self.sync_sidebar_statuses();
+        if sync_viewed_files && self.unviewed_only {
+            self.rebuild_sidebar_visible();
         }
+        self.reconcile_diff_focus();
+        true
+    }
+
+    pub fn add_thread(
+        &mut self,
+        filename: String,
+        target: AnnotationTarget,
+        body: String,
+    ) -> (String, String) {
+        let ids = self.session.add_thread(filename, target, body);
+        self.reconcile_diff_focus();
+        ids
+    }
+
+    pub fn add_thread_with_state(
+        &mut self,
+        filename: String,
+        target: AnnotationTarget,
+        body: String,
+        state: CommentState,
+    ) -> (String, String) {
+        let ids = self
+            .session
+            .add_thread_with_state(filename, target, body, state);
+        self.reconcile_diff_focus();
+        ids
+    }
+
+    pub fn add_reply(&mut self, thread_id: &str, body: String) -> Option<String> {
+        let id = self.session.add_reply(thread_id, body)?;
+        self.reconcile_diff_focus();
+        Some(id)
+    }
+
+    pub fn add_reply_with_state(
+        &mut self,
+        thread_id: &str,
+        body: String,
+        state: CommentState,
+    ) -> Option<String> {
+        let id = self.session.add_reply_with_state(thread_id, body, state)?;
+        self.reconcile_diff_focus();
+        Some(id)
+    }
+
+    pub fn remove_comment(&mut self, thread_id: &str, comment_id: &str) {
+        self.session.remove_comment(thread_id, comment_id);
+        self.reconcile_diff_focus();
+    }
+
+    pub fn remove_thread(&mut self, thread_id: &str) {
+        self.session.remove_thread(thread_id);
+        self.reconcile_diff_focus();
+    }
+
+    pub fn toggle_thread_resolved(&mut self, thread_id: &str) {
+        self.session.toggle_thread_resolved(thread_id);
+        self.reconcile_diff_focus();
     }
 
     pub fn reload(&mut self, file_diffs: Vec<FileDiff>, changed_files: Option<&HashSet<String>>) {
-        self.diff_source = DiffSource::Eager;
-        self.reload_inner(file_diffs, changed_files, None);
-    }
-
-    pub fn reload_lazy(
-        &mut self,
-        file_diffs: Vec<FileDiff>,
-        diff_source: DiffSource,
-        changed_files: Option<&HashSet<String>>,
-        backend: &dyn VcsBackend,
-    ) {
-        self.diff_source = diff_source;
-        self.reload_inner(file_diffs, changed_files, Some(backend));
-    }
-
-    fn reload_persisted_viewed(
-        &mut self,
-        changed_files: Option<&HashSet<String>>,
-        backend: Option<&dyn VcsBackend>,
-    ) -> Option<crate::review::ViewedState> {
-        let store = self.review_store.as_ref()?;
-        let head = backend
-            .and_then(VcsBackend::working_copy_review_id)
-            .or_else(|| self.last_seen_head.clone());
-        let unmark_scope = if !self.stacked_mode {
-            Some(ViewedScope::Files)
-        } else if self
-            .current_stacked_entry()
-            .is_some_and(StackedEntry::is_working_tree)
-        {
-            Some(ViewedScope::Commit(StackedEntry::WORKING_TREE_VIEWED_KEY))
-        } else {
-            None
-        };
-        let result = match (changed_files, unmark_scope) {
-            (Some(changed), Some(scope)) => store
-                .update(head.as_deref(), |review| {
-                    review.viewed.unmark_files_viewed(scope, changed.iter());
-                })
-                .map(|(review, ())| (review, store.stamp())),
-            _ => {
-                let stamp = store.stamp();
-                store.load().map(|review| (review, stamp))
-            }
-        };
-        self.last_seen_head = head;
-        match result {
-            Ok((review, stamp)) => {
-                self.threads = review.threads;
-                self.review_store_stamp = stamp;
-                Some(review.viewed)
-            }
-            Err(error) => {
-                self.stop_saving_review(error);
-                None
-            }
-        }
-    }
-
-    fn reload_inner(
-        &mut self,
-        file_diffs: Vec<FileDiff>,
-        changed_files: Option<&HashSet<String>>,
-        backend: Option<&dyn VcsBackend>,
-    ) {
-        let old_filename = self
-            .file_diffs
-            .get(self.current_file)
-            .map(|f| f.filename.clone());
         let old_scroll = self.scroll;
         let old_h_scroll = self.h_scroll;
+        let next_file = self
+            .session
+            .reload_eager(file_diffs, changed_files, self.current_file);
+        self.finish_reload(next_file, old_scroll, old_h_scroll);
+    }
 
-        let mut viewed_filenames: HashSet<String> = self
-            .viewed_files
-            .iter()
-            .filter_map(|&idx| self.file_diffs.get(idx).map(|f| f.filename.clone()))
-            .collect();
-
-        if let Some(changed) = changed_files {
-            for filename in changed {
-                viewed_filenames.remove(filename);
-                self.viewed_hunks.remove(filename);
-            }
+    pub fn reload_from_source(
+        &mut self,
+        backend: &dyn VcsBackend,
+        changed_files: Option<&HashSet<String>>,
+        save_stacked_before: bool,
+    ) -> Result<ReloadOutcome, String> {
+        let old_scroll = self.scroll;
+        let old_h_scroll = self.h_scroll;
+        let outcome = self.session.reload_from_source(
+            backend,
+            changed_files,
+            self.current_file,
+            save_stacked_before,
+        )?;
+        if outcome.files_reloaded {
+            self.finish_reload(outcome.active_file, old_scroll, old_h_scroll);
         }
+        Ok(outcome)
+    }
 
-        self.file_diffs = file_diffs;
-        self.invalidate_cache();
-        (self.total_added, self.total_removed, self.stats_ready) =
-            initial_total_stats(&self.file_diffs, &self.diff_source);
-        self.sidebar_items = build_file_tree(&self.file_diffs);
-
-        if let Some(persisted) = self.reload_persisted_viewed(changed_files, backend) {
-            self.apply_viewed_state(&persisted, backend, true);
-        } else {
-            let filenames: HashSet<&str> = self
-                .file_diffs
-                .iter()
-                .map(|f| f.filename.as_str())
-                .collect();
-            self.viewed_hunks
-                .retain(|fname, _| filenames.contains(fname.as_str()));
-
-            self.viewed_files = self
-                .file_diffs
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| viewed_filenames.contains(&f.filename))
-                .map(|(i, _)| i)
-                .collect();
-        }
-
-        if let Some(name) = old_filename {
-            self.current_file = self
-                .file_diffs
-                .iter()
-                .position(|f| f.filename == name)
-                .unwrap_or(0);
-        }
-        if self.current_file >= self.file_diffs.len() && !self.file_diffs.is_empty() {
-            self.current_file = self.file_diffs.len() - 1;
-        }
-
-        if let Some(backend) = backend {
-            if !self.file_diffs.is_empty() {
-                let current = self.current_file;
-                self.ensure_file_loaded(current, backend);
-            }
-            self.ensure_loaded_for_threads(backend);
-        }
-
+    fn finish_reload(&mut self, next_file: usize, old_scroll: u16, old_h_scroll: u16) {
+        self.current_file = next_file;
+        self.sidebar_items = build_file_tree(&self.session.file_diffs);
         self.rebuild_sidebar_visible();
-        self.needs_reload = false;
-        self.cached_trees.old_file_trees.clear();
-        self.cached_trees.new_file_trees.clear();
-        self.invalidate_cache();
         if self.line_select.is_some() {
             self.clear_selection();
         }
-
-        self.refresh_thread_anchors();
-
-        if !self.file_diffs.is_empty() {
+        if !self.session.file_diffs.is_empty() {
             let total = self.total_lines();
             let max_scroll = total.saturating_sub(10).min(u16::MAX as usize) as u16;
             self.scroll = old_scroll.min(max_scroll);
@@ -535,6 +354,33 @@ impl AppState {
             self.reconcile_diff_focus();
         } else {
             self.diff_focus = None;
+        }
+    }
+
+    pub fn sync_after_session_swap(&mut self, backend: &dyn VcsBackend) {
+        self.collapsed_dirs.clear();
+        self.sidebar_items = build_file_tree(&self.session.file_diffs);
+        self.sidebar_visible = build_sidebar_visible_indices(
+            &self.sidebar_items,
+            &self.collapsed_dirs,
+            &self.session.viewed_files,
+            self.unviewed_only,
+        );
+        let (sidebar_selected, first_file) =
+            Self::find_first_file(&self.sidebar_items, &self.sidebar_visible);
+        self.sidebar_selected = sidebar_selected;
+        self.sidebar_scroll = 0;
+        self.sidebar_h_scroll = 0;
+        self.scroll = 0;
+        self.h_scroll = 0;
+        self.diff_fullscreen = DiffFullscreen::None;
+        self.diff_focus = None;
+        self.clear_selection();
+
+        if first_file < self.session.file_diffs.len() {
+            self.select_file_loaded(first_file, backend);
+        } else {
+            self.current_file = 0;
         }
     }
 }

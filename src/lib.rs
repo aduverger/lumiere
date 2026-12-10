@@ -1,36 +1,54 @@
 //! Lumiere: side-by-side terminal diff viewer with live coding-agent review threads.
 //!
-//! The crate is organized around five core modules:
-//! - [`vcs`]: Git and Jujutsu repository access and revision parsing.
-//! - [`diff`]: Diff loading, side-by-side pairing, Tree-sitter highlighting, scope context, and file watching.
-//! - [`review`]: Threaded review discussions, concurrent review persistence, workspaces, and coding-agent hosts.
-//! - [`search`]: In-file and global fuzzy search.
-//! - [`ui`]: Interactive Ratatui terminal interface.
+//! The crate is organized around six internal modules:
+//! - `vcs`: Git and Jujutsu repository access and revision parsing.
+//! - `diff`: Diff loading, side-by-side pairing, Tree-sitter highlighting, scope context, and file watching.
+//! - `review`: Threaded review discussions, concurrent review persistence, workspaces, and coding-agent hosts.
+//! - `search`: In-file and global fuzzy search.
+//! - `session`: Headless repository and workspace review session state.
+//! - `ui`: Interactive Ratatui terminal interface.
 
-pub mod cli;
-pub mod config;
-pub mod diff;
-pub mod error;
-pub mod review;
-pub mod search;
-pub mod ui;
-pub mod vcs;
+mod cli;
+mod config;
+mod diff;
+mod error;
+mod review;
+mod search;
+mod session;
+mod ui;
+mod vcs;
 
 use std::io::Read;
 
 use clap::Parser;
 
 use crate::cli::{Cli, Commands, ReviewAction, ThreadAction};
-use crate::config::LumiereConfig;
+use crate::config::CoreConfig;
 use crate::diff::DiffQuery;
-use crate::error::LumiereError;
+pub use crate::error::LumiereError;
 use crate::review::{cli as thread_cli, Workspace};
-use crate::ui::UiLaunchOptions;
+use crate::ui::{TuiConfig, UiLaunchOptions};
 use crate::vcs::VcsKind;
+
+#[doc(hidden)]
+pub mod bench_support {
+    pub use crate::diff::highlight::FileHighlighter;
+    pub use crate::diff::{
+        compute_side_by_side, count_added_removed, hide_unchanged_rows, DiffSettings, FileDiff,
+        HUNK_CONTEXT_ROWS,
+    };
+    pub use crate::ui::state::AppState;
+    pub use crate::ui::views::{render_diff, DiffRenderInput, OverlayCache, ReviewStatus};
+    pub use crate::ui::UiSettings;
+
+    pub mod theme {
+        pub use crate::ui::theme::{get, init};
+    }
+}
 
 pub fn run() -> Result<(), LumiereError> {
     let cli = Cli::parse();
-    let config = LumiereConfig::build(&cli)?;
+    let config = CoreConfig::build(&cli)?;
 
     let cwd = std::env::current_dir()?;
     let vcs_override = cli.vcs;
@@ -51,6 +69,7 @@ pub fn run() -> Result<(), LumiereError> {
             agent_host,
             agent_target,
         } => {
+            let tui_config = TuiConfig::from_core(&config, wrap)?;
             let options = UiLaunchOptions {
                 query: DiffQuery {
                     reference,
@@ -64,15 +83,18 @@ pub fn run() -> Result<(), LumiereError> {
                 focus,
                 origin,
                 show_sidebar: config.sidebar,
-                settings: config.diff_view_settings(wrap, view),
+                diff_settings: config.diff_settings(view),
+                ui_settings: tui_config.ui_settings,
                 agent_host: agent_host.or(config.agent_host),
                 agent_target,
             };
             match Workspace::discover(&cwd, vcs_override) {
-                Some(workspace) => ui::run_workspace_diff_ui(options, config.keymap, &workspace)?,
+                Some(workspace) => {
+                    ui::run_workspace_diff_ui(options, tui_config.keymap, &workspace)?;
+                }
                 None => {
                     let backend = vcs::get_backend(&cwd, vcs_override)?;
-                    ui::run_diff_ui(options, config.keymap, backend.as_ref())?;
+                    ui::run_diff_ui(options, tui_config.keymap, backend.as_ref())?;
                 }
             }
         }

@@ -4,7 +4,6 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, Paragraph},
 };
 
-use crate::diff::DiffViewSettings;
 use crate::review::{CommentState, Thread};
 use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
@@ -13,6 +12,7 @@ use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
 use crate::ui::views::modal::{render_vertical_scrollbar, ModalResult, ThreadsTab};
 use crate::ui::views::overlays::render_comment_rows;
+use crate::ui::UiSettings;
 
 pub struct ThreadViewState {
     pub thread_id: String,
@@ -32,14 +32,15 @@ pub struct ThreadViewState {
 impl ThreadViewState {
     pub fn new(
         thread_id: String,
-        settings: &DiffViewSettings,
+        tab_width: usize,
+        ui_settings: &UiSettings,
         return_to_tab: Option<ThreadsTab>,
     ) -> Self {
         Self {
             thread_id,
-            tab_width: settings.tab_width,
-            max_anchor_preview_lines: settings.max_anchor_preview_lines,
-            scroll_lines: settings.scroll_lines.max(1),
+            tab_width,
+            max_anchor_preview_lines: ui_settings.max_anchor_preview_lines,
+            scroll_lines: ui_settings.scroll_lines.max(1),
             return_to_tab,
             unread_queue: Vec::new(),
             scroll: 0,

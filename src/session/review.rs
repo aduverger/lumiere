@@ -12,9 +12,9 @@ use crate::review::{
 };
 use crate::vcs::VcsBackend;
 
-use super::AppState;
+use super::RepoSession;
 
-impl AppState {
+impl RepoSession {
     pub fn attach_review_store(&mut self, target: ReviewTarget, backend: &dyn VcsBackend) {
         self.last_seen_head = backend.working_copy_review_id();
         match ReviewStore::for_repository(backend.repository_common_dir(), target) {
@@ -37,10 +37,6 @@ impl AppState {
         self.threads.clear();
         self.viewed_files.clear();
         self.viewed_hunks.clear();
-        if self.unviewed_only {
-            self.rebuild_sidebar_visible();
-        }
-        self.reconcile_diff_focus();
     }
 
     fn open_review_store_inner(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
@@ -55,7 +51,6 @@ impl AppState {
                 }
                 self.apply_viewed_state(&review.viewed, backend, true);
                 self.refresh_thread_anchors();
-                self.reconcile_diff_focus();
             }
             Err(error) => self.review_store_error = Some(error),
         }
@@ -86,7 +81,7 @@ impl AppState {
         let rows = compute_side_by_side(
             &diff.old_content,
             &diff.new_content,
-            self.settings.tab_width,
+            self.diff_settings.tab_width,
         );
         let hunks = find_hunk_starts(&rows);
         compute_hunk_fingerprints(&rows, &hunks)
@@ -108,9 +103,6 @@ impl AppState {
             .filter(|entries| !entries.is_empty())
         {
             self.apply_persisted_viewed_entries(entries, backend, sync_viewed_files);
-        }
-        if sync_viewed_files && self.unviewed_only {
-            self.rebuild_sidebar_visible();
         }
     }
 
@@ -226,9 +218,6 @@ impl AppState {
                 self.viewed_files.remove(&idx);
             }
         }
-        if self.unviewed_only {
-            self.rebuild_sidebar_visible();
-        }
         self.persist_viewed_for_indices(file_indices, backend);
     }
 
@@ -261,6 +250,12 @@ impl AppState {
         now_viewed
     }
 
+    pub fn unviewed_file_count(&self) -> usize {
+        self.file_diffs
+            .len()
+            .saturating_sub(self.viewed_files.len())
+    }
+
     pub fn reload_review_if_changed(
         &mut self,
         backend: Option<&dyn VcsBackend>,
@@ -278,7 +273,6 @@ impl AppState {
                 self.threads = review.threads;
                 self.review_store_stamp = stamp;
                 self.apply_viewed_state(&review.viewed, backend, sync_viewed_files);
-                self.reconcile_diff_focus();
             }
             Err(error) => self.stop_saving_review(error),
         }
@@ -357,7 +351,6 @@ impl AppState {
         );
         let ids = (thread.id.clone(), thread.comments[0].id.clone());
         self.change_threads(|threads| threads.push(thread.clone()));
-        self.reconcile_diff_focus();
         ids
     }
 
@@ -380,7 +373,6 @@ impl AppState {
             thread.mark_read();
             Some(())
         })?;
-        self.reconcile_diff_focus();
         Some(comment_id)
     }
 
@@ -415,12 +407,10 @@ impl AppState {
             }
             threads.retain(|thread| !thread.comments.is_empty());
         });
-        self.reconcile_diff_focus();
     }
 
     pub fn remove_thread(&mut self, thread_id: &str) {
         self.change_threads(|threads| threads.retain(|thread| thread.id != thread_id));
-        self.reconcile_diff_focus();
     }
 
     pub fn toggle_thread_resolved(&mut self, thread_id: &str) {
@@ -432,7 +422,6 @@ impl AppState {
                 }
             }
         });
-        self.reconcile_diff_focus();
     }
 
     pub fn unread_thread_count(&self) -> usize {

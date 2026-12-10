@@ -7,9 +7,7 @@ use ratatui::{
 };
 
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
-use crate::diff::{
-    compute_side_by_side, ChangeType, DiffLine, DiffSide, DiffViewSettings, FileDiff,
-};
+use crate::diff::{compute_side_by_side, ChangeType, DiffLine, DiffSide, FileDiff};
 use crate::search::global::{GlobalSearchEntry, GlobalSearchIndex, ScoredResult};
 use crate::ui::text::{erase_word_backward, expand_tabs_in_spans};
 use crate::ui::theme::{self, Theme, ThemeMode};
@@ -30,9 +28,9 @@ pub struct GlobalSearchModalState {
 }
 
 impl GlobalSearchModalState {
-    pub fn new(file_diffs: &[FileDiff], settings: &DiffViewSettings) -> Self {
+    pub fn new(file_diffs: &[FileDiff], tab_width: usize) -> Self {
         Self {
-            index: GlobalSearchIndex::build(file_diffs, settings.tab_width),
+            index: GlobalSearchIndex::build(file_diffs, tab_width),
             query: String::new(),
             results: Vec::new(),
             selected: 0,
@@ -40,7 +38,7 @@ impl GlobalSearchModalState {
             list_scroll_x: 0,
             preview_scroll_y: 0,
             preview_scroll_x: 0,
-            tab_width: settings.tab_width,
+            tab_width,
             sbs_cache: HashMap::new(),
             highlighter_cache: HashMap::new(),
         }
@@ -325,7 +323,7 @@ impl GlobalSearchModalState {
             .split(area);
 
         let count = self.results.len();
-        let total = self.index.len();
+        let total = self.index.entry_count();
         let results_title = if self.query.is_empty() {
             format!(" {title} · {total} lines ")
         } else {
@@ -874,7 +872,7 @@ mod tests {
             "fn old_fn() {}\n".into(),
             "fn target_alpha() {}\n".into(),
         )];
-        let mut state = GlobalSearchModalState::new(&diffs, &DiffViewSettings::default());
+        let mut state = GlobalSearchModalState::new(&diffs, crate::diff::DEFAULT_TAB_WIDTH);
         state.handle_input(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE), 24);
         state.handle_input(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::NONE), 24);
         state.handle_input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 24);

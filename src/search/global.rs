@@ -86,12 +86,8 @@ impl GlobalSearchIndex {
         self.entries.get(index)
     }
 
-    pub fn len(&self) -> usize {
+    pub fn entry_count(&self) -> usize {
         self.entries.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
     }
 }
 
@@ -159,7 +155,7 @@ mod tests {
         );
 
         let mut index = GlobalSearchIndex::build(&[binary, text], 4);
-        assert_eq!(index.len(), 3);
+        assert_eq!(index.entry_count(), 3);
         let entry = index.entry(0).unwrap();
         assert_eq!(entry.file_index, 1);
         assert_eq!(entry.change, ChangeType::Modified);

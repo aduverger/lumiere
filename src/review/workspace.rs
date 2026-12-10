@@ -9,7 +9,24 @@ use crate::vcs::{self, VcsBackend, VcsKind};
 pub struct WorkspaceRepository {
     pub name: String,
     pub path: PathBuf,
-    pub backend: Result<Box<dyn VcsBackend>, String>,
+    backend: Result<Box<dyn VcsBackend>, String>,
+}
+
+impl WorkspaceRepository {
+    pub fn backend(&self) -> Result<&dyn VcsBackend, &str> {
+        self.backend.as_deref().map_err(String::as_str)
+    }
+
+    pub fn is_available(&self) -> bool {
+        self.backend.is_ok()
+    }
+
+    pub fn working_tree_root(&self) -> &Path {
+        match &self.backend {
+            Ok(backend) => backend.working_tree_root(),
+            Err(_) => &self.path,
+        }
+    }
 }
 
 pub struct Workspace {
@@ -60,21 +77,14 @@ impl Workspace {
     pub fn repository_roots(&self) -> Vec<(String, PathBuf)> {
         self.repositories
             .iter()
-            .map(|repo| {
-                let root = match &repo.backend {
-                    Ok(backend) => backend.working_tree_root().to_path_buf(),
-                    Err(_) => repo.path.clone(),
-                };
-                (repo.name.clone(), root)
-            })
+            .map(|repo| (repo.name.clone(), repo.working_tree_root().to_path_buf()))
             .collect()
     }
 
     pub fn backend(&self, index: usize) -> Result<&dyn VcsBackend, String> {
         let repository = &self.repositories[index];
         repository
-            .backend
-            .as_deref()
+            .backend()
             .map_err(|error| format!("{}: {error}", repository.name))
     }
 

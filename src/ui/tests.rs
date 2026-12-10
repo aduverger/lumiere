@@ -34,7 +34,8 @@ fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
 fn open_session(backend: &GitBackend) -> App<'_> {
     let options = UiLaunchOptions::default();
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    App::new(options, None, file_diffs, diff_source, None, backend, None)
+    let source = ReviewSource::vcs(options.query.clone(), None);
+    App::new(options, source, file_diffs, diff_source, backend, None)
 }
 
 fn open_stacked(backend: &GitBackend) -> App<'_> {
@@ -54,15 +55,8 @@ fn open_stacked(backend: &GitBackend) -> App<'_> {
     };
     let (file_diffs, diff_source) =
         load_lazy_stacked_entry_diffs(&entries[0], options.query.file_filter.as_deref(), backend);
-    App::new(
-        options,
-        None,
-        file_diffs,
-        diff_source,
-        Some(entries),
-        backend,
-        None,
-    )
+    let source = ReviewSource::vcs(options.query.clone(), StackedState::new(entries, 0));
+    App::new(options, source, file_diffs, diff_source, backend, None)
 }
 
 fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) {
@@ -78,14 +72,19 @@ fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) 
         ..UiLaunchOptions::default()
     };
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-    let mut state = AppState::for_repo_lazy(
-        &options.query,
-        options.settings.clone(),
-        options.show_sidebar,
+    let session = RepoSession::for_repo_lazy(
+        options.query.clone(),
+        options.diff_settings,
         file_diffs,
         diff_source,
         &backend,
+    );
+    let mut state = AppState::from_session_loaded(
+        session,
+        options.ui_settings,
+        options.show_sidebar,
         None,
+        &backend,
     );
     state.attach_review_store(
         resolve_review_target(Some(&options.query), None, &backend),
@@ -95,7 +94,7 @@ fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) 
 }
 
 fn current_name<'a>(app: &'a App<'_>) -> &'a str {
-    app.state.file_diffs[app.state.current_file]
+    app.state.session.file_diffs[app.state.current_file]
         .filename
         .as_str()
 }
@@ -160,23 +159,26 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
 fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) -> App<'a> {
     let options = UiLaunchOptions::default();
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let state = AppState::for_repo_lazy(
-        &options.query,
-        options.settings.clone(),
-        options.show_sidebar,
+    let session = RepoSession::for_repo_lazy(
+        options.query,
+        options.diff_settings,
         file_diffs,
         diff_source,
         backend,
+    );
+    let state = AppState::from_session_loaded(
+        session,
+        options.ui_settings,
+        options.show_sidebar,
         None,
+        backend,
     );
     let review_scope = ReviewScope::direct(vec![root.to_path_buf()]);
     let agent = AgentLink::new_with_worker(host, review_scope, root.to_path_buf());
     let (stats_tx, stats_rx) = mpsc::channel();
     App {
         state,
-        options,
         keymap: KeyMap::default(),
-        pr_info: None,
         backend,
         workspace_session: None,
         active_modal: None,
@@ -235,13 +237,13 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
     assert!(app.active_modal.is_none());
 
     // Global search jumping to line 55 (folded in hunks-only view) switches to full file.
-    assert!(app.state.settings.hunks_only);
+    assert!(app.state.session.diff_settings.hunks_only);
     app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL), screen);
     for c in "line 55".chars() {
         app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
     }
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
-    assert!(!app.state.settings.hunks_only);
+    assert!(!app.state.session.diff_settings.hunks_only);
     assert!(app.active_modal.is_none());
     assert!(app
         .notice
@@ -366,7 +368,7 @@ fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_ent
         AnnotationTarget::File,
         "initial note".to_string(),
     );
-    app.state.mark_sent(None);
+    app.state.session.mark_sent(None);
     app.draw(&mut terminal).unwrap();
 
     let click = |column, row| {
@@ -471,54 +473,50 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
     let screen = Rect::new(0, 0, 120, 30);
     let file_idx = |app: &App<'_>, name: &str| {
         app.state
+            .session
             .file_diffs
             .iter()
             .position(|d| d.filename == name)
             .unwrap()
+    };
+    let is_viewed = |app: &App<'_>, name: &str| {
+        app.state
+            .session
+            .viewed_files
+            .contains(&file_idx(app, name))
     };
 
     let backend = GitBackend::new(p).unwrap();
     {
         let mut app = open_session(&backend);
         // Only `a.rs` is loaded initially; `dir/x.rs` and `dir/y.rs` are still unloaded.
-        assert!(!app.state.file_diffs[file_idx(&app, "dir/x.rs")].loaded);
-        assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
+        assert!(!app.state.session.file_diffs[file_idx(&app, "dir/x.rs")].loaded);
+        assert!(!app.state.session.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
 
         // Mark hunk 0 of `a.rs` viewed (`m`), then mark `a.rs` viewed (`Space`, advances to `dir/x.rs`).
         app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(app.state.viewed_files.contains(&file_idx(&app, "a.rs")));
-        assert_eq!(
-            app.state.file_diffs[app.state.current_file].filename,
-            "dir/x.rs"
-        );
+        assert!(is_viewed(&app, "a.rs"));
+        assert_eq!(current_name(&app), "dir/x.rs");
 
         // Focus sidebar, select `dir` directory, press Space to mark both files (with `dir/y.rs` still unloaded).
-        assert!(!app.state.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
+        assert!(!app.state.session.file_diffs[file_idx(&app, "dir/y.rs")].loaded);
         app.state.focused_panel = state::FocusedPanel::Sidebar;
         app.state.sidebar_selected = app.state.sidebar_visible_index_for_dir("dir").unwrap();
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/x.rs")));
-        assert!(app.state.viewed_files.contains(&file_idx(&app, "dir/y.rs")));
+        assert!(is_viewed(&app, "dir/x.rs"));
+        assert!(is_viewed(&app, "dir/y.rs"));
     }
 
     // Reopen with no edits: `a.rs`, `dir/x.rs`, `dir/y.rs`, and `a.rs` hunk 0 all stay viewed.
     {
         let reopened = open_session(&backend);
+        assert!(is_viewed(&reopened, "a.rs"));
+        assert!(is_viewed(&reopened, "dir/x.rs"));
+        assert!(is_viewed(&reopened, "dir/y.rs"));
         assert!(reopened
             .state
-            .viewed_files
-            .contains(&file_idx(&reopened, "a.rs")));
-        assert!(reopened
-            .state
-            .viewed_files
-            .contains(&file_idx(&reopened, "dir/x.rs")));
-        assert!(reopened
-            .state
-            .viewed_files
-            .contains(&file_idx(&reopened, "dir/y.rs")));
-        assert!(reopened
-            .state
+            .session
             .viewed_hunks
             .get("a.rs")
             .is_some_and(|hunks| hunks.contains(&0)));
@@ -529,19 +527,10 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
     std::fs::write(p.join("a.rs"), "a edited again\n").unwrap();
     {
         let mut after_edit = open_session(&backend);
-        assert!(!after_edit
-            .state
-            .viewed_files
-            .contains(&file_idx(&after_edit, "a.rs")));
-        assert!(!after_edit
-            .state
-            .viewed_files
-            .contains(&file_idx(&after_edit, "dir/x.rs")));
-        assert!(!after_edit.state.viewed_hunks.contains_key("a.rs"));
-        assert!(after_edit
-            .state
-            .viewed_files
-            .contains(&file_idx(&after_edit, "dir/y.rs")));
+        assert!(!is_viewed(&after_edit, "a.rs"));
+        assert!(!is_viewed(&after_edit, "dir/x.rs"));
+        assert!(!after_edit.state.session.viewed_hunks.contains_key("a.rs"));
+        assert!(is_viewed(&after_edit, "dir/y.rs"));
 
         // Explicitly unmark `dir/y.rs` and verify unmarking persists too.
         after_edit.state.focused_panel = state::FocusedPanel::Sidebar;
@@ -550,14 +539,11 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
             .sidebar_visible_index_for_file(file_idx(&after_edit, "dir/y.rs"))
             .unwrap();
         after_edit.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(!after_edit
-            .state
-            .viewed_files
-            .contains(&file_idx(&after_edit, "dir/y.rs")));
+        assert!(!is_viewed(&after_edit, "dir/y.rs"));
     }
 
     let after_unmark = open_session(&backend);
-    assert!(after_unmark.state.viewed_files.is_empty());
+    assert!(after_unmark.state.session.viewed_files.is_empty());
 }
 
 #[test]
@@ -587,54 +573,58 @@ fn test_stacked_commits_persist_viewed_files_and_hunks_independently() {
         let mut app = open_stacked(&backend);
         // Commit 1: mark `a.rs` viewed.
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(app.state.viewed_files.contains(&0));
+        assert!(app.state.session.viewed_files.contains(&0));
 
         // Switch to commit 2: `a.rs` is unviewed in commit 2.
         app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
-        assert_eq!(app.state.current_commit_index, 1);
-        assert!(app.state.viewed_files.is_empty());
+        assert_eq!(app.state.session.stacked().map(|s| s.index), Some(1));
+        assert!(app.state.session.viewed_files.is_empty());
 
         // Mark hunk 0 of `a.rs` viewed, then select `b.rs` and mark it viewed.
         app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
         let b_idx = app
             .state
+            .session
             .file_diffs
             .iter()
             .position(|d| d.filename == "b.rs")
             .unwrap();
         app.state.select_file_loaded(b_idx, &backend);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(app.state.viewed_files.contains(&b_idx));
+        assert!(app.state.session.viewed_files.contains(&b_idx));
 
         // Switch back to commit 1: `a.rs` is still viewed, without commit 2's hunk.
         app.handle_event(key(KeyCode::Char('h'), KeyModifiers::CONTROL), screen);
-        assert_eq!(app.state.current_commit_index, 0);
-        assert!(app.state.viewed_files.contains(&0));
-        assert!(app.state.viewed_hunks.is_empty());
+        assert_eq!(app.state.session.stacked().map(|s| s.index), Some(0));
+        assert!(app.state.session.viewed_files.contains(&0));
+        assert!(app.state.session.viewed_hunks.is_empty());
     }
 
     // Reopen stacked session: both commits retain their own viewed state.
     let mut reopened = open_stacked(&backend);
-    assert!(reopened.state.viewed_files.contains(&0));
-    assert!(reopened.state.viewed_hunks.is_empty());
+    assert!(reopened.state.session.viewed_files.contains(&0));
+    assert!(reopened.state.session.viewed_hunks.is_empty());
 
     reopened.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
     let b_idx = reopened
         .state
+        .session
         .file_diffs
         .iter()
         .position(|d| d.filename == "b.rs")
         .unwrap();
     let a_idx = reopened
         .state
+        .session
         .file_diffs
         .iter()
         .position(|d| d.filename == "a.rs")
         .unwrap();
-    assert!(reopened.state.viewed_files.contains(&b_idx));
-    assert!(!reopened.state.viewed_files.contains(&a_idx));
+    assert!(reopened.state.session.viewed_files.contains(&b_idx));
+    assert!(!reopened.state.session.viewed_files.contains(&a_idx));
     assert!(reopened
         .state
+        .session
         .viewed_hunks
         .get("a.rs")
         .is_some_and(|hunks| hunks.contains(&0)));
@@ -687,7 +677,8 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
             ..UiLaunchOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+        let source = ReviewSource::vcs(options.query.clone(), None);
+        let mut app = App::new(options, source, file_diffs, diff_source, &backend, None);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         app.state.add_thread(
             "shared.rs".to_string(),
@@ -708,9 +699,10 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
             ..UiLaunchOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
-        assert!(app.state.viewed_files.is_empty());
-        assert!(app.state.threads.is_empty());
+        let source = ReviewSource::vcs(options.query.clone(), None);
+        let mut app = App::new(options, source, file_diffs, diff_source, &backend, None);
+        assert!(app.state.session.viewed_files.is_empty());
+        assert!(app.state.session.threads.is_empty());
 
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         app.state.add_thread(
@@ -733,22 +725,29 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
             ..UiLaunchOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-        let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
-        assert!(app.state.viewed_files.contains(&0));
-        assert_eq!(app.state.threads.len(), 1);
-        assert_eq!(app.state.threads[0].comments[0].body, "branch-a note");
-        assert!(!app.state.threads[0].outdated);
+        let source = ReviewSource::vcs(options.query.clone(), None);
+        let mut app = App::new(options, source, file_diffs, diff_source, &backend, None);
+        assert!(app.state.session.viewed_files.contains(&0));
+        assert_eq!(app.state.session.threads.len(), 1);
+        assert_eq!(
+            app.state.session.threads[0].comments[0].body,
+            "branch-a note"
+        );
+        assert!(!app.state.session.threads[0].outdated);
 
         git(&main_repo, &["checkout", "branch-b"]);
-        app.state.needs_reload = true;
+        app.state.session.needs_reload = true;
         app.poll_background_updates();
         assert_eq!(
-            app.state.review_target(),
+            app.state.session.review_target(),
             Some(&crate::review::ReviewTarget::branch("branch-b"))
         );
-        assert!(app.state.viewed_files.contains(&0));
-        assert_eq!(app.state.threads.len(), 1);
-        assert_eq!(app.state.threads[0].comments[0].body, "branch-b note");
+        assert!(app.state.session.viewed_files.contains(&0));
+        assert_eq!(app.state.session.threads.len(), 1);
+        assert_eq!(
+            app.state.session.threads[0].comments[0].body,
+            "branch-b note"
+        );
 
         let stored_a = crate::review::ReviewStore::for_repository(
             backend.repository_common_dir(),
@@ -765,12 +764,15 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     // Reviewing `<base>..branch-b` while checked out on `branch-a` resolves to `branch-b`'s review!
     let (_, cross_branch) = open_range(&main_repo, &default_branch, "branch-b");
     assert_eq!(
-        cross_branch.review_target(),
+        cross_branch.session.review_target(),
         Some(&crate::review::ReviewTarget::branch("branch-b"))
     );
-    assert!(cross_branch.viewed_files.contains(&0));
-    assert_eq!(cross_branch.threads.len(), 1);
-    assert_eq!(cross_branch.threads[0].comments[0].body, "branch-b note");
+    assert!(cross_branch.session.viewed_files.contains(&0));
+    assert_eq!(cross_branch.session.threads.len(), 1);
+    assert_eq!(
+        cross_branch.session.threads[0].comments[0].body,
+        "branch-b note"
+    );
 
     // Linked git worktree on `branch-b` shares the same repository common dir and sees `branch-b`'s review.
     let wt_dir = parent.path().join("wt-branch-b");
@@ -791,10 +793,14 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
             ..UiLaunchOptions::default()
         };
         let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-        let app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
-        assert!(app.state.viewed_files.contains(&0));
-        assert_eq!(app.state.threads.len(), 1);
-        assert_eq!(app.state.threads[0].comments[0].body, "branch-b note");
+        let source = ReviewSource::vcs(options.query.clone(), None);
+        let app = App::new(options, source, file_diffs, diff_source, &backend, None);
+        assert!(app.state.session.viewed_files.contains(&0));
+        assert_eq!(app.state.session.threads.len(), 1);
+        assert_eq!(
+            app.state.session.threads[0].comments[0].body,
+            "branch-b note"
+        );
     }
 }
 
@@ -827,10 +833,10 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
         assert_eq!(app.state.focused_hunk(), Some(1));
         app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
-        assert!(app.state.viewed_files.contains(&0));
+        assert!(app.state.session.viewed_files.contains(&0));
         assert_eq!(
-            app.state.viewed_hunks.get("b.rs"),
-            Some(&std::collections::HashSet::from([1]))
+            app.state.session.viewed_hunks.get("b.rs"),
+            Some(&HashSet::from([1]))
         );
     }
 
@@ -843,10 +849,10 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
 
     let reopened = open_session(&backend);
     // Whole file unmarks so reviewer visits the new edit, while untouched bottom hunk stays viewed!
-    assert!(!reopened.state.viewed_files.contains(&0));
+    assert!(!reopened.state.session.viewed_files.contains(&0));
     assert_eq!(
-        reopened.state.viewed_hunks.get("b.rs"),
-        Some(&std::collections::HashSet::from([1]))
+        reopened.state.session.viewed_hunks.get("b.rs"),
+        Some(&HashSet::from([1]))
     );
 }
 
@@ -917,6 +923,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
     // Jump via file picker to viewed `dir/x.rs` while filter stays on; `}` goes to `dir/y.rs`, `{` does nothing (`a.rs` is viewed).
     let x_idx = app
         .state
+        .session
         .file_diffs
         .iter()
         .position(|d| d.filename == "dir/x.rs")
@@ -936,6 +943,7 @@ fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
         .state
         .sidebar_visible_index_for_file(
             app.state
+                .session
                 .file_diffs
                 .iter()
                 .position(|d| d.filename == "dir/y.rs")
@@ -1085,7 +1093,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
 
     // Cancel edit and clear thread so we can test EOF selection with zero saved threads.
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
-    app.state.threads.clear();
+    app.state.session.threads.clear();
 
     // 4. Switch to full file, select the very last line (line 60) with no saved threads, press `i`.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
@@ -1208,9 +1216,15 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     // yet still displayed inline in the diff.
     let v2 = v1.replace("temp_edit_22\n", "line 22\n");
     std::fs::write(p.join("a_mod.rs"), &v2).unwrap();
-    app.state.needs_reload = true;
+    app.state.session.needs_reload = true;
     app.poll_background_updates();
-    assert!(app.state.thread_by_id(&outdated_tid).unwrap().outdated);
+    assert!(
+        app.state
+            .session
+            .thread_by_id(&outdated_tid)
+            .unwrap()
+            .outdated
+    );
 
     // Focus starts on Hunk(0): `[` goes up to file-level thread, then `]` visits every stop in order.
     // On a multi-thread hunk, `Hunk(0)` is hunk-only (`Enter`/`x` do not grab `h0_t1`, `i` starts a new comment).
@@ -1218,7 +1232,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
-    assert!(!app.state.thread_by_id(&h0_t1).unwrap().resolved);
+    assert!(!app.state.session.thread_by_id(&h0_t1).unwrap().resolved);
     assert_eq!(
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("no thread here")
@@ -1278,16 +1292,34 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
 
     // Resolve with `x`: stays focused on the resolved thread for immediate undo, then skips once moved away.
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
-    assert!(app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+    assert!(
+        app.state
+            .session
+            .thread_by_id(&outdated_tid)
+            .unwrap()
+            .resolved
+    );
     assert_eq!(
         app.state.diff_focus,
         Some(DiffFocus::Thread(outdated_tid.clone()))
     );
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
-    assert!(!app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+    assert!(
+        !app.state
+            .session
+            .thread_by_id(&outdated_tid)
+            .unwrap()
+            .resolved
+    );
 
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
-    assert!(app.state.thread_by_id(&outdated_tid).unwrap().resolved);
+    assert!(
+        app.state
+            .session
+            .thread_by_id(&outdated_tid)
+            .unwrap()
+            .resolved
+    );
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(1)));
     app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
@@ -1306,7 +1338,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     );
     app.state.diff_focus = Some(DiffFocus::Thread(file_tid.clone()));
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
-    assert!(app.state.thread_by_id(&file_tid).unwrap().resolved);
+    assert!(app.state.session.thread_by_id(&file_tid).unwrap().resolved);
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.diff_focus, Some(DiffFocus::Thread(file_tid_2)));
 
@@ -1319,6 +1351,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
             .add_thread("b_new.rs".into(), line(60), "second new-file note".into());
     let new_file_idx = app
         .state
+        .session
         .file_diffs
         .iter()
         .position(|d| d.filename == "b_new.rs")
@@ -1439,8 +1472,14 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
     }
     app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL), screen);
-    assert_eq!(app.state.threads[0].comments[0].body, "check edge case");
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Draft);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].body,
+        "check edge case"
+    );
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Draft
+    );
 
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     for c in " v2".chars() {
@@ -1455,8 +1494,14 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     });
     app.handle_event(click_outside.clone(), screen);
     assert!(app.annotation_editor.is_none());
-    assert_eq!(app.state.threads[0].comments[0].body, "check edge case v2");
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Draft);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].body,
+        "check edge case v2"
+    );
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Draft
+    );
     assert_eq!(app.queued_total(), 0);
 
     // 4. Promote draft -> queued via Alt+Enter; `d` refuses to delete queued comments;
@@ -1465,7 +1510,10 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
     assert_eq!(app.draft_total(), 0);
     assert_eq!(app.queued_total(), 1);
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Queued);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Queued
+    );
 
     app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
     assert_eq!(app.queued_total(), 1);
@@ -1479,8 +1527,14 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
     }
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
-    assert_eq!(app.state.threads[0].comments[0].body, "check edge case v2");
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Queued);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].body,
+        "check edge case v2"
+    );
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Queued
+    );
 
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     for c in " oops2".chars() {
@@ -1488,13 +1542,22 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     }
     app.draw(&mut terminal).unwrap();
     app.handle_event(click_outside.clone(), screen);
-    assert_eq!(app.state.threads[0].comments[0].body, "check edge case v2");
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Queued);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].body,
+        "check edge case v2"
+    );
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Queued
+    );
 
     // 5. `s` sends the promoted queued comment, and a follow-up draft reply stays unsent until cleared.
     app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen);
     assert_eq!(app.queued_total(), 0);
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Sent);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Sent
+    );
 
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     for c in "follow up draft".chars() {
@@ -1503,8 +1566,11 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert_eq!(app.draft_total(), 1);
     assert_eq!(app.queued_total(), 0);
-    assert_eq!(app.state.threads[0].comments.len(), 2);
-    assert_eq!(app.state.threads[0].comments[1].state, CommentState::Draft);
+    assert_eq!(app.state.session.threads[0].comments.len(), 2);
+    assert_eq!(
+        app.state.session.threads[0].comments[1].state,
+        CommentState::Draft
+    );
 
     // Enter on a sent thread with a draft reply still opens ThreadView (not inline editor).
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
@@ -1520,9 +1586,12 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("draft discarded")
     );
-    assert_eq!(app.state.threads.len(), 1);
-    assert_eq!(app.state.threads[0].comments.len(), 1);
-    assert_eq!(app.state.threads[0].comments[0].state, CommentState::Sent);
+    assert_eq!(app.state.session.threads.len(), 1);
+    assert_eq!(app.state.session.threads[0].comments.len(), 1);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].state,
+        CommentState::Sent
+    );
 
     // Clearing a draft reply and pressing Esc also deletes only the draft.
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
@@ -1535,8 +1604,8 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
     app.handle_event(key(KeyCode::Char('u'), KeyModifiers::CONTROL), screen);
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert_eq!(app.draft_total(), 0);
-    assert_eq!(app.state.threads.len(), 1);
-    assert_eq!(app.state.threads[0].comments.len(), 1);
+    assert_eq!(app.state.session.threads.len(), 1);
+    assert_eq!(app.state.session.threads[0].comments.len(), 1);
 
     // Pressing `d` on a draft-only thread removes the entire draft thread.
     app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
@@ -1544,16 +1613,17 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("no draft here")
     );
-    app.state.remove_thread(&app.state.threads[0].id.clone());
+    app.state
+        .remove_thread(&app.state.session.threads[0].id.clone());
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     for c in "ephemeral".chars() {
         app.handle_event(key(KeyCode::Char(c), KeyModifiers::NONE), screen);
     }
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
-    assert_eq!(app.state.threads.len(), 1);
+    assert_eq!(app.state.session.threads.len(), 1);
     app.handle_event(key(KeyCode::Char('d'), KeyModifiers::NONE), screen);
     assert_eq!(app.draft_total(), 0);
-    assert!(app.state.threads.is_empty());
+    assert!(app.state.session.threads.is_empty());
     assert_eq!(
         app.notice.as_ref().map(|(msg, _)| msg.as_str()),
         Some("draft discarded")
@@ -1631,11 +1701,11 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     app.handle_event(key(KeyCode::Char('n'), KeyModifiers::NONE), screen);
     assert!(app.state.scroll > 40);
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
-    assert!(!app.state.search_state.has_query());
+    assert!(!app.state.session.search_state.has_query());
 
     // File switching: `{`/`}` and Alt+Up/Down switch files; Alt+j/k and Ctrl+j/k neither switch nor scroll.
     assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
+        app.state.session.file_diffs[app.state.current_file].filename,
         "a.rs"
     );
     let scroll_before_dropped = app.state.scroll;
@@ -1647,29 +1717,29 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     ] {
         app.handle_event(key(KeyCode::Char(ch), modifier), screen);
         assert_eq!(
-            app.state.file_diffs[app.state.current_file].filename,
+            app.state.session.file_diffs[app.state.current_file].filename,
             "a.rs"
         );
         assert_eq!(app.state.scroll, scroll_before_dropped);
     }
     app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
     assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
+        app.state.session.file_diffs[app.state.current_file].filename,
         "b.rs"
     );
     app.handle_event(key(KeyCode::Char('{'), KeyModifiers::NONE), screen);
     assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
+        app.state.session.file_diffs[app.state.current_file].filename,
         "a.rs"
     );
     app.handle_event(key(KeyCode::Down, KeyModifiers::ALT), screen);
     assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
+        app.state.session.file_diffs[app.state.current_file].filename,
         "b.rs"
     );
     app.handle_event(key(KeyCode::Up, KeyModifiers::ALT), screen);
     assert_eq!(
-        app.state.file_diffs[app.state.current_file].filename,
+        app.state.session.file_diffs[app.state.current_file].filename,
         "a.rs"
     );
 
@@ -1938,7 +2008,7 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
     add_reply(&t1, "Reply one", "pi", 2_000_000_000);
     add_reply(&t2, "Reply two", "agy", 2_000_000_100);
     app.poll_background_updates();
-    assert_eq!(app.state.unread_thread_count(), 2);
+    assert_eq!(app.state.session.unread_thread_count(), 2);
 
     app.draw(&mut terminal).unwrap();
     assert!(terminal_text(&terminal).contains("· 2 unread"));
@@ -1956,18 +2026,18 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
         &app.active_modal,
         Some(Modal { content: ModalContent::ThreadView(view) }) if view.thread_id == t2
     ));
-    assert_eq!(app.state.unread_thread_count(), 1);
+    assert_eq!(app.state.session.unread_thread_count(), 1);
 
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert!(matches!(
         &app.active_modal,
         Some(Modal { content: ModalContent::ThreadView(view) }) if view.thread_id == t1
     ));
-    assert_eq!(app.state.unread_thread_count(), 0);
+    assert_eq!(app.state.session.unread_thread_count(), 0);
 
     add_reply(&t1, "Follow-up", "claude", 2_000_000_200);
     app.poll_background_updates();
-    assert_eq!(app.state.unread_thread_count(), 0);
+    assert_eq!(app.state.session.unread_thread_count(), 0);
 
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert!(matches!(
@@ -1977,9 +2047,9 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
                 && list.selected_id.as_deref() == Some(t1.as_str())
     ));
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
-    assert_eq!(app.state.unread_thread_count(), 1);
+    assert_eq!(app.state.session.unread_thread_count(), 1);
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
-    assert_eq!(app.state.unread_thread_count(), 0);
+    assert_eq!(app.state.session.unread_thread_count(), 0);
 }
 
 #[test]
@@ -2064,7 +2134,7 @@ fn test_thread_view_from_unread_tab_switches_only_within_unread_batch() {
     app.poll_background_updates();
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(open_id(&app), read_thread);
-    assert_eq!(app.state.unread_thread_count(), 0);
+    assert_eq!(app.state.session.unread_thread_count(), 0);
 
     // Resolving one of two remaining open threads still allows `]` to advance to the last one.
     app.handle_event(key(KeyCode::Char('x'), KeyModifiers::NONE), screen);
@@ -2275,6 +2345,7 @@ fn init_feature_branch_repo() -> (TempDir, GitBackend) {
 fn sorted_filenames(app: &App<'_>) -> Vec<String> {
     let mut names: Vec<String> = app
         .state
+        .session
         .file_diffs
         .iter()
         .map(|d| d.filename.clone())
@@ -2289,7 +2360,7 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     let screen = Rect::new(0, 0, 110, 30);
     let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
     let mut app = open_session(&backend);
-    assert!(app.state.file_diffs.is_empty());
+    assert!(app.state.session.file_diffs.is_empty());
 
     app.draw(&mut terminal).unwrap();
     assert!(terminal_text(&terminal).contains("Press C to compare branches or commits."));
@@ -2304,7 +2375,10 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+    assert_eq!(
+        app.state.session.diff_reference.as_deref(),
+        Some("main...-")
+    );
     assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs"]);
 
     // Invalid custom range keeps modal open with inline error, then valid custom range succeeds.
@@ -2312,7 +2386,10 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     type_text(&mut app, "missing_ref..HEAD", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_some());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+    assert_eq!(
+        app.state.session.diff_reference.as_deref(),
+        Some("main...-")
+    );
     app.draw(&mut terminal).unwrap();
     assert!(terminal_text(&terminal).contains("invalid reference"));
 
@@ -2322,7 +2399,10 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     type_text(&mut app, "HEAD~1..HEAD", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("HEAD~1..HEAD"));
+    assert_eq!(
+        app.state.session.diff_reference.as_deref(),
+        Some("HEAD~1..HEAD")
+    );
     assert_eq!(sorted_filenames(&app), vec!["c2.rs"]);
 }
 
@@ -2353,19 +2433,20 @@ fn test_compare_modal_commits_tab_enters_and_exits_stacked_mode() {
     app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert!(app.state.stacked_mode);
-    assert_eq!(app.state.current_commit_index, 0);
+    assert!(app.state.session.is_stacked());
+    assert_eq!(app.state.session.stacked().map(|s| s.index), Some(0));
     assert_eq!(sorted_filenames(&app), vec!["c1.rs"]);
 
     // Step twice with `ctrl+l` to reach the trailing working tree entry (3/3).
     app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
-    assert_eq!(app.state.current_commit_index, 1);
+    assert_eq!(app.state.session.stacked().map(|s| s.index), Some(1));
     assert_eq!(sorted_filenames(&app), vec!["c2.rs"]);
 
     app.handle_event(key(KeyCode::Char('l'), KeyModifiers::CONTROL), screen);
-    assert_eq!(app.state.current_commit_index, 2);
+    assert_eq!(app.state.session.stacked().map(|s| s.index), Some(2));
     assert!(app
         .state
+        .session
         .current_stacked_entry()
         .is_some_and(StackedEntry::is_working_tree));
     assert_eq!(sorted_filenames(&app), vec!["wip.rs"]);
@@ -2375,7 +2456,7 @@ fn test_compare_modal_commits_tab_enters_and_exits_stacked_mode() {
     app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
-    assert!(!app.state.stacked_mode);
+    assert!(!app.state.session.is_stacked());
     assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs", "wip.rs"]);
 }
 
@@ -2403,17 +2484,20 @@ fn test_compare_preserves_threads_on_same_target_and_isolates_other_targets() {
         from: Some("main".to_string()),
     }))
     .unwrap();
-    assert_eq!(app.state.threads.len(), 1);
-    assert_eq!(app.state.threads[0].comments[0].body, "keep this thread");
+    assert_eq!(app.state.session.threads.len(), 1);
+    assert_eq!(
+        app.state.session.threads[0].comments[0].body,
+        "keep this thread"
+    );
 
     // Switching to another target (`main`) detaches `feat/compare`'s threads cleanly.
     app.apply_compare_reference(Some(CommitReference::Single("main".to_string())))
         .unwrap();
     assert_eq!(
-        app.state.review_target(),
+        app.state.session.review_target(),
         Some(&ReviewTarget::branch("main"))
     );
-    assert!(app.state.threads.is_empty());
+    assert!(app.state.session.threads.is_empty());
 }
 
 #[test]
@@ -2441,21 +2525,27 @@ fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijac
     type_text(&mut app, "main", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("main...-"));
+    assert_eq!(
+        app.state.session.diff_reference.as_deref(),
+        Some("main...-")
+    );
 
     // Canonical `<branch>...-` query matches its preset and submits on Enter.
     app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
     type_text(&mut app, "origin/main...-", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("origin/main...-"));
+    assert_eq!(
+        app.state.session.diff_reference.as_deref(),
+        Some("origin/main...-")
+    );
 
     // Typing `HEAD` applies single commit `HEAD`, not `Working tree`.
     app.handle_event(key(KeyCode::Char('C'), KeyModifiers::NONE), screen);
     type_text(&mut app, "HEAD", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.diff_reference.as_deref(), Some("HEAD"));
+    assert_eq!(app.state.session.diff_reference.as_deref(), Some("HEAD"));
 }
 
 #[test]
@@ -2488,9 +2578,9 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
     app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
-    assert!(app.state.stacked_mode);
+    assert!(app.state.session.is_stacked());
     assert_eq!(
-        app.state.review_target(),
+        app.state.session.review_target(),
         Some(&ReviewTarget::branch("feat/compare"))
     );
 
@@ -2498,7 +2588,7 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
     app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
     app.poll_background_updates();
     assert_eq!(
-        app.state.review_target(),
+        app.state.session.review_target(),
         Some(&ReviewTarget::branch("feat/switched"))
     );
 }
@@ -2507,7 +2597,7 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
 fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
     let (_dir, backend) = init_repo_with_diff();
     let mut app = open_session(&backend);
-    app.pr_info = Some(PrInfo {
+    app.state.session.set_pr_info(PrInfo {
         number: 42,
         node_id: "PR_42".to_string(),
         repo_owner: "owner".to_string(),
@@ -2532,7 +2622,7 @@ fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
 #[test]
 fn test_custom_toml_config_applies_settings_keybindings_and_branches_tab() {
     let (_dir, backend) = init_feature_branch_repo();
-    let config = crate::config::LumiereConfig::parse_toml(
+    let core = CoreConfig::parse_toml(
         r#"
 sidebar = false
 
@@ -2549,15 +2639,18 @@ toggle_sidebar = ""
 "#,
     )
     .expect("valid config");
+    let tui = TuiConfig::from_core(&core, false).expect("valid tui config");
 
     let options = UiLaunchOptions {
-        show_sidebar: config.sidebar,
-        settings: config.diff_view_settings(false, None),
+        show_sidebar: core.sidebar,
+        diff_settings: core.diff_settings(None),
+        ui_settings: tui.ui_settings,
         ..UiLaunchOptions::default()
     };
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-    let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None)
-        .with_keymap(config.keymap);
+    let source = ReviewSource::vcs(options.query.clone(), None);
+    let mut app =
+        App::new(options, source, file_diffs, diff_source, &backend, None).with_keymap(tui.keymap);
     assert!(!app.state.show_sidebar);
 
     let screen = Rect::new(0, 0, 100, 24);
@@ -2606,7 +2699,7 @@ fn test_diff_settings_hunk_context_scroll_lines_and_anchor_preview_cap() {
     std::fs::write(p.join("big.txt"), &new).unwrap();
 
     let backend = GitBackend::new(p).unwrap();
-    let config = crate::config::LumiereConfig::parse_toml(
+    let core = CoreConfig::parse_toml(
         r#"
 [diff]
 view = "full"
@@ -2618,13 +2711,16 @@ max_anchor_preview_lines = 2
 "#,
     )
     .expect("valid config");
+    let tui = TuiConfig::from_core(&core, false).expect("valid tui config");
 
     let options = UiLaunchOptions {
-        settings: config.diff_view_settings(false, None),
+        diff_settings: core.diff_settings(None),
+        ui_settings: tui.ui_settings,
         ..UiLaunchOptions::default()
     };
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
-    let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
+    let source = ReviewSource::vcs(options.query.clone(), None);
+    let mut app = App::new(options, source, file_diffs, diff_source, &backend, None);
     let screen = Rect::new(0, 0, 100, 20);
 
     // Mouse wheel scrolls by configured `scroll_lines = 5`.
@@ -2654,8 +2750,13 @@ max_anchor_preview_lines = 2
         },
         "note".to_string(),
     );
-    let thread = app.state.thread_by_id(&thread_id).unwrap().clone();
-    let mut modal = Modal::thread_view(thread_id.clone(), &app.state.settings, None);
+    let thread = app.state.session.thread_by_id(&thread_id).unwrap().clone();
+    let mut modal = Modal::thread_view(
+        thread_id.clone(),
+        app.state.session.diff_settings.tab_width,
+        &app.state.ui_settings,
+        None,
+    );
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal
         .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
@@ -2667,8 +2768,13 @@ max_anchor_preview_lines = 2
     assert!(text.contains("⋯ 3 more anchored lines"));
 
     // `max_anchor_preview_lines = 0` hides the anchored snippet entirely.
-    app.state.settings.max_anchor_preview_lines = 0;
-    let mut hidden_anchor_modal = Modal::thread_view(thread_id, &app.state.settings, None);
+    app.state.ui_settings.max_anchor_preview_lines = 0;
+    let mut hidden_anchor_modal = Modal::thread_view(
+        thread_id,
+        app.state.session.diff_settings.tab_width,
+        &app.state.ui_settings,
+        None,
+    );
     terminal
         .draw(|frame| hidden_anchor_modal.render(frame, &[], std::slice::from_ref(&thread), None))
         .unwrap();
@@ -2702,8 +2808,8 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     });
     let mut app = test_app(&backend, host, p);
     app.state.show_sidebar = false;
-    app.state.settings.wrap = true;
-    app.state.settings.hunks_only = false;
+    app.state.ui_settings.wrap = true;
+    app.state.session.diff_settings.hunks_only = false;
     app.state.invalidate_cache();
     app.state.ensure_cache();
     app.state.scroll = 0;
@@ -2790,7 +2896,63 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     assert_eq!(app.state.selection.mode, SelectionMode::Line);
     assert_eq!(app.state.selection.anchor.line, 1);
 
-    let shared_border_x = geom.old_area.unwrap().x + geom.old_area.unwrap().width - 1;
+    let shared_border_x = geom.old.unwrap().x + geom.old.unwrap().width - 1;
     send_mouse(&mut app, down, shared_border_x, top_y);
     assert!(!app.state.selection.is_active());
+}
+
+#[test]
+fn test_tui_config_validates_theme_and_keybindings() {
+    let valid_core = CoreConfig::parse_toml(
+        r#"
+theme = "nord"
+
+[diff]
+wrap = false
+sticky_context = false
+sticky_context_max_lines = 8
+scroll_lines = 6
+
+[annotations]
+max_inline_rows = 16
+max_anchor_preview_lines = 4
+
+[keys]
+compare = "B"
+next_file = ["}", "alt+down"]
+"#,
+    )
+    .expect("valid core config");
+    let tui = TuiConfig::from_core(&valid_core, true).expect("valid tui config");
+    assert!(tui.ui_settings.wrap);
+    assert!(!tui.ui_settings.context.enabled);
+    assert_eq!(tui.ui_settings.context.max_lines, 8);
+    assert_eq!(tui.ui_settings.scroll_lines, 6);
+    assert_eq!(tui.ui_settings.max_inline_thread_rows, 16);
+    assert_eq!(tui.ui_settings.max_anchor_preview_lines, 4);
+    let mut pending = None;
+    assert_eq!(
+        tui.keymap.resolve(
+            &mut pending,
+            KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)
+        ),
+        Some(Action::Compare)
+    );
+
+    for bad in [
+        "theme = \"nonexistent\"",
+        "[keys]\nnonexistent_action = \"x\"",
+        "[keys]\ncompare = \"not-a-key\"",
+        "[keys]\ntoggle_viewed = \" \"",
+        "[keys]\ncompare = \"b\"\nrefresh = \"b\"",
+    ] {
+        let core = CoreConfig::parse_toml(bad).expect("core parses raw keys/theme");
+        assert!(
+            matches!(
+                TuiConfig::from_core(&core, false),
+                Err(LumiereError::InvalidConfiguration(_))
+            ),
+            "expected InvalidConfiguration for:\n{bad}"
+        );
+    }
 }

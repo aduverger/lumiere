@@ -12,6 +12,7 @@ impl App<'_> {
     fn geometry(&self, term_size: Rect) -> DiffPaneGeometry {
         let effective_fullscreen = self
             .state
+            .session
             .file_diffs
             .get(self.state.current_file)
             .map_or(self.state.diff_fullscreen, |d| {
@@ -19,7 +20,7 @@ impl App<'_> {
             });
         DiffPaneGeometry::calculate(
             term_size,
-            self.state.stacked_mode,
+            self.state.session.is_stacked(),
             self.state.show_sidebar,
             effective_fullscreen,
         )
@@ -63,7 +64,7 @@ impl App<'_> {
                 .active_modal
                 .as_ref()
                 .and_then(|modal| modal.thread_reply_hit(mouse.column, mouse.row))
-                .and_then(|thread_id| self.state.thread_by_id(thread_id));
+                .and_then(|thread_id| self.state.session.thread_by_id(thread_id));
             if let Some(thread) = reply_thread {
                 self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
                 return;
@@ -112,7 +113,7 @@ impl App<'_> {
         if hit.line_idx >= self.state.side_by_side_ref().len() {
             return;
         }
-        let h_scroll = if self.state.settings.wrap {
+        let h_scroll = if self.state.ui_settings.wrap {
             0
         } else {
             self.state.h_scroll
@@ -154,33 +155,36 @@ impl App<'_> {
         }
 
         if geometry
-            .header_area
+            .header
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
-            if mouse.column < 4 && self.state.current_commit_index > 0 {
-                self.navigate_stacked_commit(self.state.current_commit_index - 1);
-            } else if mouse.column >= term_size.width.saturating_sub(4)
-                && self.state.current_commit_index
-                    < self.state.stacked_commits.len().saturating_sub(1)
-            {
-                self.navigate_stacked_commit(self.state.current_commit_index + 1);
+            if let Some(stacked) = self.state.session.stacked() {
+                if mouse.column < 4 && stacked.index > 0 {
+                    let prev = stacked.index - 1;
+                    self.navigate_stacked_commit(prev);
+                } else if mouse.column >= term_size.width.saturating_sub(4)
+                    && stacked.index < stacked.len().saturating_sub(1)
+                {
+                    let next = stacked.index + 1;
+                    self.navigate_stacked_commit(next);
+                }
             }
         } else if geometry
-            .sidebar_area
+            .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
             self.handle_sidebar_left_click(mouse.row, geometry);
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row)
-            && !self.state.file_diffs.is_empty()
+        } else if rect_contains(geometry.main, mouse.column, mouse.row)
+            && !self.state.session.file_diffs.is_empty()
         {
             self.handle_diff_left_click(mouse, geometry);
-        } else if mouse.column >= geometry.main_area.x {
+        } else if mouse.column >= geometry.main.x {
             self.state.focused_panel = FocusedPanel::DiffView;
         }
     }
 
     fn handle_left_drag(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
-        if !self.state.is_dragging || self.state.file_diffs.is_empty() {
+        if !self.state.is_dragging || self.state.session.file_diffs.is_empty() {
             return;
         }
         let Some(side) = self.state.selection.side else {
@@ -197,7 +201,7 @@ impl App<'_> {
             return;
         }
         let line = hit.line_idx.min(sbs_len - 1);
-        let h_scroll = if self.state.settings.wrap {
+        let h_scroll = if self.state.ui_settings.wrap {
             0
         } else {
             self.state.h_scroll
@@ -239,18 +243,18 @@ impl App<'_> {
         term_size: Rect,
         geometry: &DiffPaneGeometry,
     ) {
-        let step = self.state.settings.scroll_lines.max(1) as i32;
+        let step = self.state.ui_settings.scroll_lines.max(1) as i32;
         let scroll_delta = self.coalesce_scroll_delta(
             mouse.kind,
             step,
             MouseEventKind::ScrollDown,
             MouseEventKind::ScrollUp,
         );
-        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
+        if rect_contains(geometry.footer, mouse.column, mouse.row) {
             return;
         }
         if geometry
-            .sidebar_area
+            .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
             let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
@@ -263,7 +267,7 @@ impl App<'_> {
                     .sidebar_scroll
                     .saturating_sub((-scroll_delta) as usize);
             }
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
+        } else if rect_contains(geometry.main, mouse.column, mouse.row) {
             if scroll_delta > 0 {
                 let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
                 self.state.scroll = self.clamp_scroll(target, term_size);
@@ -285,11 +289,11 @@ impl App<'_> {
             MouseEventKind::ScrollRight,
             MouseEventKind::ScrollLeft,
         );
-        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
+        if rect_contains(geometry.footer, mouse.column, mouse.row) {
             return;
         }
         if geometry
-            .sidebar_area
+            .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
             if h_delta > 0 {
@@ -302,8 +306,8 @@ impl App<'_> {
                     .sidebar_h_scroll
                     .saturating_sub((-h_delta) as u16);
             }
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
-            if self.state.settings.wrap {
+        } else if rect_contains(geometry.main, mouse.column, mouse.row) {
+            if self.state.ui_settings.wrap {
                 self.state.h_scroll = 0;
             } else if h_delta > 0 {
                 self.state.h_scroll = self.state.h_scroll.saturating_add(h_delta as u16);
