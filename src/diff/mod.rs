@@ -816,6 +816,17 @@ mod tests {
             vec!["feature.txt", "trunk-only.txt", "uncommitted.txt"],
         );
         assert_eq!(
+            filenames_for(CommitReference::RangeToWorkingTree { from: None }),
+            vec!["uncommitted.txt"],
+        );
+        assert_eq!(
+            filenames_for(CommitReference::Range {
+                from: Some("trunk".to_string()),
+                to: None,
+            }),
+            vec!["feature.txt", "trunk-only.txt"],
+        );
+        assert_eq!(
             validate_reference(
                 Some(&CommitReference::MergeBaseToWorkingTree {
                     from: Some("missing".to_string()),

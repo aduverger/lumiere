@@ -681,11 +681,12 @@ mod tests {
                 { "filename": "src/new name.rs", "status": "renamed", "previous_filename": "src/old name.rs" }
             ],
             [
-                { "filename": "src/added.rs", "status": "added", "previous_filename": null }
+                { "filename": "src/added.rs", "status": "added", "previous_filename": null },
+                { "filename": "src/removed.rs", "status": "removed", "previous_filename": null }
             ]
         ]"#;
         let files = parse_pr_changed_files_response(json).expect("parsed");
-        assert_eq!(files.len(), 3);
+        assert_eq!(files.len(), 4);
         assert_eq!(files[0].filename, "docs/my file.md");
         assert_eq!(
             files[1].previous_filename.as_deref(),
@@ -694,6 +695,24 @@ mod tests {
         assert_eq!(
             percent_encode_component("docs/my file #1.md", true),
             "docs/my%20file%20%231.md"
+        );
+
+        let tasks = build_fetch_tasks(&files, "base/repo", "main", "fork/repo", "feat");
+        let planned: Vec<(DiffSide, &str, &str)> = tasks
+            .iter()
+            .rev()
+            .map(|t| (t.side, t.repo.as_str(), t.fetch_path.as_str()))
+            .collect();
+        assert_eq!(
+            planned,
+            vec![
+                (DiffSide::Old, "base/repo", "docs/my file.md"),
+                (DiffSide::New, "fork/repo", "docs/my file.md"),
+                (DiffSide::Old, "base/repo", "src/old name.rs"),
+                (DiffSide::New, "fork/repo", "src/new name.rs"),
+                (DiffSide::New, "fork/repo", "src/added.rs"),
+                (DiffSide::Old, "base/repo", "src/removed.rs"),
+            ]
         );
     }
 
