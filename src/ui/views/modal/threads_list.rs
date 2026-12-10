@@ -1,10 +1,10 @@
-use std::cell::Cell;
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState},
+    widgets::{Padding, Paragraph},
 };
 
 use crate::diff::DiffSide;
@@ -12,7 +12,9 @@ use crate::review::{AnnotationTarget, Author, Thread};
 use crate::ui::markdown::plain_preview_line;
 use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme::{self, Theme};
-use crate::ui::views::modal::{rounded_block, ModalResult};
+use crate::ui::views::modal::{
+    render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult, TabBadge,
+};
 
 const CARD_HEIGHT: usize = 2;
 const CARD_STRIDE: usize = 3;
@@ -106,10 +108,10 @@ pub struct ThreadsListState {
     pub active_tab: ThreadsTab,
     pub selected_id: Option<String>,
     pub fallback_index: usize,
-    pub scroll: Cell<usize>,
-    pub follow_selection: Cell<bool>,
-    pub last_visible_cards: Cell<usize>,
-    pub last_max_scroll: Cell<usize>,
+    pub scroll: usize,
+    pub follow_selection: bool,
+    pub last_visible_cards: usize,
+    pub last_max_scroll: usize,
 }
 
 impl ThreadsListState {
@@ -118,10 +120,10 @@ impl ThreadsListState {
             active_tab,
             selected_id,
             fallback_index: 0,
-            scroll: Cell::new(0),
-            follow_selection: Cell::new(true),
-            last_visible_cards: Cell::new(MAX_DEFAULT_CARDS),
-            last_max_scroll: Cell::new(0),
+            scroll: 0,
+            follow_selection: true,
+            last_visible_cards: MAX_DEFAULT_CARDS,
+            last_max_scroll: 0,
         }
     }
 
@@ -157,7 +159,7 @@ impl ThreadsListState {
         if let Some(thread) = listed.get(index) {
             self.selected_id = Some(thread.id.clone());
             self.fallback_index = index;
-            self.follow_selection.set(true);
+            self.follow_selection = true;
         }
     }
 
@@ -165,8 +167,8 @@ impl ThreadsListState {
         self.active_tab = tab;
         self.selected_id = None;
         self.fallback_index = 0;
-        self.scroll.set(0);
-        self.follow_selection.set(true);
+        self.scroll = 0;
+        self.follow_selection = true;
     }
 
     pub fn handle_input(&mut self, key: KeyEvent, threads: &[Thread]) -> Option<ModalResult> {
@@ -174,7 +176,7 @@ impl ThreadsListState {
         let alt = key.modifiers.contains(KeyModifiers::ALT);
         let listed = ordered_threads_for_tab(threads, self.active_tab);
         let current = self.resolve_selected_index(&listed);
-        let visible = self.last_visible_cards.get().max(1);
+        let visible = self.last_visible_cards.max(1);
         let half_page = (visible / 2).max(1);
 
         match key.code {
@@ -265,53 +267,44 @@ impl ThreadsListState {
         }
     }
 
-    pub fn handle_mouse(&self, mouse: MouseEvent) -> bool {
-        let max_scroll = self.last_max_scroll.get();
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        let max_scroll = self.last_max_scroll;
         match mouse.kind {
             MouseEventKind::ScrollDown => {
-                self.scroll.set((self.scroll.get() + 1).min(max_scroll));
-                self.follow_selection.set(false);
+                self.scroll = (self.scroll + 1).min(max_scroll);
+                self.follow_selection = false;
                 true
             }
             MouseEventKind::ScrollUp => {
-                self.scroll.set(self.scroll.get().saturating_sub(1));
-                self.follow_selection.set(false);
+                self.scroll = self.scroll.saturating_sub(1);
+                self.follow_selection = false;
                 true
             }
             _ => false,
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, threads: &[Thread]) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, threads: &[Thread]) {
         let t = theme::get();
         let block = rounded_block("Threads").padding(Padding::new(1, 1, 0, 1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
         if inner.height < 4 || inner.width < 10 {
-            self.last_visible_cards.set(1);
-            self.last_max_scroll.set(0);
+            self.last_visible_cards = 1;
+            self.last_max_scroll = 0;
             return;
         }
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(inner);
-        let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[3]);
-
-        render_tab_bar(frame, tab_area, self.active_tab, threads, t);
-
-        let rule = Paragraph::new(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(t.ui.border),
-        ));
-        frame.render_widget(rule, top_rule);
+        let tabs = ThreadsTab::ALL.map(|tab| {
+            let count = threads.iter().filter(|thread| tab.matches(thread)).count();
+            TabBadge {
+                label: Cow::Owned(format!("{} ({count})", tab.label())),
+                active: tab == self.active_tab,
+                accent: tab == ThreadsTab::Unread && count > 0,
+            }
+        });
+        let body_area = render_tab_header(frame, inner, &tabs, t);
 
         let listed = ordered_threads_for_tab(threads, self.active_tab);
         let selected_idx = self.resolve_selected_index(&listed);
@@ -320,7 +313,7 @@ impl ThreadsListState {
     }
 
     fn render_cards(
-        &self,
+        &mut self,
         frame: &mut Frame,
         body_area: Rect,
         all_threads: &[Thread],
@@ -329,9 +322,9 @@ impl ThreadsListState {
         t: &Theme,
     ) {
         if listed.is_empty() {
-            self.last_visible_cards.set(1);
-            self.last_max_scroll.set(0);
-            self.scroll.set(0);
+            self.last_visible_cards = 1;
+            self.last_max_scroll = 0;
+            self.scroll = 0;
             let msg = Line::from(Span::styled(
                 self.active_tab.empty_message(),
                 Style::default().fg(t.ui.text_muted),
@@ -342,8 +335,8 @@ impl ThreadsListState {
 
         let visible_cards = ((body_area.height as usize + 1) / CARD_STRIDE).max(1);
         let max_scroll = listed.len().saturating_sub(visible_cards);
-        let mut scroll = self.scroll.get().min(max_scroll);
-        if self.follow_selection.get() {
+        let mut scroll = self.scroll.min(max_scroll);
+        if self.follow_selection {
             if let Some(sel) = selected_idx {
                 if sel < scroll {
                     scroll = sel;
@@ -352,9 +345,9 @@ impl ThreadsListState {
                 }
             }
         }
-        self.scroll.set(scroll);
-        self.last_visible_cards.set(visible_cards);
-        self.last_max_scroll.set(max_scroll);
+        self.scroll = scroll;
+        self.last_visible_cards = visible_cards;
+        self.last_max_scroll = max_scroll;
 
         let has_scrollbar = listed.len() > visible_cards;
         let content_width = if has_scrollbar {
@@ -383,47 +376,8 @@ impl ThreadsListState {
         let content_area = Rect::new(body_area.x, body_area.y, content_width, body_area.height);
         frame.render_widget(Paragraph::new(lines), content_area);
 
-        if has_scrollbar {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(Style::default().fg(t.ui.border))
-                .thumb_symbol("█")
-                .thumb_style(Style::default().fg(t.ui.text_muted));
-            let mut scrollbar_state = ScrollbarState::new(max_scroll).position(scroll);
-            frame.render_stateful_widget(scrollbar, body_area, &mut scrollbar_state);
-        }
+        render_vertical_scrollbar(frame, body_area, listed.len(), visible_cards, scroll, t);
     }
-}
-
-fn render_tab_bar(
-    frame: &mut Frame,
-    tab_area: Rect,
-    active_tab: ThreadsTab,
-    threads: &[Thread],
-    t: &Theme,
-) {
-    let mut spans: Vec<Span<'static>> = Vec::with_capacity(ThreadsTab::ALL.len() * 2);
-    for (idx, tab) in ThreadsTab::ALL.iter().copied().enumerate() {
-        if idx > 0 {
-            spans.push(Span::raw(" "));
-        }
-        let count = threads.iter().filter(|thread| tab.matches(thread)).count();
-        let label = format!(" {} ({count}) ", tab.label());
-        let style = if tab == active_tab {
-            Style::default()
-                .fg(t.ui.text_primary)
-                .bg(t.ui.selection_bg)
-                .bold()
-        } else if tab == ThreadsTab::Unread && count > 0 {
-            Style::default().fg(t.ui.accent_muted)
-        } else {
-            Style::default().fg(t.ui.text_muted)
-        };
-        spans.push(Span::styled(label, style));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), tab_area);
 }
 
 fn first_non_empty_line(text: &str) -> &str {

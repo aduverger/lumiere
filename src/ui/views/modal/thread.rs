@@ -1,11 +1,7 @@
-use std::cell::Cell;
-
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{
-        Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    },
+    widgets::{Block, BorderType, Borders, Paragraph},
 };
 
 use crate::diff::DiffViewSettings;
@@ -15,7 +11,7 @@ use crate::ui::editor::AnnotationEditor;
 use crate::ui::markdown::render_code_snippet;
 use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
-use crate::ui::views::modal::{ModalResult, ThreadsTab};
+use crate::ui::views::modal::{render_vertical_scrollbar, ModalResult, ThreadsTab};
 use crate::ui::views::overlays::render_comment_rows;
 
 pub struct ThreadViewState {
@@ -27,10 +23,10 @@ pub struct ThreadViewState {
     pub unread_queue: Vec<String>,
     pub scroll: usize,
     pub pinned_to_bottom: bool,
-    pub last_max_scroll: Cell<usize>,
-    pub last_visible_height: Cell<usize>,
-    pub last_editor_rect: Cell<Option<Rect>>,
-    pub last_reply_box_rect: Cell<Option<Rect>>,
+    pub last_max_scroll: usize,
+    pub last_visible_height: usize,
+    pub last_editor_rect: Option<Rect>,
+    pub last_reply_box_rect: Option<Rect>,
 }
 
 impl ThreadViewState {
@@ -48,21 +44,27 @@ impl ThreadViewState {
             unread_queue: Vec::new(),
             scroll: 0,
             pinned_to_bottom: true,
-            last_max_scroll: Cell::new(0),
-            last_visible_height: Cell::new(0),
-            last_editor_rect: Cell::new(None),
-            last_reply_box_rect: Cell::new(None),
+            last_max_scroll: 0,
+            last_visible_height: 0,
+            last_editor_rect: None,
+            last_reply_box_rect: None,
         }
+    }
+
+    pub fn clear_layout_cache(&mut self) {
+        self.last_max_scroll = 0;
+        self.last_visible_height = 0;
+        self.last_editor_rect = None;
+        self.last_reply_box_rect = None;
     }
 
     pub fn reply_box_contains(&self, column: u16, row: u16) -> bool {
         self.last_reply_box_rect
-            .get()
             .is_some_and(|rect| rect_contains(rect, column, row))
     }
 
     pub fn scroll_by(&mut self, delta: isize) {
-        let max_scroll = self.last_max_scroll.get();
+        let max_scroll = self.last_max_scroll;
         let current = if self.pinned_to_bottom {
             max_scroll
         } else {
@@ -78,8 +80,8 @@ impl ThreadViewState {
     }
 
     pub fn handle_input(&mut self, key: KeyEvent) -> Option<ModalResult> {
-        let max_scroll = self.last_max_scroll.get();
-        let visible_height = self.last_visible_height.get().max(1);
+        let max_scroll = self.last_max_scroll;
+        let visible_height = self.last_visible_height.max(1);
         let half_page = (visible_height / 2).max(1) as isize;
         let full_page = visible_height.saturating_sub(2).max(1) as isize;
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
@@ -156,7 +158,7 @@ impl ThreadViewState {
     }
 
     fn render_bottom_chrome(
-        &self,
+        &mut self,
         frame: &mut Frame,
         inner: Rect,
         thread: &Thread,
@@ -173,12 +175,12 @@ impl ThreadViewState {
                 .constraints([Constraint::Min(1), Constraint::Length(editor_h)])
                 .split(inner);
             ed.render_inline(frame, chunks[1], t.ui.border_focused, t.ui.bg, false);
-            self.last_editor_rect.set(Some(chunks[1]));
-            self.last_reply_box_rect.set(None);
+            self.last_editor_rect = Some(chunks[1]);
+            self.last_reply_box_rect = None;
             return chunks[0];
         }
 
-        self.last_editor_rect.set(None);
+        self.last_editor_rect = None;
         if inner.height >= 4 && inner.width >= 8 {
             let chunks = Layout::default()
                 .direction(Direction::Vertical)
@@ -189,10 +191,10 @@ impl ThreadViewState {
                 chunks[1],
                 thread.editable_comment().map(|comment| comment.state),
             );
-            self.last_reply_box_rect.set(Some(chunks[1]));
+            self.last_reply_box_rect = Some(chunks[1]);
             chunks[0]
         } else {
-            self.last_reply_box_rect.set(None);
+            self.last_reply_box_rect = None;
             inner
         }
     }
@@ -260,7 +262,7 @@ impl ThreadViewState {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         frame: &mut Frame,
         area: Rect,
         thread: &Thread,
@@ -290,10 +292,7 @@ impl ThreadViewState {
         };
 
         if inner.height == 0 || inner.width == 0 {
-            self.last_max_scroll.set(0);
-            self.last_visible_height.set(0);
-            self.last_editor_rect.set(None);
-            self.last_reply_box_rect.set(None);
+            self.clear_layout_cache();
             return;
         }
 
@@ -307,8 +306,8 @@ impl ThreadViewState {
         let visible_height = comments_area.height as usize;
         let total_rows = lines.len();
         let max_scroll = total_rows.saturating_sub(visible_height);
-        self.last_max_scroll.set(max_scroll);
-        self.last_visible_height.set(visible_height);
+        self.last_max_scroll = max_scroll;
+        self.last_visible_height = visible_height;
 
         let effective_scroll = if self.pinned_to_bottom {
             max_scroll
@@ -329,17 +328,14 @@ impl ThreadViewState {
             content_area,
         );
 
-        if total_rows > visible_height {
-            let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                .begin_symbol(None)
-                .end_symbol(None)
-                .track_symbol(Some("│"))
-                .track_style(Style::default().fg(t.ui.border))
-                .thumb_symbol("█")
-                .thumb_style(Style::default().fg(t.ui.text_muted));
-            let mut scrollbar_state = ScrollbarState::new(max_scroll).position(effective_scroll);
-            frame.render_stateful_widget(scrollbar, comments_area, &mut scrollbar_state);
-        }
+        render_vertical_scrollbar(
+            frame,
+            comments_area,
+            total_rows,
+            visible_height,
+            effective_scroll,
+            t,
+        );
     }
 }
 

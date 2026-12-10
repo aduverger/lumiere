@@ -21,8 +21,8 @@ const MIN_INNER_LINES: usize = 3;
 
 /// Inline comment editor rendered either in the diff stream below the anchored lines
 /// (or top of file for file-level threads) or docked at the bottom of `ThreadView`.
-pub struct AnnotationEditor<'a> {
-    textarea: TextArea<'a>,
+pub struct AnnotationEditor {
+    textarea: TextArea<'static>,
     pub filename: String,
     pub target: AnnotationTarget,
     pub thread_id: Option<String>,
@@ -46,7 +46,7 @@ fn configure_textarea_theme(textarea: &mut TextArea<'_>) {
     textarea.set_selection_style(Style::default().bg(t.ui.selection_bg));
 }
 
-impl AnnotationEditor<'_> {
+impl AnnotationEditor {
     pub fn new(filename: String, target: AnnotationTarget) -> Self {
         let mut textarea = TextArea::default();
         configure_textarea_theme(&mut textarea);
@@ -274,7 +274,7 @@ impl AnnotationEditor<'_> {
 mod tests {
     use super::*;
 
-    fn editor_with(text: &str) -> AnnotationEditor<'static> {
+    fn editor_with(text: &str) -> AnnotationEditor {
         let mut editor = AnnotationEditor::new("a.rs".to_string(), AnnotationTarget::File);
         for character in text.chars() {
             editor.handle_input(KeyEvent::new(KeyCode::Char(character), KeyModifiers::NONE));

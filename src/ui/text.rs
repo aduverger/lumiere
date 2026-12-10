@@ -37,6 +37,10 @@ pub fn erase_word_backward(s: &mut String) {
     s.clear();
 }
 
+pub fn count_of(count: usize, noun: &str) -> String {
+    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
+}
+
 pub fn str_width(text: &str) -> usize {
     Span::raw(text).width()
 }

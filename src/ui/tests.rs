@@ -180,7 +180,6 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         backend,
         workspace_session: None,
         active_modal: None,
-        open_picker: None,
         annotation_editor: None,
         pending_watch_event: None,
         pending_events: VecDeque::new(),
@@ -223,7 +222,15 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
         app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen),
         LoopAction::Continue
     ));
-    assert!(matches!(app.open_picker, Some(Picker::Quit)));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Quit,
+                ..
+            }
+        })
+    ));
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
 
@@ -240,6 +247,26 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
         .notice
         .as_ref()
         .is_some_and(|(m, _)| m.contains("full file")));
+
+    // Pressing s with no attached agent asks to export queued comments on exit.
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Confirm {
+                action: views::ConfirmAction::ExportQueuedOnExit,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
+        LoopAction::Quit
+    ));
+    assert!(app.send_annotations_on_exit);
 }
 
 #[test]
@@ -253,7 +280,15 @@ fn test_app_agent_picker_refreshes_asynchronously_and_scroll_coalesces() {
 
     // `A` opens picker immediately and requests candidates off-thread.
     app.handle_event(key(KeyCode::Char('A'), KeyModifiers::NONE), screen);
-    assert!(matches!(app.open_picker, Some(Picker::Agent)));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Agent,
+                ..
+            }
+        })
+    ));
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         app.poll_background_updates();
@@ -300,8 +335,10 @@ fn test_late_attach_respects_user_choice_and_picker_preserves_highlight() {
     assert!(!app.agent.is_attached());
 
     // Highlighting b2 in the open agent picker survives a reordered candidate list.
-    app.open_picker = Some(Picker::Agent);
-    app.active_modal = Some(agent_picker_with_selection(&app.agent, Some(Some("b2"))));
+    app.active_modal = Some(agent_picker_with_selection(
+        &app.agent,
+        Some(&HighlightedAgent::Target("b2".to_string())),
+    ));
     let highlighted = app.highlighted_agent_picker_target();
     app.agent
         .apply_candidates(vec![host.target("b2"), host.target("b1")]);
@@ -352,7 +389,7 @@ fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_ent
             content: ModalContent::ThreadView(view),
         }) => {
             assert_eq!(view.thread_id, thread_id);
-            view.last_reply_box_rect.get().expect("reply box rect")
+            view.last_reply_box_rect.expect("reply box rect")
         }
         _ => panic!("expected thread modal"),
     };
@@ -2618,7 +2655,7 @@ max_anchor_preview_lines = 2
         "note".to_string(),
     );
     let thread = app.state.thread_by_id(&thread_id).unwrap().clone();
-    let modal = Modal::thread_view(thread_id.clone(), &app.state.settings, None);
+    let mut modal = Modal::thread_view(thread_id.clone(), &app.state.settings, None);
     let mut terminal = Terminal::new(TestBackend::new(90, 20)).unwrap();
     terminal
         .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
@@ -2631,7 +2668,7 @@ max_anchor_preview_lines = 2
 
     // `max_anchor_preview_lines = 0` hides the anchored snippet entirely.
     app.state.settings.max_anchor_preview_lines = 0;
-    let hidden_anchor_modal = Modal::thread_view(thread_id, &app.state.settings, None);
+    let mut hidden_anchor_modal = Modal::thread_view(thread_id, &app.state.settings, None);
     terminal
         .draw(|frame| hidden_anchor_modal.render(frame, &[], std::slice::from_ref(&thread), None))
         .unwrap();
