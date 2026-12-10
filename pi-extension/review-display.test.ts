@@ -73,6 +73,10 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 		parseLumiereReviewPrompt("Header\n\nBody\n\n<!-- lumiere:v1 {\"repo\":\"\"} -->"),
 		undefined,
 	);
+	assert.equal(
+		parseLumiereReviewPrompt(`Wait, also check auth ${SAMPLE_LIVE_PROMPT}`),
+		undefined,
+	);
 
 	const parsed = parseLumiereReviewPrompt(SAMPLE_LIVE_PROMPT);
 	assert.ok(parsed);
@@ -310,6 +314,29 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 		fakeCtx as any,
 	);
 	assert.equal((fileResult.details as any).location, "Cargo.toml");
+
+	// Escaped ANSI/control characters in JSON file paths are stripped before caching and display.
+	nextExecResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			id: "ctrl1234",
+			file: "src/\x1b[31mevil\r\n.rs",
+			side: "new",
+			start_line: 7,
+			end_line: 7,
+		}),
+		stderr: "",
+		killed: false,
+	};
+	const ctrlResult = await registeredTool!.execute(
+		"call-ctrl",
+		{ thread_id: "ctrl1234", body: "Checked." },
+		undefined,
+		undefined,
+		fakeCtx as any,
+	);
+	assert.equal((ctrlResult.details as any).location, "src/evil.rs:7");
+	assert.equal((ctrlResult.content[0] as any).text, "Replied to thread ctrl1234 on src/evil.rs:7.");
 
 	// Non-JSON stdout on exit 0 throws an explicit schema/parse error.
 	nextExecResult = { code: 0, stdout: "Replied to thread x on a.rs.\n", stderr: "", killed: false };

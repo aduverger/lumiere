@@ -31,6 +31,7 @@ export const LUMIERE_REVIEW_MESSAGE_TYPE = "lumiere-review";
 export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 
+const REVIEW_PROMPT_START = "Lumiere review comments.";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
 const OPENING_FENCE_PATTERN = /^(`{3,})$/;
@@ -38,6 +39,8 @@ const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
 const REPO_HEADER_PATTERN = /^# Repository: (.+?) \((.+)\)$/;
 const LINE_REF_PATTERN = /^(.+?)\s+(lines?\s+\d+(?:-\d+)?)\s+\((LEFT|RIGHT)\)$/;
 const ANSI_STYLE_PATTERN = /\x1b\[[0-9;]*m/g;
+const ANSI_CSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const CONTROL_CHAR_PATTERN = /[\x00-\x1f\x7f]/g;
 const MAX_RAW_BODY_PREVIEW_LINES = 6;
 
 interface ParsedThreadMeta {
@@ -246,6 +249,9 @@ export function parseLumiereReviewPrompt(
 	}
 
 	const normalized = trimmedEnd.replace(/\r\n/g, "\n");
+	if (!normalized.startsWith(REVIEW_PROMPT_START)) {
+		return undefined;
+	}
 	const lastNewline = normalized.lastIndexOf("\n");
 	if (lastNewline === -1) {
 		return undefined;
@@ -358,16 +364,21 @@ function sanitizeCliError(raw: string): string {
 	return sanitizeCliOutput(raw).replace(/^error:\s*/i, "");
 }
 
+function sanitizeDisplayText(raw: string): string {
+	return raw.replace(ANSI_CSI_PATTERN, "").replace(CONTROL_CHAR_PATTERN, "");
+}
+
 function formatThreadLocation(reply: ThreadReplyJson): string {
+	const safeFile = sanitizeDisplayText(reply.file);
 	if (reply.start_line === null) {
-		return reply.file;
+		return safeFile;
 	}
 	const lineDisplay =
 		reply.end_line === null || reply.end_line === reply.start_line
 			? `:${reply.start_line}`
 			: `:${reply.start_line}-${reply.end_line}`;
 	const sideSuffix = reply.side === "old" ? " (old)" : "";
-	return `${reply.file}${lineDisplay}${sideSuffix}`;
+	return `${safeFile}${lineDisplay}${sideSuffix}`;
 }
 
 function parseReplyJson(stdout: string): ThreadReplyJson {
@@ -865,6 +876,7 @@ export function registerLumiereReviewDisplay(
 
 			const reply = parseReplyJson(stdout);
 			const location = formatThreadLocation(reply);
+			const safeId = sanitizeDisplayText(reply.id);
 			threadLocations.set(reply.id, location);
 
 			const details: LumiereReplyDetails = {
@@ -874,7 +886,7 @@ export function registerLumiereReviewDisplay(
 				location,
 			};
 			return {
-				content: [{ type: "text", text: `Replied to thread ${reply.id} on ${location}.` }],
+				content: [{ type: "text", text: `Replied to thread ${safeId} on ${location}.` }],
 				details,
 			};
 		},

@@ -70,7 +70,11 @@ export function splitShellArgs(input: string): { args: string[] } | { error: str
 				if (next === undefined) {
 					return { error: 'Unterminated double quote in /lumiere arguments' };
 				}
-				if (next === '"' || next === "\\" || next === "$" || next === "`") {
+				if (next === "\n") {
+					i += 1;
+				} else if (next === "\r" && input[i + 2] === "\n") {
+					i += 2;
+				} else if (next === '"' || next === "\\" || next === "$" || next === "`") {
 					current += next;
 					i += 1;
 				} else {
@@ -101,6 +105,14 @@ export function splitShellArgs(input: string): { args: string[] } | { error: str
 			const next = input[i + 1];
 			if (next === undefined) {
 				return { error: "Trailing backslash in /lumiere arguments" };
+			}
+			if (next === "\n") {
+				i += 1;
+				continue;
+			}
+			if (next === "\r" && input[i + 2] === "\n") {
+				i += 2;
+				continue;
 			}
 			current += next;
 			hasToken = true;

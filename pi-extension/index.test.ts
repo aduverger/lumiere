@@ -15,6 +15,11 @@ test("splitShellArgs parses quoted paths, escapes, empty strings, and rejects un
 		args: ["--config", "/my dir/config.toml", "diff", 'a"b\\c'],
 	});
 	assert.deepEqual(splitShellArgs('diff ""'), { args: ["diff", ""] });
+	assert.deepEqual(splitShellArgs("diff \\\n  --watch"), { args: ["diff", "--watch"] });
+	assert.deepEqual(splitShellArgs('diff --focus "src/\\\nfile.rs" \'a\\\nb\''), {
+		args: ["diff", "--focus", "src/file.rs", "a\\\nb"],
+	});
+	assert.deepEqual(splitShellArgs("diff \\\r\n--watch"), { args: ["diff", "--watch"] });
 
 	for (const bad of ["diff 'unterminated", 'diff "unterminated', 'diff "escaped\\', "diff trailing\\"]) {
 		const parsed = splitShellArgs(bad);
