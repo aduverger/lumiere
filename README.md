@@ -29,7 +29,7 @@
 
 Lumiere is a fast, side-by-side terminal diff viewer for reviewing code with your coding agent. Comment on any line and read the agent's reply in the same thread, right inside the diff.
 
-https://github.com/user-attachments/assets/aa6c671b-f8ea-4315-ac4a-4b5ddade6477
+https://github.com/user-attachments/assets/48b529a3-bca1-42be-812f-800afa171375
 
 ```bash
 curl -fsSL https://lumiere.computer/install.sh | sh
