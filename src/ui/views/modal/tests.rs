@@ -877,12 +877,32 @@ fn test_compare_modal_query_deletion_resets_selection_to_top() {
 
     modal.handle_input(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 20, &[]);
     modal.handle_input(
-        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        KeyEvent::new(KeyCode::Backspace, KeyModifiers::ALT),
         20,
         &[],
     );
     assert!(matches!(
         modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
         Some(ModalResult::CompareSelect { reference: None })
+    ));
+
+    for ch in "feat/".chars() {
+        modal.handle_input(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+            20,
+            &[],
+        );
+    }
+    modal.handle_input(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE), 20, &[]);
+    modal.handle_input(
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        20,
+        &[],
+    );
+    assert!(matches!(
+        modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
+        Some(ModalResult::CompareSelect {
+            reference: Some(CommitReference::MergeBaseToWorkingTree { ref from })
+        }) if from.as_deref() == Some("feat/alpha")
     ));
 }

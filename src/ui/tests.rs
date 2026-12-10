@@ -247,6 +247,26 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
         .notice
         .as_ref()
         .is_some_and(|(m, _)| m.contains("full file")));
+
+    // Pressing s with no attached agent asks to export queued comments on exit.
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Confirm {
+                action: views::ConfirmAction::ExportQueuedOnExit,
+                ..
+            }
+        })
+    ));
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
+        LoopAction::Quit
+    ));
+    assert!(app.send_annotations_on_exit);
 }
 
 #[test]
