@@ -62,15 +62,15 @@ const SAMPLE_LIVE_PROMPT = `${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 {"repo
 test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded backtick fences, and passes through extra header lines", () => {
 	assert.equal(parseLumiereReviewPrompt("Fix the bug in src/main.rs"), undefined);
 	assert.equal(
-		parseLumiereReviewPrompt("Plain comment\n\n<!-- lumiere:v2 {\"repo\":\"/tmp\"} -->"),
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v2 {"repo":"/tmp"} -->`),
 		undefined,
 	);
 	assert.equal(
-		parseLumiereReviewPrompt("Header\n\nBody\n\n<!-- lumiere:v1 not-json -->"),
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 not-json -->`),
 		undefined,
 	);
 	assert.equal(
-		parseLumiereReviewPrompt("Header\n\nBody\n\n<!-- lumiere:v1 {\"repo\":\"\"} -->"),
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 {"repo":""} -->`),
 		undefined,
 	);
 	assert.equal(
