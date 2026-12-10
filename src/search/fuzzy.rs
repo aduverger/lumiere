@@ -93,7 +93,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_fuzzy_filter_indices_preserves_order_on_empty_and_ranks_matches() {
+    fn test_fuzzy_filter_preserves_empty_order_ranks_smart_case_and_multi_candidates() {
         let items = ["src/a_b_c.rs", "src/abc.rs", "src/xyz.rs"];
         assert_eq!(fuzzy_filter_indices(&items, "", |s| s), vec![0, 1, 2]);
         assert_eq!(fuzzy_filter_indices(&items, "abc", |s| s), vec![1, 0]);
@@ -101,16 +101,13 @@ mod tests {
             fuzzy_filter_indices(&items, "ABC", |s| s),
             Vec::<usize>::new()
         );
-    }
 
-    #[test]
-    fn test_fuzzy_filter_multi_uses_best_candidate_per_item() {
-        let items = [
+        let multi = [
             ("Working tree", Some("HEAD..-")),
             ("origin/main", Some("origin/main...-")),
             ("feat/search", Some("feat/search...-")),
         ];
-        let matched = fuzzy_filter_multi(&items, "head", |&(label, spec), visit| {
+        let matched = fuzzy_filter_multi(&multi, "head", |&(label, spec), visit| {
             visit(label);
             if let Some(spec) = spec {
                 visit(spec);

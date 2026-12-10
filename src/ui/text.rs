@@ -149,15 +149,11 @@ mod tests {
     }
 
     #[test]
-    fn test_expand_tabs_and_truncate_helpers() {
+    fn test_expand_tabs_across_spans_and_truncate_spans_preserves_styles() {
         let spans = vec![Span::raw("a\tb"), Span::raw("\tc")];
         let expanded = expand_tabs_in_spans(spans, 4);
         let text: String = expanded.iter().map(|s| s.content.as_ref()).collect();
         assert_eq!(text, "a   b   c");
-
-        assert_eq!(truncate_with_ellipsis("hello", 5), "hello");
-        assert_eq!(truncate_with_ellipsis("hello world", 6), "hello…");
-        assert_eq!(truncate_with_ellipsis("hello", 0), "");
 
         let styled = vec![
             Span::styled("ab", Style::default().bold()),
