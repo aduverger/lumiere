@@ -12,10 +12,6 @@ const TUI_CRATES: &[&str] = &[
 
 const VCS_CRATES: &[&str] = &["git2", "jj_lib"];
 
-const CORE_MODULES: &[&str] = &[
-    "vcs", "error", "diff", "review", "search", "session", "cli", "config",
-];
-
 const COMPOSITION_ROOTS: &[&str] = &["lib", "main"];
 
 /// Declared top-level module DAG: `(module, allowed crate:: dependencies)`.
@@ -328,12 +324,18 @@ fn find_matching_close(tokens: &[Token], open_idx: usize) -> usize {
     tokens.len()
 }
 
-fn attr_is_cfg_test(tokens: &[Token], hash_idx: usize) -> bool {
+fn attr_inner(tokens: &[Token], hash_idx: usize) -> Option<&[Token]> {
     if tokens.get(hash_idx + 1).map(|t| &t.kind) != Some(&TokenKind::LBracket) {
-        return false;
+        return None;
     }
     let end = find_matching_close(tokens, hash_idx + 1);
-    let inner = &tokens[(hash_idx + 2)..end.saturating_sub(1)];
+    Some(&tokens[(hash_idx + 2)..end.saturating_sub(1)])
+}
+
+fn attr_is_cfg_test(tokens: &[Token], hash_idx: usize) -> bool {
+    let Some(inner) = attr_inner(tokens, hash_idx) else {
+        return false;
+    };
     if !matches!(inner.first().map(|t| &t.kind), Some(TokenKind::Ident(s)) if s == "cfg") {
         return false;
     }
@@ -369,11 +371,9 @@ fn cfg_args_enable_test(args: &[Token]) -> bool {
 }
 
 fn attr_is_doc_hidden(tokens: &[Token], hash_idx: usize) -> bool {
-    if tokens.get(hash_idx + 1).map(|t| &t.kind) != Some(&TokenKind::LBracket) {
+    let Some(inner) = attr_inner(tokens, hash_idx) else {
         return false;
-    }
-    let end = find_matching_close(tokens, hash_idx + 1);
-    let inner = &tokens[(hash_idx + 2)..end.saturating_sub(1)];
+    };
     matches!(
         (
             inner.first().map(|t| &t.kind),
@@ -535,21 +535,25 @@ fn extract_references(tokens: &[Token]) -> Vec<ModuleRef> {
                 continue;
             }
             TokenKind::Ident(s) if s == "extern" && !preceded_by_path_sep => {
-                if matches!(
-                    (
-                        tokens.get(i + 1).map(|t| &t.kind),
-                        tokens.get(i + 2).map(|t| &t.kind),
-                    ),
-                    (Some(TokenKind::Ident(c)), Some(TokenKind::Ident(name))) if c == "crate"
-                ) {
-                    if let TokenKind::Ident(name) = &tokens[i + 2].kind {
+                if let (
+                    Some(Token {
+                        kind: TokenKind::Ident(c),
+                        ..
+                    }),
+                    Some(Token {
+                        kind: TokenKind::Ident(name),
+                        line,
+                    }),
+                ) = (tokens.get(i + 1), tokens.get(i + 2))
+                {
+                    if c == "crate" {
                         refs.push(ModuleRef {
                             segments: vec![name.clone()],
-                            line: tokens[i + 2].line,
+                            line: *line,
                         });
+                        i += 3;
+                        continue;
                     }
-                    i += 3;
-                    continue;
                 }
             }
             TokenKind::Ident(_) if !preceded_by_path_sep => {
@@ -638,25 +642,29 @@ fn extract_top_level_pub_mods(tokens: &[Token]) -> Vec<PubModDecl> {
                 i = find_matching_close(tokens, i + 1);
             }
             TokenKind::Ident(s) if depth == 0 && s == "pub" => {
-                if matches!(
-                    (
-                        tokens.get(i + 1).map(|t| &t.kind),
-                        tokens.get(i + 2).map(|t| &t.kind),
-                    ),
-                    (Some(TokenKind::Ident(m)), Some(TokenKind::Ident(_))) if m == "mod"
-                ) {
-                    if let TokenKind::Ident(name) = &tokens[i + 2].kind {
+                if let (
+                    Some(Token {
+                        kind: TokenKind::Ident(m),
+                        ..
+                    }),
+                    Some(Token {
+                        kind: TokenKind::Ident(name),
+                        ..
+                    }),
+                ) = (tokens.get(i + 1), tokens.get(i + 2))
+                {
+                    if m == "mod" {
                         decls.push(PubModDecl {
                             name: name.clone(),
                             line: tokens[i].line,
                             doc_hidden,
                             cfg_test,
                         });
+                        doc_hidden = false;
+                        cfg_test = false;
+                        i += 3;
+                        continue;
                     }
-                    doc_hidden = false;
-                    cfg_test = false;
-                    i += 3;
-                    continue;
                 }
                 doc_hidden = false;
                 cfg_test = false;
@@ -910,7 +918,7 @@ fn check_non_ui_file_containment(
     violations: &mut Vec<String>,
 ) {
     let file_module = module_path_for_file(src_root, file);
-    let is_core = CORE_MODULES.contains(&top);
+    let is_core = !COMPOSITION_ROOTS.contains(&top);
 
     for reference in extract_references(all_tokens) {
         if let Some(first) = reference.segments.first().map(String::as_str) {
