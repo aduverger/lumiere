@@ -134,9 +134,6 @@ function findSubcommandIndex(args: readonly string[]): number {
 			i += 1;
 			continue;
 		}
-		if (arg.startsWith("--config=") || arg.startsWith("--vcs=")) {
-			continue;
-		}
 		if (arg.startsWith("-")) {
 			continue;
 		}
