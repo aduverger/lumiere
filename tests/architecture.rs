@@ -470,16 +470,13 @@ fn parse_use_tree(
                 if path.len() == prefix.len() {
                     start_line = tokens[idx].line;
                 }
-                if seg == "self" {
+                if seg == "self" && !path.is_empty() {
                     idx += 1;
-                    if !path.is_empty() {
-                        out.push(ModuleRef {
-                            segments: path.clone(),
-                            line: start_line,
-                        });
-                    }
-                    idx = skip_optional_alias(tokens, idx);
-                    return idx;
+                    out.push(ModuleRef {
+                        segments: path.clone(),
+                        line: start_line,
+                    });
+                    return skip_optional_alias(tokens, idx);
                 }
                 path.push(seg.clone());
                 idx += 1;
@@ -1101,6 +1098,8 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
             ui::{self, App as MyApp},
         };
         use super::review::Thread;
+        use self::input::handle;
+        use self::{mouse::X};
         extern crate crossterm;
 
         #[cfg(test)]
@@ -1131,15 +1130,6 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
             use crate::vcs::GitBackend;
             use jj_lib::repo::Repo;
         }
-
-        pub mod leaked;
-        pub(crate) mod internal;
-        #[doc(hidden)]
-        pub mod bench_support {
-            pub mod inner_ignored {}
-        }
-        #[cfg(test)]
-        pub mod test_utils;
     "##;
 
     let all_tokens = tokenize(sample);
@@ -1182,17 +1172,37 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
     );
     assert_eq!(resolved, Some(vec!["review".into(), "Thread".into()]));
 
-    // Both `self::input::...` and bare `input::...` inside `src/ui/mod.rs` match `ui::input`.
-    let ui_forbidden: &[&[&str]] = &[&["ui", "input"]];
-    for segs in [&["self", "input", "handle"][..], &["input", "handle"][..]] {
-        let owned: Vec<String> = segs.iter().map(|s| (*s).to_string()).collect();
-        assert_eq!(
-            matching_forbidden_prefix(&["ui".into()], &owned, ui_forbidden),
-            Some(&["ui", "input"][..])
-        );
-    }
+    // `use self::input::handle;`, `use self::{mouse::X};`, and bare `input::handle` match `ui::{input, mouse}`.
+    let ui_forbidden: &[&[&str]] = &[&["ui", "input"], &["ui", "mouse"]];
+    let ui_matches: Vec<&[&str]> = paths
+        .iter()
+        .filter_map(|segs| matching_forbidden_prefix(&["ui".into()], segs, ui_forbidden))
+        .collect();
+    assert!(ui_matches.contains(&&["ui", "input"][..]));
+    assert!(ui_matches.contains(&&["ui", "mouse"][..]));
+    assert_eq!(
+        matching_forbidden_prefix(
+            &["ui".into()],
+            &["input".into(), "handle".into()],
+            ui_forbidden,
+        ),
+        Some(&["ui", "input"][..])
+    );
+}
 
-    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&all_tokens)
+#[test]
+fn pub_mod_scanner_classifies_visibility_attributes() {
+    let sample = r"
+        pub mod leaked;
+        pub(crate) mod internal;
+        #[doc(hidden)]
+        pub mod bench_support {
+            pub mod inner_ignored {}
+        }
+        #[cfg(test)]
+        pub mod test_utils;
+    ";
+    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&tokenize(sample))
         .into_iter()
         .map(|d| (d.name, d.doc_hidden, d.cfg_test))
         .collect();
