@@ -574,6 +574,10 @@ fn fetch_pr_file_contents_parallel(
                     },
                     Err(err) => {
                         first_error.get_or_insert(err);
+                        queue
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner)
+                            .clear();
                     }
                 }
                 done += 1;

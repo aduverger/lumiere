@@ -184,6 +184,10 @@ impl GitBackend {
     }
 }
 
+fn is_unborn_head(repo: &Repository) -> bool {
+    matches!(repo.head(), Err(e) if e.code() == ErrorCode::UnbornBranch)
+}
+
 fn compute_git_diff_stats(
     repo_root: &Path,
     from: &TreeRef,
@@ -201,6 +205,13 @@ fn compute_git_diff_stats(
     };
     let old_tree = match from {
         TreeRef::Empty => None,
+        TreeRef::Commit(rev)
+            if matches!(to, TreeRef::WorkingTree)
+                && rev.trim() == "HEAD"
+                && is_unborn_head(&repo) =>
+        {
+            None
+        }
         TreeRef::Commit(rev) => Some(tree_for(rev)?),
         TreeRef::WorkingTree => return None,
     };
@@ -386,6 +397,13 @@ impl VcsBackend for GitBackend {
     fn changed_files(&self, from: &TreeRef, to: &TreeRef) -> Result<Vec<ChangedFile>, VcsError> {
         let from_tree = match from {
             TreeRef::Empty => None,
+            TreeRef::Commit(from_rev)
+                if matches!(to, TreeRef::WorkingTree)
+                    && from_rev.trim() == "HEAD"
+                    && is_unborn_head(&self.repo) =>
+            {
+                None
+            }
             TreeRef::Commit(from_rev) => Some(self.resolve_tree(from_rev)?),
             TreeRef::WorkingTree => {
                 return Err(VcsError::InvalidRef(
@@ -693,6 +711,46 @@ mod tests {
             .changed_files(&head_ref(), &TreeRef::WorkingTree)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn test_unborn_head_working_tree_diff_and_stats() {
+        let dir = TempDir::new().expect("temp dir");
+        let p = dir.path();
+        git(p, &["init"]);
+        fs::write(p.join("staged.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        git(p, &["add", "staged.rs"]);
+        fs::write(p.join("untracked.rs"), "fn c() {}\n").unwrap();
+
+        let backend = GitBackend::new(p).expect("open unborn repo");
+        let mut files = backend
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
+            .unwrap();
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        assert_eq!(
+            files,
+            vec![
+                ChangedFile {
+                    path: "staged.rs".to_string(),
+                    status: FileStatus::Added,
+                },
+                ChangedFile {
+                    path: "untracked.rs".to_string(),
+                    status: FileStatus::Added,
+                },
+            ]
+        );
+        assert_eq!(
+            compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, None),
+            Some((3, 0))
+        );
+        assert!(matches!(
+            backend.changed_files(
+                &TreeRef::Commit("missing_ref".to_string()),
+                &TreeRef::WorkingTree
+            ),
+            Err(VcsError::InvalidRef(_))
+        ));
     }
 
     #[test]

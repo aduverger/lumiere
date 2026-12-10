@@ -14,7 +14,6 @@ use crate::diff::{DiffSide, FileDiff};
 pub enum AnnotationTarget {
     File,
     LineRange {
-        #[serde(alias = "panel")]
         side: DiffSide,
         start_line: usize,
         end_line: usize,
@@ -800,7 +799,7 @@ fn delta() -> Option<i32> {
     }
 
     #[test]
-    fn test_line_range_target_serializes_side_and_reads_legacy_panel_field() {
+    fn test_line_range_target_serializes_side() {
         let target = AnnotationTarget::LineRange {
             side: DiffSide::Old,
             start_line: 3,
@@ -811,16 +810,6 @@ fn delta() -> Option<i32> {
         assert_eq!(
             serde_json::from_str::<AnnotationTarget>(&json).unwrap(),
             target
-        );
-
-        let legacy_json = r#"{"kind":"line_range","panel":"new","start_line":10,"end_line":12}"#;
-        assert_eq!(
-            serde_json::from_str::<AnnotationTarget>(legacy_json).unwrap(),
-            AnnotationTarget::LineRange {
-                side: DiffSide::New,
-                start_line: 10,
-                end_line: 12,
-            }
         );
     }
 }

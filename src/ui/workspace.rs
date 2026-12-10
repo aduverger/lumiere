@@ -144,11 +144,12 @@ impl<'a> WorkspaceSession<'a> {
             return self.workspace.backend(index);
         }
 
+        self.workspace.backend(index)?.refresh();
+
         let (backend, mut next_state, next_reference, next_stacked) =
             match self.parked_states[index].take() {
                 Some(mut parked) => {
                     let backend = self.workspace.backend(index)?;
-                    backend.refresh();
                     let check_query =
                         repo_diff_query(&options.query, parked.reference.clone(), parked.stacked);
                     let next_target = resolve_review_target(Some(&check_query), None, backend);
