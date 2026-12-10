@@ -202,10 +202,10 @@ mod tests {
             .update(None, |review| review.threads.push(thread))
             .unwrap();
 
-        for (raw_author, expected) in [
-            (" claude-code ", "claude"),
-            ("grok-build", "grok"),
-            (" custom-bot ", "custom-bot"),
+        for (raw_author, expected, as_json) in [
+            (" claude-code ", "claude", false),
+            ("grok-build", "grok", true),
+            (" custom-bot ", "custom-bot", false),
         ] {
             let reply = ThreadAction::Reply {
                 thread_id: thread_id.clone(),
@@ -213,9 +213,14 @@ mod tests {
                 stdin: false,
                 repo: Some(root.to_path_buf()),
                 author: Some(raw_author.to_string()),
-                json: false,
+                json: as_json,
             };
-            run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
+            let output = run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
+            if as_json {
+                let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(parsed["id"], thread_id);
+                assert_eq!(parsed["comment"]["author_name"], expected);
+            }
         }
 
         let review = store.load().unwrap();

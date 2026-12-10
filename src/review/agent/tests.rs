@@ -6,6 +6,7 @@ use super::*;
 struct FakeHost {
     targets: Mutex<Vec<AgentTarget>>,
     sent: Mutex<Vec<(String, String)>>,
+    state_after_send: Mutex<Option<AgentState>>,
 }
 
 impl FakeHost {
@@ -13,6 +14,7 @@ impl FakeHost {
         Arc::new(Self {
             targets: Mutex::new(targets),
             sent: Mutex::new(Vec::new()),
+            state_after_send: Mutex::new(None),
         })
     }
 }
@@ -53,6 +55,17 @@ impl AgentHost for FakeHost {
             .lock()
             .unwrap()
             .push((id.to_string(), message.to_string()));
+        if let Some(next_state) = self.state_after_send.lock().unwrap().clone() {
+            if let Some(target) = self
+                .targets
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|target| target.id == id)
+            {
+                target.status.state = next_state;
+            }
+        }
         Ok(())
     }
 }
@@ -273,9 +286,9 @@ fn test_agent_link_connect_polls_attach_refresh_and_ignores_stale_target_refresh
     assert!(attached.candidates_changed);
     assert_eq!(link.attached_id(), Some("second"));
 
-    // Async refresh triggered after send_comments observes subsequent state transition.
-    host.targets.lock().unwrap()[0].status.state = AgentState::Working;
-    link.schedule_refresh();
+    // Async refresh triggered by send_comments observes subsequent state transition.
+    *host.state_after_send.lock().unwrap() = Some(AgentState::Working);
+    assert_eq!(link.send_comments("you: check?", false), Ok(()));
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut refreshed = AgentPollUpdate::default();
     while Instant::now() < deadline {
