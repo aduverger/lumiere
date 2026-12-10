@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 use ratatui::prelude::{Color, Span, Style};
 
 use crate::diff::highlight::{HighlightKind, HighlightSpan};
+use crate::review::agent::KnownAgent;
 
 static THEME: OnceLock<Theme> = OnceLock::new();
 
@@ -279,15 +280,15 @@ impl Theme {
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("agent") {
             return self.ui.added;
         }
-        match crate::review::agent::canonical_agent_name(trimmed) {
-            Some("pi") => self.ui.added,
-            Some("agy") => self.syntax.attribute,
-            Some("claude") => self.syntax.label,
-            Some("codex") => self.syntax.function_macro,
-            Some("opencode") => self.syntax.string,
-            Some("hermes") => self.syntax.keyword,
-            Some("grok") => self.syntax.number,
-            _ => {
+        match KnownAgent::from_name(trimmed) {
+            Some(KnownAgent::Pi) => self.ui.added,
+            Some(KnownAgent::Agy) => self.syntax.attribute,
+            Some(KnownAgent::Claude) => self.syntax.label,
+            Some(KnownAgent::Codex) => self.syntax.function_macro,
+            Some(KnownAgent::OpenCode) => self.syntax.string,
+            Some(KnownAgent::Hermes) => self.syntax.keyword,
+            Some(KnownAgent::Grok) => self.syntax.number,
+            None => {
                 let palette = [
                     self.ui.added,
                     self.syntax.function,

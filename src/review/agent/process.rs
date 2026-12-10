@@ -6,41 +6,69 @@ use std::process::Command;
 
 use super::{run_cli_output, CLI_TIMEOUT};
 
-// (alias, canonical_name, match_as_package_dir)
-const KNOWN_AGENTS: &[(&str, &str, bool)] = &[
-    ("pi", "pi", false),
-    ("pi-coding-agent", "pi", true),
-    ("claude", "claude", false),
-    ("claude-code", "claude", true),
-    ("agy", "agy", false),
-    ("antigravity", "agy", true),
-    ("codex", "codex", true),
-    ("opencode", "opencode", true),
-    ("hermes", "hermes", true),
-    ("grok", "grok", false),
-    ("grok-build", "grok", true),
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KnownAgent {
+    Pi,
+    Claude,
+    Agy,
+    Codex,
+    OpenCode,
+    Hermes,
+    Grok,
+}
+
+// (alias, variant, match_as_package_dir)
+const KNOWN_AGENTS: &[(&str, KnownAgent, bool)] = &[
+    ("pi", KnownAgent::Pi, false),
+    ("pi-coding-agent", KnownAgent::Pi, true),
+    ("claude", KnownAgent::Claude, false),
+    ("claude-code", KnownAgent::Claude, true),
+    ("agy", KnownAgent::Agy, false),
+    ("antigravity", KnownAgent::Agy, true),
+    ("codex", KnownAgent::Codex, true),
+    ("opencode", KnownAgent::OpenCode, true),
+    ("hermes", KnownAgent::Hermes, true),
+    ("grok", KnownAgent::Grok, false),
+    ("grok-build", KnownAgent::Grok, true),
 ];
 
-pub(super) fn is_known_agent(app: &str) -> bool {
-    KNOWN_AGENTS.iter().any(|(alias, _, _)| *alias == app)
+impl KnownAgent {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pi => "pi",
+            Self::Claude => "claude",
+            Self::Agy => "agy",
+            Self::Codex => "codex",
+            Self::OpenCode => "opencode",
+            Self::Hermes => "hermes",
+            Self::Grok => "grok",
+        }
+    }
+
+    pub fn parse_alias(raw: &str) -> Option<Self> {
+        let lowered = raw.trim().to_ascii_lowercase();
+        KNOWN_AGENTS
+            .iter()
+            .find_map(|(alias, agent, _)| (*alias == lowered).then_some(*agent))
+    }
+
+    pub fn from_name(raw: &str) -> Option<Self> {
+        let base = executable_basename(raw);
+        KNOWN_AGENTS
+            .iter()
+            .find_map(|(alias, agent, _)| (*alias == base).then_some(*agent))
+    }
+
+    fn from_package_dir(component: &str) -> Option<Self> {
+        let lowered = component.to_ascii_lowercase();
+        KNOWN_AGENTS
+            .iter()
+            .find_map(|(alias, agent, as_dir)| (*as_dir && *alias == lowered).then_some(*agent))
+    }
 }
 
-pub(super) fn canonical_agent_name(raw: &str) -> Option<&'static str> {
-    let base = executable_basename(raw);
-    KNOWN_AGENTS
-        .iter()
-        .find_map(|(alias, canonical, _)| (*alias == base).then_some(*canonical))
-}
-
-pub(super) fn detect_calling_agent() -> Option<&'static str> {
+pub fn detect_calling_agent() -> Option<KnownAgent> {
     ProcessSnapshot::capture().ancestor_agent(std::process::id())
-}
-
-fn canonical_package_dir_name(component: &str) -> Option<&'static str> {
-    let lowered = component.to_ascii_lowercase();
-    KNOWN_AGENTS
-        .iter()
-        .find_map(|(alias, canonical, as_dir)| (*as_dir && *alias == lowered).then_some(*canonical))
 }
 
 fn executable_basename(token: &str) -> String {
@@ -105,8 +133,8 @@ fn is_generic_entrypoint(base: &str) -> bool {
     )
 }
 
-fn agent_from_script_path(token: &str) -> Option<&'static str> {
-    if let Some(agent) = canonical_agent_name(token) {
+fn agent_from_script_path(token: &str) -> Option<KnownAgent> {
+    if let Some(agent) = KnownAgent::from_name(token) {
         return Some(agent);
     }
     let base = executable_basename(token);
@@ -121,7 +149,7 @@ fn agent_from_script_path(token: &str) -> Option<&'static str> {
             component
                 .as_os_str()
                 .to_str()
-                .and_then(canonical_package_dir_name)
+                .and_then(KnownAgent::from_package_dir)
         })
 }
 
@@ -145,9 +173,9 @@ fn skip_env_prefix<'a>(argv: &'a [&'a str]) -> &'a [&'a str] {
     &[]
 }
 
-pub(super) fn agent_from_argv(argv: &[&str]) -> Option<&'static str> {
+pub(super) fn agent_from_argv(argv: &[&str]) -> Option<KnownAgent> {
     let first = *argv.first()?;
-    if let Some(agent) = canonical_agent_name(first) {
+    if let Some(agent) = KnownAgent::from_name(first) {
         return Some(agent);
     }
 
@@ -168,7 +196,7 @@ pub(super) fn agent_from_argv(argv: &[&str]) -> Option<&'static str> {
         if token == "-m" && base.starts_with("python") {
             return argv
                 .get(index + 1)
-                .and_then(|module| canonical_agent_name(module));
+                .and_then(|module| KnownAgent::from_name(module));
         }
         if matches!(
             token,
@@ -193,7 +221,7 @@ pub(super) fn agent_from_argv(argv: &[&str]) -> Option<&'static str> {
     None
 }
 
-pub(super) fn agent_from_cmdline(cmdline: &str) -> Option<&'static str> {
+pub(super) fn agent_from_cmdline(cmdline: &str) -> Option<KnownAgent> {
     let tokens: Vec<&str> = cmdline.split_whitespace().collect();
     agent_from_argv(&tokens)
 }
@@ -243,7 +271,7 @@ impl ProcessSnapshot {
         &self,
         pane_pid: Option<u32>,
         pane_tty: Option<&str>,
-    ) -> Option<&'static str> {
+    ) -> Option<KnownAgent> {
         self.foreground_agent_with_pid(pane_pid, pane_tty)
             .map(|(app, _)| app)
     }
@@ -252,7 +280,7 @@ impl ProcessSnapshot {
         &self,
         pane_pid: Option<u32>,
         pane_tty: Option<&str>,
-    ) -> Option<(&'static str, u32)> {
+    ) -> Option<(KnownAgent, u32)> {
         let target_tty = pane_tty.and_then(normalize_tty);
         let descendants = if target_tty.is_none() {
             pane_pid.map(|root| self.descendant_pids(root))
@@ -279,7 +307,7 @@ impl ProcessSnapshot {
         None
     }
 
-    pub fn ancestor_agent(&self, start_pid: u32) -> Option<&'static str> {
+    pub fn ancestor_agent(&self, start_pid: u32) -> Option<KnownAgent> {
         let by_pid: HashMap<u32, &ProcessEntry> = self
             .entries
             .iter()
@@ -392,32 +420,44 @@ mod tests {
 
     #[test]
     fn test_agent_from_cmdline_handles_native_runtime_wrappers_and_rejects_noise() {
-        assert_eq!(agent_from_cmdline("claude --resume"), Some("claude"));
-        assert_eq!(agent_from_cmdline("/opt/homebrew/bin/codex"), Some("codex"));
+        assert_eq!(
+            agent_from_cmdline("claude --resume"),
+            Some(KnownAgent::Claude)
+        );
+        assert_eq!(
+            agent_from_cmdline("/opt/homebrew/bin/codex"),
+            Some(KnownAgent::Codex)
+        );
         assert_eq!(
             agent_from_cmdline("node /usr/local/bin/pi --model opus"),
-            Some("pi")
+            Some(KnownAgent::Pi)
         );
         assert_eq!(
             agent_from_cmdline(
                 "node --enable-source-maps /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"
             ),
-            Some("claude")
+            Some(KnownAgent::Claude)
         );
         assert_eq!(
             agent_from_cmdline(
                 "node /home/u/.local/share/mise/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
             ),
-            Some("pi")
+            Some(KnownAgent::Pi)
         );
         assert_eq!(
             agent_from_cmdline("env NODE_ENV=production node /usr/local/bin/claude"),
-            Some("claude")
+            Some(KnownAgent::Claude)
         );
-        assert_eq!(agent_from_cmdline("python3 -m hermes"), Some("hermes"));
-        assert_eq!(agent_from_cmdline("grok-build --resume"), Some("grok"));
+        assert_eq!(
+            agent_from_cmdline("python3 -m hermes"),
+            Some(KnownAgent::Hermes)
+        );
+        assert_eq!(
+            agent_from_cmdline("grok-build --resume"),
+            Some(KnownAgent::Grok)
+        );
         assert_eq!(agent_from_cmdline("npx @foo/bar"), None);
-        assert_eq!(agent_from_cmdline("npx claude"), Some("claude"));
+        assert_eq!(agent_from_cmdline("npx claude"), Some(KnownAgent::Claude));
 
         // Non-wrapper commands and bare shells must never false-positive.
         assert_eq!(agent_from_cmdline("-zsh"), None);
@@ -459,11 +499,11 @@ mod tests {
         // Linux pts/2: foreground node-wrapped pi alongside child subprocess.
         assert_eq!(
             snapshot.foreground_agent_with_pid(Some(100), Some("/dev/pts/2")),
-            Some(("pi", 120))
+            Some((KnownAgent::Pi, 120))
         );
         assert_eq!(
             snapshot.foreground_agent(Some(100), Some("/dev/pts/2")),
-            Some("pi")
+            Some(KnownAgent::Pi)
         );
         // Linux pts/3: suspended claude (no `+`), foreground is bash -> None.
         assert_eq!(
@@ -473,11 +513,11 @@ mod tests {
         // macOS ttys004: foreground native codex.
         assert_eq!(
             snapshot.foreground_agent_with_pid(Some(300), Some("/dev/ttys004")),
-            Some(("codex", 310))
+            Some((KnownAgent::Codex, 310))
         );
         assert_eq!(
             snapshot.foreground_agent(Some(300), Some("/dev/ttys004")),
-            Some("codex")
+            Some(KnownAgent::Codex)
         );
         // macOS ttys005: bare zsh in foreground, background claude on `??` -> None.
         assert_eq!(
@@ -485,11 +525,14 @@ mod tests {
             None
         );
         // Fallback by PID tree when TTY is absent.
-        assert_eq!(snapshot.foreground_agent(Some(300), None), Some("codex"));
+        assert_eq!(
+            snapshot.foreground_agent(Some(300), None),
+            Some(KnownAgent::Codex)
+        );
         assert_eq!(snapshot.foreground_agent(Some(200), None), None);
 
         // Ancestor walk detects the calling harness through intermediate shells.
-        assert_eq!(snapshot.ancestor_agent(121), Some("pi"));
+        assert_eq!(snapshot.ancestor_agent(121), Some(KnownAgent::Pi));
         assert_eq!(snapshot.ancestor_agent(410), None);
         assert_eq!(snapshot.ancestor_agent(999), None);
 
@@ -504,18 +547,25 @@ mod tests {
   50     50 pts/1    S    self-cycle
 ",
         );
-        assert_eq!(nested.ancestor_agent(11), Some("claude"));
-        assert_eq!(nested.ancestor_agent(40), Some("agy"));
+        assert_eq!(nested.ancestor_agent(11), Some(KnownAgent::Claude));
+        assert_eq!(nested.ancestor_agent(40), Some(KnownAgent::Agy));
         assert_eq!(nested.ancestor_agent(50), None);
     }
 
     #[test]
     fn test_known_agent_registry_and_lsof_cwd_parsing() {
-        assert!(is_known_agent("pi"));
-        assert!(is_known_agent("pi-coding-agent"));
-        assert!(is_known_agent("claude-code"));
-        assert!(!is_known_agent("/usr/bin/pi"));
-        assert!(!is_known_agent("cargo"));
+        assert_eq!(KnownAgent::parse_alias("pi"), Some(KnownAgent::Pi));
+        assert_eq!(
+            KnownAgent::parse_alias(" Pi-Coding-Agent "),
+            Some(KnownAgent::Pi)
+        );
+        assert_eq!(
+            KnownAgent::parse_alias("claude-code"),
+            Some(KnownAgent::Claude)
+        );
+        assert_eq!(KnownAgent::parse_alias("/usr/bin/pi"), None);
+        assert_eq!(KnownAgent::parse_alias("cargo"), None);
+        assert_eq!(KnownAgent::from_name("/usr/bin/pi"), Some(KnownAgent::Pi));
 
         let lsof_output = "\
 p210

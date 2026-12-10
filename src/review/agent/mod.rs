@@ -1,15 +1,15 @@
-//! Host-agnostic coding agent integration: `AgentHost` abstraction, non-blocking
-//! background discovery/polling via `AgentWorker`, and safe message delivery.
+//! Host-agnostic coding agent integration: `AgentHost` abstraction, background
+//! discovery/polling, and safe message delivery behind the `AgentLink` facade.
 
-pub mod cmux;
-pub mod herdr;
-pub mod herdr_core;
-pub mod iterm2;
-pub mod kitty;
+mod cmux;
+mod herdr;
+mod herdr_core;
+mod iterm2;
+mod kitty;
 mod process;
-pub mod rex;
-pub mod tmux;
-pub mod zellij;
+mod rex;
+mod tmux;
+mod zellij;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -23,25 +23,14 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::thread::EARLIER_COMMENTS_LABEL;
+pub use process::{detect_calling_agent, KnownAgent};
 
 pub(super) const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(10);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
 pub(super) const TARGET_ID_SEP: char = '\x1f';
 
 const PROGRAM_NAME: &str = "lumiere";
-
-pub fn is_known_agent(app: &str) -> bool {
-    process::is_known_agent(app)
-}
-
-pub fn canonical_agent_name(raw: &str) -> Option<&'static str> {
-    process::canonical_agent_name(raw)
-}
-
-pub fn detect_calling_agent() -> Option<&'static str> {
-    process::detect_calling_agent()
-}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AgentState {
@@ -57,14 +46,15 @@ pub enum AgentState {
 
 impl AgentState {
     pub fn parse(raw: &str) -> Self {
-        match raw {
-            "" => Self::Unknown,
+        let normalized = raw.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "" | "unknown" => Self::Unknown,
             "idle" => Self::Idle,
             "working" => Self::Working,
             "blocked" => Self::Blocked,
             "done" => Self::Done,
             "error" => Self::Error,
-            other => Self::Other(other.to_string()),
+            _ => Self::Other(normalized),
         }
     }
 
@@ -83,6 +73,16 @@ impl AgentState {
     pub fn is_blocked(&self) -> bool {
         matches!(self, Self::Blocked)
     }
+
+    pub(super) fn urgency(&self) -> u8 {
+        match self {
+            Self::Blocked => 4,
+            Self::Error => 3,
+            Self::Done => 2,
+            Self::Working => 1,
+            Self::Idle | Self::Other(_) | Self::Unknown => 0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -94,13 +94,67 @@ pub struct AgentStatus {
 impl AgentStatus {
     pub fn new(app: impl Into<String>, state: AgentState) -> Self {
         let raw = app.into();
-        let app = canonical_agent_name(&raw).map_or(raw, str::to_string);
+        let app = KnownAgent::from_name(&raw).map_or(raw, |agent| agent.as_str().to_string());
         Self { app, state }
     }
 
-    pub fn unknown(app: impl Into<String>) -> Self {
-        Self::new(app, AgentState::Unknown)
+    pub fn known(agent: KnownAgent, state: AgentState) -> Self {
+        Self {
+            app: agent.as_str().to_string(),
+            state,
+        }
     }
+
+    pub(super) fn unknown_known(agent: KnownAgent) -> Self {
+        Self::known(agent, AgentState::Unknown)
+    }
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum OscOwnership {
+    ConfirmedForegroundProcess,
+    ForegroundAgent(KnownAgent),
+    NonShellForeground,
+}
+
+pub(super) fn match_osc_record(
+    app: &str,
+    state_raw: &str,
+    ownership: OscOwnership,
+) -> Option<AgentStatus> {
+    let app_trimmed = app.trim();
+    let state = AgentState::parse(state_raw);
+    match ownership {
+        OscOwnership::ConfirmedForegroundProcess => {
+            let agent = KnownAgent::parse_alias(app_trimmed)?;
+            Some(AgentStatus::known(agent, state))
+        }
+        OscOwnership::ForegroundAgent(fg_agent) => {
+            if app_trimmed.is_empty() || KnownAgent::parse_alias(app_trimmed) == Some(fg_agent) {
+                Some(AgentStatus::known(fg_agent, state))
+            } else {
+                None
+            }
+        }
+        OscOwnership::NonShellForeground => {
+            if matches!(
+                state,
+                AgentState::Done | AgentState::Error | AgentState::Unknown
+            ) {
+                return None;
+            }
+            let agent = KnownAgent::parse_alias(app_trimmed)?;
+            Some(AgentStatus::known(agent, state))
+        }
+    }
+}
+
+pub(super) fn rank_targets<K: Ord>(
+    items: impl IntoIterator<Item = (K, AgentTarget)>,
+) -> Vec<AgentTarget> {
+    let mut ranked: Vec<(K, AgentTarget)> = items.into_iter().collect();
+    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.into_iter().map(|(_, target)| target).collect()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -133,7 +187,7 @@ impl AgentTarget {
 /// How a live agent's working directory matches a review scope.
 /// Ordered by priority so `Direct` outranks `ParentWorkspace`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum ScopeMatch {
+enum ScopeMatch {
     ParentWorkspace,
     Direct,
 }
@@ -185,7 +239,7 @@ impl ReviewScope {
         }
     }
 
-    pub fn match_cwd(&self, cwd: &Path) -> Option<ScopeMatch> {
+    fn match_cwd(&self, cwd: &Path) -> Option<ScopeMatch> {
         if cwd.as_os_str().is_empty() {
             return None;
         }
@@ -239,7 +293,7 @@ pub trait AgentHost: Send + Sync {
     /// parent-workspace matches and each tier ordered most-recent or highest-priority first.
     fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget>;
 
-    /// Resolves an explicit CLI `--agent-target` / `--agent-block` hint into a live target.
+    /// Resolves an explicit CLI `--agent-target` hint into a live target.
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget>;
 
     /// Re-queries a previously discovered target by opaque `id`; returns `None` if gone.
@@ -277,7 +331,7 @@ pub enum AgentHostKind {
     None,
 }
 
-pub struct NoopHost;
+struct NoopHost;
 
 impl AgentHost for NoopHost {
     fn name(&self) -> &'static str {
@@ -576,6 +630,10 @@ fn lumiere_command() -> String {
     }
 }
 
+fn shell_single_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 fn command_for(executable: &Path, path_variable: Option<&std::ffi::OsStr>) -> String {
     let first_on_path = path_variable
         .into_iter()
@@ -591,7 +649,7 @@ fn command_for(executable: &Path, path_variable: Option<&std::ffi::OsStr>) -> St
     if first_on_path.as_ref().is_some_and(is_the_executable) {
         PROGRAM_NAME.to_string()
     } else {
-        format!("'{}'", executable.display())
+        shell_single_quote(&executable.display().to_string())
     }
 }
 
@@ -599,33 +657,36 @@ fn author_flag(author: Option<&str>) -> String {
     let Some(raw) = author.map(str::trim).filter(|value| !value.is_empty()) else {
         return String::new();
     };
-    let name = canonical_agent_name(raw).unwrap_or(raw);
+    let name = KnownAgent::from_name(raw).map_or(raw, |agent| agent.as_str());
     let safe_bare = name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'));
     if safe_bare {
         format!(" --author {name}")
     } else {
-        let escaped = name.replace('\'', "'\\''");
-        format!(" --author '{escaped}'")
+        format!(" --author {}", shell_single_quote(name))
     }
 }
 
-fn message_for_agent(review_path: &Path, comments: &str, author: Option<&str>) -> String {
+fn message_for_agent(
+    review_path: &Path,
+    comments: &str,
+    author: Option<&str>,
+    has_earlier_comments: bool,
+) -> String {
     let lumiere = lumiere_command();
-    let path = review_path.display();
+    let quoted_path = shell_single_quote(&review_path.display().to_string());
     let author_arg = author_flag(author);
-    let continues_a_thread = comments
-        .lines()
-        .any(|line| line.starts_with("## Thread ") && line.contains(EARLIER_COMMENTS_LABEL));
-    let earlier_comments = if continues_a_thread {
-        format!(" Earlier comments of a thread: {lumiere} thread show <thread-id> --repo '{path}'")
+    let earlier_comments = if has_earlier_comments {
+        format!(
+            " Earlier comments of a thread: {lumiere} thread show <thread-id> --repo {quoted_path}"
+        )
     } else {
         String::new()
     };
     let message = format!(
         "Lumiere review comments. Answer each thread below with:\n\
-         {lumiere} thread reply <thread-id> --repo '{path}'{author_arg} --body '<reply>'\n\
+         {lumiere} thread reply <thread-id> --repo {quoted_path}{author_arg} --body '<reply>'\n\
          Reply ONLY via that command (whether you agree and what you would change). \
          Do not answer or summarize in chat; at most write \"Replied.\" \
          Edit code only after I approve in that thread.\
@@ -639,42 +700,91 @@ fn message_for_agent(review_path: &Path, comments: &str, author: Option<&str>) -
         .collect()
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct AgentPollUpdate {
+    pub status_changed: bool,
+    pub candidates_changed: bool,
+}
+
 pub struct AgentLink {
     host: Arc<dyn AgentHost>,
+    scope: ReviewScope,
+    worker: Option<AgentWorker>,
     target: Option<AgentTarget>,
     candidates: Vec<AgentTarget>,
     review_path: PathBuf,
     searched: bool,
     user_selected: bool,
+    refreshed_at: Instant,
+    refreshes_in_flight: usize,
 }
 
 impl AgentLink {
-    pub fn new(host: Arc<dyn AgentHost>, review_path: PathBuf) -> Self {
+    fn from_parts(
+        host: Arc<dyn AgentHost>,
+        scope: ReviewScope,
+        review_path: PathBuf,
+        worker: Option<AgentWorker>,
+    ) -> Self {
         Self {
             host,
+            scope,
+            worker,
             target: None,
             candidates: Vec::new(),
             review_path,
             searched: false,
             user_selected: false,
+            refreshed_at: Instant::now(),
+            refreshes_in_flight: 0,
         }
+    }
+
+    pub fn connect(
+        host: Arc<dyn AgentHost>,
+        scope: ReviewScope,
+        review_path: PathBuf,
+        target_hint: Option<String>,
+    ) -> Self {
+        let worker = AgentWorker::spawn(Arc::clone(&host));
+        worker.request(AgentRequest::Attach {
+            target: target_hint,
+            scope: scope.clone(),
+        });
+        Self::from_parts(host, scope, review_path, Some(worker))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn new_with_worker(
+        host: Arc<dyn AgentHost>,
+        scope: ReviewScope,
+        review_path: PathBuf,
+    ) -> Self {
+        let worker = AgentWorker::spawn(Arc::clone(&host));
+        Self::from_parts(host, scope, review_path, Some(worker))
+    }
+
+    #[cfg(test)]
+    fn new(host: Arc<dyn AgentHost>, review_path: PathBuf) -> Self {
+        Self::from_parts(host, ReviewScope::default(), review_path, None)
     }
 
     pub fn host_name(&self) -> &'static str {
         self.host.name()
     }
 
-    pub fn has_searched(&self) -> bool {
+    #[cfg(test)]
+    fn has_searched(&self) -> bool {
         self.searched
     }
 
     #[cfg(test)]
-    pub fn attach(&mut self, target_hint: Option<&str>, scope: &ReviewScope) {
+    fn attach(&mut self, target_hint: Option<&str>, scope: &ReviewScope) {
         let candidates = discover_initial_candidates(self.host.as_ref(), target_hint, scope);
         self.apply_attached(candidates);
     }
 
-    pub fn apply_attached(&mut self, candidates: Vec<AgentTarget>) {
+    pub(crate) fn apply_attached(&mut self, candidates: Vec<AgentTarget>) {
         if !self.user_selected {
             self.target = candidates.first().cloned();
         }
@@ -694,7 +804,7 @@ impl AgentLink {
         &self.candidates
     }
 
-    pub fn apply_candidates(&mut self, candidates: Vec<AgentTarget>) {
+    pub(crate) fn apply_candidates(&mut self, candidates: Vec<AgentTarget>) {
         self.candidates = candidates;
         self.searched = true;
     }
@@ -719,7 +829,57 @@ impl AgentLink {
         }
     }
 
-    pub fn refresh(&mut self) {
+    pub fn request_candidates(&self) {
+        if let Some(worker) = &self.worker {
+            worker.request(AgentRequest::FindCandidates {
+                scope: self.scope.clone(),
+            });
+        }
+    }
+
+    pub fn poll(&mut self) -> AgentPollUpdate {
+        let mut update = AgentPollUpdate::default();
+        while let Some(response) = self.worker.as_ref().and_then(AgentWorker::try_recv) {
+            match response {
+                AgentResponse::Attached(candidates) => {
+                    self.apply_attached(candidates);
+                    self.refreshed_at = Instant::now();
+                    update.status_changed = true;
+                    update.candidates_changed = true;
+                }
+                AgentResponse::Refreshed { id, status } => {
+                    self.refreshes_in_flight = self.refreshes_in_flight.saturating_sub(1);
+                    if self.apply_refresh(&id, status) {
+                        update.status_changed = true;
+                    }
+                }
+                AgentResponse::Candidates(candidates) => {
+                    self.apply_candidates(candidates);
+                    update.candidates_changed = true;
+                }
+            }
+        }
+
+        if self.searched
+            && self.refreshes_in_flight == 0
+            && self.refreshed_at.elapsed() > REFRESH_INTERVAL
+        {
+            self.schedule_refresh();
+        }
+        update
+    }
+
+    fn schedule_refresh(&mut self) {
+        if let Some(id) = self.attached_id().map(str::to_string) {
+            if let Some(worker) = &self.worker {
+                worker.request(AgentRequest::Refresh { id });
+                self.refreshes_in_flight += 1;
+            }
+        }
+        self.refreshed_at = Instant::now();
+    }
+
+    fn refresh(&mut self) {
         let Some(id) = self.target.as_ref().map(|target| target.id.clone()) else {
             return;
         };
@@ -729,7 +889,7 @@ impl AgentLink {
 
     /// Applies an asynchronous refresh only if the same target is still attached.
     /// Returns true if the visible state changed.
-    pub fn apply_refresh(&mut self, id: &str, status: Option<AgentStatus>) -> bool {
+    fn apply_refresh(&mut self, id: &str, status: Option<AgentStatus>) -> bool {
         let Some(target) = &mut self.target else {
             return false;
         };
@@ -750,7 +910,11 @@ impl AgentLink {
     }
 
     /// Re-inspects the target live before pasting so we never type into a shell or blocked prompt.
-    pub fn send_comments(&mut self, comments: &str) -> Result<(), String> {
+    pub fn send_comments(
+        &mut self,
+        comments: &str,
+        has_earlier_comments: bool,
+    ) -> Result<(), String> {
         let Some(agent) = self.target.as_ref().map(|target| target.status.app.clone()) else {
             return Err("no agent attached".to_string());
         };
@@ -765,12 +929,15 @@ impl AgentLink {
             &self.review_path,
             comments,
             Some(target.status.app.as_str()),
+            has_earlier_comments,
         );
-        self.host.send_message(&target.id, &message)
+        self.host.send_message(&target.id, &message)?;
+        self.schedule_refresh();
+        Ok(())
     }
 }
 
-pub enum AgentRequest {
+enum AgentRequest {
     Attach {
         target: Option<String>,
         scope: ReviewScope,
@@ -783,7 +950,7 @@ pub enum AgentRequest {
     },
 }
 
-pub enum AgentResponse {
+enum AgentResponse {
     Attached(Vec<AgentTarget>),
     Refreshed {
         id: String,
@@ -794,13 +961,13 @@ pub enum AgentResponse {
 
 /// Runs host discovery and status polling off the UI thread so startup and periodic
 /// refreshes never stall keyboard input.
-pub struct AgentWorker {
+struct AgentWorker {
     tx: Sender<AgentRequest>,
     rx: Receiver<AgentResponse>,
 }
 
 impl AgentWorker {
-    pub fn spawn(host: Arc<dyn AgentHost>) -> Self {
+    fn spawn(host: Arc<dyn AgentHost>) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<AgentRequest>();
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
@@ -830,11 +997,11 @@ impl AgentWorker {
         }
     }
 
-    pub fn request(&self, req: AgentRequest) {
+    fn request(&self, req: AgentRequest) {
         let _ = self.tx.send(req);
     }
 
-    pub fn try_recv(&self) -> Option<AgentResponse> {
+    fn try_recv(&self) -> Option<AgentResponse> {
         self.rx.try_recv().ok()
     }
 }

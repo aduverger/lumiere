@@ -2,16 +2,16 @@
 //! hybrid OSC 7501 `program_status` + native `foreground_processes[].cmdline` detection,
 //! and bracketed-paste delivery via `send-text --stdin`.
 
-use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde_json::Value;
 
-use super::process::{agent_from_argv, canonical_agent_name, is_interactive_shell};
+use super::process::{agent_from_argv, is_interactive_shell};
 use super::{
-    bracketed_paste, is_known_agent, join_location, json_str, run_cli_json, run_cli_text,
-    AgentHost, AgentState, AgentStatus, AgentTarget, EnvOverride, ReviewScope,
+    bracketed_paste, join_location, json_str, match_osc_record, rank_targets, run_cli_json,
+    run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride, KnownAgent, OscOwnership,
+    ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -51,7 +51,7 @@ trait KittyTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct KittyCli;
+pub(super) struct KittyCli;
 
 impl KittyCli {
     fn listen_on() -> Option<String> {
@@ -184,7 +184,7 @@ fn windows_from_json(value: &Value) -> Vec<KittyWindow> {
     windows
 }
 
-fn foreground_agent(window: &KittyWindow) -> Option<(&'static str, Option<&Path>)> {
+fn foreground_agent(window: &KittyWindow) -> Option<(KnownAgent, Option<&Path>)> {
     window.foreground_processes.iter().find_map(|proc| {
         let argv: Vec<&str> = proc.cmdline.iter().map(String::as_str).collect();
         let app = agent_from_argv(&argv)?;
@@ -201,65 +201,32 @@ fn has_non_shell_foreground_process(window: &KittyWindow) -> bool {
     })
 }
 
-fn status_urgency(state: &AgentState) -> u8 {
-    match state {
-        AgentState::Blocked => 4,
-        AgentState::Error => 3,
-        AgentState::Done => 2,
-        AgentState::Working => 1,
-        AgentState::Idle | AgentState::Other(_) | AgentState::Unknown => 0,
-    }
-}
-
-fn best_program_status(window: &KittyWindow, fg_app: Option<&'static str>) -> Option<AgentStatus> {
+fn best_program_status(window: &KittyWindow, fg_agent: Option<KnownAgent>) -> Option<AgentStatus> {
+    let ownership = fg_agent.map_or(
+        OscOwnership::NonShellForeground,
+        OscOwnership::ForegroundAgent,
+    );
     window
         .program_status
         .iter()
         .enumerate()
         .filter_map(|(index, record)| {
-            let raw_app = record.app.trim();
-            let state = AgentState::parse(&record.state.trim().to_ascii_lowercase());
-            let resolved_app = match fg_app {
-                Some(fg_name) => {
-                    if raw_app.is_empty() {
-                        fg_name
-                    } else if canonical_agent_name(raw_app) == Some(fg_name) {
-                        raw_app
-                    } else {
-                        return None;
-                    }
-                }
-                None => {
-                    // Kitty retains `done` / `error` OSC 7501 records until the user views the
-                    // window, so filter unseen terminal states before ranking when no foreground
-                    // process directly names an agent.
-                    if raw_app.is_empty()
-                        || !is_known_agent(raw_app)
-                        || matches!(
-                            state,
-                            AgentState::Done | AgentState::Error | AgentState::Unknown
-                        )
-                    {
-                        return None;
-                    }
-                    raw_app
-                }
-            };
-            Some(((status_urgency(&state), index), resolved_app, state))
+            let status = match_osc_record(&record.app, &record.state, ownership)?;
+            Some(((status.state.urgency(), index), status))
         })
-        .max_by_key(|(rank, _, _)| *rank)
-        .map(|(_, app, state)| AgentStatus::new(app, state))
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, status)| status)
 }
 
 fn running_agent(window: &KittyWindow) -> Option<AgentStatus> {
-    let fg_app = foreground_agent(window).map(|(app, _)| app);
-    if !window.at_prompt && (fg_app.is_some() || has_non_shell_foreground_process(window)) {
-        if let Some(status) = best_program_status(window, fg_app) {
+    let fg_agent = foreground_agent(window).map(|(app, _)| app);
+    if !window.at_prompt && (fg_agent.is_some() || has_non_shell_foreground_process(window)) {
+        if let Some(status) = best_program_status(window, fg_agent) {
             return Some(status);
         }
     }
-    let app = fg_app?;
-    Some(AgentStatus::unknown(app))
+    let agent = fg_agent?;
+    Some(AgentStatus::unknown_known(agent))
 }
 
 fn effective_cwd(window: &KittyWindow) -> PathBuf {
@@ -297,13 +264,13 @@ fn to_target(window: &KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
     })
 }
 
-pub struct KittyHost<T = KittyCli> {
+pub(super) struct KittyHost<T = KittyCli> {
     transport: T,
     current_window_id: EnvOverride,
 }
 
 impl KittyHost<KittyCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: KittyCli,
             current_window_id: EnvOverride::Env("KITTY_WINDOW_ID"),
@@ -361,8 +328,7 @@ impl<T: KittyTransport> AgentHost for KittyHost<T> {
                 ranked.push((rank, target));
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -404,7 +370,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::AgentLink;
+    use crate::review::agent::{AgentLink, AgentState};
 
     struct FakeTransport {
         windows: Mutex<Vec<KittyWindow>>,
@@ -632,14 +598,14 @@ mod tests {
 
         // Blocked OSC 7501 status refuses send without typing.
         assert_eq!(
-            link.send_comments("you: check?").unwrap_err(),
+            link.send_comments("you: check?", false).unwrap_err(),
             "pi is waiting for you"
         );
         assert!(host.transport.sent.lock().unwrap().is_empty());
 
         // Clear blocked state -> delivers bracketed paste followed by separate Enter (`\r`).
         host.transport.windows.lock().unwrap()[0].program_status[0].state = "idle".to_string();
-        assert_eq!(link.send_comments("you: line 1\nline 2"), Ok(()));
+        assert_eq!(link.send_comments("you: line 1\nline 2", false), Ok(()));
         assert_eq!(link.label(), "pi idle");
         let sent = host.transport.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
@@ -662,7 +628,7 @@ mod tests {
             }];
         }
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());
@@ -769,7 +735,7 @@ mod tests {
         }];
         assert_eq!(
             running_agent(&codex_with_stale_pi),
-            Some(AgentStatus::unknown("codex"))
+            Some(AgentStatus::unknown_known(KnownAgent::Codex))
         );
 
         // 2. Omitted OSC 7501 `app` still applies to a recognized foreground agent (`blocked` guard).

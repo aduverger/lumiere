@@ -193,6 +193,10 @@ pub enum ThreadAction {
         /// Name shown as the author of the reply (auto-detected from the calling agent if omitted)
         #[arg(long, value_name = "NAME")]
         author: Option<String>,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -232,15 +236,20 @@ mod tests {
         assert!(matches!(
             omitted.command,
             Commands::Thread {
-                action: ThreadAction::Reply { author: None, .. }
+                action: ThreadAction::Reply {
+                    author: None,
+                    json: false,
+                    ..
+                }
             }
         ));
-        let explicit = parse(&["--body", "text", "--author", "pi"]).unwrap();
+        let explicit = parse(&["--body", "text", "--author", "pi", "--json"]).unwrap();
         assert!(matches!(
             explicit.command,
             Commands::Thread {
                 action: ThreadAction::Reply {
                     author: Some(ref name),
+                    json: true,
                     ..
                 }
             } if name == "pi"

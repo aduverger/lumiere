@@ -12,7 +12,7 @@ use crate::diff::{
     hunk_comment_lines, hunk_lines_on, load_lazy_stacked_entry_diffs, resolve_stacked_entries,
     DiffFullscreen, DiffLine, DiffSide,
 };
-use crate::review::agent::{AgentLink, AgentRequest, AgentTarget};
+use crate::review::agent::{AgentLink, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
 use crate::search::global::GlobalSearchState;
 use crate::ui::coordinates::{
@@ -1780,9 +1780,7 @@ impl App<'_> {
             Action::ChooseAgent => {
                 self.active_modal = Some(agent_picker(&self.agent));
                 self.open_picker = Some(Picker::Agent);
-                self.agent_worker.request(AgentRequest::FindCandidates {
-                    scope: self.review_scope.clone(),
-                });
+                self.agent.request_candidates();
             }
             Action::SendComments => self.handle_send_key(),
             Action::Copy => self.handle_copy_key(),

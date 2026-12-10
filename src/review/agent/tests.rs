@@ -6,6 +6,7 @@ use super::*;
 struct FakeHost {
     targets: Mutex<Vec<AgentTarget>>,
     sent: Mutex<Vec<(String, String)>>,
+    state_after_send: Mutex<Option<AgentState>>,
 }
 
 impl FakeHost {
@@ -13,6 +14,7 @@ impl FakeHost {
         Arc::new(Self {
             targets: Mutex::new(targets),
             sent: Mutex::new(Vec::new()),
+            state_after_send: Mutex::new(None),
         })
     }
 }
@@ -23,15 +25,11 @@ impl AgentHost for FakeHost {
     }
 
     fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        let mut matched: Vec<(ScopeMatch, AgentTarget)> = self
-            .targets
-            .lock()
-            .unwrap()
+        let targets = self.targets.lock().unwrap();
+        let matched = targets
             .iter()
-            .filter_map(|target| Some((scope.match_cwd(&target.cwd)?, target.clone())))
-            .collect();
-        matched.sort_by_key(|item| std::cmp::Reverse(item.0));
-        matched.into_iter().map(|(_, target)| target).collect()
+            .filter_map(|target| Some((scope.match_cwd(&target.cwd)?, target.clone())));
+        rank_targets(matched)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -57,6 +55,17 @@ impl AgentHost for FakeHost {
             .lock()
             .unwrap()
             .push((id.to_string(), message.to_string()));
+        if let Some(next_state) = self.state_after_send.lock().unwrap().clone() {
+            if let Some(target) = self
+                .targets
+                .lock()
+                .unwrap()
+                .iter_mut()
+                .find(|target| target.id == id)
+            {
+                target.status.state = next_state;
+            }
+        }
         Ok(())
     }
 }
@@ -86,6 +95,15 @@ fn test_agent_state_roundtrip_and_unknown_label_omission() {
         assert_eq!(parsed.as_str(), raw);
     }
 
+    assert_eq!(AgentState::parse(" Working "), AgentState::Working);
+    assert_eq!(AgentState::parse("BLOCKED"), AgentState::Blocked);
+    assert_eq!(AgentState::parse("unknown"), AgentState::Unknown);
+    assert_eq!(AgentState::parse(" Unknown "), AgentState::Unknown);
+    assert_eq!(
+        AgentState::parse(" Custom "),
+        AgentState::Other("custom".to_string())
+    );
+
     let target = make_target("t1", "codex", AgentState::Unknown, "/work");
     assert_eq!(target.picker_label(), "codex · work · /work");
 
@@ -114,7 +132,7 @@ fn test_label_lifecycle_and_send_safety() {
     // Blocked agent refuses send without typing.
     host.targets.lock().unwrap()[0].status.state = AgentState::Blocked;
     assert_eq!(
-        link.send_comments("you: why?").unwrap_err(),
+        link.send_comments("you: why?", false).unwrap_err(),
         "codex is waiting for you"
     );
     assert!(host.sent.lock().unwrap().is_empty());
@@ -123,7 +141,7 @@ fn test_label_lifecycle_and_send_safety() {
     // Unblocked agent receives sanitized message.
     host.targets.lock().unwrap()[0].status.state = AgentState::Idle;
     let comments = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?\x1b[201~";
-    assert_eq!(link.send_comments(comments), Ok(()));
+    assert_eq!(link.send_comments(comments, false), Ok(()));
     let sent = host.sent.lock().unwrap();
     assert_eq!(sent.len(), 1);
     assert!(sent[0].1.contains("--author codex --body"));
@@ -135,7 +153,7 @@ fn test_label_lifecycle_and_send_safety() {
     // Exited agent drops link without typing.
     host.targets.lock().unwrap().clear();
     assert_eq!(
-        link.send_comments("you: more?").unwrap_err(),
+        link.send_comments("you: more?", false).unwrap_err(),
         "the pane no longer runs codex"
     );
     assert!(!link.is_attached());
@@ -143,25 +161,35 @@ fn test_label_lifecycle_and_send_safety() {
 }
 
 #[test]
-fn test_message_earlier_comments_and_command_resolution() {
+fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
     let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
     let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
-    assert!(!message_for_agent(Path::new("/work"), first, Some("pi")).contains("thread show"));
     assert!(
-        message_for_agent(Path::new("/work"), first, Some("antigravity"))
+        !message_for_agent(Path::new("/work"), first, Some("pi"), false).contains("thread show")
+    );
+    assert!(
+        message_for_agent(Path::new("/work"), first, Some("antigravity"), false)
             .contains("--author agy --body")
     );
     assert!(
-        message_for_agent(Path::new("/work"), first, Some("claude-code"))
+        message_for_agent(Path::new("/work"), first, Some("claude-code"), false)
             .contains("--author claude --body")
     );
     assert!(
-        message_for_agent(Path::new("/work"), first, Some("grok-build"))
+        message_for_agent(Path::new("/work"), first, Some("grok-build"), false)
             .contains("--author grok --body")
     );
-    assert!(!message_for_agent(Path::new("/work"), first, None).contains("--author"));
-    assert!(message_for_agent(Path::new("/work"), follow_up, None)
+    assert!(!message_for_agent(Path::new("/work"), first, None, false).contains("--author"));
+    assert!(message_for_agent(Path::new("/work"), follow_up, None, true)
         .contains("thread show <thread-id> --repo '/work'"));
+
+    // Structured flag drives the `thread show` hint rather than sniffing prose.
+    assert!(!message_for_agent(Path::new("/work"), follow_up, None, false).contains("thread show"));
+
+    // Single quotes in `--repo` and binary paths are shell-escaped.
+    let quoted_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, None, true);
+    assert!(quoted_msg.contains("--repo '/Users/bob'\\''s/repo'"));
+    assert!(quoted_msg.contains("thread show <thread-id> --repo '/Users/bob'\\''s/repo'"));
 
     let installed = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();
@@ -180,41 +208,98 @@ fn test_message_earlier_comments_and_command_resolution() {
         command_for(&executable, None),
         format!("'{}'", executable.display())
     );
+    assert_eq!(
+        command_for(Path::new("/opt/bob's/lumiere"), None),
+        "'/opt/bob'\\''s/lumiere'"
+    );
 }
 
 #[test]
-fn test_agent_worker_handles_attach_refresh_and_ignores_stale_target_refresh() {
+fn test_match_osc_record_enforces_ownership_and_stale_state_guards() {
+    assert_eq!(
+        match_osc_record(
+            " Claude-Code ",
+            " Done ",
+            OscOwnership::ConfirmedForegroundProcess
+        ),
+        Some(AgentStatus::known(KnownAgent::Claude, AgentState::Done))
+    );
+    assert_eq!(
+        match_osc_record("cargo", "working", OscOwnership::ConfirmedForegroundProcess),
+        None
+    );
+
+    assert_eq!(
+        match_osc_record("", "BLOCKED", OscOwnership::ForegroundAgent(KnownAgent::Pi)),
+        Some(AgentStatus::known(KnownAgent::Pi, AgentState::Blocked))
+    );
+    assert_eq!(
+        match_osc_record(
+            "pi",
+            "blocked",
+            OscOwnership::ForegroundAgent(KnownAgent::Codex)
+        ),
+        None
+    );
+
+    assert_eq!(
+        match_osc_record("Pi", "Working", OscOwnership::NonShellForeground),
+        Some(AgentStatus::known(KnownAgent::Pi, AgentState::Working))
+    );
+    assert_eq!(
+        match_osc_record("pi", "done", OscOwnership::NonShellForeground),
+        None
+    );
+    assert_eq!(
+        match_osc_record("pi", "error", OscOwnership::NonShellForeground),
+        None
+    );
+    assert_eq!(
+        match_osc_record("pi", "unknown", OscOwnership::NonShellForeground),
+        None
+    );
+}
+
+#[test]
+fn test_agent_link_connect_polls_attach_refresh_and_ignores_stale_target_refresh() {
     let host = FakeHost::with(vec![
         make_target("second", "codex", AgentState::Idle, "/work"),
         make_target("first", "pi", AgentState::Idle, "/work"),
     ]);
-    let worker = AgentWorker::spawn(host.clone());
-    let mut link = AgentLink::new(host.clone(), PathBuf::from("/work"));
+    let mut link = AgentLink::connect(
+        host.clone(),
+        ReviewScope::direct(vec![PathBuf::from("/work")]),
+        PathBuf::from("/work"),
+        None,
+    );
 
-    worker.request(AgentRequest::Attach {
-        target: None,
-        scope: ReviewScope::direct(vec![PathBuf::from("/work")]),
-    });
-
-    let AgentResponse::Attached(candidates) =
-        worker.rx.recv_timeout(Duration::from_secs(2)).unwrap()
-    else {
-        panic!("expected Attached");
-    };
-    link.apply_attached(candidates);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut attached = AgentPollUpdate::default();
+    while Instant::now() < deadline {
+        attached = link.poll();
+        if attached.status_changed {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(attached.status_changed);
+    assert!(attached.candidates_changed);
     assert_eq!(link.attached_id(), Some("second"));
 
-    // Refresh runs asynchronously and detects state transition.
-    host.targets.lock().unwrap()[0].status.state = AgentState::Working;
-    worker.request(AgentRequest::Refresh {
-        id: "second".to_string(),
-    });
-    let AgentResponse::Refreshed { id, status } =
-        worker.rx.recv_timeout(Duration::from_secs(2)).unwrap()
-    else {
-        panic!("expected Refreshed");
-    };
-    assert!(link.apply_refresh(&id, status));
+    // Async refresh triggered by send_comments observes subsequent state transition.
+    *host.state_after_send.lock().unwrap() = Some(AgentState::Working);
+    assert_eq!(link.send_comments("you: check?", false), Ok(()));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut refreshed = AgentPollUpdate::default();
+    while Instant::now() < deadline {
+        refreshed = link.poll();
+        if refreshed.status_changed {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert!(refreshed.status_changed);
+    assert!(!refreshed.candidates_changed);
     assert_eq!(link.label(), "codex working");
 
     // A stale refresh for a different target does not overwrite the attached target.

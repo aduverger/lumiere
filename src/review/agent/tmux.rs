@@ -1,12 +1,14 @@
 //! tmux implementation of `AgentHost` using `tmux` CLI and POSIX foreground-process inspection.
 
-use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::process::{canonical_agent_name, ProcessSnapshot};
-use super::{run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride, ReviewScope};
+use super::process::ProcessSnapshot;
+use super::{
+    rank_targets, run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride, KnownAgent,
+    ReviewScope,
+};
 
 const FIELD_SEP: char = '\t';
 const PANE_FORMAT: &str = "#{pane_id}\t#{session_name}:#{window_name}\t#{pane_current_path}\t#{pane_pid}\t#{pane_tty}\t#{pane_current_command}\t#{pane_dead}\t#{pane_active}\t#{window_active}\t#{window_activity}";
@@ -35,7 +37,7 @@ trait TmuxTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct TmuxCli;
+pub(super) struct TmuxCli;
 
 impl TmuxCli {
     fn run(
@@ -152,8 +154,8 @@ fn running_agent(pane: &TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentSta
     }
     let app = snapshot
         .foreground_agent(pane.pid, Some(&pane.tty))
-        .or_else(|| canonical_agent_name(&pane.current_command))?;
-    Some(AgentStatus::unknown(app))
+        .or_else(|| KnownAgent::from_name(&pane.current_command))?;
+    Some(AgentStatus::unknown_known(app))
 }
 
 fn to_target(pane: TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentTarget> {
@@ -171,13 +173,13 @@ fn to_target(pane: TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentTarget> 
     })
 }
 
-pub struct TmuxHost<T = TmuxCli> {
+pub(super) struct TmuxHost<T = TmuxCli> {
     transport: T,
     current_pane_id: EnvOverride,
 }
 
 impl TmuxHost<TmuxCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: TmuxCli,
             current_pane_id: EnvOverride::Env("TMUX_PANE"),
@@ -236,8 +238,7 @@ impl<T: TmuxTransport> AgentHost for TmuxHost<T> {
                 ranked.push((rank, target));
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -547,7 +548,7 @@ mod tests {
         );
         assert_eq!(link.attached_id(), Some("%2"));
         assert_eq!(link.label(), "pi");
-        assert_eq!(link.send_comments("you: check this"), Ok(()));
+        assert_eq!(link.send_comments("you: check this", false), Ok(()));
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
         assert_eq!(host.transport.sent.lock().unwrap()[0].0, "%2");
 
@@ -555,7 +556,7 @@ mod tests {
         *host.transport.ps_output.lock().unwrap() = "  300     1 pts/2    Ss+  -bash\n".to_string();
         host.transport.panes.lock().unwrap()[0].current_command = "bash".to_string();
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());

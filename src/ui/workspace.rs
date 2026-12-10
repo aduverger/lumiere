@@ -72,21 +72,27 @@ impl<'a> WorkspaceSession<'a> {
         &self,
         active_state: &AppState,
         only: Option<(&str, &str)>,
-    ) -> String {
-        self.workspace
-            .repositories()
-            .iter()
-            .enumerate()
-            .filter(|(index, _)| only.is_none() || *index == self.active)
-            .filter_map(|(index, repository)| {
-                let text = self
-                    .state_of(index, active_state)?
-                    .queued_text_for_agent(only);
-                (!text.is_empty())
-                    .then(|| repository_section(&repository.name, &repository.path, &text))
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    ) -> (String, bool) {
+        let mut sections = Vec::new();
+        let mut has_earlier_comments = false;
+        for (index, repository) in self.workspace.repositories().iter().enumerate() {
+            if only.is_some() && index != self.active {
+                continue;
+            }
+            let Some(state) = self.state_of(index, active_state) else {
+                continue;
+            };
+            let (text, has_earlier) = state.queued_text_for_agent(only);
+            if !text.is_empty() {
+                has_earlier_comments |= has_earlier;
+                sections.push(repository_section(
+                    &repository.name,
+                    &repository.path,
+                    &text,
+                ));
+            }
+        }
+        (sections.join("\n\n"), has_earlier_comments)
     }
 
     pub fn mark_parked_sent(&mut self) -> usize {
@@ -346,7 +352,8 @@ mod tests {
         assert!(web_backend.working_tree_root().ends_with("web"));
         assert_eq!(session.queued_count(&state), 1);
         assert_eq!(session.draft_count(&state), 1);
-        let text_for_agent = session.queued_text_for_agent(&state, None);
+        let (text_for_agent, has_earlier) = session.queued_text_for_agent(&state, None);
+        assert!(!has_earlier);
         assert!(text_for_agent.starts_with("# Repository: api ("));
         assert!(text_for_agent.ends_with("you: check this"));
         assert!(!text_for_agent.contains("api draft"));

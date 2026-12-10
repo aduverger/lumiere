@@ -136,6 +136,7 @@ fn run_thread_action(
             body,
             repo,
             author,
+            json,
             ..
         } => {
             let repositories = repositories_at(cwd, repo.as_deref(), vcs_override)?;
@@ -147,23 +148,7 @@ fn run_thread_action(
                     buffer
                 }
             };
-            let author = author
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map_or_else(
-                    || {
-                        review::agent::detect_calling_agent()
-                            .unwrap_or("agent")
-                            .to_string()
-                    },
-                    |name| {
-                        review::agent::canonical_agent_name(name)
-                            .unwrap_or(name)
-                            .to_string()
-                    },
-                );
-            thread_cli::reply(&repositories, &thread_id, &body, &author)
+            thread_cli::reply(&repositories, &thread_id, &body, author.as_deref(), json)
         }
     };
     output.map_err(LumiereError::CommandError)
@@ -217,10 +202,10 @@ mod tests {
             .update(None, |review| review.threads.push(thread))
             .unwrap();
 
-        for (raw_author, expected) in [
-            (" claude-code ", "claude"),
-            ("grok-build", "grok"),
-            (" custom-bot ", "custom-bot"),
+        for (raw_author, expected, as_json) in [
+            (" claude-code ", "claude", false),
+            ("grok-build", "grok", true),
+            (" custom-bot ", "custom-bot", false),
         ] {
             let reply = ThreadAction::Reply {
                 thread_id: thread_id.clone(),
@@ -228,8 +213,14 @@ mod tests {
                 stdin: false,
                 repo: Some(root.to_path_buf()),
                 author: Some(raw_author.to_string()),
+                json: as_json,
             };
-            run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
+            let output = run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
+            if as_json {
+                let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+                assert_eq!(parsed["id"], thread_id);
+                assert_eq!(parsed["comment"]["author_name"], expected);
+            }
         }
 
         let review = store.load().unwrap();

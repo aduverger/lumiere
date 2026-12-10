@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 use std::path::Path;
+use std::sync::Arc;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::backend::TestBackend;
@@ -169,8 +170,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         None,
     );
     let review_scope = ReviewScope::direct(vec![root.to_path_buf()]);
-    let agent = AgentLink::new(Arc::clone(&host), root.to_path_buf());
-    let agent_worker = AgentWorker::spawn(host);
+    let agent = AgentLink::new_with_worker(host, review_scope, root.to_path_buf());
     let (stats_tx, stats_rx) = mpsc::channel();
     App {
         state,
@@ -190,11 +190,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         stats_tx,
         stats_rx,
         stats_generation: 0,
-        review_scope,
         agent,
-        agent_worker,
-        agent_refreshed_at: Instant::now(),
-        agent_refreshes_in_flight: 0,
         notice: None,
         noticed_file: None,
         dirty: true,

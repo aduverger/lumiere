@@ -15,7 +15,7 @@ use std::io::{self, IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Once};
+use std::sync::Once;
 use std::time::{Duration, Instant};
 
 use crossterm::{
@@ -40,9 +40,7 @@ use crate::diff::{
     DiffViewSettings, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
-use crate::review::agent::{
-    resolve_host, AgentHostKind, AgentLink, AgentRequest, AgentResponse, AgentWorker, ReviewScope,
-};
+use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, ReviewScope};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
@@ -244,11 +242,7 @@ pub struct App<'a> {
     pub stats_tx: Sender<StatsUpdate>,
     pub stats_rx: Receiver<StatsUpdate>,
     pub stats_generation: u64,
-    pub review_scope: ReviewScope,
     pub agent: AgentLink,
-    pub agent_worker: AgentWorker,
-    pub agent_refreshed_at: Instant,
-    pub agent_refreshes_in_flight: usize,
     pub notice: Option<(String, Instant)>,
     pub noticed_file: Option<String>,
     pub dirty: bool,
@@ -311,12 +305,12 @@ impl<'a> App<'a> {
         let (review_scope, review_path) = resolve_review_scope(workspace_session.as_ref(), backend);
 
         let host = resolve_host(options.agent_host);
-        let agent = AgentLink::new(Arc::clone(&host), review_path);
-        let agent_worker = AgentWorker::spawn(host);
-        agent_worker.request(AgentRequest::Attach {
-            target: options.agent_target.clone(),
-            scope: review_scope.clone(),
-        });
+        let agent = AgentLink::connect(
+            host,
+            review_scope,
+            review_path,
+            options.agent_target.clone(),
+        );
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
@@ -337,11 +331,7 @@ impl<'a> App<'a> {
             stats_tx,
             stats_rx,
             stats_generation: 0,
-            review_scope,
             agent,
-            agent_worker,
-            agent_refreshed_at: Instant::now(),
-            agent_refreshes_in_flight: 0,
             notice: None,
             noticed_file: None,
             dirty: true,
@@ -389,12 +379,12 @@ impl<'a> App<'a> {
     }
 
     pub fn send_queued(&mut self, only: Option<(&str, &str)>) -> Result<String, String> {
-        let comments = match &self.workspace_session {
+        let (comments, has_earlier_comments) = match &self.workspace_session {
             Some(session) => session.queued_text_for_agent(&self.state, only),
             None => self.state.queued_text_for_agent(only),
         };
         self.agent
-            .send_comments(&comments)
+            .send_comments(&comments, has_earlier_comments)
             .map_err(|error| format!("{error}: still queued"))?;
         let sent = match only {
             Some(_) => self.state.mark_sent(only),
@@ -406,12 +396,6 @@ impl<'a> App<'a> {
                         .map_or(0, WorkspaceSession::mark_parked_sent)
             }
         };
-        if let Some(id) = self.agent.attached_id() {
-            self.agent_worker
-                .request(AgentRequest::Refresh { id: id.to_string() });
-            self.agent_refreshes_in_flight += 1;
-            self.agent_refreshed_at = Instant::now();
-        }
         Ok(format!("sent {} to the agent", count_of(sent, "comment")))
     }
 
@@ -450,40 +434,13 @@ impl<'a> App<'a> {
     }
 
     fn poll_agent_worker(&mut self) {
-        while let Some(response) = self.agent_worker.try_recv() {
-            match response {
-                AgentResponse::Attached(candidates) => {
-                    let highlighted = self.highlighted_agent_picker_target();
-                    self.agent.apply_attached(candidates);
-                    self.agent_refreshed_at = Instant::now();
-                    self.refresh_open_agent_picker(highlighted.as_ref());
-                    self.dirty = true;
-                }
-                AgentResponse::Refreshed { id, status } => {
-                    self.agent_refreshes_in_flight =
-                        self.agent_refreshes_in_flight.saturating_sub(1);
-                    if self.agent.apply_refresh(&id, status) {
-                        self.dirty = true;
-                    }
-                }
-                AgentResponse::Candidates(candidates) => {
-                    let highlighted = self.highlighted_agent_picker_target();
-                    self.agent.apply_candidates(candidates);
-                    self.refresh_open_agent_picker(highlighted.as_ref());
-                }
-            }
+        let highlighted = self.highlighted_agent_picker_target();
+        let update = self.agent.poll();
+        if update.candidates_changed {
+            self.refresh_open_agent_picker(highlighted.as_ref());
         }
-
-        if self.agent.has_searched()
-            && self.agent_refreshes_in_flight == 0
-            && self.agent_refreshed_at.elapsed() > Duration::from_secs(3)
-        {
-            if let Some(id) = self.agent.attached_id() {
-                self.agent_worker
-                    .request(AgentRequest::Refresh { id: id.to_string() });
-                self.agent_refreshes_in_flight += 1;
-            }
-            self.agent_refreshed_at = Instant::now();
+        if update.status_changed {
+            self.dirty = true;
         }
     }
 

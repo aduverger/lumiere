@@ -1,7 +1,6 @@
 //! cmux implementation of `AgentHost` using the `cmux` CLI, POSIX foreground-process
 //! inspection on surface TTYs, and `cmux paste --submit` (with cmux's built-in Draft/Dialog guard).
 
-use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -10,8 +9,8 @@ use serde_json::Value;
 
 use super::process::ProcessSnapshot;
 use super::{
-    join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentStatus, AgentTarget,
-    EnvOverride, ReviewScope,
+    join_location, json_str, rank_targets, run_cli_json, run_cli_text, AgentHost, AgentStatus,
+    AgentTarget, EnvOverride, ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -50,7 +49,7 @@ trait CmuxTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct CmuxCli;
+pub(super) struct CmuxCli;
 
 impl CmuxCli {
     fn json(args: &[&str]) -> Option<Value> {
@@ -209,7 +208,7 @@ fn running_agent(surface: &CmuxSurface, snapshot: &ProcessSnapshot) -> Option<Ag
     }
     let tty = surface.tty.as_deref()?;
     let app = snapshot.foreground_agent(None, Some(tty))?;
-    Some(AgentStatus::unknown(app))
+    Some(AgentStatus::unknown_known(app))
 }
 
 fn location_for(surface: &CmuxSurface) -> String {
@@ -235,13 +234,13 @@ fn to_target(surface: CmuxSurface, snapshot: &ProcessSnapshot) -> Option<AgentTa
     })
 }
 
-pub struct CmuxHost<T = CmuxCli> {
+pub(super) struct CmuxHost<T = CmuxCli> {
     transport: T,
     current_surface_id: EnvOverride,
 }
 
 impl CmuxHost<CmuxCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: CmuxCli,
             current_surface_id: EnvOverride::Env("CMUX_SURFACE_ID"),
@@ -305,8 +304,7 @@ impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
                 ranked.push((rank, target));
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -595,14 +593,14 @@ mod tests {
         *host.transport.send_error.lock().unwrap() =
             Some("surface:2 has an open permission dialog".to_string());
         assert_eq!(
-            link.send_comments("you: check?").unwrap_err(),
+            link.send_comments("you: check?", false).unwrap_err(),
             "surface:2 has an open permission dialog"
         );
         assert!(link.is_attached());
 
         // Clear guard error -> delivery succeeds targeting canonical UUID without re-querying CWDs.
         *host.transport.send_error.lock().unwrap() = None;
-        assert_eq!(link.send_comments("you: check?"), Ok(()));
+        assert_eq!(link.send_comments("you: check?", false), Ok(()));
         assert_eq!(
             *host.transport.include_cwds_calls.lock().unwrap(),
             vec![true, false, false]
@@ -616,7 +614,7 @@ mod tests {
         // Agent exits back to zsh -> detaches and refuses to send.
         *host.transport.ps_output.lock().unwrap() = "  200     1 ttys002  Ss+  /bin/zsh\n".into();
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());

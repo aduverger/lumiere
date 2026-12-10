@@ -79,9 +79,15 @@ fn test_new_comments_are_queued_until_marked_sent() {
     assert!(!state.threads[0].awaiting_agent());
     assert_eq!(
         state.queued_text_for_agent(Some((&thread_id, &comment_id))),
-        format!("## Thread {thread_id} · a.rs line 1 (RIGHT)\n\n```\ncontent\n```\n\nyou: first")
+        (
+            format!(
+                "## Thread {thread_id} · a.rs line 1 (RIGHT)\n\n```\ncontent\n```\n\nyou: first"
+            ),
+            false,
+        )
     );
-    let all_queued = state.queued_text_for_agent(None);
+    let (all_queued, has_earlier) = state.queued_text_for_agent(None);
+    assert!(!has_earlier);
     assert_eq!(all_queued.matches("## Thread ").count(), 2);
     assert!(!all_queued.contains("unfinished draft"));
 
@@ -93,8 +99,11 @@ fn test_new_comments_are_queued_until_marked_sent() {
         .expect("reply");
     assert_eq!(
         state.queued_text_for_agent(Some((&thread_id, &follow_up_id))),
-        format!(
-            "## Thread {thread_id} · a.rs line 1 (RIGHT) · awaiting your reply · earlier comments: 1\n\nyou: and this?"
+        (
+            format!(
+                "## Thread {thread_id} · a.rs line 1 (RIGHT) · awaiting your reply · earlier comments: 1\n\nyou: and this?"
+            ),
+            true,
         )
     );
     assert_eq!(state.mark_sent(Some((&thread_id, &follow_up_id))), 1);

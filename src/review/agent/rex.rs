@@ -6,8 +6,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    bracketed_paste, is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost, AgentState,
-    AgentStatus, AgentTarget, EnvOverride, ReviewScope, TARGET_ID_SEP,
+    bracketed_paste, json_str, match_osc_record, rank_targets, run_cli_json, run_cli_text,
+    AgentHost, AgentStatus, AgentTarget, EnvOverride, OscOwnership, ReviewScope, SessionScope,
 };
 
 const PANES_SCRIPT: &str = r#"
@@ -60,7 +60,7 @@ trait RexTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct RexCli;
+pub(super) struct RexCli;
 
 impl RexCli {
     fn command(args: &[&str]) -> Command {
@@ -157,26 +157,32 @@ fn panes_from(panes: &Value) -> Vec<RexPane> {
         .collect()
 }
 
-fn encode_target_id(session: &str, block: &str) -> String {
-    format!("{session}{TARGET_ID_SEP}{block}")
-}
-
-fn decode_target_id(id: &str) -> Option<(&str, &str)> {
-    id.split_once(TARGET_ID_SEP)
+fn decode_rex_target(id: &str) -> Option<(String, &str)> {
+    let (SessionScope::Named(session), block) = SessionScope::decode(id) else {
+        return None;
+    };
+    (!block.is_empty()).then_some((session, block))
 }
 
 /// Only statuses reported by the current foreground PID count so exited agents never
 /// let comments get pasted into an interactive shell.
 fn running_agent(pane: &RexPane) -> Option<(String, AgentStatus)> {
-    let record = pane.statuses.iter().find(|status| {
-        is_known_agent(&status.app)
-            && status.owner_pid.is_some()
-            && status.owner_pid == pane.foreground_pid
-    })?;
-    Some((
-        record.updated_at.clone(),
-        AgentStatus::new(record.app.clone(), AgentState::parse(&record.state)),
-    ))
+    pane.statuses
+        .iter()
+        .filter(|status| status.owner_pid.is_some() && status.owner_pid == pane.foreground_pid)
+        .filter_map(|record| {
+            let status = match_osc_record(
+                &record.app,
+                &record.state,
+                OscOwnership::ConfirmedForegroundProcess,
+            )?;
+            Some((record.updated_at.clone(), status))
+        })
+        .max_by(|(a_time, a_status), (b_time, b_status)| {
+            a_time
+                .cmp(b_time)
+                .then_with(|| a_status.state.urgency().cmp(&b_status.state.urgency()))
+        })
 }
 
 fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget)> {
@@ -184,7 +190,7 @@ fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget
     Some((
         updated_at,
         AgentTarget {
-            id: encode_target_id(&session.id, &pane.block),
+            id: SessionScope::Named(session.id.clone()).encode(&pane.block),
             location: session.label.clone(),
             cwd: pane.cwd,
             status,
@@ -192,13 +198,13 @@ fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget
     ))
 }
 
-pub struct RexHost<T = RexCli> {
+pub(super) struct RexHost<T = RexCli> {
     transport: T,
     current_session: EnvOverride,
 }
 
 impl RexHost<RexCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: RexCli,
             current_session: EnvOverride::Env("REX_SESSION"),
@@ -239,14 +245,14 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
                 }
             }
         }
-        ranked.sort_by(|a, b| b.0.cmp(&a.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
-        let (session_id, block) = match decode_target_id(target_hint) {
-            Some((session, block)) => (session.to_string(), block),
-            None => (self.current_session.resolve()?, target_hint),
+        let (scope, block) = SessionScope::decode(target_hint);
+        let session_id = match scope {
+            SessionScope::Named(session) => session,
+            SessionScope::Current => self.current_session.resolve()?,
         };
         let session = RexSession {
             id: session_id.clone(),
@@ -259,19 +265,19 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let (session, block) = decode_target_id(id)?;
+        let (session, block) = decode_rex_target(id)?;
         self.transport
-            .terminal_pane(session, block)
+            .terminal_pane(&session, block)
             .as_ref()
             .and_then(running_agent)
             .map(|(_, status)| status)
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        let Some((session, block)) = decode_target_id(id) else {
+        let Some((session, block)) = decode_rex_target(id) else {
             return Err("invalid rex target".to_string());
         };
-        self.transport.submit_message(session, block, message)
+        self.transport.submit_message(&session, block, message)
     }
 }
 
@@ -280,7 +286,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::AgentLink;
+    use crate::review::agent::{AgentLink, AgentState};
 
     const AGENT_PID: u64 = 7;
     const SHELL_PID: u64 = 1;
@@ -395,7 +401,7 @@ mod tests {
     fn blocks(targets: &[AgentTarget]) -> Vec<&str> {
         targets
             .iter()
-            .filter_map(|target| decode_target_id(&target.id).map(|(_, block)| block))
+            .filter_map(|target| decode_rex_target(&target.id).map(|(_, block)| block))
             .collect()
     }
 
@@ -431,8 +437,8 @@ mod tests {
 
         assert_eq!(link.host_name(), "rex");
         assert_eq!(
-            link.attached_id().and_then(decode_target_id),
-            Some(("s1", "subdirectory"))
+            link.attached_id().and_then(decode_rex_target),
+            Some(("s1".to_string(), "subdirectory"))
         );
         assert_eq!(link.label(), "codex idle");
         assert_eq!(
@@ -484,8 +490,8 @@ mod tests {
         let mut link = AgentLink::new(host, PathBuf::from("/home/u/ws/api"));
         link.attach(None, &scope);
         assert_eq!(
-            link.attached_id().and_then(decode_target_id),
-            Some(("s1", "local-older"))
+            link.attached_id().and_then(decode_rex_target),
+            Some(("s1".to_string(), "local-older"))
         );
         assert_eq!(
             blocks(link.known_candidates()),
@@ -515,8 +521,8 @@ mod tests {
         let mut parent_link = AgentLink::new(parent_only_host, PathBuf::from("/home/u/ws/api"));
         parent_link.attach(None, &scope);
         assert_eq!(
-            parent_link.attached_id().and_then(decode_target_id),
-            Some(("s1", "parent"))
+            parent_link.attached_id().and_then(decode_rex_target),
+            Some(("s1".to_string(), "parent"))
         );
         assert_eq!(blocks(parent_link.known_candidates()), vec!["parent"]);
     }
@@ -554,8 +560,8 @@ mod tests {
         let mut given_link = AgentLink::new(make_host(Some("s1")), PathBuf::from("/work"));
         given_link.attach(Some("given"), &roots());
         assert_eq!(
-            given_link.attached_id().and_then(decode_target_id),
-            Some(("s1", "given"))
+            given_link.attached_id().and_then(decode_rex_target),
+            Some(("s1".to_string(), "given"))
         );
 
         let mut shell_link = AgentLink::new(make_host(Some("s1")), PathBuf::from("/work"));

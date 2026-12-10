@@ -9,8 +9,8 @@ use std::process::Command;
 use serde_json::Value;
 
 use super::{
-    any_env_set, join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentState,
-    AgentStatus, AgentTarget, EnvOverride, ReviewScope, SessionScope, TARGET_ID_SEP,
+    any_env_set, join_location, json_str, rank_targets, run_cli_json, run_cli_text, AgentHost,
+    AgentState, AgentStatus, AgentTarget, EnvOverride, ReviewScope, SessionScope, TARGET_ID_SEP,
 };
 
 #[derive(Clone, Debug)]
@@ -45,7 +45,7 @@ trait HerdrTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct HerdrCli;
+pub(super) struct HerdrCli;
 
 impl HerdrCli {
     fn program() -> OsString {
@@ -166,13 +166,6 @@ fn snapshot_from(value: &Value) -> Option<HerdrSnapshot> {
     })
 }
 
-fn parse_herdr_state(raw: &str) -> AgentState {
-    match raw {
-        "" | "unknown" => AgentState::Unknown,
-        other => AgentState::parse(other),
-    }
-}
-
 fn location_for(session: &SessionScope, workspace_label: Option<&str>, agent_name: &str) -> String {
     let session_label = session
         .as_named()
@@ -189,7 +182,7 @@ fn location_for(session: &SessionScope, workspace_label: Option<&str>, agent_nam
 }
 
 fn to_status(agent: &HerdrAgent) -> AgentStatus {
-    AgentStatus::new(agent.agent.clone(), parse_herdr_state(&agent.state))
+    AgentStatus::new(agent.agent.clone(), AgentState::parse(&agent.state))
 }
 
 fn to_target(
@@ -208,13 +201,13 @@ fn to_target(
     }
 }
 
-pub struct HerdrHost<T = HerdrCli> {
+pub(super) struct HerdrHost<T = HerdrCli> {
     transport: T,
     current_pane_id: EnvOverride,
 }
 
 impl HerdrHost<HerdrCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: HerdrCli,
             current_pane_id: EnvOverride::Env("HERDR_PANE_ID"),
@@ -270,8 +263,7 @@ impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
                 ranked.push((rank, to_target(&session, agent, workspace_label)));
             }
         }
-        ranked.sort_by_key(|item| std::cmp::Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -458,7 +450,7 @@ mod tests {
         assert_eq!(link.attached_id(), Some("w1:p1"));
         assert_eq!(link.label(), "claude blocked");
         assert_eq!(
-            link.send_comments("you: fix?").unwrap_err(),
+            link.send_comments("you: fix?", false).unwrap_err(),
             "claude is waiting for you"
         );
         assert!(host.transport.sent.lock().unwrap().is_empty());
@@ -472,7 +464,7 @@ mod tests {
             .unwrap()
             .agents[0]
             .state = "idle".to_string();
-        assert_eq!(link.send_comments("you: fix?"), Ok(()));
+        assert_eq!(link.send_comments("you: fix?", false), Ok(()));
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
         assert_eq!(host.transport.sent.lock().unwrap()[0].1, "w1:p1");
 
@@ -486,7 +478,7 @@ mod tests {
             .agents
             .clear();
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs claude"
         );
         assert!(!link.is_attached());
@@ -510,7 +502,7 @@ mod tests {
             named_link.known_candidates()[0].picker_label(),
             "pi · work / repo · idle · /work"
         );
-        assert_eq!(named_link.send_comments("you: hi"), Ok(()));
+        assert_eq!(named_link.send_comments("you: hi", false), Ok(()));
         let sent = named_host.transport.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!((sent[0].0.as_str(), sent[0].1.as_str()), ("work", "w1:p9"));
@@ -560,7 +552,7 @@ mod tests {
         );
         assert_eq!(snap.agents.len(), 1);
         assert_eq!(snap.agents[0].cwd, PathBuf::from("/work/sub"));
-        assert_eq!(parse_herdr_state(&snap.agents[0].state), AgentState::Idle);
+        assert_eq!(AgentState::parse(&snap.agents[0].state), AgentState::Idle);
 
         let err_stderr = br#"{"error":{"code":"agent_blocked","message":"agent w1:p1 is blocked and requires interactive input"}}"#;
         assert_eq!(
