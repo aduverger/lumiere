@@ -2,7 +2,7 @@ use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, T
 use ratatui::prelude::*;
 
 use crate::diff::highlight::highlight_code_lines;
-use crate::review::{Author, Comment, CommentState};
+use crate::ui::text::{expand_tabs_in_spans, spans_width, str_width, truncate_spans};
 use crate::ui::theme;
 
 enum Container {
@@ -31,53 +31,6 @@ struct StyledGrapheme {
     text: String,
     style: Style,
     width: usize,
-}
-
-pub fn expand_tabs_in_spans<'a>(spans: Vec<Span<'a>>, tab_width: usize) -> Vec<Span<'a>> {
-    let mut col = 0;
-    let mut out: Vec<Span<'a>> = Vec::with_capacity(spans.len());
-    for span in spans {
-        if !span.content.contains('\t') {
-            col += span.content.chars().count();
-            out.push(span);
-            continue;
-        }
-        let mut buf = String::with_capacity(span.content.len());
-        for ch in span.content.chars() {
-            if ch != '\t' {
-                buf.push(ch);
-                col += 1;
-            } else if tab_width > 0 {
-                let spaces = tab_width - (col % tab_width);
-                buf.extend(std::iter::repeat_n(' ', spaces));
-                col += spaces;
-            }
-        }
-        out.push(Span::styled(buf, span.style));
-    }
-    out
-}
-
-pub fn truncate_with_ellipsis(text: &str, max_width: usize) -> String {
-    if str_width(text) <= max_width {
-        return text.to_string();
-    }
-    if max_width == 0 {
-        return String::new();
-    }
-    let keep_budget = max_width.saturating_sub(1);
-    let mut out = String::new();
-    let mut used = 0usize;
-    for g in Span::raw(text).styled_graphemes(Style::default()) {
-        let w = str_width(g.symbol);
-        if used + w > keep_budget {
-            break;
-        }
-        out.push_str(g.symbol);
-        used += w;
-    }
-    out.push('…');
-    out
 }
 
 pub fn plain_preview_line(body: &str) -> String {
@@ -173,49 +126,6 @@ pub fn render_markdown(
     }
     renderer.flush_inline();
     renderer.rows
-}
-
-pub fn render_comment_rows(
-    comment: &Comment,
-    filename: &str,
-    width: usize,
-    tab_width: usize,
-    t: &theme::Theme,
-) -> Vec<Vec<Span<'static>>> {
-    let width = width.max(1);
-    let name_color = match comment.author {
-        Author::Human => t.ui.accent,
-        Author::Agent => t.agent_color(&comment.author_name),
-    };
-    let body_color = t.ui.text_primary;
-    let muted = Style::default().fg(t.ui.text_muted);
-    let time_suffix = format!(" · {}", comment.format_time());
-    let state_suffix = match comment.state {
-        CommentState::Draft => Some((" · draft", Style::default().fg(t.ui.text_muted).italic())),
-        CommentState::Queued => Some((" · queued", Style::default().fg(t.ui.modified))),
-        CommentState::Sent => None,
-    };
-    let suffix_width =
-        str_width(&time_suffix) + state_suffix.map_or(0, |(label, _)| str_width(label));
-    let name = truncate_with_ellipsis(&comment.author_name, width.saturating_sub(suffix_width));
-    let mut header = vec![
-        Span::styled(name, Style::default().fg(name_color).bold()),
-        Span::styled(time_suffix, muted),
-    ];
-    if let Some((label, style)) = state_suffix {
-        header.push(Span::styled(label, style));
-    }
-
-    let mut rows = vec![truncate_spans(&header, width)];
-    rows.extend(render_markdown(
-        &comment.body,
-        width,
-        body_color,
-        filename,
-        tab_width,
-        t,
-    ));
-    rows
 }
 
 pub fn render_code_snippet(
@@ -611,14 +521,6 @@ impl MarkdownRenderer<'_> {
     }
 }
 
-fn str_width(text: &str) -> usize {
-    Span::raw(text).width()
-}
-
-fn spans_width(spans: &[Span<'_>]) -> usize {
-    spans.iter().map(Span::width).sum()
-}
-
 fn spans_to_graphemes(spans: Vec<Span<'static>>, tab_width: usize) -> Vec<StyledGrapheme> {
     let expanded = expand_tabs_in_spans(spans, tab_width);
     let mut graphemes = Vec::new();
@@ -653,29 +555,6 @@ fn graphemes_to_spans(graphemes: &[StyledGrapheme]) -> Vec<Span<'static>> {
     }
     spans.push(Span::styled(buffer, current_style));
     spans
-}
-
-fn truncate_spans(spans: &[Span<'static>], max_width: usize) -> Vec<Span<'static>> {
-    if spans_width(spans) <= max_width {
-        return spans.to_vec();
-    }
-    let mut kept = Vec::new();
-    let mut used = 0;
-    for span in spans {
-        for g in span.styled_graphemes(Style::default()) {
-            let w = str_width(g.symbol);
-            if used + w > max_width {
-                return graphemes_to_spans(&kept);
-            }
-            kept.push(StyledGrapheme {
-                text: g.symbol.to_string(),
-                style: g.style,
-                width: w,
-            });
-            used += w;
-        }
-    }
-    graphemes_to_spans(&kept)
 }
 
 fn tokenize_graphemes(graphemes: Vec<StyledGrapheme>) -> Vec<(bool, Vec<StyledGrapheme>)> {
@@ -1181,16 +1060,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[test]
-    fn test_comment_header_uses_harness_color_for_agent_replies() {
-        let t = theme::Theme::lumiere_dark();
-        let comment = Comment::agent("looks good".to_string(), "agy".to_string());
-        let rows = render_comment_rows(&comment, "src/a.rs", 40, 4, &t);
-        assert_eq!(rows[0][0].content, "agy");
-        assert_eq!(rows[0][0].style.fg, Some(t.agent_color("agy")));
-        assert_ne!(rows[0][0].style.fg, Some(t.ui.added));
     }
 
     #[test]

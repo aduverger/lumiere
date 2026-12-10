@@ -9,7 +9,8 @@ use ratatui::{
 
 use crate::diff::DiffSide;
 use crate::review::{AnnotationTarget, Author, Thread};
-use crate::ui::markdown::{plain_preview_line, truncate_with_ellipsis};
+use crate::ui::markdown::plain_preview_line;
+use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{rounded_block, ModalResult};
 

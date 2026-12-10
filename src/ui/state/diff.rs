@@ -373,6 +373,7 @@ impl AppState {
             &self.settings,
             pinned_ranges,
         ));
+        self.search_state.invalidate();
     }
 
     fn thread_line_ranges(&self) -> Vec<(DiffSide, RangeInclusive<usize>)> {
@@ -411,7 +412,6 @@ impl AppState {
             .find_map(|(row, shown)| Some((row.saturating_sub(scroll), line_of(shown)?)));
 
         self.build_rows();
-        self.search_dirty = true;
         let rows = self.side_by_side_ref();
         if rows.len() == previous_row_count {
             return;
@@ -498,18 +498,11 @@ impl AppState {
 
     pub fn update_search_matches(&mut self) {
         self.ensure_cache();
-        if self.search_dirty {
-            let sbs = self
-                .cached_diff
-                .as_ref()
-                .map_or(&[][..], |c| c.rows.as_slice());
-            self.search_state.update_matches(sbs, self.diff_fullscreen);
-            self.search_dirty = false;
-        }
-    }
-
-    pub fn mark_search_dirty(&mut self) {
-        self.search_dirty = true;
+        let sbs = self
+            .cached_diff
+            .as_ref()
+            .map_or(&[][..], |c| c.rows.as_slice());
+        self.search_state.sync(sbs, self.diff_fullscreen);
     }
 
     pub fn total_lines(&mut self) -> usize {
@@ -553,7 +546,7 @@ impl AppState {
     pub fn invalidate_cache(&mut self) {
         self.cached_diff = None;
         self.cached_highlighters = None;
-        self.search_dirty = true;
+        self.search_state.invalidate();
         self.content_row_offset = 0;
         self.annotation_overlay_gaps.clear();
         self.annotation_rects.clear();

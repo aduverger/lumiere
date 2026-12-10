@@ -4,11 +4,55 @@ use ratatui::{
 };
 
 use crate::diff::{DiffLine, DiffSide};
-use crate::review::{AnnotationTarget, Thread};
+use crate::review::{AnnotationTarget, Author, Comment, CommentState, Thread};
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::markdown::{render_comment_rows, truncate_with_ellipsis};
+use crate::ui::markdown::render_markdown;
+use crate::ui::text::{str_width, truncate_spans, truncate_with_ellipsis};
 use crate::ui::theme;
+
+pub fn render_comment_rows(
+    comment: &Comment,
+    filename: &str,
+    width: usize,
+    tab_width: usize,
+    t: &theme::Theme,
+) -> Vec<Vec<Span<'static>>> {
+    let width = width.max(1);
+    let name_color = match comment.author {
+        Author::Human => t.ui.accent,
+        Author::Agent => t.agent_color(&comment.author_name),
+    };
+    let body_color = t.ui.text_primary;
+    let muted = Style::default().fg(t.ui.text_muted);
+    let time_suffix = format!(" · {}", comment.format_time());
+    let state_suffix = match comment.state {
+        CommentState::Draft => Some((" · draft", Style::default().fg(t.ui.text_muted).italic())),
+        CommentState::Queued => Some((" · queued", Style::default().fg(t.ui.modified))),
+        CommentState::Sent => None,
+    };
+    let suffix_width =
+        str_width(&time_suffix) + state_suffix.map_or(0, |(label, _)| str_width(label));
+    let name = truncate_with_ellipsis(&comment.author_name, width.saturating_sub(suffix_width));
+    let mut header = vec![
+        Span::styled(name, Style::default().fg(name_color).bold()),
+        Span::styled(time_suffix, muted),
+    ];
+    if let Some((label, style)) = state_suffix {
+        header.push(Span::styled(label, style));
+    }
+
+    let mut rows = vec![truncate_spans(&header, width)];
+    rows.extend(render_markdown(
+        &comment.body,
+        width,
+        body_color,
+        filename,
+        tab_width,
+        t,
+    ));
+    rows
+}
 
 pub enum OverlaySlot<'a, 'e> {
     Saved {
@@ -461,6 +505,16 @@ mod tests {
 
     fn line_text(line: &Line<'_>) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    #[test]
+    fn test_comment_header_uses_harness_color_for_agent_replies() {
+        let t = theme::Theme::lumiere_dark();
+        let comment = Comment::agent("looks good".to_string(), "agy".to_string());
+        let rows = render_comment_rows(&comment, "src/a.rs", 40, 4, &t);
+        assert_eq!(rows[0][0].content, "agy");
+        assert_eq!(rows[0][0].style.fg, Some(t.agent_color("agy")));
+        assert_ne!(rows[0][0].style.fg, Some(t.ui.added));
     }
 
     #[test]

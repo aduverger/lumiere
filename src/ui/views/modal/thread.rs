@@ -12,9 +12,11 @@ use crate::diff::DiffViewSettings;
 use crate::review::{CommentState, Thread};
 use crate::ui::coordinates::rect_contains;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::markdown::{render_code_snippet, render_comment_rows, truncate_with_ellipsis};
+use crate::ui::markdown::render_code_snippet;
+use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
 use crate::ui::views::modal::{ModalResult, ThreadsTab};
+use crate::ui::views::overlays::render_comment_rows;
 
 pub struct ThreadViewState {
     pub thread_id: String,

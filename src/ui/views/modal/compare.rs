@@ -6,10 +6,10 @@ use ratatui::{
     },
 };
 
-use crate::search::erase_word_backward;
-use crate::ui::markdown::truncate_with_ellipsis;
+use crate::search::fuzzy_filter_multi;
+use crate::ui::text::{erase_word_backward, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
-use crate::ui::views::modal::{fuzzy_match, rounded_block, ModalResult};
+use crate::ui::views::modal::{rounded_block, ModalResult};
 use crate::vcs::{BranchRef, CommitReference, StackedEntry};
 
 const MODAL_MAX_WIDTH: u16 = 86;
@@ -128,42 +128,48 @@ impl CompareModalState {
 
     fn rebuild_filtered_rows(&mut self) {
         let trimmed = self.query.trim();
-        let query_lower = trimmed.to_lowercase();
-        let mut exact_rows = Vec::new();
-        let mut fuzzy_rows = Vec::new();
-
-        for (idx, preset) in self.presets.iter().enumerate() {
-            let ref_str = preset.reference.as_ref().map(ToString::to_string);
-            let is_exact = !trimmed.is_empty()
-                && (preset.label.eq_ignore_ascii_case(trimmed)
-                    || ref_str.as_deref() == Some(trimmed));
-            if is_exact {
-                exact_rows.push(CompareRow::Preset(idx));
-            } else if fuzzy_match(&preset.label.to_lowercase(), &query_lower)
-                || ref_str
-                    .as_deref()
-                    .is_some_and(|r| fuzzy_match(&r.to_lowercase(), &query_lower))
-            {
-                fuzzy_rows.push(CompareRow::Preset(idx));
+        let rows = if trimmed.is_empty() {
+            (0..self.presets.len()).map(CompareRow::Preset).collect()
+        } else {
+            let mut exact_rows = Vec::new();
+            let mut candidates: Vec<(usize, Option<String>)> = Vec::new();
+            for (idx, preset) in self.presets.iter().enumerate() {
+                let ref_str = preset.reference.as_ref().map(ToString::to_string);
+                let is_exact = preset.label.eq_ignore_ascii_case(trimmed)
+                    || ref_str.as_deref() == Some(trimmed);
+                if is_exact {
+                    exact_rows.push(CompareRow::Preset(idx));
+                } else {
+                    candidates.push((idx, ref_str));
+                }
             }
-        }
-
-        let has_exact_preset = !exact_rows.is_empty();
-        let mut rows = exact_rows;
-        rows.extend(fuzzy_rows);
-
-        if !trimmed.is_empty() && !has_exact_preset {
-            if trimmed.contains("..") {
-                rows.insert(0, CompareRow::Custom(trimmed.to_string()));
-            } else {
-                rows.push(CompareRow::Custom(trimmed.to_string()));
+            let has_exact_preset = !exact_rows.is_empty();
+            let ranked = fuzzy_filter_multi(&candidates, trimmed, |&(idx, ref ref_str), visit| {
+                visit(&self.presets[idx].label);
+                if let Some(ref_str) = ref_str {
+                    visit(ref_str);
+                }
+            });
+            let mut rows = exact_rows;
+            rows.extend(
+                ranked
+                    .into_iter()
+                    .map(|cand_idx| CompareRow::Preset(candidates[cand_idx].0)),
+            );
+            if !has_exact_preset {
+                if trimmed.contains("..") {
+                    rows.insert(0, CompareRow::Custom(trimmed.to_string()));
+                } else {
+                    rows.push(CompareRow::Custom(trimmed.to_string()));
+                }
             }
-        }
+            rows
+        };
 
+        if self.compare_selected >= rows.len() {
+            self.compare_selected = rows.len().saturating_sub(1);
+        }
         self.filtered_rows = rows;
-        if self.compare_selected >= self.filtered_rows.len() {
-            self.compare_selected = self.filtered_rows.len().saturating_sub(1);
-        }
     }
 
     fn commit_row_count(&self) -> usize {
