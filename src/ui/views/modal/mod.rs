@@ -956,9 +956,7 @@ fn update_filtered_indices(
     selected: &mut usize,
 ) {
     *filtered_indices = fuzzy_filter_indices(items, query, |item| item.name.as_str());
-    if *selected >= filtered_indices.len() {
-        *selected = filtered_indices.len().saturating_sub(1);
-    }
+    *selected = 0;
 }
 
 fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
@@ -1073,7 +1071,7 @@ mod tests {
             "Find File",
             vec![
                 FilePickerItem {
-                    name: "a.rs".into(),
+                    name: "a_b.rs".into(),
                     file_index: 0,
                     status: FileStatus::Modified,
                     viewed: false,
@@ -1103,6 +1101,24 @@ mod tests {
         assert!(matches!(
             picker.content,
             ModalContent::FilePicker { selected: 0, .. }
+        ));
+        picker.handle_input(
+            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
+            20,
+            &[],
+        );
+        picker.handle_input(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
+            20,
+            &[],
+        );
+        assert!(matches!(
+            picker.content,
+            ModalContent::FilePicker { selected: 0, .. }
+        ));
+        assert!(matches!(
+            picker.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
+            Some(ModalResult::FileSelected(1))
         ));
 
         let t1 = Thread::new(
