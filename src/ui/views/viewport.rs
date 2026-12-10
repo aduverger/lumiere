@@ -3,20 +3,18 @@ use ratatui::prelude::*;
 use crate::diff::context::count_context_lines;
 use crate::diff::{DiffFullscreen, DiffSide};
 use crate::review::AnnotationTarget;
+use crate::ui::coordinates::VisualColumnSpan;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::state::{find_thread_anchor_row, thread_row_span, AppState};
 use crate::ui::theme;
 use crate::ui::views::diff_lines::{top_line_position, wrapped_line_row_count};
 use crate::ui::views::overlays::{
-    build_slots, file_slots_height, OverlayRenderTarget, OverlaySlot, SlotBuildCtx,
+    file_slots_height, FileOverlayCtx, OverlayCache, OverlayRenderTarget, OverlaySlot,
 };
 
 pub const BOTTOM_OVERSCROLL: usize = 5;
 pub const EDITOR_BOTTOM_PADDING: usize = 4;
 pub const EDITOR_TOP_CONTEXT: usize = 5;
-
-const GUTTER_WIDTH: usize = 5;
-const INDICATOR_WIDTH: usize = 1;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DiffPaneGeometry {
@@ -29,6 +27,17 @@ pub struct DiffPaneGeometry {
 }
 
 impl DiffPaneGeometry {
+    pub const GUTTER_WIDTH: u16 = 5;
+    pub const INDICATOR_WIDTH: u16 = 1;
+
+    pub fn sidebar_width_for(term_width: u16, show_sidebar: bool) -> u16 {
+        if show_sidebar {
+            (term_width / 4).clamp(20, 35)
+        } else {
+            0
+        }
+    }
+
     pub fn calculate(
         area: Rect,
         stacked_mode: bool,
@@ -54,7 +63,7 @@ impl DiffPaneGeometry {
         };
 
         let (sidebar_area, main_area) = if show_sidebar {
-            let sidebar_width = (area.width / 4).clamp(20, 35);
+            let sidebar_width = Self::sidebar_width_for(area.width, true);
             let main_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(sidebar_width), Constraint::Min(0)])
@@ -90,12 +99,104 @@ impl DiffPaneGeometry {
         term_height.saturating_sub(3 + u16::from(stacked_mode)) as usize
     }
 
+    pub fn sidebar_visible_height_for(term_height: u16, stacked_mode: bool) -> usize {
+        Self::viewport_height_for(term_height, stacked_mode)
+    }
+
+    pub fn sidebar_inner_rect(&self) -> Option<Rect> {
+        self.sidebar_area.map(|a| {
+            Rect::new(
+                a.x.saturating_add(1),
+                a.y.saturating_add(1),
+                a.width.saturating_sub(1),
+                a.height.saturating_sub(2),
+            )
+        })
+    }
+
     pub fn viewport_height(&self) -> usize {
         self.main_area.height.saturating_sub(2) as usize
     }
 
+    pub fn diff_content_top_y(&self) -> u16 {
+        self.main_area.y.saturating_add(1)
+    }
+
     pub fn is_side_by_side(&self) -> bool {
         self.old_area.is_some() && self.new_area.is_some()
+    }
+
+    pub fn panel_inner_rect(&self, side: DiffSide) -> Option<Rect> {
+        match side {
+            DiffSide::Old => self.old_area.map(|a| {
+                Rect::new(
+                    a.x.saturating_add(1),
+                    a.y.saturating_add(1),
+                    a.width.saturating_sub(2),
+                    a.height.saturating_sub(2),
+                )
+            }),
+            DiffSide::New => self.new_area.map(|a| {
+                let left_border = u16::from(self.old_area.is_none());
+                Rect::new(
+                    a.x.saturating_add(left_border),
+                    a.y.saturating_add(1),
+                    a.width.saturating_sub(left_border + 1),
+                    a.height.saturating_sub(2),
+                )
+            }),
+        }
+    }
+
+    pub fn panel_prefix_width(&self, side: DiffSide) -> u16 {
+        match side {
+            DiffSide::Old => Self::INDICATOR_WIDTH + Self::GUTTER_WIDTH,
+            DiffSide::New if self.old_area.is_none() => Self::INDICATOR_WIDTH + Self::GUTTER_WIDTH,
+            DiffSide::New => Self::GUTTER_WIDTH,
+        }
+    }
+
+    pub fn panel_at_x(&self, x: u16) -> Option<DiffSide> {
+        for side in [DiffSide::Old, DiffSide::New] {
+            if let Some(inner) = self.panel_inner_rect(side) {
+                if inner.width > 0 && x >= inner.x && x < inner.x.saturating_add(inner.width) {
+                    return Some(side);
+                }
+            }
+        }
+        None
+    }
+
+    pub fn is_in_gutter(&self, x: u16, side: DiffSide) -> bool {
+        let Some(inner) = self.panel_inner_rect(side) else {
+            return false;
+        };
+        inner.width > 0 && x >= inner.x && x < inner.x.saturating_add(self.panel_prefix_width(side))
+    }
+
+    pub fn content_column_at(
+        &self,
+        side: DiffSide,
+        x: u16,
+        h_scroll: u16,
+        col_span: VisualColumnSpan,
+    ) -> usize {
+        let Some(inner) = self.panel_inner_rect(side) else {
+            return 0;
+        };
+        let rel_x = x.saturating_sub(inner.x);
+        let prefix = self.panel_prefix_width(side);
+        if rel_x < prefix {
+            return col_span.col_start;
+        }
+        if col_span.col_start == usize::MAX {
+            return usize::MAX;
+        }
+        let code_x = (rel_x - prefix) as usize;
+        col_span
+            .col_start
+            .saturating_add(code_x.saturating_sub(col_span.continuation_indent as usize))
+            .saturating_add(h_scroll as usize)
     }
 
     pub fn overlay_target(&self, target: &AnnotationTarget) -> OverlayRenderTarget {
@@ -137,15 +238,13 @@ impl DiffPaneGeometry {
     }
 
     pub fn old_row_target_width(&self) -> usize {
-        self.old_area
-            .map_or(0, |a| (a.width as usize).saturating_sub(2))
+        self.panel_inner_rect(DiffSide::Old)
+            .map_or(0, |r| r.width as usize)
     }
 
     pub fn new_row_target_width(&self) -> usize {
-        self.new_area.map_or(0, |a| {
-            let borders = if self.old_area.is_some() { 1 } else { 2 };
-            (a.width as usize).saturating_sub(borders)
-        })
+        self.panel_inner_rect(DiffSide::New)
+            .map_or(0, |r| r.width as usize)
     }
 }
 
@@ -162,6 +261,7 @@ fn collect_viewport_overlays(
     diff: Option<&crate::diff::FileDiff>,
     geometry: &DiffPaneGeometry,
     viewport_height: usize,
+    overlay_cache: &mut OverlayCache,
 ) -> (usize, Vec<(usize, usize)>, Option<EditorAnchor>) {
     let Some(diff) = diff.filter(|d| !d.is_binary) else {
         return (0, Vec::new(), None);
@@ -175,26 +275,20 @@ fn collect_viewport_overlays(
 
     let t = theme::get();
     let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
-    let file_ctx = SlotBuildCtx {
+    let ctx = FileOverlayCtx {
         filename: &diff.filename,
-        file_level: true,
         visible_height: viewport_height,
         tab_width: state.settings.tab_width,
         max_inline_rows: state.settings.max_inline_thread_rows,
-        focused_thread_id: None,
+        focused_thread_id: state.highlighted_thread_id(&diff.filename),
         theme: t,
     };
-    let line_ctx = SlotBuildCtx {
-        file_level: false,
-        ..file_ctx
-    };
-    let file_slots = build_slots(&state.threads, editor, &file_ctx, &slot_width);
-    let line_slots = build_slots(&state.threads, editor, &line_ctx, &slot_width);
-    let file_slots_height_total = file_slots_height(&file_slots);
+    let slots = overlay_cache.build_file_slots(&state.threads, editor, &ctx, &slot_width);
+    let file_slots_height_total = file_slots_height(&slots.file_slots);
 
     let mut row_overlay_heights: Vec<(usize, usize)> = Vec::new();
     let mut editor_anchor = None;
-    for slot in &line_slots {
+    for slot in &slots.line_slots {
         let Some(row_idx) = find_thread_anchor_row(rows, slot.target()) else {
             continue;
         };
@@ -233,6 +327,7 @@ impl<'a> DiffViewport<'a> {
         state: &'a AppState,
         editor: Option<&AnnotationEditor<'_>>,
         term_size: Rect,
+        overlay_cache: &mut OverlayCache,
     ) -> Self {
         let diff = state.file_diffs.get(state.current_file);
         let effective_fullscreen = diff.map_or(state.diff_fullscreen, |d| {
@@ -247,7 +342,14 @@ impl<'a> DiffViewport<'a> {
         let viewport_height = geometry.viewport_height();
 
         let (file_slots_height_total, row_overlay_heights, editor_anchor) =
-            collect_viewport_overlays(state, editor, diff, &geometry, viewport_height);
+            collect_viewport_overlays(
+                state,
+                editor,
+                diff,
+                &geometry,
+                viewport_height,
+                overlay_cache,
+            );
 
         Self {
             state,
@@ -466,15 +568,10 @@ impl<'a> DiffViewport<'a> {
                 wrapped_line_row_count(
                     text,
                     tab_width,
-                    INDICATOR_WIDTH + GUTTER_WIDTH,
+                    self.geometry.panel_prefix_width(DiffSide::Old) as usize,
                     self.geometry.old_row_target_width(),
                 )
             });
-        let new_prefix = if self.geometry.old_area.is_some() {
-            GUTTER_WIDTH
-        } else {
-            INDICATOR_WIDTH + GUTTER_WIDTH
-        };
         let new_rows = self
             .geometry
             .new_area
@@ -483,7 +580,7 @@ impl<'a> DiffViewport<'a> {
                 wrapped_line_row_count(
                     text,
                     tab_width,
-                    new_prefix,
+                    self.geometry.panel_prefix_width(DiffSide::New) as usize,
                     self.geometry.new_row_target_width(),
                 )
             });
@@ -516,31 +613,25 @@ impl<'a> DiffViewport<'a> {
             )
         };
 
-        if diff.is_new_file() {
-            panel_context(
-                DiffSide::New,
-                &diff.new_content,
-                self.state.cached_trees.new_file_trees.get(&diff.filename),
-            )
-        } else if diff.is_deleted_file() {
+        let old_len = if self.geometry.old_area.is_some() {
             panel_context(
                 DiffSide::Old,
                 &diff.old_content,
                 self.state.cached_trees.old_file_trees.get(&diff.filename),
             )
         } else {
-            let old_len = panel_context(
-                DiffSide::Old,
-                &diff.old_content,
-                self.state.cached_trees.old_file_trees.get(&diff.filename),
-            );
-            let new_len = panel_context(
+            0
+        };
+        let new_len = if self.geometry.new_area.is_some() {
+            panel_context(
                 DiffSide::New,
                 &diff.new_content,
                 self.state.cached_trees.new_file_trees.get(&diff.filename),
-            );
-            old_len.max(new_len)
-        }
+            )
+        } else {
+            0
+        };
+        old_len.max(new_len)
     }
 
     fn visual_offset_from(&self, scroll: usize, row: usize) -> Option<usize> {
@@ -670,19 +761,20 @@ mod tests {
         let short_text = numbered_lines(10);
         let short_state = state_with_lines(&short_text, &short_text);
         let screen = Rect::new(0, 0, 120, 30);
-        let short_vp = DiffViewport::new(&short_state, None, screen);
+        let short_vp = DiffViewport::new(&short_state, None, screen, &mut OverlayCache::default());
         assert_eq!(short_vp.height(), 27);
         assert_eq!(short_vp.max_scroll(), 0);
 
         // 100-line file without overlays leaves BOTTOM_OVERSCROLL (5) rows at EOF.
         let long_text = numbered_lines(100);
         let mut state = state_with_lines(&long_text, &long_text);
-        let base_max = DiffViewport::new(&state, None, screen).max_scroll();
+        let mut cache = OverlayCache::default();
+        let base_max = DiffViewport::new(&state, None, screen, &mut cache).max_scroll();
         assert_eq!(base_max, 100 - (27 - BOTTOM_OVERSCROLL));
 
         // Stacked mode consumes 1 row for the header -> viewport height drops by 1 -> max_scroll rises by 1.
         state.stacked_mode = true;
-        let stacked_vp = DiffViewport::new(&state, None, screen);
+        let stacked_vp = DiffViewport::new(&state, None, screen, &mut cache);
         assert_eq!(stacked_vp.height(), 26);
         assert_eq!(stacked_vp.max_scroll(), base_max + 1);
         state.stacked_mode = false;
@@ -698,7 +790,7 @@ mod tests {
             "top comment".to_string(),
         );
         assert_eq!(
-            DiffViewport::new(&state, None, screen).max_scroll(),
+            DiffViewport::new(&state, None, screen, &mut cache).max_scroll(),
             base_max
         );
 
@@ -712,7 +804,8 @@ mod tests {
                 end_line: 100,
             },
         );
-        let with_eof_editor = DiffViewport::new(&state, Some(&editor), screen).max_scroll();
+        let with_eof_editor =
+            DiffViewport::new(&state, Some(&editor), screen, &mut cache).max_scroll();
         assert_eq!(with_eof_editor, base_max + editor.desired_height());
 
         // Wrapped long lines near EOF expand max_scroll by their exact wrapped row count.
@@ -721,9 +814,10 @@ mod tests {
         wrapped_lines.push(long_wrapped.clone());
         let wrapped_text = format!("{}\n", wrapped_lines.join("\n"));
         let mut wrapped_state = state_with_lines(&wrapped_text, &wrapped_text);
-        let unwrapped_max = DiffViewport::new(&wrapped_state, None, screen).max_scroll();
+        let unwrapped_max =
+            DiffViewport::new(&wrapped_state, None, screen, &mut cache).max_scroll();
         wrapped_state.settings.wrap = true;
-        let wrapped_vp = DiffViewport::new(&wrapped_state, None, screen);
+        let wrapped_vp = DiffViewport::new(&wrapped_state, None, screen, &mut cache);
         let expected_rows = {
             let mut rendered = Vec::new();
             let expanded =
@@ -735,6 +829,7 @@ mod tests {
                 wrapped_vp.geometry.old_row_target_width(),
                 Color::Reset,
                 true,
+                None,
             );
             rendered.len()
         };
@@ -767,7 +862,8 @@ mod tests {
                 end_line: 60,
             },
         );
-        let vp = DiffViewport::new(&state, Some(&editor), screen);
+        let mut cache = OverlayCache::default();
+        let vp = DiffViewport::new(&state, Some(&editor), screen, &mut cache);
         let target = vp
             .scroll_to_editor(0)
             .expect("should scroll down to editor");
@@ -787,12 +883,12 @@ mod tests {
             },
         );
         assert_eq!(
-            DiffViewport::new(&state, Some(&near_top), screen).scroll_to_editor(0),
+            DiffViewport::new(&state, Some(&near_top), screen, &mut cache).scroll_to_editor(0),
             None
         );
 
         // 3. end_row above current scroll -> scrolls back up showing EDITOR_TOP_CONTEXT lines above it.
-        let scrolled_up = DiffViewport::new(&state, Some(&near_top), screen)
+        let scrolled_up = DiffViewport::new(&state, Some(&near_top), screen, &mut cache)
             .scroll_to_editor(40)
             .expect("should scroll up to editor");
         assert_eq!(scrolled_up, 0);
@@ -800,7 +896,7 @@ mod tests {
         // 4. File-level editor sits at top of panel -> never scrolls.
         let file_editor = AnnotationEditor::new("src/lib.rs".to_string(), AnnotationTarget::File);
         assert_eq!(
-            DiffViewport::new(&state, Some(&file_editor), screen).scroll_to_editor(30),
+            DiffViewport::new(&state, Some(&file_editor), screen, &mut cache).scroll_to_editor(30),
             None
         );
 
@@ -819,7 +915,7 @@ mod tests {
             .push(Comment::agent("agent reply".to_string(), "pi".to_string()));
         state.threads[0].comments[0].state = crate::review::CommentState::Sent;
         let reply_editor = AnnotationEditor::for_thread(state.thread_by_id(&thread_id).unwrap());
-        let reply_vp = DiffViewport::new(&state, Some(&reply_editor), screen);
+        let reply_vp = DiffViewport::new(&state, Some(&reply_editor), screen, &mut cache);
         // At scroll = 12, row 19 + tall saved thread + 6-row editor overflows budget=19 -> scrolls down.
         let reply_target = reply_vp
             .scroll_to_editor(12)
@@ -829,7 +925,7 @@ mod tests {
 
         // 6. Tiny terminal still returns a valid scroll <= end_row without underflowing.
         let tiny = Rect::new(0, 0, 80, 10); // viewport_height = 7
-        let tiny_target = DiffViewport::new(&state, Some(&editor), tiny)
+        let tiny_target = DiffViewport::new(&state, Some(&editor), tiny, &mut cache)
             .scroll_to_editor(0)
             .expect("tiny screen scrolls");
         assert_eq!(tiny_target, 59);
@@ -859,7 +955,8 @@ mod tests {
         // total = 12 rows. With viewport_height = 15 (term height 18), budget = 15 - 4 = 11,
         // so scroll == 0 overflows by the 1 sticky context line and must scroll to 1.
         let tight_screen = Rect::new(0, 0, 120, 18);
-        let hunks_vp = DiffViewport::new(&hunks_state, Some(&nested_editor), tight_screen);
+        let hunks_vp =
+            DiffViewport::new(&hunks_state, Some(&nested_editor), tight_screen, &mut cache);
         assert_eq!(hunks_vp.context_count_at(0), 1);
         assert_eq!(hunks_vp.scroll_to_editor(0), Some(1));
     }
@@ -894,7 +991,8 @@ mod tests {
             "far below\nsecond line".to_string(),
         );
 
-        let vp = DiffViewport::new(&state, None, screen);
+        let mut cache = OverlayCache::default();
+        let vp = DiffViewport::new(&state, None, screen, &mut cache);
         // File-level thread scrolls to 0 only when scrolled away.
         assert_eq!(vp.scroll_to_thread(&file_id, 0), None);
         assert_eq!(vp.scroll_to_thread(&file_id, 20), Some(0));
@@ -917,7 +1015,8 @@ mod tests {
         let screen = Rect::new(0, 0, 120, 43); // viewport_height = 40
 
         // Without annotations, row 12 fits comfortably at scroll 0 for both hunk and search navigation.
-        let plain_vp = DiffViewport::new(&state, None, screen);
+        let mut cache = OverlayCache::default();
+        let plain_vp = DiffViewport::new(&state, None, screen, &mut cache);
         assert!(plain_vp.is_row_visible(12, 0));
         assert_eq!(plain_vp.scroll_to_hunk(12, 0), None);
         assert_eq!(plain_vp.scroll_to_search_match(12, 0), None);
@@ -949,7 +1048,7 @@ mod tests {
             tall_body,
         );
 
-        let vp = DiffViewport::new(&state, None, screen);
+        let vp = DiffViewport::new(&state, None, screen, &mut cache);
         assert!(!vp.is_row_visible(15, 0));
         let mid = vp.middle_visible_row(0).unwrap();
         assert!(vp.is_row_visible(mid, 0));
@@ -976,5 +1075,45 @@ mod tests {
             .expect("scrolling up to row 12 should move viewport");
         assert!(vp.is_row_visible(12, up_target));
         assert_eq!(vp.scroll_to_hunk(12, up_target), None);
+    }
+
+    #[test]
+    fn test_diff_pane_geometry_excludes_shared_border_and_matches_sidebar_height() {
+        let screen = Rect::new(0, 0, 121, 30);
+        let geom = DiffPaneGeometry::calculate(screen, false, true, DiffFullscreen::None);
+
+        let sidebar_inner = geom.sidebar_inner_rect().expect("sidebar inner rect");
+        assert_eq!(
+            sidebar_inner.height as usize,
+            DiffPaneGeometry::sidebar_visible_height_for(screen.height, false)
+        );
+        assert_eq!(sidebar_inner.height as usize, geom.viewport_height());
+
+        let stacked = DiffPaneGeometry::calculate(screen, true, true, DiffFullscreen::None);
+        assert_eq!(
+            stacked.sidebar_inner_rect().unwrap().height as usize,
+            DiffPaneGeometry::sidebar_visible_height_for(screen.height, true)
+        );
+        assert_eq!(
+            DiffPaneGeometry::sidebar_visible_height_for(screen.height, true),
+            DiffPaneGeometry::sidebar_visible_height_for(screen.height, false) - 1
+        );
+
+        let old_area = geom.old_area.unwrap();
+        let new_area = geom.new_area.unwrap();
+        let shared_border_x = old_area.x + old_area.width - 1;
+        assert_eq!(geom.panel_at_x(old_area.x), None);
+        assert_eq!(geom.panel_at_x(old_area.x + 1), Some(DiffSide::Old));
+        assert_eq!(geom.panel_at_x(shared_border_x - 1), Some(DiffSide::Old));
+        assert_eq!(geom.panel_at_x(shared_border_x), None);
+        assert_eq!(geom.panel_at_x(new_area.x), Some(DiffSide::New));
+        assert_eq!(geom.panel_at_x(new_area.x + new_area.width - 1), None);
+
+        assert!(geom.is_in_gutter(old_area.x + 1, DiffSide::Old));
+        assert!(geom.is_in_gutter(old_area.x + 6, DiffSide::Old));
+        assert!(!geom.is_in_gutter(old_area.x + 7, DiffSide::Old));
+        assert!(geom.is_in_gutter(new_area.x, DiffSide::New));
+        assert!(geom.is_in_gutter(new_area.x + 4, DiffSide::New));
+        assert!(!geom.is_in_gutter(new_area.x + 5, DiffSide::New));
     }
 }

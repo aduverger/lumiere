@@ -12,7 +12,7 @@ use crate::diff::{
     PrInfo,
 };
 use crate::review::AnnotationTarget;
-use crate::ui::coordinates::ThreadHitRect;
+use crate::ui::coordinates::{FrameHitMap, ThreadHitRect, VisualColumnSpan, VisualRow};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::state::{thread_row_span, AppState, DiffFocus, FocusedPanel, LineSelectMode};
 use crate::ui::theme;
@@ -27,8 +27,8 @@ use crate::ui::views::footer::{
 };
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::overlays::{
-    build_slots, compute_target_index_ranges, file_slots_height, is_in_ann_range,
-    render_overlay_slot, OverlaySlot, SlotBuildCtx,
+    compute_target_index_ranges, is_in_ann_range, render_overlay_slot, FileOverlayCtx,
+    FileOverlaySlots, OverlayCache, OverlaySlot,
 };
 use crate::ui::views::sidebar::render_sidebar;
 use crate::ui::views::viewport::DiffPaneGeometry;
@@ -41,14 +41,6 @@ pub struct DiffRenderInput<'a> {
     pub new_highlighter: &'a FileHighlighter,
     pub editor: Option<&'a AnnotationEditor<'a>>,
     pub review: &'a ReviewStatus<'a>,
-}
-
-#[derive(Default)]
-pub struct DiffRenderOutput {
-    pub content_row_offset: usize,
-    pub overlay_gaps: Vec<(usize, usize)>,
-    pub annotation_rects: Vec<ThreadHitRect>,
-    pub editor_rect: Option<Rect>,
 }
 
 pub fn render_empty_state(
@@ -95,26 +87,6 @@ pub fn render_empty_state(
                 .style(Style::default().bg(t.ui.bg)),
         );
     frame.render_widget(msg, frame.area());
-}
-
-fn active_highlighted_thread_id<'a>(state: &'a AppState, filename: &str) -> Option<&'a str> {
-    if let Some(id) = state.focused_thread_id() {
-        return state
-            .thread_by_id(id)
-            .filter(|t| t.filename == filename)
-            .map(|t| t.id.as_str());
-    }
-    if !state
-        .threads
-        .iter()
-        .any(|t| t.filename == filename && !t.resolved)
-    {
-        return None;
-    }
-    state
-        .focused_hunk()
-        .and_then(|hunk_idx| state.linked_thread_for_hunk(hunk_idx))
-        .map(|t| t.id.as_str())
 }
 
 fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, usize, DiffSide)> {
@@ -225,39 +197,31 @@ fn render_binary_panel(
     frame.render_widget(para, main_area);
 }
 
-fn build_diff_overlay_slots<'a>(
+fn build_diff_overlay_slots<'c, 'a>(
+    overlay_cache: &'c mut OverlayCache,
     state: &'a AppState,
     editor: Option<&'a AnnotationEditor<'a>>,
     filename: &str,
     geometry: &DiffPaneGeometry,
     visible_height: usize,
     t: &theme::Theme,
-) -> (Vec<OverlaySlot<'a, 'a>>, Vec<OverlaySlot<'a, 'a>>) {
-    let highlighted_thread_id = active_highlighted_thread_id(state, filename);
+) -> FileOverlaySlots<'c, 'a, 'a> {
     let slot_width = |target: &AnnotationTarget| geometry.slot_width(target);
-    let file_ctx = SlotBuildCtx {
+    let ctx = FileOverlayCtx {
         filename,
-        file_level: true,
         visible_height,
         tab_width: state.settings.tab_width,
         max_inline_rows: state.settings.max_inline_thread_rows,
-        focused_thread_id: highlighted_thread_id,
+        focused_thread_id: state.highlighted_thread_id(filename),
         theme: t,
     };
-    let line_ctx = SlotBuildCtx {
-        file_level: false,
-        ..file_ctx
-    };
-    (
-        build_slots(&state.threads, editor, &file_ctx, &slot_width),
-        build_slots(&state.threads, editor, &line_ctx, &slot_width),
-    )
+    overlay_cache.build_file_slots(&state.threads, editor, &ctx, &slot_width)
 }
 
 fn render_all_overlay_slots(
     frame: &mut Frame,
     geometry: &DiffPaneGeometry,
-    slot_overlays: &[(usize, &OverlaySlot<'_, '_>)],
+    slot_overlays: &[(usize, &OverlaySlot<'_, '_, '_>)],
     t: &theme::Theme,
 ) -> (Vec<ThreadHitRect>, Option<Rect>) {
     let mut annotation_rects = Vec::new();
@@ -289,7 +253,11 @@ fn selection_footer_for(state: &AppState, diff: &FileDiff, has_editor: bool) -> 
     }
 }
 
-pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRenderOutput {
+pub fn render_diff(
+    frame: &mut Frame,
+    input: &DiffRenderInput<'_>,
+    overlay_cache: &mut OverlayCache,
+) -> FrameHitMap {
     let state = input.state;
     let diff = &state.file_diffs[state.current_file];
     let area = frame.area();
@@ -348,7 +316,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         border_style,
     };
 
-    let output = if diff.is_binary {
+    let hit_map = if diff.is_binary {
         render_binary_panel(
             frame,
             main_area,
@@ -357,13 +325,9 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
             border_style,
             t,
         );
-        DiffRenderOutput::default()
-    } else if diff.is_new_file() {
-        render_single_panel(frame, &panel_ctx, SinglePanelKind::Added)
-    } else if diff.is_deleted_file() {
-        render_single_panel(frame, &panel_ctx, SinglePanelKind::Deleted)
+        FrameHitMap::default()
     } else {
-        render_side_by_side(frame, &panel_ctx, viewed_hunks)
+        render_diff_panes(frame, &panel_ctx, viewed_hunks, overlay_cache)
     };
 
     if state.show_sidebar {
@@ -396,7 +360,7 @@ pub fn render_diff(frame: &mut Frame, input: &DiffRenderInput<'_>) -> DiffRender
         },
     );
 
-    output
+    hit_map
 }
 
 fn draw_sidebar_junctions(
@@ -428,298 +392,6 @@ fn draw_sidebar_junctions(
     }
 }
 
-#[derive(Clone, Copy)]
-enum SinglePanelKind {
-    Added,
-    Deleted,
-}
-
-struct SinglePanelRowCtx<'a> {
-    kind: SinglePanelKind,
-    side: DiffSide,
-    highlighter: &'a FileHighlighter,
-    gutter_bg_base: Color,
-    gutter_fg: Color,
-    row_target_width: usize,
-    ann_index_ranges: &'a [(usize, usize, DiffSide)],
-    focused_thread_span: Option<(usize, usize, DiffSide)>,
-}
-
-fn push_single_panel_row(
-    lines: &mut Vec<Line<'static>>,
-    diff_line: &DiffLine,
-    line_idx: usize,
-    filename: &str,
-    state: &AppState,
-    ctx: &SinglePanelRowCtx<'_>,
-    t: &theme::Theme,
-) {
-    let side_line = match ctx.kind {
-        SinglePanelKind::Added => diff_line.new_line.as_ref(),
-        SinglePanelKind::Deleted => diff_line.old_line.as_ref(),
-    };
-    let Some((num, text)) = side_line else {
-        return;
-    };
-    let bg = t.ui.bg;
-    let selection_range = get_selection_range_for_line(line_idx, ctx.side, &state.selection);
-    let in_annotation = is_in_ann_range(line_idx, None, ctx.ann_index_ranges);
-    let in_focused_thread = ctx
-        .focused_thread_span
-        .is_some_and(|(s, e, _)| line_idx >= s && line_idx <= e);
-    let line_selected = selection_range.is_some_and(|(s, e)| s == 0 && e == usize::MAX);
-    let gutter_bg = if line_selected {
-        blend_with_selection(ctx.gutter_bg_base)
-    } else {
-        ctx.gutter_bg_base
-    };
-    let prefix_spans = vec![
-        make_indicator_span(
-            in_focused_thread,
-            in_annotation,
-            line_selected,
-            bg,
-            Style::default().fg(t.ui.accent),
-            Style::default().fg(t.ui.accent_muted),
-        ),
-        Span::styled(
-            format!("{num:4} "),
-            Style::default().fg(ctx.gutter_fg).bg(gutter_bg),
-        ),
-    ];
-    let search_matches = state.search_state.get_matches_for_line(line_idx, ctx.side);
-    let content_spans = highlight_diff_line(&LineHighlightParams {
-        text,
-        filename,
-        line_bg: Some(bg),
-        word_emphasis: None,
-        search_matches,
-        highlighter: Some(ctx.highlighter),
-        line_number: Some(*num),
-        tab_width: state.settings.tab_width,
-    });
-    let content_spans = apply_selection_to_spans(content_spans, selection_range, bg);
-    let row_bg = if line_selected {
-        blend_with_selection(bg)
-    } else {
-        bg
-    };
-    push_wrapped_diff_line(
-        lines,
-        prefix_spans,
-        content_spans,
-        ctx.row_target_width,
-        row_bg,
-        state.settings.wrap,
-    );
-}
-
-fn append_single_panel_line_slots<'a, 'b, 'e>(
-    diff_line: &DiffLine,
-    screen_index: usize,
-    line_slots: &'a [OverlaySlot<'b, 'e>],
-    lines: &mut Vec<Line<'static>>,
-    overlay_gaps: &mut Vec<(usize, usize)>,
-    slot_overlays: &mut Vec<(usize, &'a OverlaySlot<'b, 'e>)>,
-) {
-    for slot in line_slots {
-        let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
-            continue;
-        };
-        if diff_line.line_number(*side) != Some(*end_line) {
-            continue;
-        }
-        let num_ann_lines = slot.height();
-        let line_pos = lines.len();
-        overlay_gaps.push((screen_index, num_ann_lines));
-        lines.resize_with(line_pos + num_ann_lines, || Line::from(vec![Span::raw("")]));
-        slot_overlays.push((line_pos, slot));
-    }
-}
-
-struct SinglePanelConfig<'a> {
-    title: &'static str,
-    side: DiffSide,
-    source: &'a str,
-    tree: Option<&'a tree_sitter::Tree>,
-    highlighter: &'a FileHighlighter,
-    gutter_bg_base: Color,
-    gutter_fg: Color,
-}
-
-impl<'a> SinglePanelConfig<'a> {
-    fn for_kind(
-        kind: SinglePanelKind,
-        diff: &'a FileDiff,
-        input: &'a DiffRenderInput<'a>,
-        t: &theme::Theme,
-    ) -> Self {
-        match kind {
-            SinglePanelKind::Added => Self {
-                title: " [2] New File ",
-                side: DiffSide::New,
-                source: &diff.new_content,
-                tree: input.state.cached_trees.new_file_trees.get(&diff.filename),
-                highlighter: input.new_highlighter,
-                gutter_bg_base: t.diff.added_gutter_bg,
-                gutter_fg: t.diff.added_gutter_fg,
-            },
-            SinglePanelKind::Deleted => Self {
-                title: " [2] Deleted File ",
-                side: DiffSide::Old,
-                source: &diff.old_content,
-                tree: input.state.cached_trees.old_file_trees.get(&diff.filename),
-                highlighter: input.old_highlighter,
-                gutter_bg_base: t.diff.deleted_gutter_bg,
-                gutter_fg: t.diff.deleted_gutter_fg,
-            },
-        }
-    }
-}
-
-fn populate_single_panel_header<'a, 'b, 'e>(
-    lines: &mut Vec<Line<'static>>,
-    slot_overlays: &mut Vec<(usize, &'a OverlaySlot<'b, 'e>)>,
-    context: &[crate::diff::context::ContextLine],
-    file_slots: &'a [OverlaySlot<'b, 'e>],
-    filename: &str,
-    cfg: &SinglePanelConfig<'_>,
-    state: &AppState,
-) {
-    if state.settings.context.enabled && !context.is_empty() {
-        render_context_lines(
-            context,
-            context.len(),
-            lines,
-            filename,
-            cfg.highlighter,
-            state.settings.tab_width,
-        );
-    }
-
-    for slot in file_slots {
-        let slot_start = lines.len();
-        lines.resize_with(slot_start + slot.height(), || {
-            Line::from(vec![Span::raw("")])
-        });
-        slot_overlays.push((slot_start, slot));
-    }
-}
-
-fn render_single_panel(
-    frame: &mut Frame,
-    ctx: &PanelFrameCtx<'_>,
-    kind: SinglePanelKind,
-) -> DiffRenderOutput {
-    let main_area = ctx.geometry.main_area;
-    let state = ctx.input.state;
-    let diff = ctx.diff;
-    let t = theme::get();
-    let bg = t.ui.bg;
-    let side_by_side = state.side_by_side_ref();
-    let cfg = SinglePanelConfig::for_kind(kind, diff, ctx.input, t);
-
-    let visible_height = ctx.geometry.viewport_height();
-    let scroll_usize = state.scroll as usize;
-    let context = compute_context_lines(
-        cfg.source,
-        &diff.filename,
-        cfg.tree,
-        top_line_position(side_by_side, scroll_usize, cfg.side),
-        &state.settings.context,
-        state.settings.tab_width,
-    );
-    let context_count = context.len();
-
-    let focused_thread_span = focused_thread_line_span(state, &diff.filename);
-    let (file_slots, line_slots) = build_diff_overlay_slots(
-        state,
-        ctx.input.editor,
-        &diff.filename,
-        ctx.geometry,
-        visible_height,
-        t,
-    );
-
-    let annotation_height = file_slots_height(&file_slots);
-    let content_row_offset = context_count + annotation_height;
-    let content_height = visible_height
-        .saturating_sub(context_count)
-        .saturating_sub(annotation_height);
-
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    let mut slot_overlays: Vec<(usize, &OverlaySlot)> = Vec::new();
-    let mut overlay_gaps: Vec<(usize, usize)> = Vec::new();
-
-    populate_single_panel_header(
-        &mut lines,
-        &mut slot_overlays,
-        &context,
-        &file_slots,
-        &diff.filename,
-        &cfg,
-        state,
-    );
-
-    let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-    let row_ctx = SinglePanelRowCtx {
-        kind,
-        side: cfg.side,
-        highlighter: cfg.highlighter,
-        gutter_bg_base: cfg.gutter_bg_base,
-        gutter_fg: cfg.gutter_fg,
-        row_target_width: (main_area.width as usize).saturating_sub(2) + ctx.h_scroll as usize,
-        ann_index_ranges: &ann_index_ranges,
-        focused_thread_span,
-    };
-
-    for (i, diff_line) in side_by_side
-        .iter()
-        .skip(scroll_usize)
-        .take(content_height)
-        .enumerate()
-    {
-        push_single_panel_row(
-            &mut lines,
-            diff_line,
-            scroll_usize + i,
-            &diff.filename,
-            state,
-            &row_ctx,
-            t,
-        );
-        append_single_panel_line_slots(
-            diff_line,
-            i,
-            &line_slots,
-            &mut lines,
-            &mut overlay_gaps,
-            &mut slot_overlays,
-        );
-    }
-
-    let para = Paragraph::new(lines)
-        .style(Style::default().bg(bg))
-        .scroll((0, ctx.h_scroll))
-        .block(
-            Block::default()
-                .title(Line::styled(cfg.title, ctx.title_style))
-                .borders(Borders::ALL)
-                .border_style(ctx.border_style),
-        );
-    frame.render_widget(para, main_area);
-
-    let (annotation_rects, editor_rect) =
-        render_all_overlay_slots(frame, ctx.geometry, &slot_overlays, t);
-
-    DiffRenderOutput {
-        content_row_offset,
-        overlay_gaps,
-        annotation_rects,
-        editor_rect,
-    }
-}
-
 struct PanelRowParams<'a> {
     show_indicator: bool,
     focus_bar: bool,
@@ -742,6 +414,7 @@ struct PanelRowParams<'a> {
 
 fn render_panel_row(
     out: &mut Vec<Line<'static>>,
+    wrap_spans: Option<&mut Vec<VisualColumnSpan>>,
     params: &PanelRowParams<'_>,
     filename: &str,
     state: &AppState,
@@ -776,6 +449,9 @@ fn render_panel_row(
             params.line_bg.unwrap_or(bg),
         );
         out.push(Line::from(padded));
+        if let Some(spans_out) = wrap_spans {
+            spans_out.push(VisualColumnSpan::PADDING);
+        }
         return;
     };
 
@@ -832,12 +508,14 @@ fn render_panel_row(
         params.row_target_width,
         row_bg,
         state.settings.wrap,
+        wrap_spans,
     );
 }
 
-struct SideBySideRowCtx<'a> {
+struct DiffRowCtx<'a> {
     has_old: bool,
     has_new: bool,
+    whole_file_single_panel: bool,
     old_row_target_width: usize,
     new_row_target_width: usize,
     focused_hunk: Option<usize>,
@@ -850,11 +528,14 @@ struct SideBySideRowCtx<'a> {
     filename: &'a str,
 }
 
-struct SideBySideBuffers<'a, 'b, 'e> {
+struct DiffBuffers<'s, 'c, 'a, 'e> {
     old_lines: Vec<Line<'static>>,
     new_lines: Vec<Line<'static>>,
-    slot_overlays: Vec<(usize, &'a OverlaySlot<'b, 'e>)>,
-    overlay_gaps: Vec<(usize, usize)>,
+    slot_overlays: Vec<(usize, &'s OverlaySlot<'c, 'a, 'e>)>,
+    visual_rows: Vec<VisualRow>,
+    last_diff_row: Option<usize>,
+    scratch_old_wrap: Vec<VisualColumnSpan>,
+    scratch_new_wrap: Vec<VisualColumnSpan>,
     border_marker_rows: Vec<usize>,
     border_focus_rows: Vec<usize>,
 }
@@ -878,7 +559,7 @@ fn is_in_focused_hunk(
 }
 
 #[derive(Clone, Copy)]
-struct SideBySideRowFlags {
+struct DiffRowFlags {
     hunk_viewed: bool,
     focus_on_old: bool,
     focus_on_new: bool,
@@ -889,24 +570,26 @@ struct SideBySideRowFlags {
 fn resolve_row_focus_and_style(
     diff_line: &DiffLine,
     line_idx: usize,
-    row_ctx: &SideBySideRowCtx<'_>,
+    row_ctx: &DiffRowCtx<'_>,
     t: &theme::Theme,
-) -> (DiffLineStyle, SideBySideRowFlags) {
+) -> (DiffLineStyle, DiffRowFlags) {
     let bg = t.ui.bg;
-    let in_focused = is_in_focused_hunk(
-        row_ctx.hunks,
-        row_ctx.focused_hunk,
-        line_idx,
-        diff_line.change_type,
-    );
-    let hunk_viewed = !matches!(diff_line.change_type, ChangeType::Equal)
+    let in_focused = !row_ctx.whole_file_single_panel
+        && is_in_focused_hunk(
+            row_ctx.hunks,
+            row_ctx.focused_hunk,
+            line_idx,
+            diff_line.change_type,
+        );
+    let hunk_viewed = !row_ctx.whole_file_single_panel
+        && !matches!(diff_line.change_type, ChangeType::Equal)
         && row_ctx
             .hunks
             .iter()
             .rposition(|&h| h <= line_idx)
             .is_some_and(|idx| row_ctx.viewed_hunks.contains(&idx));
     let mut style = DiffLineStyle::for_change_type(diff_line.change_type, bg, t);
-    if hunk_viewed {
+    if hunk_viewed || row_ctx.whole_file_single_panel {
         if style.old_bg.is_some() {
             style.old_bg = Some(bg);
         }
@@ -932,7 +615,7 @@ fn resolve_row_focus_and_style(
                 Some(DiffSide::New) => diff_line.new_line.is_some(),
                 _ => !row_ctx.has_old,
             });
-    let flags = SideBySideRowFlags {
+    let flags = DiffRowFlags {
         hunk_viewed,
         focus_on_old,
         focus_on_new,
@@ -942,24 +625,27 @@ fn resolve_row_focus_and_style(
     (style, flags)
 }
 
-fn render_side_by_side_panel_pair(
-    buffers: &mut SideBySideBuffers<'_, '_, '_>,
+fn render_diff_panel_pair(
+    buffers: &mut DiffBuffers<'_, '_, '_, '_>,
     diff_line: &DiffLine,
     line_idx: usize,
     style: &DiffLineStyle,
-    flags: SideBySideRowFlags,
-    row_ctx: &SideBySideRowCtx<'_>,
+    flags: DiffRowFlags,
+    row_ctx: &DiffRowCtx<'_>,
     t: &theme::Theme,
 ) {
     let state = row_ctx.input.state;
+    let wrap = state.settings.wrap;
     let old_selection_range =
         get_selection_range_for_line(line_idx, DiffSide::Old, &state.selection);
     let new_selection_range =
         get_selection_range_for_line(line_idx, DiffSide::New, &state.selection);
 
     if row_ctx.has_old {
+        let wrap_out = wrap.then_some(&mut buffers.scratch_old_wrap);
         render_panel_row(
             &mut buffers.old_lines,
+            wrap_out,
             &PanelRowParams {
                 show_indicator: true,
                 focus_bar: flags.focus_on_old,
@@ -986,8 +672,10 @@ fn render_side_by_side_panel_pair(
     }
 
     if row_ctx.has_new {
+        let wrap_out = wrap.then_some(&mut buffers.scratch_new_wrap);
         render_panel_row(
             &mut buffers.new_lines,
+            wrap_out,
             &PanelRowParams {
                 show_indicator: !row_ctx.has_old,
                 focus_bar: flags.focus_on_new,
@@ -1014,13 +702,12 @@ fn render_side_by_side_panel_pair(
     }
 }
 
-fn push_side_by_side_row<'a, 'b, 'e>(
-    buffers: &mut SideBySideBuffers<'a, 'b, 'e>,
+fn push_diff_row<'s, 'c, 'a, 'e>(
+    buffers: &mut DiffBuffers<'s, 'c, 'a, 'e>,
     diff_line: &DiffLine,
-    screen_index: usize,
     line_idx: usize,
-    line_slots: &'a [OverlaySlot<'b, 'e>],
-    row_ctx: &SideBySideRowCtx<'_>,
+    line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
+    row_ctx: &DiffRowCtx<'_>,
     t: &theme::Theme,
 ) {
     let bg = t.ui.bg;
@@ -1037,6 +724,9 @@ fn push_side_by_side_row<'a, 'b, 'e>(
                 .new_lines
                 .push(separator_line(new_label, row_ctx.new_row_target_width, t));
         }
+        buffers.visual_rows.push(VisualRow::NonDiff {
+            preceding_diff_row: buffers.last_diff_row,
+        });
         return;
     }
 
@@ -1044,8 +734,12 @@ fn push_side_by_side_row<'a, 'b, 'e>(
 
     let old_start_len = buffers.old_lines.len();
     let new_start_len = buffers.new_lines.len();
+    if row_ctx.input.state.settings.wrap {
+        buffers.scratch_old_wrap.clear();
+        buffers.scratch_new_wrap.clear();
+    }
 
-    render_side_by_side_panel_pair(buffers, diff_line, line_idx, &style, flags, row_ctx, t);
+    render_diff_panel_pair(buffers, diff_line, line_idx, &style, flags, row_ctx, t);
 
     let row_count = (buffers.old_lines.len().saturating_sub(old_start_len))
         .max(buffers.new_lines.len().saturating_sub(new_start_len));
@@ -1059,18 +753,45 @@ fn push_side_by_side_row<'a, 'b, 'e>(
         bg,
     );
 
-    let screen_lines = old_start_len..old_start_len + row_count;
-    if flags.new_in_annotation {
-        buffers.border_marker_rows.extend(screen_lines.clone());
+    if row_ctx.input.state.settings.wrap {
+        for r in 0..row_count {
+            let old = buffers
+                .scratch_old_wrap
+                .get(r)
+                .copied()
+                .unwrap_or(VisualColumnSpan::PADDING);
+            let new = buffers
+                .scratch_new_wrap
+                .get(r)
+                .copied()
+                .unwrap_or(VisualColumnSpan::PADDING);
+            buffers
+                .visual_rows
+                .push(VisualRow::Diff { line_idx, old, new });
+        }
+    } else {
+        buffers.visual_rows.push(VisualRow::Diff {
+            line_idx,
+            old: VisualColumnSpan::default(),
+            new: VisualColumnSpan::default(),
+        });
     }
-    if flags.focus_on_new {
-        buffers.border_focus_rows.extend(screen_lines);
+    buffers.last_diff_row = Some(line_idx);
+
+    if row_ctx.has_old && row_ctx.has_new {
+        let screen_lines = old_start_len..old_start_len + row_count;
+        if flags.new_in_annotation {
+            buffers.border_marker_rows.extend(screen_lines.clone());
+        }
+        if flags.focus_on_new {
+            buffers.border_focus_rows.extend(screen_lines);
+        }
     }
 
-    append_side_by_side_line_slots(
+    append_line_slots(
         buffers,
         diff_line,
-        screen_index,
+        line_idx,
         line_slots,
         row_ctx.has_old,
         row_ctx.has_new,
@@ -1078,11 +799,11 @@ fn push_side_by_side_row<'a, 'b, 'e>(
 }
 
 fn pad_panel_lines(
-    buffers: &mut SideBySideBuffers<'_, '_, '_>,
+    buffers: &mut DiffBuffers<'_, '_, '_, '_>,
     old_start_len: usize,
     new_start_len: usize,
     row_count: usize,
-    row_ctx: &SideBySideRowCtx<'_>,
+    row_ctx: &DiffRowCtx<'_>,
     style: &DiffLineStyle,
     bg: Color,
 ) {
@@ -1106,11 +827,11 @@ fn pad_panel_lines(
     }
 }
 
-fn append_side_by_side_line_slots<'a, 'b, 'e>(
-    buffers: &mut SideBySideBuffers<'a, 'b, 'e>,
+fn append_line_slots<'s, 'c, 'a, 'e>(
+    buffers: &mut DiffBuffers<'s, 'c, 'a, 'e>,
     diff_line: &DiffLine,
-    screen_index: usize,
-    line_slots: &'a [OverlaySlot<'b, 'e>],
+    line_idx: usize,
+    line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
     has_old: bool,
     has_new: bool,
 ) {
@@ -1122,12 +843,7 @@ fn append_side_by_side_line_slots<'a, 'b, 'e>(
             continue;
         }
         let num_lines = slot.height();
-        let line_pos = if has_old {
-            buffers.old_lines.len()
-        } else {
-            buffers.new_lines.len()
-        };
-        buffers.overlay_gaps.push((screen_index, num_lines));
+        let line_pos = buffers.visual_rows.len();
         if has_old {
             let target = buffers.old_lines.len() + num_lines;
             buffers
@@ -1140,6 +856,12 @@ fn append_side_by_side_line_slots<'a, 'b, 'e>(
                 .new_lines
                 .resize_with(target, || Line::from(vec![Span::raw("")]));
         }
+        buffers.visual_rows.resize(
+            line_pos + num_lines,
+            VisualRow::NonDiff {
+                preceding_diff_row: Some(line_idx),
+            },
+        );
         buffers.slot_overlays.push((line_pos, slot));
     }
 }
@@ -1182,7 +904,7 @@ fn paint_shared_border_overlays(
     frame: &mut Frame,
     old_area: Option<Rect>,
     new_area: Option<Rect>,
-    slot_overlays: &[(usize, &OverlaySlot<'_, '_>)],
+    slot_overlays: &[(usize, &OverlaySlot<'_, '_, '_>)],
     t: &theme::Theme,
 ) {
     let (Some(old_a), Some(_)) = (old_area, new_area) else {
@@ -1210,33 +932,41 @@ fn paint_shared_border_overlays(
     }
 }
 
-fn prepare_side_by_side_header_rows<'a, 'b, 'e>(
+fn prepare_header_rows<'s, 'c, 'a, 'e>(
     ctx: &PanelFrameCtx<'_>,
     scroll_usize: usize,
-    file_slots: &'a [OverlaySlot<'b, 'e>],
-    buffers: &mut SideBySideBuffers<'a, 'b, 'e>,
-) -> usize {
+    file_slots: &'s [OverlaySlot<'c, 'a, 'e>],
+    buffers: &mut DiffBuffers<'s, 'c, 'a, 'e>,
+) {
     let state = ctx.input.state;
     let diff = ctx.diff;
     let side_by_side = state.side_by_side_ref();
     let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
 
-    let old_context = compute_context_lines(
-        &diff.old_content,
-        &diff.filename,
-        state.cached_trees.old_file_trees.get(&diff.filename),
-        top_line_position(side_by_side, scroll_usize, DiffSide::Old),
-        &state.settings.context,
-        state.settings.tab_width,
-    );
-    let new_context = compute_context_lines(
-        &diff.new_content,
-        &diff.filename,
-        state.cached_trees.new_file_trees.get(&diff.filename),
-        top_line_position(side_by_side, scroll_usize, DiffSide::New),
-        &state.settings.context,
-        state.settings.tab_width,
-    );
+    let old_context = if old_area.is_some() {
+        compute_context_lines(
+            &diff.old_content,
+            &diff.filename,
+            state.cached_trees.old_file_trees.get(&diff.filename),
+            top_line_position(side_by_side, scroll_usize, DiffSide::Old),
+            &state.settings.context,
+            state.settings.tab_width,
+        )
+    } else {
+        Vec::new()
+    };
+    let new_context = if new_area.is_some() {
+        compute_context_lines(
+            &diff.new_content,
+            &diff.filename,
+            state.cached_trees.new_file_trees.get(&diff.filename),
+            top_line_position(side_by_side, scroll_usize, DiffSide::New),
+            &state.settings.context,
+            state.settings.tab_width,
+        )
+    } else {
+        Vec::new()
+    };
     let context_count = old_context.len().max(new_context.len());
 
     if state.settings.context.enabled && context_count > 0 {
@@ -1260,29 +990,40 @@ fn prepare_side_by_side_header_rows<'a, 'b, 'e>(
                 state.settings.tab_width,
             );
         }
+        buffers.visual_rows.resize(
+            context_count,
+            VisualRow::NonDiff {
+                preceding_diff_row: None,
+            },
+        );
     }
 
     for slot in file_slots {
-        let slot_start = buffers.old_lines.len().max(buffers.new_lines.len());
+        let slot_start = buffers.visual_rows.len();
+        let slot_h = slot.height();
         if old_area.is_some() {
-            let target = buffers.old_lines.len() + slot.height();
+            let target = buffers.old_lines.len() + slot_h;
             buffers
                 .old_lines
                 .resize_with(target, || Line::from(vec![Span::raw("")]));
         }
         if new_area.is_some() {
-            let target = buffers.new_lines.len() + slot.height();
+            let target = buffers.new_lines.len() + slot_h;
             buffers
                 .new_lines
                 .resize_with(target, || Line::from(vec![Span::raw("")]));
         }
+        buffers.visual_rows.resize(
+            slot_start + slot_h,
+            VisualRow::NonDiff {
+                preceding_diff_row: None,
+            },
+        );
         buffers.slot_overlays.push((slot_start, slot));
     }
-
-    context_count
 }
 
-fn draw_side_by_side_panes(
+fn draw_diff_panes(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
     old_lines: Vec<Line<'static>>,
@@ -1290,13 +1031,24 @@ fn draw_side_by_side_panes(
     bg: Color,
 ) {
     let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
+    let old_title = if ctx.diff.is_deleted_file() {
+        " [2] Deleted File "
+    } else {
+        " [2] Old "
+    };
+    let new_title = if ctx.diff.is_new_file() {
+        " [2] New File "
+    } else {
+        " New "
+    };
+
     if let Some(area) = old_area {
         let old_para = Paragraph::new(old_lines)
             .style(Style::default().bg(bg))
             .scroll((0, ctx.h_scroll))
             .block(
                 Block::default()
-                    .title(Line::styled(" [2] Old ", ctx.title_style))
+                    .title(Line::styled(old_title, ctx.title_style))
                     .borders(Borders::ALL)
                     .border_style(ctx.border_style),
             );
@@ -1314,7 +1066,7 @@ fn draw_side_by_side_panes(
             .scroll((0, ctx.h_scroll))
             .block(
                 Block::default()
-                    .title(Line::styled(" New ", ctx.title_style))
+                    .title(Line::styled(new_title, ctx.title_style))
                     .borders(new_borders)
                     .style(Style::default().bg(bg))
                     .border_style(ctx.border_style),
@@ -1324,22 +1076,25 @@ fn draw_side_by_side_panes(
 }
 
 #[inline(never)]
-fn render_side_by_side(
+fn render_diff_panes(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
     viewed_hunks: &HashSet<usize>,
-) -> DiffRenderOutput {
+    overlay_cache: &mut OverlayCache,
+) -> FrameHitMap {
     let state = ctx.input.state;
     let diff = ctx.diff;
     let t = theme::get();
     let side_by_side = state.side_by_side_ref();
     let hunks = state.hunks_ref();
     let (old_area, new_area) = (ctx.geometry.old_area, ctx.geometry.new_area);
+    let whole_file_single_panel = diff.is_new_file() || diff.is_deleted_file();
 
     let scroll_usize = state.scroll as usize;
     let visible_height = ctx.geometry.viewport_height();
     let focused_thread_span = focused_thread_line_span(state, &diff.filename);
-    let (file_slots, line_slots) = build_diff_overlay_slots(
+    let slots = build_diff_overlay_slots(
+        overlay_cache,
         state,
         ctx.input.editor,
         &diff.filename,
@@ -1348,29 +1103,42 @@ fn render_side_by_side(
         t,
     );
 
-    let mut buffers = SideBySideBuffers {
-        old_lines: Vec::new(),
-        new_lines: Vec::new(),
+    let mut buffers = DiffBuffers {
+        old_lines: if old_area.is_some() {
+            Vec::with_capacity(visible_height)
+        } else {
+            Vec::new()
+        },
+        new_lines: if new_area.is_some() {
+            Vec::with_capacity(visible_height)
+        } else {
+            Vec::new()
+        },
         slot_overlays: Vec::new(),
-        overlay_gaps: Vec::new(),
+        visual_rows: Vec::with_capacity(visible_height),
+        last_diff_row: None,
+        scratch_old_wrap: Vec::new(),
+        scratch_new_wrap: Vec::new(),
         border_marker_rows: Vec::new(),
         border_focus_rows: Vec::new(),
     };
-    let context_count =
-        prepare_side_by_side_header_rows(ctx, scroll_usize, &file_slots, &mut buffers);
-    let content_height = visible_height.saturating_sub(context_count);
-    let content_row_offset = context_count + file_slots_height(&file_slots);
+    prepare_header_rows(ctx, scroll_usize, &slots.file_slots, &mut buffers);
 
-    let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
-    let focused_hunk = state.focused_hunk();
+    let ann_index_ranges = compute_target_index_ranges(&slots.line_slots, side_by_side);
+    let focused_hunk = if whole_file_single_panel {
+        None
+    } else {
+        state.focused_hunk()
+    };
     let commented_side = focused_hunk
         .and_then(|hunk_idx| hunks.get(hunk_idx))
         .and_then(|&hunk_start| hunk_comment_lines(side_by_side, hunk_start, state.diff_fullscreen))
         .map(|(panel, _, _)| panel);
 
-    let row_ctx = SideBySideRowCtx {
+    let row_ctx = DiffRowCtx {
         has_old: old_area.is_some(),
         has_new: new_area.is_some(),
+        whole_file_single_panel,
         old_row_target_width: ctx.geometry.old_row_target_width() + ctx.h_scroll as usize,
         new_row_target_width: ctx.geometry.new_row_target_width() + ctx.h_scroll as usize,
         focused_hunk,
@@ -1383,24 +1151,21 @@ fn render_side_by_side(
         filename: &diff.filename,
     };
 
-    for (i, diff_line) in side_by_side
-        .iter()
-        .skip(scroll_usize)
-        .take(content_height)
-        .enumerate()
-    {
-        push_side_by_side_row(
+    for (i, diff_line) in side_by_side.iter().skip(scroll_usize).enumerate() {
+        if buffers.visual_rows.len() >= visible_height {
+            break;
+        }
+        push_diff_row(
             &mut buffers,
             diff_line,
-            i,
             scroll_usize + i,
-            &line_slots,
+            &slots.line_slots,
             &row_ctx,
             t,
         );
     }
 
-    draw_side_by_side_panes(frame, ctx, buffers.old_lines, buffers.new_lines, t.ui.bg);
+    draw_diff_panes(frame, ctx, buffers.old_lines, buffers.new_lines, t.ui.bg);
     paint_shared_border_markers(
         frame,
         old_area,
@@ -1413,9 +1178,10 @@ fn render_side_by_side(
         render_all_overlay_slots(frame, ctx.geometry, &buffers.slot_overlays, t);
     paint_shared_border_overlays(frame, old_area, new_area, &buffers.slot_overlays, t);
 
-    DiffRenderOutput {
-        content_row_offset,
-        overlay_gaps: buffers.overlay_gaps,
+    buffers.visual_rows.truncate(visible_height);
+    FrameHitMap {
+        diff_content_top_y: ctx.geometry.diff_content_top_y(),
+        visual_rows: buffers.visual_rows,
         annotation_rects,
         editor_rect,
     }
@@ -1429,7 +1195,7 @@ mod tests {
     use super::*;
     use crate::review::Comment;
 
-    fn render_state(state: &mut AppState, width: u16, height: u16) -> (String, DiffRenderOutput) {
+    fn render_state(state: &mut AppState, width: u16, height: u16) -> (String, FrameHitMap) {
         state.update_search_matches();
         state.get_highlighters();
         let (old_hl, new_hl) = state.highlighters_ref().unwrap();
@@ -1440,7 +1206,8 @@ mod tests {
             unread_threads: state.unread_thread_count(),
             notice: None,
         };
-        let mut output = DiffRenderOutput::default();
+        let mut output = FrameHitMap::default();
+        let mut overlay_cache = OverlayCache::default();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -1455,6 +1222,7 @@ mod tests {
                         editor: None,
                         review: &review,
                     },
+                    &mut overlay_cache,
                 );
             })
             .unwrap();
@@ -1598,6 +1366,7 @@ mod tests {
             unread_threads: 0,
             notice: None,
         };
+        let mut overlay_cache = OverlayCache::default();
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| {
@@ -1612,6 +1381,7 @@ mod tests {
                         editor: None,
                         review: &review,
                     },
+                    &mut overlay_cache,
                 );
             })
             .unwrap();

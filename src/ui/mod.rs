@@ -43,6 +43,7 @@ use crate::diff::{
 use crate::error::LumiereError;
 use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, ReviewScope};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
+use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
     agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
@@ -52,7 +53,8 @@ use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::views::{
-    render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, ReviewStatus,
+    render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, OverlayCache,
+    ReviewStatus,
 };
 use crate::ui::workspace::WorkspaceSession;
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
@@ -244,6 +246,8 @@ pub struct App<'a> {
     pub stats_rx: Receiver<StatsUpdate>,
     pub stats_generation: u64,
     pub agent: AgentLink,
+    pub hit_map: FrameHitMap,
+    pub overlay_cache: OverlayCache,
     pub notice: Option<(String, Instant)>,
     pub noticed_file: Option<String>,
     pub dirty: bool,
@@ -333,6 +337,8 @@ impl<'a> App<'a> {
             stats_rx,
             stats_generation: 0,
             agent,
+            hit_map: FrameHitMap::default(),
+            overlay_cache: OverlayCache::default(),
             notice: None,
             noticed_file: None,
             dirty: true,
@@ -714,7 +720,10 @@ impl<'a> App<'a> {
                     );
                 }
             })?;
-            self.state.editor_rect = self.active_modal.as_ref().and_then(Modal::editor_rect);
+            self.hit_map = FrameHitMap {
+                editor_rect: self.active_modal.as_ref().and_then(Modal::editor_rect),
+                ..FrameHitMap::default()
+            };
             return Ok(());
         }
 
@@ -752,11 +761,11 @@ impl<'a> App<'a> {
             .then_some(self.annotation_editor.as_ref())
             .flatten();
 
-        let mut render_output = views::DiffRenderOutput::default();
+        let mut hit_map = FrameHitMap::default();
         let mut modal_editor_rect = None;
 
         terminal.draw(|frame| {
-            render_output = render_diff(
+            hit_map = render_diff(
                 frame,
                 &DiffRenderInput {
                     state: &self.state,
@@ -767,6 +776,7 @@ impl<'a> App<'a> {
                     editor: inline_editor,
                     review: &review_status,
                 },
+                &mut self.overlay_cache,
             );
 
             if let Some(ref modal) = self.active_modal {
@@ -780,10 +790,10 @@ impl<'a> App<'a> {
             }
         })?;
 
-        self.state.content_row_offset = render_output.content_row_offset;
-        self.state.annotation_overlay_gaps = render_output.overlay_gaps;
-        self.state.annotation_rects = render_output.annotation_rects;
-        self.state.editor_rect = modal_editor_rect.or(render_output.editor_rect);
+        if let Some(modal_rect) = modal_editor_rect {
+            hit_map.editor_rect = Some(modal_rect);
+        }
+        self.hit_map = hit_map;
         Ok(())
     }
 

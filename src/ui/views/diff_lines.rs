@@ -4,7 +4,7 @@ use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line, FileHighlighter};
 use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffSide, InlineSegment};
 use crate::search::LineSearchMatches;
-use crate::ui::coordinates::{Selection, SelectionMode};
+use crate::ui::coordinates::{Selection, SelectionMode, VisualColumnSpan};
 use crate::ui::text::expand_tabs_in_spans;
 use crate::ui::theme;
 
@@ -540,11 +540,15 @@ pub fn push_wrapped_diff_line(
     target_width: usize,
     bg: Color,
     wrap: bool,
+    mut wrap_spans: Option<&mut Vec<VisualColumnSpan>>,
 ) {
     if !wrap {
         let mut spans = prefix_spans;
         spans.extend(content_spans);
         lines.push(Line::from(pad_line_bg(spans, target_width, bg)));
+        if let Some(spans_out) = wrap_spans {
+            spans_out.push(VisualColumnSpan::default());
+        }
         return;
     }
 
@@ -564,6 +568,9 @@ pub fn push_wrapped_diff_line(
 
     if chars.is_empty() {
         lines.push(Line::from(pad_line_bg(prefix_spans, target_width, bg)));
+        if let Some(spans_out) = wrap_spans {
+            spans_out.push(VisualColumnSpan::default());
+        }
         return;
     }
 
@@ -596,6 +603,12 @@ pub fn push_wrapped_diff_line(
         };
         line_spans.extend(chars_to_spans(&remaining[..take]));
         lines.push(Line::from(pad_line_bg(line_spans, target_width, bg)));
+        if let Some(spans_out) = wrap_spans.as_deref_mut() {
+            spans_out.push(VisualColumnSpan {
+                col_start: start,
+                continuation_indent: if first { 0 } else { indent as u16 },
+            });
+        }
 
         if next_start_delta == 0 {
             break;

@@ -1,3 +1,6 @@
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+
 use ratatui::{
     prelude::*,
     widgets::{Clear, Paragraph},
@@ -54,16 +57,16 @@ pub fn render_comment_rows(
     rows
 }
 
-pub enum OverlaySlot<'a, 'e> {
+pub enum OverlaySlot<'c, 'a, 'e> {
     Saved {
         thread: &'a Thread,
-        rows: Vec<Line<'static>>,
+        rows: &'c [Line<'static>],
         focused: bool,
     },
     Editor(&'e AnnotationEditor<'e>),
 }
 
-impl OverlaySlot<'_, '_> {
+impl OverlaySlot<'_, '_, '_> {
     pub fn height(&self) -> usize {
         match self {
             Self::Saved { rows, .. } => rows.len(),
@@ -86,9 +89,8 @@ impl OverlaySlot<'_, '_> {
     }
 }
 
-pub struct SlotBuildCtx<'a> {
+pub struct FileOverlayCtx<'a> {
     pub filename: &'a str,
-    pub file_level: bool,
     pub visible_height: usize,
     pub tab_width: usize,
     pub max_inline_rows: usize,
@@ -96,71 +98,225 @@ pub struct SlotBuildCtx<'a> {
     pub theme: &'a theme::Theme,
 }
 
-pub fn build_slots<'a, 'e>(
-    threads: &'a [Thread],
-    editor: Option<&'e AnnotationEditor<'e>>,
-    ctx: &SlotBuildCtx<'_>,
-    width_for: &dyn Fn(&AnnotationTarget) -> u16,
-) -> Vec<OverlaySlot<'a, 'e>> {
-    let is_wanted_level =
-        |target: &AnnotationTarget| matches!(target, AnnotationTarget::File) == ctx.file_level;
-    let mut editor = editor.filter(|e| e.filename == ctx.filename && is_wanted_level(&e.target));
-    let mut slots: Vec<OverlaySlot<'a, 'e>> = Vec::new();
+#[derive(Default)]
+pub struct FileOverlaySlots<'c, 'a, 'e> {
+    pub file_slots: Vec<OverlaySlot<'c, 'a, 'e>>,
+    pub line_slots: Vec<OverlaySlot<'c, 'a, 'e>>,
+}
 
-    let open_file_threads = if ctx.file_level {
-        threads
-            .iter()
-            .filter(|thread| {
-                thread.filename == ctx.filename
-                    && is_wanted_level(&thread.target)
-                    && !thread.resolved
-            })
-            .count()
-            .max(1)
-    } else {
-        1
-    };
+#[derive(PartialEq, Eq)]
+struct ThreadRenderKey {
+    rows_width: usize,
+    max_rows: usize,
+    tab_width: usize,
+    focused: bool,
+    resolved: bool,
+    outdated: bool,
+    edited_comment: Option<String>,
+    comments_len: usize,
+    comments_hash: u64,
+}
 
-    for thread in threads
-        .iter()
-        .filter(|thread| thread.filename == ctx.filename && is_wanted_level(&thread.target))
-    {
-        let editor_in_thread = editor.filter(|e| e.thread_id.as_deref() == Some(&thread.id));
-        let edited_comment = editor_in_thread.and_then(|e| e.comment_id.as_deref());
-        let rows_width = width_for(&thread.target).saturating_sub(1) as usize;
-        let max_rows = inline_thread_max_rows(
-            ctx.visible_height,
-            ctx.file_level,
-            open_file_threads,
-            editor_in_thread.map(AnnotationEditor::desired_height),
-            ctx.max_inline_rows,
-        );
-        let focused = ctx.focused_thread_id == Some(thread.id.as_str());
-        let rows = thread_rows(
-            thread,
-            edited_comment,
+impl ThreadRenderKey {
+    fn for_thread(
+        thread: &Thread,
+        edited_comment: Option<&str>,
+        rows_width: usize,
+        max_rows: usize,
+        tab_width: usize,
+        focused: bool,
+    ) -> Self {
+        let mut hasher = DefaultHasher::new();
+        for comment in &thread.comments {
+            comment.id.hash(&mut hasher);
+            std::mem::discriminant(&comment.author).hash(&mut hasher);
+            comment.author_name.hash(&mut hasher);
+            comment.body.hash(&mut hasher);
+            comment.created_at.hash(&mut hasher);
+            std::mem::discriminant(&comment.state).hash(&mut hasher);
+        }
+        Self {
             rows_width,
             max_rows,
-            ctx.tab_width,
+            tab_width,
             focused,
-            ctx.theme,
-        );
-        if !rows.is_empty() {
-            slots.push(OverlaySlot::Saved {
-                thread,
-                rows,
-                focused,
+            resolved: thread.resolved,
+            outdated: thread.outdated,
+            edited_comment: edited_comment.map(str::to_owned),
+            comments_len: thread.comments.len(),
+            comments_hash: hasher.finish(),
+        }
+    }
+}
+
+struct CachedThreadRows {
+    key: ThreadRenderKey,
+    rows: Vec<Line<'static>>,
+}
+
+/// Caches rendered inline thread boxes for the active file so `DiffViewport` and
+/// `render_diff` share one Markdown/Tree-sitter pass across frames.
+#[derive(Default)]
+pub struct OverlayCache {
+    filename: String,
+    entries: HashMap<String, CachedThreadRows>,
+    #[cfg(test)]
+    render_count: usize,
+}
+
+impl OverlayCache {
+    #[cfg(test)]
+    pub fn render_count(&self) -> usize {
+        self.render_count
+    }
+
+    pub fn build_file_slots<'c, 'a, 'e>(
+        &'c mut self,
+        threads: &'a [Thread],
+        editor: Option<&'e AnnotationEditor<'e>>,
+        ctx: &FileOverlayCtx<'_>,
+        width_for: &dyn Fn(&AnnotationTarget) -> u16,
+    ) -> FileOverlaySlots<'c, 'a, 'e> {
+        let has_file_threads = threads.iter().any(|t| t.filename == ctx.filename);
+        let has_file_editor = editor.is_some_and(|e| e.filename == ctx.filename);
+        if !has_file_threads && !has_file_editor {
+            if !self.entries.is_empty() {
+                self.entries.clear();
+            }
+            return FileOverlaySlots::default();
+        }
+
+        if self.filename != ctx.filename {
+            self.filename.clear();
+            self.filename.push_str(ctx.filename);
+            self.entries.clear();
+        }
+
+        let open_file_threads = threads
+            .iter()
+            .filter(|t| {
+                t.filename == ctx.filename
+                    && matches!(t.target, AnnotationTarget::File)
+                    && !t.resolved
+            })
+            .count()
+            .max(1);
+
+        let file_thread_count =
+            self.refresh_file_entries(threads, editor, ctx, open_file_threads, width_for);
+
+        if self.entries.len() > file_thread_count {
+            self.entries.retain(|id, _| {
+                threads
+                    .iter()
+                    .any(|t| t.filename == ctx.filename && t.id == *id)
             });
         }
-        if let Some(e) = editor_in_thread {
-            slots.push(OverlaySlot::Editor(e));
-            editor = None;
+
+        FileOverlaySlots {
+            file_slots: self.collect_level_slots(threads, editor, ctx, true),
+            line_slots: self.collect_level_slots(threads, editor, ctx, false),
         }
     }
-    if let Some(e) = editor {
-        slots.push(OverlaySlot::Editor(e));
+
+    fn refresh_file_entries(
+        &mut self,
+        threads: &[Thread],
+        editor: Option<&AnnotationEditor<'_>>,
+        ctx: &FileOverlayCtx<'_>,
+        open_file_threads: usize,
+        width_for: &dyn Fn(&AnnotationTarget) -> u16,
+    ) -> usize {
+        let mut file_thread_count = 0usize;
+        for thread in threads.iter().filter(|t| t.filename == ctx.filename) {
+            file_thread_count += 1;
+            let file_level = matches!(thread.target, AnnotationTarget::File);
+            let editor_in_thread = editor.filter(|e| {
+                e.filename == ctx.filename
+                    && matches!(e.target, AnnotationTarget::File) == file_level
+                    && e.thread_id.as_deref() == Some(thread.id.as_str())
+            });
+            let edited_comment = editor_in_thread.and_then(|e| e.comment_id.as_deref());
+            let rows_width = width_for(&thread.target).saturating_sub(1) as usize;
+            let max_rows = inline_thread_max_rows(
+                ctx.visible_height,
+                file_level,
+                open_file_threads,
+                editor_in_thread.map(AnnotationEditor::desired_height),
+                ctx.max_inline_rows,
+            );
+            let focused = ctx.focused_thread_id == Some(thread.id.as_str());
+            let key = ThreadRenderKey::for_thread(
+                thread,
+                edited_comment,
+                rows_width,
+                max_rows,
+                ctx.tab_width,
+                focused,
+            );
+            let needs_rebuild = self
+                .entries
+                .get(&thread.id)
+                .is_none_or(|cached| cached.key != key);
+            if needs_rebuild {
+                let rows = thread_rows(
+                    thread,
+                    edited_comment,
+                    rows_width,
+                    max_rows,
+                    ctx.tab_width,
+                    focused,
+                    ctx.theme,
+                );
+                #[cfg(test)]
+                {
+                    self.render_count += 1;
+                }
+                self.entries
+                    .insert(thread.id.clone(), CachedThreadRows { key, rows });
+            }
+        }
+        file_thread_count
     }
-    slots
+
+    fn collect_level_slots<'c, 'a, 'e>(
+        &'c self,
+        threads: &'a [Thread],
+        editor: Option<&'e AnnotationEditor<'e>>,
+        ctx: &FileOverlayCtx<'_>,
+        file_level: bool,
+    ) -> Vec<OverlaySlot<'c, 'a, 'e>> {
+        let is_wanted_level =
+            |target: &AnnotationTarget| matches!(target, AnnotationTarget::File) == file_level;
+        let mut editor =
+            editor.filter(|e| e.filename == ctx.filename && is_wanted_level(&e.target));
+        let mut slots = Vec::new();
+
+        for thread in threads
+            .iter()
+            .filter(|thread| thread.filename == ctx.filename && is_wanted_level(&thread.target))
+        {
+            let editor_in_thread = editor.filter(|e| e.thread_id.as_deref() == Some(&thread.id));
+            let focused = ctx.focused_thread_id == Some(thread.id.as_str());
+            if let Some(cached) = self.entries.get(&thread.id) {
+                if !cached.rows.is_empty() {
+                    slots.push(OverlaySlot::Saved {
+                        thread,
+                        rows: &cached.rows,
+                        focused,
+                    });
+                }
+            }
+            if let Some(e) = editor_in_thread {
+                slots.push(OverlaySlot::Editor(e));
+                editor = None;
+            }
+        }
+        if let Some(e) = editor {
+            slots.push(OverlaySlot::Editor(e));
+        }
+        slots
+    }
 }
 
 fn inline_thread_max_rows(
@@ -636,30 +792,39 @@ mod tests {
 
         let width_for = |_: &AnnotationTarget| 50u16;
         let visible_height = 30;
-        let ctx = SlotBuildCtx {
+        let ctx = FileOverlayCtx {
             filename: "src/app.rs",
-            file_level: true,
             visible_height,
             tab_width: 4,
             max_inline_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
             focused_thread_id: None,
             theme: t,
         };
+        let mut cache = OverlayCache::default();
 
-        let without_editor = build_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
-        assert_eq!(without_editor.len(), 1);
-        assert!(without_editor[0].height() <= DEFAULT_MAX_INLINE_THREAD_ROWS);
+        let without_editor =
+            cache.build_file_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
+        assert_eq!(without_editor.file_slots.len(), 1);
+        assert!(without_editor.file_slots[0].height() <= DEFAULT_MAX_INLINE_THREAD_ROWS);
+        assert_eq!(cache.render_count(), 1);
+
+        // Repeated call with identical inputs hits the cache without re-rendering Markdown.
+        let cached_again =
+            cache.build_file_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
+        assert_eq!(cached_again.file_slots.len(), 1);
+        assert_eq!(cache.render_count(), 1);
 
         let editor = AnnotationEditor::for_thread(&thread);
-        let with_editor = build_slots(
+        let with_editor = cache.build_file_slots(
             std::slice::from_ref(&thread),
             Some(&editor),
             &ctx,
             &width_for,
         );
-        assert_eq!(with_editor.len(), 2);
-        let combined: usize = with_editor.iter().map(OverlaySlot::height).sum();
+        assert_eq!(with_editor.file_slots.len(), 2);
+        let combined: usize = with_editor.file_slots.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
+        assert_eq!(cache.render_count(), 2);
 
         let long_line_thread = Thread::new(
             "src/app.rs".to_string(),
@@ -671,43 +836,45 @@ mod tests {
             None,
             Comment::agent("line\n".repeat(40), "pi".to_string()),
         );
-        let tall_line_ctx = SlotBuildCtx {
-            file_level: false,
+        let tall_line_ctx = FileOverlayCtx {
             visible_height: 60,
             ..ctx
         };
-        let tall_line_slots = build_slots(
+        let tall_line_slots = cache.build_file_slots(
             std::slice::from_ref(&long_line_thread),
             None,
             &tall_line_ctx,
             &width_for,
         );
-        assert_eq!(tall_line_slots.len(), 1);
-        assert_eq!(tall_line_slots[0].height(), DEFAULT_MAX_INLINE_THREAD_ROWS);
+        assert_eq!(tall_line_slots.line_slots.len(), 1);
+        assert_eq!(
+            tall_line_slots.line_slots[0].height(),
+            DEFAULT_MAX_INLINE_THREAD_ROWS
+        );
 
-        let custom_cap_ctx = SlotBuildCtx {
+        let custom_cap_ctx = FileOverlayCtx {
             max_inline_rows: 16,
             ..tall_line_ctx
         };
-        let custom_cap_slots = build_slots(
+        let custom_cap_slots = cache.build_file_slots(
             std::slice::from_ref(&long_line_thread),
             None,
             &custom_cap_ctx,
             &width_for,
         );
-        assert_eq!(custom_cap_slots[0].height(), 16);
+        assert_eq!(custom_cap_slots.line_slots[0].height(), 16);
 
-        let small_line_ctx = SlotBuildCtx {
+        let small_line_ctx = FileOverlayCtx {
             visible_height: 8,
             ..tall_line_ctx
         };
-        let small_line_slots = build_slots(
+        let small_line_slots = cache.build_file_slots(
             std::slice::from_ref(&long_line_thread),
             None,
             &small_line_ctx,
             &width_for,
         );
-        assert!(small_line_slots[0].height() < DEFAULT_MAX_INLINE_THREAD_ROWS);
-        assert!(small_line_slots[0].height() <= small_line_ctx.visible_height);
+        assert!(small_line_slots.line_slots[0].height() < DEFAULT_MAX_INLINE_THREAD_ROWS);
+        assert!(small_line_slots.line_slots[0].height() <= small_line_ctx.visible_height);
     }
 }
