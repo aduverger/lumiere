@@ -265,26 +265,30 @@ pub(super) fn render_query_input(
     style: &QueryInputStyle<'_>,
     t: &Theme,
 ) {
-    let line = if query.is_empty() {
+    let mut spans = vec![Span::styled(
+        style.prompt,
+        Style::default().fg(t.ui.accent).bold(),
+    )];
+    if query.is_empty() {
         if let Some(placeholder) = style.placeholder {
-            Line::from(vec![
-                Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
-                Span::styled(placeholder, Style::default().fg(t.ui.text_muted)),
-            ])
+            spans.push(Span::styled(
+                placeholder,
+                Style::default().fg(t.ui.text_muted),
+            ));
         } else {
-            Line::from(vec![
-                Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
-                Span::styled(style.cursor, Style::default().fg(style.cursor_color)),
-            ])
+            spans.push(Span::styled(
+                style.cursor,
+                Style::default().fg(style.cursor_color),
+            ));
         }
     } else {
-        Line::from(vec![
-            Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
-            Span::styled(query, Style::default().fg(t.ui.text_primary)),
-            Span::styled(style.cursor, Style::default().fg(style.cursor_color)),
-        ])
-    };
-    frame.render_widget(Paragraph::new(line), area);
+        spans.push(Span::styled(query, Style::default().fg(t.ui.text_primary)));
+        spans.push(Span::styled(
+            style.cursor,
+            Style::default().fg(style.cursor_color),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn dim_backdrop(frame: &mut Frame, area: Rect) {

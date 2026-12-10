@@ -229,24 +229,16 @@ impl App<'_> {
         if ctrl || alt {
             return false;
         }
-        match key.code {
-            KeyCode::Down if shift => {
+        match (key.code, shift) {
+            (KeyCode::Down, true) | (KeyCode::Char('J'), _) => {
                 self.step_line_select(1, true, term_size);
                 true
             }
-            KeyCode::Up if shift => {
+            (KeyCode::Up, true) | (KeyCode::Char('K'), _) => {
                 self.step_line_select(-1, true, term_size);
                 true
             }
-            KeyCode::Char('J') => {
-                self.step_line_select(1, true, term_size);
-                true
-            }
-            KeyCode::Char('K') => {
-                self.step_line_select(-1, true, term_size);
-                true
-            }
-            KeyCode::Tab => self
+            (KeyCode::Tab, _) => self
                 .state
                 .selection
                 .side

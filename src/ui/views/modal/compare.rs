@@ -371,21 +371,18 @@ impl CompareModalState {
             return;
         }
 
-        let tabs: Vec<TabBadge<'static>> = CompareTab::ALL
-            .iter()
-            .map(|tab| {
-                let label = match tab {
-                    CompareTab::Branches => Cow::Borrowed("Branches"),
-                    CompareTab::Commits if self.commits.is_empty() => Cow::Borrowed("Commits"),
-                    CompareTab::Commits => Cow::Owned(format!("Commits ({})", self.commits.len())),
-                };
-                TabBadge {
-                    label,
-                    active: *tab == self.active_tab,
-                    accent: false,
-                }
-            })
-            .collect();
+        let tabs = CompareTab::ALL.map(|tab| {
+            let label = match tab {
+                CompareTab::Branches => Cow::Borrowed("Branches"),
+                CompareTab::Commits if self.commits.is_empty() => Cow::Borrowed("Commits"),
+                CompareTab::Commits => Cow::Owned(format!("Commits ({})", self.commits.len())),
+            };
+            TabBadge {
+                label,
+                active: tab == self.active_tab,
+                accent: false,
+            }
+        });
         let body_area = render_tab_header(frame, inner, &tabs, t);
 
         match self.active_tab {

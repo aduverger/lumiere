@@ -296,18 +296,14 @@ impl ThreadsListState {
             return;
         }
 
-        let tabs: Vec<TabBadge<'static>> = ThreadsTab::ALL
-            .iter()
-            .copied()
-            .map(|tab| {
-                let count = threads.iter().filter(|thread| tab.matches(thread)).count();
-                TabBadge {
-                    label: Cow::Owned(format!("{} ({count})", tab.label())),
-                    active: tab == self.active_tab,
-                    accent: tab == ThreadsTab::Unread && count > 0,
-                }
-            })
-            .collect();
+        let tabs = ThreadsTab::ALL.map(|tab| {
+            let count = threads.iter().filter(|thread| tab.matches(thread)).count();
+            TabBadge {
+                label: Cow::Owned(format!("{} ({count})", tab.label())),
+                active: tab == self.active_tab,
+                accent: tab == ThreadsTab::Unread && count > 0,
+            }
+        });
         let body_area = render_tab_header(frame, inner, &tabs, t);
 
         let listed = ordered_threads_for_tab(threads, self.active_tab);

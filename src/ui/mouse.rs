@@ -206,6 +206,33 @@ impl App<'_> {
         self.state.extend_selection(CursorPosition { line, column });
     }
 
+    fn coalesce_scroll_delta(
+        &mut self,
+        initial: MouseEventKind,
+        step: i32,
+        positive: MouseEventKind,
+        negative: MouseEventKind,
+    ) -> i32 {
+        let delta_for = |kind| {
+            if kind == positive {
+                Some(step)
+            } else if kind == negative {
+                Some(-step)
+            } else {
+                None
+            }
+        };
+        let mut total = delta_for(initial).unwrap_or(0);
+        while let Some(Event::Mouse(next)) = self.pending_events.front() {
+            let Some(delta) = delta_for(next.kind) else {
+                break;
+            };
+            total += delta;
+            self.pending_events.pop_front();
+        }
+        total
+    }
+
     fn handle_vertical_scroll(
         &mut self,
         mouse: MouseEvent,
@@ -213,24 +240,12 @@ impl App<'_> {
         geometry: &DiffPaneGeometry,
     ) {
         let step = self.state.settings.scroll_lines.max(1) as i32;
-        let mut scroll_delta: i32 = match mouse.kind {
-            MouseEventKind::ScrollDown => step,
-            MouseEventKind::ScrollUp => -step,
-            _ => 0,
-        };
-        while let Some(Event::Mouse(next)) = self.pending_events.front() {
-            match next.kind {
-                MouseEventKind::ScrollDown => {
-                    scroll_delta += step;
-                    self.pending_events.pop_front();
-                }
-                MouseEventKind::ScrollUp => {
-                    scroll_delta -= step;
-                    self.pending_events.pop_front();
-                }
-                _ => break,
-            }
-        }
+        let scroll_delta = self.coalesce_scroll_delta(
+            mouse.kind,
+            step,
+            MouseEventKind::ScrollDown,
+            MouseEventKind::ScrollUp,
+        );
         if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
             return;
         }
@@ -264,24 +279,12 @@ impl App<'_> {
         term_size: Rect,
         geometry: &DiffPaneGeometry,
     ) {
-        let mut h_delta: i32 = match mouse.kind {
-            MouseEventKind::ScrollRight => 4,
-            MouseEventKind::ScrollLeft => -4,
-            _ => 0,
-        };
-        while let Some(Event::Mouse(next)) = self.pending_events.front() {
-            match next.kind {
-                MouseEventKind::ScrollRight => {
-                    h_delta += 4;
-                    self.pending_events.pop_front();
-                }
-                MouseEventKind::ScrollLeft => {
-                    h_delta -= 4;
-                    self.pending_events.pop_front();
-                }
-                _ => break,
-            }
-        }
+        let h_delta = self.coalesce_scroll_delta(
+            mouse.kind,
+            4,
+            MouseEventKind::ScrollRight,
+            MouseEventKind::ScrollLeft,
+        );
         if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
             return;
         }
