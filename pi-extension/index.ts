@@ -26,7 +26,7 @@ import {
 } from "./review-display.ts";
 
 const LUMIERE_BIN = process.env.LUMIERE_BIN ?? "lumiere";
-export const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
+const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 

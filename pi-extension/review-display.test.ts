@@ -76,6 +76,10 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 
 	const parsed = parseLumiereReviewPrompt(SAMPLE_LIVE_PROMPT);
 	assert.ok(parsed);
+	assert.deepEqual(
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT.replace(/\n/g, "\r\n")}\r\n`),
+		parsed,
+	);
 	assert.equal(parsed.repoPath, "/home/ubuntu/code/lumiere");
 	assert.deepEqual(parsed.extraHeaderLines, [
 		"Earlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'",

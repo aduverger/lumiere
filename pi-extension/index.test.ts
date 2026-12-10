@@ -1,10 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_REVIEW_ARGS, splitShellArgs, withAgentArgs } from "./index.ts";
-
-test("DEFAULT_REVIEW_ARGS uses VCS-agnostic working-tree diff with watch mode", () => {
-	assert.deepEqual(DEFAULT_REVIEW_ARGS, ["diff", "--watch"]);
-});
+import { splitShellArgs, withAgentArgs } from "./index.ts";
 
 test("splitShellArgs parses quoted paths, escapes, empty strings, and rejects unterminated quotes", () => {
 	assert.deepEqual(splitShellArgs(""), { args: [] });
