@@ -121,6 +121,19 @@ impl RepoSession {
         }
     }
 
+    pub fn for_source(
+        source: ReviewSource,
+        diff_settings: DiffSettings,
+        file_diffs: Vec<FileDiff>,
+        diff_source: DiffSource,
+        backend: &dyn VcsBackend,
+    ) -> Self {
+        let mut session = Self::build(file_diffs, diff_settings, diff_source, source);
+        session.vcs_name = backend.name();
+        session.refresh_branch(backend);
+        session
+    }
+
     pub fn for_repo_lazy(
         query: DiffQuery,
         diff_settings: DiffSettings,
@@ -128,11 +141,13 @@ impl RepoSession {
         diff_source: DiffSource,
         backend: &dyn VcsBackend,
     ) -> Self {
-        let source = ReviewSource::vcs(query, None);
-        let mut session = Self::build(file_diffs, diff_settings, diff_source, source);
-        session.vcs_name = backend.name();
-        session.refresh_branch(backend);
-        session
+        Self::for_source(
+            ReviewSource::vcs(query, None),
+            diff_settings,
+            file_diffs,
+            diff_source,
+            backend,
+        )
     }
 
     pub fn is_pr(&self) -> bool {
@@ -248,11 +263,7 @@ impl RepoSession {
             .enumerate()
             .filter_map(|(i, d)| (!d.loaded && thread_files.contains(&d.filename)).then_some(i))
             .collect();
-        let mut any_loaded = false;
-        for idx in indices {
-            any_loaded |= self.ensure_file_loaded(idx, backend);
-        }
-        any_loaded
+        self.ensure_files_loaded(&indices, backend)
     }
 
     pub fn ensure_thread_file_loaded(&mut self, thread_id: &str, backend: &dyn VcsBackend) -> bool {
@@ -473,77 +484,81 @@ impl RepoSession {
     ) -> Result<ReloadOutcome, String> {
         backend.refresh();
 
-        if let ReviewSource::GitHubPr(pr) = &self.source {
-            let pr = pr.clone();
-            match load_pr_file_diffs(&pr, |_| {}) {
+        match self.source.clone() {
+            ReviewSource::GitHubPr(pr) => match load_pr_file_diffs(&pr, |_| {}) {
                 Ok(file_diffs) => {
                     let next_file = self.reload_eager(file_diffs, changed_files, active_file);
                     self.refresh_branch(backend);
                     self.sync_viewed_files_from_github();
-                    return Ok(ReloadOutcome {
+                    Ok(ReloadOutcome {
                         active_file: next_file,
                         warning: None,
                         should_start_stats: false,
                         files_reloaded: true,
-                    });
+                    })
                 }
                 Err(error) => {
                     self.needs_reload = false;
-                    return Err(error);
+                    Err(error)
                 }
-            }
-        }
-
-        if self.is_stacked() {
-            if save_stacked_before {
-                self.save_stacked_viewed_files();
-            }
-            let Some(entry) = self.current_stacked_entry().cloned() else {
-                self.needs_reload = false;
-                return Ok(ReloadOutcome {
+            },
+            ReviewSource::Vcs {
+                query,
+                stacked: Some(stacked),
+            } => {
+                if save_stacked_before {
+                    self.save_stacked_viewed_files();
+                }
+                let Some(entry) = stacked.current() else {
+                    self.needs_reload = false;
+                    return Ok(ReloadOutcome {
+                        active_file,
+                        warning: None,
+                        should_start_stats: false,
+                        files_reloaded: false,
+                    });
+                };
+                let (file_diffs, diff_source) =
+                    load_lazy_stacked_entry_diffs(entry, query.file_filter.as_deref(), backend);
+                let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
+                let next_file = self.reload_with_review_target(
+                    file_diffs,
+                    diff_source,
+                    watch_changes,
+                    backend,
                     active_file,
+                );
+                self.refresh_branch(backend);
+                self.load_stacked_viewed_files();
+                Ok(ReloadOutcome {
+                    active_file: next_file,
                     warning: None,
-                    should_start_stats: false,
-                    files_reloaded: false,
-                });
-            };
-            let file_filter = self.vcs_query().and_then(|query| query.file_filter.clone());
-            let (file_diffs, diff_source) =
-                load_lazy_stacked_entry_diffs(&entry, file_filter.as_deref(), backend);
-            let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
-            let next_file = self.reload_with_review_target(
-                file_diffs,
-                diff_source,
-                watch_changes,
-                backend,
-                active_file,
-            );
-            self.refresh_branch(backend);
-            self.load_stacked_viewed_files();
-            return Ok(ReloadOutcome {
-                active_file: next_file,
-                warning: None,
-                should_start_stats: true,
-                files_reloaded: true,
-            });
+                    should_start_stats: true,
+                    files_reloaded: true,
+                })
+            }
+            ReviewSource::Vcs {
+                query,
+                stacked: None,
+            } => {
+                let (file_diffs, diff_source, warning) =
+                    load_lazy_file_diffs_with_warning(&query, backend);
+                let next_file = self.reload_with_review_target(
+                    file_diffs,
+                    diff_source,
+                    changed_files,
+                    backend,
+                    active_file,
+                );
+                self.refresh_branch(backend);
+                Ok(ReloadOutcome {
+                    active_file: next_file,
+                    warning,
+                    should_start_stats: true,
+                    files_reloaded: true,
+                })
+            }
         }
-
-        let query = self.vcs_query().cloned().unwrap_or_default();
-        let (file_diffs, diff_source, warning) = load_lazy_file_diffs_with_warning(&query, backend);
-        let next_file = self.reload_with_review_target(
-            file_diffs,
-            diff_source,
-            changed_files,
-            backend,
-            active_file,
-        );
-        self.refresh_branch(backend);
-        Ok(ReloadOutcome {
-            active_file: next_file,
-            warning,
-            should_start_stats: true,
-            files_reloaded: true,
-        })
     }
 
     fn reload_with_review_target(

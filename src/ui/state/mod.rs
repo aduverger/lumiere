@@ -204,8 +204,7 @@ impl AppState {
         }
     }
 
-    pub fn attach_review_store(&mut self, target: ReviewTarget, backend: &dyn VcsBackend) {
-        self.session.attach_review_store(target, backend);
+    fn sync_after_review_open(&mut self) {
         self.sync_sidebar_statuses();
         if self.unviewed_only {
             self.rebuild_sidebar_visible();
@@ -213,13 +212,14 @@ impl AppState {
         self.reconcile_diff_focus();
     }
 
+    pub fn attach_review_store(&mut self, target: ReviewTarget, backend: &dyn VcsBackend) {
+        self.session.attach_review_store(target, backend);
+        self.sync_after_review_open();
+    }
+
     pub fn open_review_store(&mut self, store: ReviewStore, backend: Option<&dyn VcsBackend>) {
         self.session.open_review_store(store, backend);
-        self.sync_sidebar_statuses();
-        if self.unviewed_only {
-            self.rebuild_sidebar_visible();
-        }
-        self.reconcile_diff_focus();
+        self.sync_after_review_open();
     }
 
     pub fn set_files_viewed(

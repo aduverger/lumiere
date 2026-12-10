@@ -388,10 +388,13 @@ impl<'a> App<'a> {
     ) -> Self {
         let is_pr = source.is_pr();
         let review_target = resolve_review_target(source.query(), source.pr_info(), backend);
-        let mut session =
-            RepoSession::build(file_diffs, options.diff_settings, diff_source, source);
-        session.vcs_name = backend.name();
-        session.refresh_branch(backend);
+        let session = RepoSession::for_source(
+            source,
+            options.diff_settings,
+            file_diffs,
+            diff_source,
+            backend,
+        );
 
         let mut state = AppState::from_session_loaded(
             session,
