@@ -1,5 +1,7 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+use super::VcsKind;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileStatus {
@@ -27,6 +29,43 @@ impl FileStatus {
         }
     }
 }
+
+/// Snapshot endpoint for VCS diff and file-read queries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TreeRef {
+    /// Empty tree (used as the parent of a root commit).
+    Empty,
+    /// A committed revision (SHA, branch, bookmark, or revset).
+    Commit(String),
+    /// The live working tree (staged + unstaged + untracked in Git; `@` in Jujutsu).
+    WorkingTree,
+}
+
+/// A path returned by `VcsBackend::changed_files` with its net status.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ChangedFile {
+    pub path: String,
+    pub status: FileStatus,
+}
+
+/// Predicate matching ignored relative paths when walking the working tree.
+pub type IgnoreMatcher = Box<dyn Fn(&Path) -> bool + Send>;
+
+/// Backend-supplied watch configuration so the filesystem watcher stays VCS-agnostic.
+pub struct WatchSpec {
+    pub root: PathBuf,
+    /// Directory names to skip when walking the working tree (e.g. `".git"`, `".jj"`).
+    pub ignored_dir_names: Vec<&'static str>,
+    /// VCS metadata directories watched non-recursively (e.g. `.git`, common dir, `.jj/repo/op_heads/heads`).
+    pub metadata_non_recursive: Vec<PathBuf>,
+    /// VCS metadata directories watched recursively (e.g. `.git/refs`).
+    pub metadata_recursive: Vec<PathBuf>,
+    /// Optional relative-path ignore predicate (e.g. `.gitignore` via `git2`).
+    pub is_ignored: Option<IgnoreMatcher>,
+}
+
+/// Background stats computation closure returned by backends that support async line stats.
+pub type StatsJob = Box<dyn FnOnce() -> Option<(usize, usize)> + Send>;
 
 /// Error types for VCS operations.
 #[derive(Error, Debug)]
@@ -100,110 +139,17 @@ impl StackedEntry {
     }
 }
 
-/// Abstraction over git and jj backends.
+/// Abstraction over Git and Jujutsu backends.
 ///
-/// Note: This trait intentionally does not require `Send + Sync` bounds.
-/// The VCS backend is used synchronously from a single thread - there's no
-/// cross-thread sharing needed. `JjBackend` holds `jj_lib::Workspace` which may
-/// not be thread-safe, so adding these bounds would prevent jj support.
+/// Intentionally omits `Send + Sync` because `JjBackend` holds `jj_lib::Workspace`
+/// on the main thread; background jobs (stats, watch) obtain self-contained `Send`
+/// handles from `stats_job()` and `watch_spec()`.
 pub trait VcsBackend {
-    /// Get list of changed files for a commit or range.
-    fn get_changed_files(&self, reference: &str) -> Result<Vec<String>, VcsError>;
+    fn kind(&self) -> VcsKind;
 
-    /// Get changed files with their status without reading file contents.
-    fn get_changed_files_with_status(
-        &self,
-        reference: &str,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        Ok(self
-            .get_changed_files(reference)?
-            .into_iter()
-            .map(|path| (path, FileStatus::Modified))
-            .collect())
+    fn name(&self) -> &'static str {
+        self.kind().as_str()
     }
-
-    /// Get file content at a specific ref.
-    fn get_file_content_at_ref(&self, reference: &str, path: &Path) -> Result<String, VcsError>;
-
-    /// Batch-fetch file contents at a single ref. Backends may override this to resolve
-    /// the commit/tree once for the whole batch.
-    fn get_files_content_at_ref(&self, reference: &str, paths: &[&Path]) -> Vec<Option<String>> {
-        paths
-            .iter()
-            .map(|p| self.get_file_content_at_ref(reference, p).ok())
-            .collect()
-    }
-
-    /// Get current branch name (or bookmark for jj).
-    fn get_current_branch(&self) -> Result<Option<String>, VcsError>;
-
-    /// Resolve a reference to a canonical commit SHA.
-    /// Works with any ref type: git SHA, jj change ID, @, @-, bookmarks, branches, etc.
-    fn resolve_ref(&self, reference: &str) -> Result<String, VcsError>;
-
-    /// Get list of files changed in working tree (staged + unstaged + untracked).
-    /// For git: combines diff --name-only, diff --cached --name-only, ls-files --others.
-    /// For jj: diffs @ tree vs @- tree.
-    fn get_working_tree_changed_files(&self) -> Result<Vec<String>, VcsError>;
-
-    fn get_working_tree_changed_files_with_status(
-        &self,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        Ok(self
-            .get_working_tree_changed_files()?
-            .into_iter()
-            .map(|path| (path, FileStatus::Modified))
-            .collect())
-    }
-
-    /// Get the merge base (common ancestor) of two refs.
-    /// Used for triple-dot diffs (`A...B`).
-    /// For git: runs `git merge-base <ref1> <ref2>`.
-    /// For jj: uses revset to find common ancestor.
-    fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError>;
-
-    /// Get the parent reference for working tree comparisons.
-    /// For git: returns "HEAD".
-    /// For jj: returns "@-".
-    fn working_copy_parent_ref(&self) -> &'static str;
-
-    /// Get list of files changed between two refs (range diff).
-    /// For git: runs `git diff --name-only <from> <to>`.
-    /// For jj: diffs the trees of the two commits.
-    fn get_range_changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, VcsError>;
-
-    fn get_range_changed_files_with_status(
-        &self,
-        from: &str,
-        to: &str,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        Ok(self
-            .get_range_changed_files(from, to)?
-            .into_iter()
-            .map(|path| (path, FileStatus::Modified))
-            .collect())
-    }
-
-    /// Get the parent ref for a commit, or the empty tree SHA for root commits.
-    /// This handles the edge case where a commit has no parent (first commit).
-    /// For git: returns "SHA^" if parent exists, else git empty tree SHA.
-    /// For jj: returns "@-" or equivalent parent ref.
-    fn get_parent_ref_or_empty(&self, reference: &str) -> Result<String, VcsError>;
-
-    /// Get list of commits in a range for stacked diff mode.
-    /// Returns commits in chronological order (oldest first).
-    /// Excludes commits with no file changes (e.g., merge commits).
-    ///
-    /// For git: `git log --reverse from..to`, filtered by diff-tree
-    /// For jj: revset `from::to`, filtered by tree diff
-    fn get_commits_in_range(
-        &self,
-        from: &str,
-        to: &str,
-    ) -> Result<Vec<StackedCommitInfo>, VcsError>;
-
-    /// Get the name of this VCS backend ("git" or "jj").
-    fn name(&self) -> &'static str;
 
     /// Root directory of the working tree. File paths returned by this backend
     /// are relative to it.
@@ -215,6 +161,36 @@ pub trait VcsBackend {
         self.working_tree_root()
     }
 
+    /// Parent reference for working-tree comparisons (`"HEAD"` for Git, `"@-"` for Jujutsu).
+    fn working_copy_parent_ref(&self) -> &'static str;
+
+    /// Display spec shown in the compare picker for working-tree changes (`"HEAD..-"` or `"@-..@"`).
+    fn working_copy_spec_label(&self) -> &'static str;
+
+    /// Whether `reference` names the current working-copy revision (`HEAD` for Git, `@` for Jujutsu).
+    fn is_working_copy_ref(&self, reference: &str) -> bool;
+
+    /// Reload any cached repository snapshot before reading updated diffs or refs.
+    fn refresh(&self) {}
+
+    /// Resolve a user-supplied reference to a canonical commit ID.
+    fn resolve_ref(&self, reference: &str) -> Result<String, VcsError>;
+
+    /// Get the merge base (common ancestor) of two refs.
+    fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError>;
+
+    /// Get the parent tree reference for a commit, or `TreeRef::Empty` for root commits.
+    fn parent_tree_ref(&self, reference: &str) -> Result<TreeRef, VcsError>;
+
+    /// List changed files and their net statuses between two snapshots without reading file contents.
+    fn changed_files(&self, from: &TreeRef, to: &TreeRef) -> Result<Vec<ChangedFile>, VcsError>;
+
+    /// Batch-read file contents at `at`, aligned 1:1 with `paths` (`None` when absent).
+    fn read_files(&self, at: &TreeRef, paths: &[&Path]) -> Vec<Option<String>>;
+
+    /// Get current branch name (or bookmark for Jujutsu).
+    fn get_current_branch(&self) -> Result<Option<String>, VcsError>;
+
     /// Resolve a user-supplied reference to a branch/bookmark name if it names one.
     fn resolve_branch_name(&self, _reference: &str) -> Option<String> {
         None
@@ -225,14 +201,49 @@ pub trait VcsBackend {
         Ok(Vec::new())
     }
 
-    /// Detect the repository's default base branch (e.g. `origin/main` or `main`), if any.
+    /// Detect the repository's default base branch (e.g. `origin/main` or `main@origin`), if any.
     fn default_base_branch(&self) -> Option<String> {
         None
     }
 
-    /// Stable identifier for the current working-copy commit (HEAD SHA for git,
-    /// change ID for jj), used as `last_seen_head` and detached-HEAD fallback.
+    /// Stable identifier for the current working-copy commit (HEAD SHA for Git,
+    /// change ID for Jujutsu), used as `last_seen_head` and detached-HEAD fallback.
     fn working_copy_review_id(&self) -> Option<String> {
         self.resolve_ref(self.working_copy_parent_ref()).ok()
+    }
+
+    /// Get commits in `(from..to]` in chronological order (oldest first),
+    /// excluding commits with no file changes.
+    fn get_commits_in_range(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<StackedCommitInfo>, VcsError>;
+
+    /// URL of the `origin` remote, if configured (used to resolve GitHub `owner/repo`).
+    fn origin_remote_url(&self) -> Option<String> {
+        None
+    }
+
+    /// Filesystem watch configuration for `--watch`.
+    fn watch_spec(&self) -> WatchSpec {
+        WatchSpec {
+            root: self.working_tree_root().to_path_buf(),
+            ignored_dir_names: Vec::new(),
+            metadata_non_recursive: Vec::new(),
+            metadata_recursive: Vec::new(),
+            is_ignored: None,
+        }
+    }
+
+    /// Optional background line-stats job for lazy diffs. Backends returning `None`
+    /// fall back to eager content loading so totals are still accurate.
+    fn stats_job(
+        &self,
+        _from: &TreeRef,
+        _to: &TreeRef,
+        _file_filter: Option<Vec<String>>,
+    ) -> Option<StatsJob> {
+        None
     }
 }

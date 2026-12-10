@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use tempfile::TempDir;
 
 use super::*;
-use crate::diff::LineStats;
+use crate::diff::{DiffSide, LineStats};
 use crate::review::{
     diff_fingerprint, AnnotationTarget, Comment, CommentState, ReviewTarget, ViewedFileState,
 };
@@ -14,7 +14,7 @@ fn make_file_diff(filename: &str) -> FileDiff {
 
 fn line_target(line: usize) -> AnnotationTarget {
     AnnotationTarget::LineRange {
-        panel: DiffPanelFocus::New,
+        side: DiffSide::New,
         start_line: line,
         end_line: line,
     }
@@ -180,7 +180,7 @@ fn test_hunks_only_view_keeps_thread_lines_and_top_line_when_toggled() {
         None,
     );
     let top_line = |state: &AppState| {
-        state.side_by_side_ref()[state.scroll as usize].line_number(DiffPanelFocus::New)
+        state.side_by_side_ref()[state.scroll as usize].line_number(DiffSide::New)
     };
 
     assert_eq!(state.total_lines(), 9);

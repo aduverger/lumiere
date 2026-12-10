@@ -31,8 +31,8 @@ fn terminal_text(terminal: &Terminal<TestBackend>) -> String {
 }
 
 fn open_session(backend: &GitBackend) -> App<'_> {
-    let options = DiffOptions::default();
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
+    let options = UiLaunchOptions::default();
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
     App::new(options, None, file_diffs, diff_source, None, backend, None)
 }
 
@@ -44,12 +44,15 @@ fn open_stacked(backend: &GitBackend) -> App<'_> {
         .map(StackedEntry::Commit)
         .collect();
     assert_eq!(entries.len(), 2);
-    let options = DiffOptions {
-        stacked: true,
-        ..DiffOptions::default()
+    let options = UiLaunchOptions {
+        query: DiffQuery {
+            stacked: true,
+            ..DiffQuery::default()
+        },
+        ..UiLaunchOptions::default()
     };
     let (file_diffs, diff_source) =
-        load_lazy_stacked_entry_diffs(&entries[0], &options.file, backend);
+        load_lazy_stacked_entry_diffs(&entries[0], options.query.file_filter.as_deref(), backend);
     App::new(
         options,
         None,
@@ -63,17 +66,28 @@ fn open_stacked(backend: &GitBackend) -> App<'_> {
 
 fn open_range(repo_path: &Path, from: &str, to: &str) -> (GitBackend, AppState) {
     let backend = GitBackend::new(repo_path).unwrap();
-    let options = DiffOptions {
-        reference: Some(CommitReference::Range {
-            from: from.to_string(),
-            to: to.to_string(),
-        }),
-        ..DiffOptions::default()
+    let options = UiLaunchOptions {
+        query: DiffQuery {
+            reference: Some(CommitReference::Range {
+                from: Some(from.to_string()),
+                to: Some(to.to_string()),
+            }),
+            ..DiffQuery::default()
+        },
+        ..UiLaunchOptions::default()
     };
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
-    let mut state = AppState::for_repo_lazy(&options, file_diffs, diff_source, &backend, None);
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
+    let mut state = AppState::for_repo_lazy(
+        &options.query,
+        options.settings.clone(),
+        options.show_sidebar,
+        file_diffs,
+        diff_source,
+        &backend,
+        None,
+    );
     state.attach_review_store(
-        resolve_review_target(Some(&options), None, &backend),
+        resolve_review_target(Some(&options.query), None, &backend),
         &backend,
     );
     (backend, state)
@@ -143,9 +157,17 @@ fn key(code: KeyCode, modifiers: KeyModifiers) -> Event {
 }
 
 fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) -> App<'a> {
-    let options = DiffOptions::default();
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-    let state = AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
+    let options = UiLaunchOptions::default();
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
+    let state = AppState::for_repo_lazy(
+        &options.query,
+        options.settings.clone(),
+        options.show_sidebar,
+        file_diffs,
+        diff_source,
+        backend,
+        None,
+    );
     let review_scope = ReviewScope::direct(vec![root.to_path_buf()]);
     let agent = AgentLink::new(Arc::clone(&host), root.to_path_buf());
     let agent_worker = AgentWorker::spawn(host);
@@ -622,11 +644,14 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     git(&main_repo, &["checkout", "branch-a"]);
     {
         let backend = GitBackend::new(&main_repo).unwrap();
-        let options = DiffOptions {
-            reference: Some(CommitReference::Single("HEAD".to_string())),
-            ..DiffOptions::default()
+        let options = UiLaunchOptions {
+            query: DiffQuery {
+                reference: Some(CommitReference::Single("HEAD".to_string())),
+                ..DiffQuery::default()
+            },
+            ..UiLaunchOptions::default()
         };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
         let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         app.state.add_thread(
@@ -640,11 +665,14 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     git(&main_repo, &["checkout", "branch-b"]);
     {
         let backend = GitBackend::new(&main_repo).unwrap();
-        let options = DiffOptions {
-            reference: Some(CommitReference::Single("HEAD".to_string())),
-            ..DiffOptions::default()
+        let options = UiLaunchOptions {
+            query: DiffQuery {
+                reference: Some(CommitReference::Single("HEAD".to_string())),
+                ..DiffQuery::default()
+            },
+            ..UiLaunchOptions::default()
         };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
         let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
         assert!(app.state.viewed_files.is_empty());
         assert!(app.state.threads.is_empty());
@@ -662,11 +690,14 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     git(&main_repo, &["checkout", "branch-a"]);
     {
         let backend = GitBackend::new(&main_repo).unwrap();
-        let options = DiffOptions {
-            reference: Some(CommitReference::Single("HEAD".to_string())),
-            ..DiffOptions::default()
+        let options = UiLaunchOptions {
+            query: DiffQuery {
+                reference: Some(CommitReference::Single("HEAD".to_string())),
+                ..DiffQuery::default()
+            },
+            ..UiLaunchOptions::default()
         };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
         let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
         assert!(app.state.viewed_files.contains(&0));
         assert_eq!(app.state.threads.len(), 1);
@@ -717,11 +748,14 @@ fn test_alternating_branches_and_worktrees_isolate_and_share_reviews() {
     }
     {
         let backend = GitBackend::new(&wt_dir).unwrap();
-        let options = DiffOptions {
-            reference: Some(CommitReference::Single("HEAD".to_string())),
-            ..DiffOptions::default()
+        let options = UiLaunchOptions {
+            query: DiffQuery {
+                reference: Some(CommitReference::Single("HEAD".to_string())),
+                ..DiffQuery::default()
+            },
+            ..UiLaunchOptions::default()
         };
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
         let app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
         assert!(app.state.viewed_files.contains(&0));
         assert_eq!(app.state.threads.len(), 1);
@@ -1023,7 +1057,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     app.state.scroll = 0;
     let last_idx = app.state.side_by_side_ref().len() - 1;
     app.state.start_selection(
-        crate::diff::DiffPanelFocus::New,
+        crate::diff::DiffSide::New,
         coordinates::CursorPosition {
             line: last_idx,
             column: 0,
@@ -1043,7 +1077,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     // 5. Select lines 5..=8, scroll down past them, press `i`: scrolls back up to show editor.
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
     app.state.start_selection(
-        crate::diff::DiffPanelFocus::New,
+        crate::diff::DiffSide::New,
         coordinates::CursorPosition { line: 4, column: 0 },
         coordinates::SelectionMode::Line,
     );
@@ -1114,7 +1148,7 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
     let line = |n: usize| AnnotationTarget::LineRange {
-        panel: crate::diff::DiffPanelFocus::New,
+        side: crate::diff::DiffSide::New,
         start_line: n,
         end_line: n,
     };
@@ -1624,7 +1658,7 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
     reason = "end-to-end keyboard line-select scenario"
 )]
 fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
-    use crate::diff::DiffPanelFocus;
+    use crate::diff::DiffSide;
     use crate::ui::state::LineSelectMode;
 
     let dir = TempDir::new().unwrap();
@@ -1656,7 +1690,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
     assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
-    assert_eq!(app.state.selection.panel, DiffPanelFocus::New);
+    assert_eq!(app.state.selection.side, Some(DiffSide::New));
     assert_eq!(app.state.selection.anchor.line, 4);
     assert_eq!(app.state.selection.head.line, 4);
 
@@ -1672,7 +1706,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     let selected_row = app.state.selection.head.line;
     assert_eq!(app.state.selection.anchor.line, selected_row);
     let selected_new_line = app.state.side_by_side_ref()[selected_row]
-        .line_number(DiffPanelFocus::New)
+        .line_number(DiffSide::New)
         .unwrap();
     assert_eq!(selected_new_line, 18);
 
@@ -1691,7 +1725,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     assert_eq!(
         editor.target,
         AnnotationTarget::LineRange {
-            panel: DiffPanelFocus::New,
+            side: DiffSide::New,
             start_line: 18,
             end_line: 20,
         }
@@ -1711,11 +1745,11 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     assert_eq!(app.state.selection.anchor.line, head_after_extend);
 
     app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
-    assert_eq!(app.state.selection.panel, DiffPanelFocus::Old);
+    assert_eq!(app.state.selection.side, Some(DiffSide::Old));
     app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
-    assert_eq!(app.state.selection.panel, DiffPanelFocus::New);
+    assert_eq!(app.state.selection.side, Some(DiffSide::New));
     app.handle_event(key(KeyCode::Char('h'), KeyModifiers::NONE), screen);
-    assert_eq!(app.state.selection.panel, DiffPanelFocus::Old);
+    assert_eq!(app.state.selection.side, Some(DiffSide::Old));
 
     // Hiding the selected panel clears selection cleanly.
     app.handle_event(key(KeyCode::Char('-'), KeyModifiers::NONE), screen);
@@ -1732,7 +1766,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
         let row = app.state.selection.head.line;
         assert_eq!(app.state.side_by_side_ref()[row].hidden_lines, 0);
         assert!(app.state.side_by_side_ref()[row]
-            .line_number(DiffPanelFocus::New)
+            .line_number(DiffSide::New)
             .is_some());
         visited_rows.push(row);
         app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
@@ -1844,7 +1878,7 @@ fn test_threads_inbox_unread_lifecycle_live_updates_and_thread_view_switching() 
     let (t2, _) = app.state.add_thread_with_state(
         "a.rs".into(),
         AnnotationTarget::LineRange {
-            panel: crate::diff::DiffPanelFocus::New,
+            side: crate::diff::DiffSide::New,
             start_line: 5,
             end_line: 5,
         },
@@ -2044,7 +2078,7 @@ fn test_hunk_and_search_navigation_scroll_past_annotations() {
     app.state.add_thread(
         "a.rs".into(),
         AnnotationTarget::LineRange {
-            panel: crate::diff::DiffPanelFocus::New,
+            side: crate::diff::DiffSide::New,
             start_line: 3,
             end_line: 3,
         },
@@ -2266,7 +2300,7 @@ fn test_compare_modal_commits_tab_enters_and_exits_stacked_mode() {
     let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
     let mut app = open_session(&backend);
     app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
-        from: "main".to_string(),
+        from: Some("main".to_string()),
     }))
     .unwrap();
 
@@ -2331,7 +2365,7 @@ fn test_compare_preserves_threads_on_same_target_and_isolates_other_targets() {
 
     // Switching Working tree -> `main...-` keeps the same review target (`branch:feat/compare`).
     app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
-        from: "main".to_string(),
+        from: Some("main".to_string()),
     }))
     .unwrap();
     assert_eq!(app.state.threads.len(), 1);
@@ -2401,7 +2435,7 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
     let mut terminal = Terminal::new(TestBackend::new(110, 30)).unwrap();
     let mut app = open_session(&backend);
     app.apply_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
-        from: "main".to_string(),
+        from: Some("main".to_string()),
     }))
     .unwrap();
 
@@ -2481,12 +2515,12 @@ toggle_sidebar = ""
     )
     .expect("valid config");
 
-    let options = DiffOptions {
+    let options = UiLaunchOptions {
         show_sidebar: config.sidebar,
         settings: config.diff_view_settings(false, None),
-        ..DiffOptions::default()
+        ..UiLaunchOptions::default()
     };
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
     let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None)
         .with_keymap(config.keymap);
     assert!(!app.state.show_sidebar);
@@ -2550,11 +2584,11 @@ max_anchor_preview_lines = 2
     )
     .expect("valid config");
 
-    let options = DiffOptions {
+    let options = UiLaunchOptions {
         settings: config.diff_view_settings(false, None),
-        ..DiffOptions::default()
+        ..UiLaunchOptions::default()
     };
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &backend);
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &backend);
     let mut app = App::new(options, None, file_diffs, diff_source, None, &backend, None);
     let screen = Rect::new(0, 0, 100, 20);
 
@@ -2579,7 +2613,7 @@ max_anchor_preview_lines = 2
     let (thread_id, _) = app.state.add_thread(
         "big.txt".to_string(),
         AnnotationTarget::LineRange {
-            panel: crate::diff::DiffPanelFocus::New,
+            side: crate::diff::DiffSide::New,
             start_line: 1,
             end_line: 5,
         },

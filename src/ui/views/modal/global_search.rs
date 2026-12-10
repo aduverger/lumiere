@@ -4,9 +4,8 @@ use ratatui::{
     widgets::{Block, BorderType, Borders, List, ListItem, Paragraph},
 };
 
-use crate::diff::ChangeType;
+use crate::diff::{ChangeType, DiffSide};
 use crate::search::global::{GlobalSearchEntry, GlobalSearchState, LineChange, ScoredResult};
-use crate::search::MatchPanel;
 use crate::ui::markdown::expand_tabs_in_spans;
 use crate::ui::theme::{self, Theme, ThemeMode};
 use crate::ui::views::modal::ModalResult;
@@ -52,7 +51,7 @@ pub fn handle_global_search_input(
         KeyCode::Enter => state.current_entry().map(|e| ModalResult::JumpToLine {
             file_index: e.file_index,
             line_no: e.line_no,
-            panel: e.panel,
+            side: e.side,
         }),
         KeyCode::PageUp => {
             state.page_up(full_page);
@@ -360,15 +359,9 @@ fn build_result_row(
 }
 
 #[derive(Clone, Copy)]
-enum PreviewSide {
-    Old,
-    New,
-}
-
-#[derive(Clone, Copy)]
 struct PreviewRowMeta {
     sbs_idx: usize,
-    side: PreviewSide,
+    side: DiffSide,
     is_cursor: bool,
 }
 
@@ -390,8 +383,8 @@ fn collect_preview_rows(
 
     for (sbs_idx, sbs_line) in sbs.iter().enumerate() {
         let is_match_row = sbs_idx == entry.sbs_line_index;
-        let old_cursor = is_match_row && entry.panel == MatchPanel::Old;
-        let new_cursor = is_match_row && entry.panel == MatchPanel::New;
+        let old_cursor = is_match_row && entry.side == DiffSide::Old;
+        let new_cursor = is_match_row && entry.side == DiffSide::New;
         match sbs_line.change_type {
             ChangeType::Equal => {
                 for p in pending.drain(..) {
@@ -403,7 +396,7 @@ fn collect_preview_rows(
                         &mut cursor_idx,
                         PreviewRowMeta {
                             sbs_idx,
-                            side: PreviewSide::New,
+                            side: DiffSide::New,
                             is_cursor: new_cursor,
                         },
                     );
@@ -413,7 +406,7 @@ fn collect_preview_rows(
                 if sbs_line.new_line.is_some() {
                     pending.push(PreviewRowMeta {
                         sbs_idx,
-                        side: PreviewSide::New,
+                        side: DiffSide::New,
                         is_cursor: new_cursor,
                     });
                 }
@@ -425,7 +418,7 @@ fn collect_preview_rows(
                         &mut cursor_idx,
                         PreviewRowMeta {
                             sbs_idx,
-                            side: PreviewSide::Old,
+                            side: DiffSide::Old,
                             is_cursor: old_cursor,
                         },
                     );
@@ -438,7 +431,7 @@ fn collect_preview_rows(
                         &mut cursor_idx,
                         PreviewRowMeta {
                             sbs_idx,
-                            side: PreviewSide::Old,
+                            side: DiffSide::Old,
                             is_cursor: old_cursor,
                         },
                     );
@@ -446,7 +439,7 @@ fn collect_preview_rows(
                 if sbs_line.new_line.is_some() {
                     pending.push(PreviewRowMeta {
                         sbs_idx,
-                        side: PreviewSide::New,
+                        side: DiffSide::New,
                         is_cursor: new_cursor,
                     });
                 }
@@ -491,8 +484,8 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
             .iter()
             .filter_map(|m| {
                 let sbs_line = &sbs[m.sbs_idx];
-                let (line_no, text, sym, row_bg, gutter_bg, panel) = match m.side {
-                    PreviewSide::Old => {
+                let (line_no, text, sym, row_bg, gutter_bg, side) = match m.side {
+                    DiffSide::Old => {
                         let (ln, text) = sbs_line.old_line.as_ref()?;
                         (
                             *ln,
@@ -500,10 +493,10 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
                             '-',
                             t.diff.deleted_bg,
                             t.diff.deleted_gutter_bg,
-                            MatchPanel::Old,
+                            DiffSide::Old,
                         )
                     }
-                    PreviewSide::New => {
+                    DiffSide::New => {
                         let (ln, text) = sbs_line.new_line.as_ref()?;
                         let (sym, row_bg, gutter_bg) = match sbs_line.change_type {
                             ChangeType::Equal => (' ', t.ui.bg, t.ui.bg),
@@ -512,14 +505,14 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
                             }
                             ChangeType::Delete => return None,
                         };
-                        (*ln, text.as_str(), sym, row_bg, gutter_bg, MatchPanel::New)
+                        (*ln, text.as_str(), sym, row_bg, gutter_bg, DiffSide::New)
                     }
                 };
                 Some(make_preview_row(
                     &PreviewRowInput {
                         state,
                         file_index: entry.file_index,
-                        panel,
+                        side,
                         line_no,
                         text,
                         sym,
@@ -542,7 +535,7 @@ fn render_preview_pane(frame: &mut Frame, area: Rect, state: &GlobalSearchState,
 struct PreviewRowInput<'a> {
     state: &'a GlobalSearchState,
     file_index: usize,
-    panel: MatchPanel,
+    side: DiffSide,
     line_no: usize,
     text: &'a str,
     sym: char,
@@ -578,12 +571,10 @@ fn make_preview_row(input: &PreviewRowInput<'_>, t: &Theme) -> Line<'static> {
     let gutter_text = format!("{:>4} ", input.line_no);
     let gutter_style = Style::default().fg(gutter_fg).bg(gutter_bg);
 
-    let highlighted = input.state.highlighted_line_spans(
-        input.file_index,
-        input.panel,
-        input.line_no,
-        Some(row_bg),
-    );
+    let tokens = input
+        .state
+        .highlighted_line_tokens(input.file_index, input.side, input.line_no);
+    let highlighted = t.syntax.render_line_spans(&tokens, Some(row_bg));
     let body_spans: Vec<Span<'static>> = if highlighted.is_empty() {
         vec![Span::styled(
             input.text.to_string(),

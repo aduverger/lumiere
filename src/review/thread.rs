@@ -7,15 +7,15 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::diff::{DiffPanelFocus, FileDiff};
+use crate::diff::{DiffSide, FileDiff};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnnotationTarget {
     File,
     LineRange {
-        #[serde(rename = "side")]
-        panel: DiffPanelFocus,
+        #[serde(alias = "panel")]
+        side: DiffSide,
         start_line: usize,
         end_line: usize,
     },
@@ -271,9 +271,9 @@ impl Thread {
     pub fn target_label(&self) -> &'static str {
         match &self.target {
             AnnotationTarget::File => "file",
-            AnnotationTarget::LineRange { panel, .. } => match panel {
-                DiffPanelFocus::Old => "old",
-                DiffPanelFocus::New | DiffPanelFocus::None => "new",
+            AnnotationTarget::LineRange { side, .. } => match side {
+                DiffSide::Old => "old",
+                DiffSide::New => "new",
             },
         }
     }
@@ -297,18 +297,21 @@ impl Thread {
 
     pub fn line_reference(&self) -> Option<String> {
         let AnnotationTarget::LineRange {
-            panel,
+            side,
             start_line,
             end_line,
         } = &self.target
         else {
             return None;
         };
-        let side = if is_old_side(*panel) { "LEFT" } else { "RIGHT" };
+        let side_label = match side {
+            DiffSide::Old => "LEFT",
+            DiffSide::New => "RIGHT",
+        };
         Some(if start_line == end_line {
-            format!("line {start_line} ({side})")
+            format!("line {start_line} ({side_label})")
         } else {
-            format!("lines {start_line}-{end_line} ({side})")
+            format!("lines {start_line}-{end_line} ({side_label})")
         })
     }
 
@@ -365,20 +368,16 @@ impl Thread {
             (AnnotationTarget::File, AnnotationTarget::File) => true,
             (
                 AnnotationTarget::LineRange {
-                    panel,
+                    side,
                     start_line,
                     end_line,
                 },
                 AnnotationTarget::LineRange {
-                    panel: other_panel,
+                    side: other_side,
                     start_line: other_start,
                     end_line: other_end,
                 },
-            ) => {
-                is_old_side(*panel) == is_old_side(*other_panel)
-                    && start_line <= other_end
-                    && other_start <= end_line
-            }
+            ) => side == other_side && start_line <= other_end && other_start <= end_line,
             _ => false,
         }
     }
@@ -395,7 +394,7 @@ impl Thread {
         };
         let (
             AnnotationTarget::LineRange {
-                panel,
+                side,
                 start_line,
                 end_line,
             },
@@ -406,7 +405,7 @@ impl Thread {
             return;
         };
 
-        let file_lines: Vec<&str> = side_content(diff, *panel).lines().collect();
+        let file_lines: Vec<&str> = side_content(diff, *side).lines().collect();
         let anchor_lines: Vec<&str> = anchor_text.split('\n').collect();
         let anchored_at = |first_line: usize| {
             first_line >= 1
@@ -479,7 +478,7 @@ pub fn anchor_text_for(
     target: &AnnotationTarget,
 ) -> Option<String> {
     let AnnotationTarget::LineRange {
-        panel,
+        side,
         start_line,
         end_line,
     } = target
@@ -487,7 +486,7 @@ pub fn anchor_text_for(
         return None;
     };
     let diff = file_diffs.iter().find(|diff| diff.filename == filename)?;
-    let file_lines: Vec<&str> = side_content(diff, *panel).lines().collect();
+    let file_lines: Vec<&str> = side_content(diff, *side).lines().collect();
     let anchored_lines = file_lines.get(start_line.checked_sub(1)?..*end_line)?;
     Some(anchored_lines.join("\n"))
 }
@@ -498,7 +497,7 @@ pub fn anchor_context_for(
     target: &AnnotationTarget,
 ) -> (Option<String>, Option<String>) {
     let AnnotationTarget::LineRange {
-        panel,
+        side,
         start_line,
         end_line,
     } = target
@@ -508,7 +507,7 @@ pub fn anchor_context_for(
     let Some(diff) = file_diffs.iter().find(|diff| diff.filename == filename) else {
         return (None, None);
     };
-    let file_lines: Vec<&str> = side_content(diff, *panel).lines().collect();
+    let file_lines: Vec<&str> = side_content(diff, *side).lines().collect();
     let Some(start_idx) = start_line.checked_sub(1) else {
         return (None, None);
     };
@@ -527,15 +526,10 @@ pub fn anchor_context_for(
     (before, after)
 }
 
-fn is_old_side(panel: DiffPanelFocus) -> bool {
-    panel == DiffPanelFocus::Old
-}
-
-fn side_content(diff: &FileDiff, panel: DiffPanelFocus) -> &str {
-    if is_old_side(panel) {
-        &diff.old_content
-    } else {
-        &diff.new_content
+fn side_content(diff: &FileDiff, side: DiffSide) -> &str {
+    match side {
+        DiffSide::Old => &diff.old_content,
+        DiffSide::New => &diff.new_content,
     }
 }
 
@@ -578,7 +572,7 @@ mod tests {
 
     fn thread_on(content: &str, start_line: usize, end_line: usize) -> Thread {
         let target = AnnotationTarget::LineRange {
-            panel: DiffPanelFocus::New,
+            side: DiffSide::New,
             start_line,
             end_line,
         };
@@ -690,7 +684,7 @@ fn beta() -> Option<i32> {
 ";
         let diffs = vec![file_diff("a.rs", initial)];
         let target = AnnotationTarget::LineRange {
-            panel: DiffPanelFocus::New,
+            side: DiffSide::New,
             start_line: 5,
             end_line: 5,
         };
@@ -803,5 +797,30 @@ fn delta() -> Option<i32> {
         thread.resolved = true;
         assert!(!thread.has_unread());
         assert!(!thread.mark_latest_agent_unread());
+    }
+
+    #[test]
+    fn test_line_range_target_serializes_side_and_reads_legacy_panel_field() {
+        let target = AnnotationTarget::LineRange {
+            side: DiffSide::Old,
+            start_line: 3,
+            end_line: 7,
+        };
+        let json = serde_json::to_string(&target).unwrap();
+        assert!(json.contains("\"side\":\"old\""));
+        assert_eq!(
+            serde_json::from_str::<AnnotationTarget>(&json).unwrap(),
+            target
+        );
+
+        let legacy_json = r#"{"kind":"line_range","panel":"new","start_line":10,"end_line":12}"#;
+        assert_eq!(
+            serde_json::from_str::<AnnotationTarget>(legacy_json).unwrap(),
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 10,
+                end_line: 12,
+            }
+        );
     }
 }

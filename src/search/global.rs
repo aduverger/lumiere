@@ -6,9 +6,11 @@ use std::collections::HashMap;
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher};
 
-use super::{erase_word_backward, MatchPanel};
-use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
-use crate::diff::{compute_side_by_side, ChangeType, DiffLine, DiffViewSettings, FileDiff};
+use super::erase_word_backward;
+use crate::diff::highlight::{too_large_to_parse, FileHighlighter, HighlightSpan};
+use crate::diff::{
+    compute_side_by_side, ChangeType, DiffLine, DiffSide, DiffViewSettings, FileDiff,
+};
 
 const MAX_RESULTS: usize = 500;
 
@@ -16,7 +18,7 @@ const MAX_RESULTS: usize = 500;
 pub struct GlobalSearchEntry {
     pub file_index: usize,
     pub sbs_line_index: usize,
-    pub panel: MatchPanel,
+    pub side: DiffSide,
     pub line_no: usize,
     pub change: LineChange,
     pub filename: String,
@@ -142,18 +144,17 @@ impl GlobalSearchState {
         f(cache.get(&file_index).map_or(&[], Vec::as_slice))
     }
 
-    pub fn highlighted_line_spans<'a>(
+    pub fn highlighted_line_tokens(
         &self,
         file_index: usize,
-        panel: MatchPanel,
+        side: DiffSide,
         line_no: usize,
-        bg: Option<ratatui::style::Color>,
-    ) -> Vec<ratatui::text::Span<'a>> {
-        let is_new = matches!(panel, MatchPanel::New);
+    ) -> Vec<HighlightSpan> {
+        let is_new = matches!(side, DiffSide::New);
         let key = (file_index, is_new);
 
         if let Some(h) = self.highlighter_cache.borrow().get(&key) {
-            return h.get_line_spans(line_no, bg);
+            return h.line_tokens(line_no).to_vec();
         }
 
         let Some(file) = self.files.get(file_index) else {
@@ -165,9 +166,9 @@ impl GlobalSearchState {
         } else {
             FileHighlighter::new(content, &file.filename)
         };
-        let spans = highlighter.get_line_spans(line_no, bg);
+        let tokens = highlighter.line_tokens(line_no).to_vec();
         self.highlighter_cache.borrow_mut().insert(key, highlighter);
-        spans
+        tokens
     }
 
     pub fn push_char(&mut self, c: char) {
@@ -299,7 +300,7 @@ fn index_file_sbs_entries(
 ) {
     let mut push_line = |sbs_line_index: usize,
                          change: LineChange,
-                         panel: MatchPanel,
+                         side: DiffSide,
                          line: Option<&(usize, String)>| {
         let Some((line_no, text)) = line else {
             return;
@@ -310,7 +311,7 @@ fn index_file_sbs_entries(
         entries.push(GlobalSearchEntry {
             file_index,
             sbs_line_index,
-            panel,
+            side,
             line_no: *line_no,
             change,
             filename: filename.to_string(),
@@ -327,14 +328,14 @@ fn index_file_sbs_entries(
         };
         match line.change_type {
             ChangeType::Equal | ChangeType::Insert => {
-                push_line(sbs_idx, change, MatchPanel::New, line.new_line.as_ref());
+                push_line(sbs_idx, change, DiffSide::New, line.new_line.as_ref());
             }
             ChangeType::Delete => {
-                push_line(sbs_idx, change, MatchPanel::Old, line.old_line.as_ref());
+                push_line(sbs_idx, change, DiffSide::Old, line.old_line.as_ref());
             }
             ChangeType::Modified => {
-                push_line(sbs_idx, change, MatchPanel::Old, line.old_line.as_ref());
-                push_line(sbs_idx, change, MatchPanel::New, line.new_line.as_ref());
+                push_line(sbs_idx, change, DiffSide::Old, line.old_line.as_ref());
+                push_line(sbs_idx, change, DiffSide::New, line.new_line.as_ref());
             }
         }
     }

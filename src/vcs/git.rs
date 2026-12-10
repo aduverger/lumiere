@@ -5,23 +5,17 @@ use std::path::{Path, PathBuf};
 
 use git2::{
     BranchType, Commit, Delta, DiffDelta, DiffOptions as GitDiffOptions, ErrorCode, FileMode,
-    ObjectFormat, Patch, ReferenceType, Repository, Status, StatusOptions, Tree,
+    Patch, ReferenceType, Repository, Tree,
 };
 
-use super::backend::{BranchRef, FileStatus, StackedCommitInfo, VcsBackend, VcsError};
+use super::backend::{
+    BranchRef, ChangedFile, FileStatus, StackedCommitInfo, StatsJob, TreeRef, VcsBackend, VcsError,
+    WatchSpec,
+};
+use super::VcsKind;
 
-const GIT_EMPTY_TREE_SHA1: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
-const GIT_EMPTY_TREE_SHA256: &str =
-    "6ef19b41225c5369f1c104d45d8d85efa9b057b53b14b4b9b939dd74decc5321";
 const MAX_WORKDIR_STATS_BYTES: u64 = 512 * 1024 * 1024;
 const BINARY_SNIFF_BYTES: usize = 8000;
-
-fn empty_tree_sha(format: ObjectFormat) -> &'static str {
-    match format {
-        ObjectFormat::Sha1 => GIT_EMPTY_TREE_SHA1,
-        ObjectFormat::Sha256 => GIT_EMPTY_TREE_SHA256,
-    }
-}
 
 pub struct GitBackend {
     repo: Repository,
@@ -74,7 +68,7 @@ impl GitBackend {
         &self,
         from: Option<&Tree<'_>>,
         to: Option<&Tree<'_>>,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
+    ) -> Result<Vec<ChangedFile>, VcsError> {
         let diff = self
             .repo
             .diff_tree_to_tree(from, to, None)
@@ -89,9 +83,56 @@ impl GitBackend {
                     Delta::Deleted => FileStatus::Deleted,
                     _ => FileStatus::Modified,
                 };
-                Some((path, status))
+                Some(ChangedFile { path, status })
             })
             .collect())
+    }
+
+    fn diff_tree_to_working_tree(
+        &self,
+        from_tree: Option<&Tree<'_>>,
+    ) -> Result<Vec<ChangedFile>, VcsError> {
+        let mut opts = GitDiffOptions::new();
+        opts.ignore_submodules(true)
+            .include_untracked(true)
+            .recurse_untracked_dirs(true);
+        let diff = self
+            .repo
+            .diff_tree_to_workdir_with_index(from_tree, Some(&mut opts))
+            .map_err(|e| VcsError::Other(format!("failed to diff working tree: {e}")))?;
+
+        let mut seen: HashMap<String, usize> = HashMap::new();
+        let mut candidates: Vec<(String, Delta)> = Vec::new();
+        for delta in diff.deltas() {
+            let Some(path) = delta.new_file().path().and_then(|p| p.to_str()) else {
+                continue;
+            };
+            let path = path.to_string();
+            let count = seen.entry(path.clone()).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                candidates.push((path, delta.status()));
+            }
+        }
+
+        let mut files = Vec::with_capacity(candidates.len());
+        for (path, delta_status) in candidates {
+            let duplicate = seen.get(&path).copied().unwrap_or(0) > 1;
+            let status = if !duplicate && delta_status == Delta::Untracked {
+                if from_tree.is_some_and(|t| t.get_path(Path::new(&path)).is_ok()) {
+                    self.compare_tree_blob_with_workdir(from_tree, Path::new(&path))
+                } else {
+                    Some(FileStatus::Added)
+                }
+            } else {
+                self.compare_tree_blob_with_workdir(from_tree, Path::new(&path))
+            };
+            if let Some(status) = status {
+                files.push(ChangedFile { path, status });
+            }
+        }
+
+        Ok(files)
     }
 
     fn compare_tree_blob_with_workdir(
@@ -136,12 +177,26 @@ impl GitBackend {
             }
         }
     }
+
+    fn commit_has_changes(&self, commit: &Commit<'_>) -> bool {
+        let Ok(tree) = commit.tree() else {
+            return false;
+        };
+        let parent_tree = if commit.parent_count() > 0 {
+            commit.parent(0).ok().and_then(|p| p.tree().ok())
+        } else {
+            None
+        };
+        self.repo
+            .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+            .is_ok_and(|diff| diff.deltas().next().is_some())
+    }
 }
 
-pub fn compute_git_diff_stats(
+fn compute_git_diff_stats(
     repo_root: &Path,
-    old_ref: &str,
-    new_ref: Option<&str>,
+    from: &TreeRef,
+    to: &TreeRef,
     file_filter: Option<&[String]>,
 ) -> Option<(usize, usize)> {
     let repo = Repository::discover(repo_root).ok()?;
@@ -153,11 +208,10 @@ pub fn compute_git_diff_stats(
             .tree()
             .ok()
     };
-    let empty_tree = empty_tree_sha(repo.object_format());
-    let old_tree = if old_ref.is_empty() || old_ref == empty_tree {
-        None
-    } else {
-        tree_for(old_ref)
+    let old_tree = match from {
+        TreeRef::Empty => None,
+        TreeRef::Commit(rev) => Some(tree_for(rev)?),
+        TreeRef::WorkingTree => return None,
     };
 
     let mut opts = GitDiffOptions::new();
@@ -172,16 +226,23 @@ pub fn compute_git_diff_stats(
         }
     }
 
-    match new_ref {
-        Some(to) => {
-            let new_tree = tree_for(to)?;
+    match to {
+        TreeRef::Empty => {
+            let diff = repo
+                .diff_tree_to_tree(old_tree.as_ref(), None, Some(&mut opts))
+                .ok()?;
+            let stats = diff.stats().ok()?;
+            Some((stats.insertions(), stats.deletions()))
+        }
+        TreeRef::Commit(rev) => {
+            let new_tree = tree_for(rev)?;
             let diff = repo
                 .diff_tree_to_tree(old_tree.as_ref(), Some(&new_tree), Some(&mut opts))
                 .ok()?;
             let stats = diff.stats().ok()?;
             Some((stats.insertions(), stats.deletions()))
         }
-        None => compute_workdir_diff_stats(&repo, old_tree.as_ref(), &mut opts),
+        TreeRef::WorkingTree => compute_workdir_diff_stats(&repo, old_tree.as_ref(), &mut opts),
     }
 }
 
@@ -279,147 +340,32 @@ fn read_workdir_bytes(workdir: &Path, delta: &DiffDelta<'_>) -> Option<Vec<u8>> 
 }
 
 impl VcsBackend for GitBackend {
-    fn get_changed_files(&self, reference: &str) -> Result<Vec<String>, VcsError> {
-        Ok(self
-            .get_changed_files_with_status(reference)?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect())
+    fn kind(&self) -> VcsKind {
+        VcsKind::Git
     }
 
-    fn get_changed_files_with_status(
-        &self,
-        reference: &str,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        let reference = reference.trim();
-
-        if let Some((from, to)) = reference
-            .split_once("...")
-            .or_else(|| reference.split_once(".."))
-        {
-            return self.get_range_changed_files_with_status(from, to);
-        }
-
-        let commit = self.resolve_commit(reference)?;
-        let tree = commit
-            .tree()
-            .map_err(|e| VcsError::Other(format!("failed to get commit tree: {e}")))?;
-        let parent_tree = if commit.parent_count() > 0 {
-            commit.parent(0).ok().and_then(|p| p.tree().ok())
-        } else {
-            None
-        };
-
-        self.diff_tree_deltas(parent_tree.as_ref(), Some(&tree))
+    fn working_tree_root(&self) -> &Path {
+        &self.working_tree_root
     }
 
-    fn get_file_content_at_ref(&self, reference: &str, path: &Path) -> Result<String, VcsError> {
-        let tree = self.resolve_tree(reference)?;
-        let entry = tree
-            .get_path(path)
-            .map_err(|_| VcsError::FileNotFound(path.display().to_string()))?;
-        let blob = self
-            .repo
-            .find_blob(entry.id())
-            .map_err(|_| VcsError::FileNotFound(path.display().to_string()))?;
-
-        Ok(String::from_utf8_lossy(blob.content()).into_owned())
+    fn repository_common_dir(&self) -> &Path {
+        &self.common_dir
     }
 
-    fn get_files_content_at_ref(&self, reference: &str, paths: &[&Path]) -> Vec<Option<String>> {
-        let Ok(tree) = self.resolve_tree(reference) else {
-            return vec![None; paths.len()];
-        };
-        paths
-            .iter()
-            .map(|path| {
-                let entry = tree.get_path(path).ok()?;
-                let blob = self.repo.find_blob(entry.id()).ok()?;
-                Some(String::from_utf8_lossy(blob.content()).into_owned())
-            })
-            .collect()
+    fn working_copy_parent_ref(&self) -> &'static str {
+        "HEAD"
     }
 
-    fn get_current_branch(&self) -> Result<Option<String>, VcsError> {
-        let head = self
-            .repo
-            .head()
-            .map_err(|e| VcsError::Other(format!("failed to get HEAD: {e}")))?;
+    fn working_copy_spec_label(&self) -> &'static str {
+        "HEAD..-"
+    }
 
-        Ok(head
-            .is_branch()
-            .then(|| head.shorthand().ok().map(String::from))
-            .flatten())
+    fn is_working_copy_ref(&self, reference: &str) -> bool {
+        reference.trim() == "HEAD"
     }
 
     fn resolve_ref(&self, reference: &str) -> Result<String, VcsError> {
         Ok(self.resolve_commit(reference)?.id().to_string())
-    }
-
-    fn get_working_tree_changed_files(&self) -> Result<Vec<String>, VcsError> {
-        Ok(self
-            .get_working_tree_changed_files_with_status()?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect())
-    }
-
-    fn get_working_tree_changed_files_with_status(
-        &self,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        const INDEX_CHANGES: Status = Status::INDEX_NEW
-            .union(Status::INDEX_MODIFIED)
-            .union(Status::INDEX_DELETED)
-            .union(Status::INDEX_RENAMED)
-            .union(Status::INDEX_TYPECHANGE);
-        const WT_CHANGES: Status = Status::WT_NEW
-            .union(Status::WT_MODIFIED)
-            .union(Status::WT_DELETED)
-            .union(Status::WT_RENAMED)
-            .union(Status::WT_TYPECHANGE);
-
-        let mut opts = StatusOptions::new();
-        opts.include_untracked(true)
-            .recurse_untracked_dirs(true)
-            .exclude_submodules(true)
-            .include_ignored(false);
-
-        let statuses = self
-            .repo
-            .statuses(Some(&mut opts))
-            .map_err(|e| VcsError::Other(format!("failed to get status: {e}")))?;
-
-        let mut head_tree: Option<Option<Tree<'_>>> = None;
-        let mut files: HashMap<String, FileStatus> = HashMap::new();
-        for entry in statuses.iter() {
-            let Ok(path) = entry.path() else {
-                continue;
-            };
-            let st = entry.status();
-            let status = if !st.contains(Status::CONFLICTED)
-                && st.intersects(INDEX_CHANGES)
-                && st.intersects(WT_CHANGES)
-            {
-                let tree = head_tree.get_or_insert_with(|| {
-                    self.repo.head().ok().and_then(|h| h.peel_to_tree().ok())
-                });
-                let Some(net_status) =
-                    self.compare_tree_blob_with_workdir(tree.as_ref(), Path::new(path))
-                else {
-                    continue;
-                };
-                net_status
-            } else if st.intersects(Status::WT_NEW | Status::INDEX_NEW) {
-                FileStatus::Added
-            } else if st.intersects(Status::WT_DELETED | Status::INDEX_DELETED) {
-                FileStatus::Deleted
-            } else {
-                FileStatus::Modified
-            };
-            files.entry(path.to_string()).or_insert(status);
-        }
-
-        Ok(files.into_iter().collect())
     }
 
     fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError> {
@@ -434,95 +380,78 @@ impl VcsBackend for GitBackend {
         Ok(merge_base.to_string())
     }
 
-    fn working_copy_parent_ref(&self) -> &'static str {
-        "HEAD"
-    }
-
-    fn get_range_changed_files(&self, from: &str, to: &str) -> Result<Vec<String>, VcsError> {
-        Ok(self
-            .get_range_changed_files_with_status(from, to)?
-            .into_iter()
-            .map(|(path, _)| path)
-            .collect())
-    }
-
-    fn get_range_changed_files_with_status(
-        &self,
-        from: &str,
-        to: &str,
-    ) -> Result<Vec<(String, FileStatus)>, VcsError> {
-        let from_tree = self.resolve_tree(from)?;
-        let to_tree = self.resolve_tree(to)?;
-        self.diff_tree_deltas(Some(&from_tree), Some(&to_tree))
-    }
-
-    fn get_parent_ref_or_empty(&self, reference: &str) -> Result<String, VcsError> {
+    fn parent_tree_ref(&self, reference: &str) -> Result<TreeRef, VcsError> {
         let commit = self.resolve_commit(reference)?;
         if commit.parent_count() > 0 {
-            Ok(format!("{}^", reference.trim()))
+            let parent_id = commit
+                .parent_id(0)
+                .map_err(|e| VcsError::Other(format!("failed to get parent commit: {e}")))?;
+            Ok(TreeRef::Commit(parent_id.to_string()))
         } else {
-            Ok(empty_tree_sha(self.repo.object_format()).to_string())
+            Ok(TreeRef::Empty)
         }
     }
 
-    fn get_commits_in_range(
-        &self,
-        from: &str,
-        to: &str,
-    ) -> Result<Vec<StackedCommitInfo>, VcsError> {
-        let from_oid = self.resolve_commit(from)?.id();
-        let to_oid = self.resolve_commit(to)?.id();
-
-        let mut revwalk = self
-            .repo
-            .revwalk()
-            .map_err(|e| VcsError::Other(format!("failed to create revwalk: {e}")))?;
-        revwalk
-            .push(to_oid)
-            .map_err(|e| VcsError::Other(format!("failed to push to revwalk: {e}")))?;
-        revwalk
-            .hide(from_oid)
-            .map_err(|e| VcsError::Other(format!("failed to hide from revwalk: {e}")))?;
-
-        let mut commits = Vec::new();
-        for oid_result in revwalk {
-            let oid = oid_result.map_err(|e| VcsError::Other(format!("revwalk error: {e}")))?;
-            let commit = self
-                .repo
-                .find_commit(oid)
-                .map_err(|e| VcsError::Other(format!("failed to find commit: {e}")))?;
-
-            let commit_id = oid.to_string();
-            let short_id = commit_id[..7.min(commit_id.len())].to_string();
-            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
-
-            if self
-                .get_changed_files(&commit_id)
-                .is_ok_and(|files| !files.is_empty())
-            {
-                commits.push(StackedCommitInfo {
-                    commit_id,
-                    short_id,
-                    change_id: None,
-                    summary,
-                });
+    fn changed_files(&self, from: &TreeRef, to: &TreeRef) -> Result<Vec<ChangedFile>, VcsError> {
+        match (from, to) {
+            (TreeRef::Empty, TreeRef::Empty) => Ok(Vec::new()),
+            (TreeRef::Empty, TreeRef::Commit(to_rev)) => {
+                let to_tree = self.resolve_tree(to_rev)?;
+                self.diff_tree_deltas(None, Some(&to_tree))
             }
+            (TreeRef::Commit(from_rev), TreeRef::Empty) => {
+                let from_tree = self.resolve_tree(from_rev)?;
+                self.diff_tree_deltas(Some(&from_tree), None)
+            }
+            (TreeRef::Commit(from_rev), TreeRef::Commit(to_rev)) => {
+                let from_tree = self.resolve_tree(from_rev)?;
+                let to_tree = self.resolve_tree(to_rev)?;
+                self.diff_tree_deltas(Some(&from_tree), Some(&to_tree))
+            }
+            (TreeRef::Empty, TreeRef::WorkingTree) => self.diff_tree_to_working_tree(None),
+            (TreeRef::Commit(from_rev), TreeRef::WorkingTree) => {
+                let from_tree = self.resolve_tree(from_rev)?;
+                self.diff_tree_to_working_tree(Some(&from_tree))
+            }
+            (TreeRef::WorkingTree, _) => Err(VcsError::InvalidRef(
+                "working tree cannot be the base of a diff".to_string(),
+            )),
         }
-
-        commits.reverse();
-        Ok(commits)
     }
 
-    fn name(&self) -> &'static str {
-        "git"
+    fn read_files(&self, at: &TreeRef, paths: &[&Path]) -> Vec<Option<String>> {
+        match at {
+            TreeRef::Empty => vec![None; paths.len()],
+            TreeRef::Commit(reference) => {
+                let Ok(tree) = self.resolve_tree(reference) else {
+                    return vec![None; paths.len()];
+                };
+                paths
+                    .iter()
+                    .map(|path| {
+                        let entry = tree.get_path(path).ok()?;
+                        let blob = self.repo.find_blob(entry.id()).ok()?;
+                        Some(String::from_utf8_lossy(blob.content()).into_owned())
+                    })
+                    .collect()
+            }
+            TreeRef::WorkingTree => paths
+                .iter()
+                .map(|path| fs::read_to_string(self.working_tree_root.join(path)).ok())
+                .collect(),
+        }
     }
 
-    fn working_tree_root(&self) -> &Path {
-        &self.working_tree_root
-    }
+    fn get_current_branch(&self) -> Result<Option<String>, VcsError> {
+        let head = self
+            .repo
+            .head()
+            .map_err(|e| VcsError::Other(format!("failed to get HEAD: {e}")))?;
 
-    fn repository_common_dir(&self) -> &Path {
-        &self.common_dir
+        Ok(head
+            .is_branch()
+            .then(|| head.shorthand().ok().map(String::from))
+            .flatten())
     }
 
     fn resolve_branch_name(&self, reference: &str) -> Option<String> {
@@ -593,10 +522,109 @@ impl VcsBackend for GitBackend {
         }
         None
     }
+
+    fn get_commits_in_range(
+        &self,
+        from: &str,
+        to: &str,
+    ) -> Result<Vec<StackedCommitInfo>, VcsError> {
+        let from_oid = self.resolve_commit(from)?.id();
+        let to_oid = self.resolve_commit(to)?.id();
+
+        let mut revwalk = self
+            .repo
+            .revwalk()
+            .map_err(|e| VcsError::Other(format!("failed to create revwalk: {e}")))?;
+        revwalk
+            .push(to_oid)
+            .map_err(|e| VcsError::Other(format!("failed to push to revwalk: {e}")))?;
+        revwalk
+            .hide(from_oid)
+            .map_err(|e| VcsError::Other(format!("failed to hide from revwalk: {e}")))?;
+
+        let mut commits = Vec::new();
+        for oid_result in revwalk {
+            let oid = oid_result.map_err(|e| VcsError::Other(format!("revwalk error: {e}")))?;
+            let commit = self
+                .repo
+                .find_commit(oid)
+                .map_err(|e| VcsError::Other(format!("failed to find commit: {e}")))?;
+
+            if self.commit_has_changes(&commit) {
+                let commit_id = oid.to_string();
+                let short_id = commit_id[..7.min(commit_id.len())].to_string();
+                let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+                commits.push(StackedCommitInfo {
+                    commit_id,
+                    short_id,
+                    change_id: None,
+                    summary,
+                });
+            }
+        }
+
+        commits.reverse();
+        Ok(commits)
+    }
+
+    fn origin_remote_url(&self) -> Option<String> {
+        self.repo
+            .find_remote("origin")
+            .ok()?
+            .url()
+            .ok()
+            .map(str::to_string)
+    }
+
+    fn watch_spec(&self) -> WatchSpec {
+        let git_dir = self.repo.path().to_path_buf();
+        let common_dir = self.common_dir.clone();
+        let mut metadata_non_recursive = vec![git_dir.clone()];
+        if common_dir != git_dir {
+            metadata_non_recursive.push(common_dir.clone());
+        }
+        let refs_dir = common_dir.join("refs");
+        let metadata_recursive = if refs_dir.is_dir() {
+            vec![refs_dir]
+        } else {
+            Vec::new()
+        };
+        let is_ignored: Option<crate::vcs::IgnoreMatcher> = if cfg!(target_os = "linux") {
+            Repository::open(&self.working_tree_root).ok().map(
+                |repo| -> crate::vcs::IgnoreMatcher {
+                    Box::new(move |rel: &Path| repo.is_path_ignored(rel).unwrap_or(false))
+                },
+            )
+        } else {
+            None
+        };
+        WatchSpec {
+            root: self.working_tree_root.clone(),
+            ignored_dir_names: vec![".git"],
+            metadata_non_recursive,
+            metadata_recursive,
+            is_ignored,
+        }
+    }
+
+    fn stats_job(
+        &self,
+        from: &TreeRef,
+        to: &TreeRef,
+        file_filter: Option<Vec<String>>,
+    ) -> Option<StatsJob> {
+        let repo_root = self.working_tree_root.clone();
+        let from = from.clone();
+        let to = to.clone();
+        Some(Box::new(move || {
+            compute_git_diff_stats(&repo_root, &from, &to, file_filter.as_deref())
+        }))
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use git2::ObjectFormat;
     use tempfile::TempDir;
 
     use super::*;
@@ -613,26 +641,35 @@ mod tests {
         dir
     }
 
+    fn head_ref() -> TreeRef {
+        TreeRef::Commit("HEAD".to_string())
+    }
+
     #[test]
     fn test_basic_commit_and_content_queries() {
         let dir = init_repo();
         let backend = GitBackend::new(dir.path()).expect("open repo");
 
-        assert!(backend
-            .get_changed_files("HEAD")
-            .unwrap()
-            .contains(&"README.md".to_string()));
+        let root_changes = backend.changed_files(&TreeRef::Empty, &head_ref()).unwrap();
+        assert_eq!(
+            root_changes,
+            vec![ChangedFile {
+                path: "README.md".to_string(),
+                status: FileStatus::Added,
+            }]
+        );
         assert!(backend.get_current_branch().unwrap().is_some());
         assert_eq!(
-            backend
-                .get_file_content_at_ref("HEAD", Path::new("README.md"))
-                .unwrap(),
-            "hello\n"
+            backend.read_files(
+                &head_ref(),
+                &[Path::new("README.md"), Path::new("missing.txt")]
+            ),
+            vec![Some("hello\n".to_string()), None]
         );
-        assert!(matches!(
-            backend.get_file_content_at_ref("HEAD", Path::new("missing.txt")),
-            Err(VcsError::FileNotFound(_))
-        ));
+        assert_eq!(
+            backend.read_files(&TreeRef::Empty, &[Path::new("README.md")]),
+            vec![None]
+        );
 
         let sha = backend.resolve_ref("HEAD").unwrap();
         assert_eq!(sha.len(), 40);
@@ -651,18 +688,26 @@ mod tests {
     fn test_working_tree_changed_files() {
         let dir = init_repo();
         let backend = GitBackend::new(dir.path()).expect("open repo");
-        assert!(backend.get_working_tree_changed_files().unwrap().is_empty());
+        assert!(backend
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
+            .unwrap()
+            .is_empty());
 
         fs::write(dir.path().join("README.md"), "modified\n").unwrap();
         fs::write(dir.path().join("new.txt"), "new file\n").unwrap();
 
-        let files = backend.get_working_tree_changed_files().unwrap();
-        assert!(files.contains(&"README.md".to_string()));
-        assert!(files.contains(&"new.txt".to_string()));
+        let files = backend
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
+            .unwrap();
+        assert!(files.iter().any(|f| f.path == "README.md"));
+        assert!(files.iter().any(|f| f.path == "new.txt"));
 
         fs::write(dir.path().join("README.md"), "hello\n").unwrap();
         fs::remove_file(dir.path().join("new.txt")).unwrap();
-        assert!(backend.get_working_tree_changed_files().unwrap().is_empty());
+        assert!(backend
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -692,15 +737,21 @@ mod tests {
         fs::write(p.join("still_diff.txt"), "c\n").unwrap();
 
         let mut files = backend
-            .get_working_tree_changed_files_with_status()
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
             .unwrap();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
+        files.sort_by(|a, b| a.path.cmp(&b.path));
 
         assert_eq!(
             files,
             vec![
-                ("deleted_rewritten.txt".to_string(), FileStatus::Modified),
-                ("still_diff.txt".to_string(), FileStatus::Modified),
+                ChangedFile {
+                    path: "deleted_rewritten.txt".to_string(),
+                    status: FileStatus::Modified,
+                },
+                ChangedFile {
+                    path: "still_diff.txt".to_string(),
+                    status: FileStatus::Modified,
+                },
             ]
         );
     }
@@ -729,20 +780,21 @@ mod tests {
     }
 
     #[test]
-    fn test_parent_ref_or_empty_for_root_and_child_commits() {
+    fn test_parent_tree_ref_for_root_and_child_commits() {
         let dir = init_repo();
         let backend = GitBackend::new(dir.path()).unwrap();
+        let root_sha = backend.resolve_ref("HEAD").unwrap();
 
-        assert_eq!(
-            backend.get_parent_ref_or_empty("HEAD").unwrap(),
-            GIT_EMPTY_TREE_SHA1
-        );
+        assert_eq!(backend.parent_tree_ref("HEAD").unwrap(), TreeRef::Empty);
 
         fs::write(dir.path().join("README.md"), "second\n").unwrap();
         git(dir.path(), &["add", "."]);
         git(dir.path(), &["commit", "-m", "second"]);
 
-        assert_eq!(backend.get_parent_ref_or_empty("HEAD").unwrap(), "HEAD^");
+        assert_eq!(
+            backend.parent_tree_ref("HEAD").unwrap(),
+            TreeRef::Commit(root_sha)
+        );
     }
 
     #[test]
@@ -790,7 +842,7 @@ mod tests {
         git(p, &["commit", "-m", "init"]);
 
         assert_eq!(
-            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA1, Some("HEAD"), None),
+            compute_git_diff_stats(p, &TreeRef::Empty, &head_ref(), None),
             Some((5, 0))
         );
 
@@ -807,18 +859,21 @@ mod tests {
         large_bin[100] = 0;
         fs::write(p.join("new.bin"), &large_bin).unwrap();
 
-        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((8, 3)));
+        assert_eq!(
+            compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, None),
+            Some((8, 3))
+        );
         assert_eq!(
             compute_git_diff_stats(
                 p,
-                "HEAD",
-                None,
+                &head_ref(),
+                &TreeRef::WorkingTree,
                 Some(&["modified.rs".to_string(), "nested/untracked.rs".to_string()])
             ),
             Some((4, 1))
         );
         assert_eq!(
-            compute_git_diff_stats(p, "HEAD", None, Some(&[])),
+            compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, Some(&[])),
             Some((0, 0))
         );
     }
@@ -863,7 +918,7 @@ mod tests {
 
         let mut polls = 0usize;
         while !done.load(Ordering::Acquire) || polls == 0 {
-            assert!(compute_git_diff_stats(p, "HEAD", None, None).is_some());
+            assert!(compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, None).is_some());
             polls += 1;
         }
         writer.join().unwrap();
@@ -887,26 +942,24 @@ mod tests {
         let root_sha = backend.resolve_ref("HEAD").unwrap();
         assert_eq!(root_sha.len(), 64);
         assert!(root_sha.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(backend.parent_tree_ref("HEAD").unwrap(), TreeRef::Empty);
         assert_eq!(
-            backend.get_parent_ref_or_empty("HEAD").unwrap(),
-            GIT_EMPTY_TREE_SHA256
-        );
-        assert_eq!(
-            compute_git_diff_stats(p, GIT_EMPTY_TREE_SHA256, Some("HEAD"), None),
+            compute_git_diff_stats(p, &TreeRef::Empty, &head_ref(), None),
             Some((2, 0))
         );
         assert_eq!(
-            backend
-                .get_file_content_at_ref("HEAD", Path::new("sub/lib.rs"))
-                .unwrap(),
-            "line 1\nline 2\n"
+            backend.read_files(&head_ref(), &[Path::new("sub/lib.rs")]),
+            vec![Some("line 1\nline 2\n".to_string())]
         );
 
         fs::write(p.join("sub/lib.rs"), "line 1\nline 2 updated\nline 3\n").unwrap();
         git(p, &["add", "."]);
         git(p, &["commit", "-m", "second sha256"]);
 
-        assert_eq!(backend.get_parent_ref_or_empty("HEAD").unwrap(), "HEAD^");
+        assert_eq!(
+            backend.parent_tree_ref("HEAD").unwrap(),
+            TreeRef::Commit(root_sha.clone())
+        );
         let commits = backend.get_commits_in_range(&root_sha, "HEAD").unwrap();
         assert_eq!(commits.len(), 1);
         assert_eq!(commits[0].commit_id.len(), 64);
@@ -922,17 +975,26 @@ mod tests {
         .unwrap();
         fs::write(p.join("untracked.txt"), "new\n").unwrap();
         let mut wt_files = backend
-            .get_working_tree_changed_files_with_status()
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
             .unwrap();
-        wt_files.sort_by(|a, b| a.0.cmp(&b.0));
+        wt_files.sort_by(|a, b| a.path.cmp(&b.path));
         assert_eq!(
             wt_files,
             vec![
-                ("sub/lib.rs".to_string(), FileStatus::Modified),
-                ("untracked.txt".to_string(), FileStatus::Added),
+                ChangedFile {
+                    path: "sub/lib.rs".to_string(),
+                    status: FileStatus::Modified,
+                },
+                ChangedFile {
+                    path: "untracked.txt".to_string(),
+                    status: FileStatus::Added,
+                },
             ]
         );
-        assert_eq!(compute_git_diff_stats(p, "HEAD", None, None), Some((2, 0)));
+        assert_eq!(
+            compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, None),
+            Some((2, 0))
+        );
     }
 
     #[test]

@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::thread::Thread;
-use crate::diff::{DiffOptions, HunkFingerprint, PrInfo};
+use crate::diff::{DiffQuery, HunkFingerprint, PrInfo};
 use crate::vcs::{CommitReference, VcsBackend};
 
 const SCHEMA_VERSION: u64 = 2;
@@ -92,7 +92,7 @@ pub fn current_review_target(backend: &dyn VcsBackend) -> ReviewTarget {
 }
 
 pub fn resolve_review_target(
-    options: Option<&DiffOptions>,
+    query: Option<&DiffQuery>,
     pr_info: Option<&PrInfo>,
     backend: &dyn VcsBackend,
 ) -> ReviewTarget {
@@ -104,16 +104,17 @@ pub fn resolve_review_target(
         };
     }
 
-    if let Some(reference) = options.and_then(|o| o.reference.as_ref()) {
+    if let Some(reference) = query.and_then(|q| q.reference.as_ref()) {
         let target_ref = match reference {
-            CommitReference::Range { to, .. }
-            | CommitReference::TripleDots { to, .. }
-            | CommitReference::Single(to) => Some(to.trim()),
+            CommitReference::Range { to, .. } | CommitReference::TripleDots { to, .. } => {
+                to.as_deref().map(str::trim)
+            }
+            CommitReference::Single(to) => Some(to.trim()),
             CommitReference::RangeToWorkingTree { .. }
             | CommitReference::MergeBaseToWorkingTree { .. } => None,
         };
         if let Some(target_ref) = target_ref {
-            if target_ref == "HEAD" || target_ref == "@" {
+            if backend.is_working_copy_ref(target_ref) {
                 return current_review_target(backend);
             }
             if let Some(name) = backend.resolve_branch_name(target_ref) {

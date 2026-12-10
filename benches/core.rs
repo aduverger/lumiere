@@ -161,21 +161,36 @@ fn bench_count_added_removed((old, new): (String, String)) -> (usize, usize) {
 #[bench::rust(setup = setup_rust_highlight)]
 fn bench_highlight_rust(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/lib.rs");
-    black_box(hl.get_line_spans(10, None).len())
+    black_box(
+        theme::get()
+            .syntax
+            .render_line_spans(hl.line_tokens(10), None)
+            .len(),
+    )
 }
 
 #[library_benchmark]
 #[bench::go(setup = setup_go_highlight)]
 fn bench_highlight_go(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/main.go");
-    black_box(hl.get_line_spans(10, None).len())
+    black_box(
+        theme::get()
+            .syntax
+            .render_line_spans(hl.line_tokens(10), None)
+            .len(),
+    )
 }
 
 #[library_benchmark]
 #[bench::javascript(setup = setup_js_highlight)]
 fn bench_highlight_javascript(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/index.js");
-    black_box(hl.get_line_spans(10, None).len())
+    black_box(
+        theme::get()
+            .syntax
+            .render_line_spans(hl.line_tokens(10), None)
+            .len(),
+    )
 }
 
 #[library_benchmark]
