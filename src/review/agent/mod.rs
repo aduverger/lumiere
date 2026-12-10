@@ -293,7 +293,7 @@ pub trait AgentHost: Send + Sync {
     /// parent-workspace matches and each tier ordered most-recent or highest-priority first.
     fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget>;
 
-    /// Resolves an explicit CLI `--agent-target` / `--agent-block` hint into a live target.
+    /// Resolves an explicit CLI `--agent-target` hint into a live target.
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget>;
 
     /// Re-queries a previously discovered target by opaque `id`; returns `None` if gone.
@@ -720,6 +720,26 @@ pub struct AgentLink {
 }
 
 impl AgentLink {
+    fn from_parts(
+        host: Arc<dyn AgentHost>,
+        scope: ReviewScope,
+        review_path: PathBuf,
+        worker: Option<AgentWorker>,
+    ) -> Self {
+        Self {
+            host,
+            scope,
+            worker,
+            target: None,
+            candidates: Vec::new(),
+            review_path,
+            searched: false,
+            user_selected: false,
+            refreshed_at: Instant::now(),
+            refreshes_in_flight: 0,
+        }
+    }
+
     pub fn connect(
         host: Arc<dyn AgentHost>,
         scope: ReviewScope,
@@ -731,18 +751,7 @@ impl AgentLink {
             target: target_hint,
             scope: scope.clone(),
         });
-        Self {
-            host,
-            scope,
-            worker: Some(worker),
-            target: None,
-            candidates: Vec::new(),
-            review_path,
-            searched: false,
-            user_selected: false,
-            refreshed_at: Instant::now(),
-            refreshes_in_flight: 0,
-        }
+        Self::from_parts(host, scope, review_path, Some(worker))
     }
 
     #[cfg(test)]
@@ -752,34 +761,12 @@ impl AgentLink {
         review_path: PathBuf,
     ) -> Self {
         let worker = AgentWorker::spawn(Arc::clone(&host));
-        Self {
-            host,
-            scope,
-            worker: Some(worker),
-            target: None,
-            candidates: Vec::new(),
-            review_path,
-            searched: false,
-            user_selected: false,
-            refreshed_at: Instant::now(),
-            refreshes_in_flight: 0,
-        }
+        Self::from_parts(host, scope, review_path, Some(worker))
     }
 
     #[cfg(test)]
     fn new(host: Arc<dyn AgentHost>, review_path: PathBuf) -> Self {
-        Self {
-            host,
-            scope: ReviewScope::default(),
-            worker: None,
-            target: None,
-            candidates: Vec::new(),
-            review_path,
-            searched: false,
-            user_selected: false,
-            refreshed_at: Instant::now(),
-            refreshes_in_flight: 0,
-        }
+        Self::from_parts(host, ReviewScope::default(), review_path, None)
     }
 
     pub fn host_name(&self) -> &'static str {

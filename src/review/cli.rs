@@ -325,28 +325,31 @@ fn reply_in_target(
     body: &str,
     author_name: String,
     json: bool,
-) -> Result<Option<Result<String, String>>, String> {
+) -> Result<String, String> {
     let store = ReviewStore::for_repository(&repository.common_dir, target.clone())?;
     let (_, outcome) = store.update(None, |review| {
-        let thread = review
+        let Some(thread) = review
             .threads
             .iter_mut()
-            .find(|t| t.id == thread_id && t.sent_comments().next().is_some())?;
+            .find(|t| t.id == thread_id && t.sent_comments().next().is_some())
+        else {
+            return Err(no_such_thread(thread_id));
+        };
         if thread.resolved {
-            return Some(Err(format!("thread {thread_id} is resolved")));
+            return Err(format!("thread {thread_id} is resolved"));
         }
         let comment = Comment::agent(body.to_string(), author_name);
         let reply_payload = json.then(|| reply_json(repository, target, thread, &comment));
         thread.add_agent_reply(comment);
-        Some(match reply_payload {
+        match reply_payload {
             Some(payload) => serde_json::to_string_pretty(&payload).map_err(|e| e.to_string()),
             None => Ok(format!(
                 "Replied to thread {thread_id} on {}.",
                 thread.filename
             )),
-        })
+        }
     })?;
-    Ok(outcome)
+    outcome
 }
 
 pub fn reply(
@@ -372,8 +375,7 @@ pub fn reply(
         body,
         author_name,
         json,
-    )?
-    .unwrap_or_else(|| Err(no_such_thread(thread_id)))
+    )
 }
 
 fn review_json(repository: &ReviewRepository, review: &Review) -> Value {
