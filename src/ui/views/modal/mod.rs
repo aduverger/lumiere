@@ -12,10 +12,10 @@ use ratatui::{
     },
 };
 
-use crate::diff::{DiffViewSettings, FileStatus};
+use crate::diff::{DiffSide, DiffViewSettings, FileStatus};
 use crate::review::Thread;
+use crate::search::erase_word_backward;
 use crate::search::global::GlobalSearchState;
-use crate::search::{erase_word_backward, MatchPanel};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
 use crate::ui::theme;
@@ -81,7 +81,7 @@ pub enum ModalResult {
     JumpToLine {
         file_index: usize,
         line_no: usize,
-        panel: MatchPanel,
+        side: DiffSide,
     },
     AnnotationOpen {
         annotation_id: String,
@@ -999,7 +999,7 @@ mod tests {
     use ratatui::Terminal;
 
     use super::*;
-    use crate::diff::DiffPanelFocus;
+    use crate::diff::DiffSide;
     use crate::review::{AnnotationTarget, Comment, CommentState};
     use crate::ui::keybindings::KeyBind;
 
@@ -1290,7 +1290,7 @@ mod tests {
         let mut thread = Thread::new(
             "src/app.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 10,
                 end_line: 19,
             },
@@ -1505,7 +1505,7 @@ mod tests {
         let mut first = Thread::new(
             "src/ui/mod.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 10,
                 end_line: 14,
             },
@@ -1524,7 +1524,7 @@ mod tests {
         let mut second = Thread::new(
             "src/diff/mod.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::Old,
+                side: DiffSide::Old,
                 start_line: 4,
                 end_line: 4,
             },
@@ -1689,7 +1689,7 @@ mod tests {
         let mut thread = Thread::new(
             "src/concrete.py".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: line,
                 end_line: line,
             },

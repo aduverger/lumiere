@@ -3,8 +3,8 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::diff::{get_changed_files, validate_reference, DiffOptions};
-use crate::vcs::{self, VcsBackend, VcsBackendType, VcsType};
+use crate::diff::{get_changed_files, validate_reference, DiffQuery};
+use crate::vcs::{self, VcsBackend, VcsKind};
 
 pub struct WorkspaceRepository {
     pub name: String,
@@ -19,9 +19,9 @@ pub struct Workspace {
 impl Workspace {
     /// Immediate child directories of `cwd` that are repository roots, sorted by name.
     /// Symlinks are ignored. Returns `None` if `cwd` is inside a repository or has none.
-    pub fn discover(cwd: &Path, vcs_override: Option<VcsBackendType>) -> Option<Self> {
+    pub fn discover(cwd: &Path, vcs_override: Option<VcsKind>) -> Option<Self> {
         let root = cwd.canonicalize().ok()?;
-        if vcs::detect_vcs_type(&root) != VcsType::None {
+        if vcs::detect_vcs_kind(&root).is_some() {
             return None;
         }
 
@@ -35,7 +35,7 @@ impl Workspace {
                     entry.path(),
                 )
             })
-            .filter(|(_, path)| vcs::vcs_type_at(path).is_some())
+            .filter(|(_, path)| vcs::vcs_kind_at(path).is_some())
             .collect();
         if repository_paths.is_empty() {
             return None;
@@ -81,21 +81,21 @@ impl Workspace {
     pub fn reviewable_backend(
         &self,
         index: usize,
-        options: &DiffOptions,
+        query: &DiffQuery,
     ) -> Result<&dyn VcsBackend, String> {
         let backend = self.backend(index)?;
-        validate_reference(options.reference.as_ref(), backend)
+        validate_reference(query.reference.as_ref(), backend)
             .map_err(|error| format!("{}: {error}", self.repositories[index].name))?;
         Ok(backend)
     }
 
-    pub fn initial_repository(&self, options: &DiffOptions) -> Result<usize, String> {
+    pub fn initial_repository(&self, query: &DiffQuery) -> Result<usize, String> {
         let mut first_reviewable = None;
         let mut errors = Vec::new();
         for index in 0..self.repositories.len() {
-            match self.reviewable_backend(index, options) {
+            match self.reviewable_backend(index, query) {
                 Ok(backend) => {
-                    if !get_changed_files(options, backend).is_empty() {
+                    if !get_changed_files(query, backend).is_empty() {
                         return Ok(index);
                     }
                     first_reviewable.get_or_insert(index);
@@ -122,10 +122,10 @@ mod tests {
     use crate::vcs::test_utils::git;
     use crate::vcs::CommitReference;
 
-    fn options_for(reference: Option<CommitReference>) -> DiffOptions {
-        DiffOptions {
+    fn query_for(reference: Option<CommitReference>) -> DiffQuery {
+        DiffQuery {
             reference,
-            ..DiffOptions::default()
+            ..DiffQuery::default()
         }
     }
 
@@ -187,11 +187,11 @@ mod tests {
         git(&web, &["checkout", "-b", "only-in-web"]);
 
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
-        assert_eq!(workspace.initial_repository(&options_for(None)), Ok(1));
+        assert_eq!(workspace.initial_repository(&query_for(None)), Ok(1));
 
         let from_rev = |rev: &str| {
-            options_for(Some(CommitReference::MergeBaseToWorkingTree {
-                from: rev.to_string(),
+            query_for(Some(CommitReference::MergeBaseToWorkingTree {
+                from: Some(rev.to_string()),
             }))
         };
         assert_eq!(

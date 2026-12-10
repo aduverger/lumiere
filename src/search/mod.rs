@@ -1,6 +1,6 @@
 pub mod global;
 
-use crate::diff::{DiffFullscreen, DiffLine};
+use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
 
 #[derive(PartialEq, Eq, Clone, Copy)]
 enum CharKind {
@@ -51,13 +51,7 @@ pub struct SearchMatch {
     pub line_index: usize,
     pub start_col: usize,
     pub end_col: usize,
-    pub panel: MatchPanel,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum MatchPanel {
-    Old,
-    New,
+    pub side: DiffSide,
 }
 
 #[derive(Default, Clone)]
@@ -177,7 +171,7 @@ impl SearchState {
         &mut self,
         line_index: usize,
         line: Option<&(usize, String)>,
-        panel: MatchPanel,
+        side: DiffSide,
         query_lower: &str,
     ) {
         let Some((_, text)) = line else {
@@ -188,7 +182,7 @@ impl SearchState {
                 line_index,
                 start_col,
                 end_col,
-                panel,
+                side,
             });
         }
     }
@@ -203,26 +197,26 @@ impl SearchState {
         let prev_match = self
             .current_match
             .and_then(|idx| self.matches.get(idx))
-            .map(|m| (m.line_index, m.start_col, m.end_col, m.panel));
+            .map(|m| (m.line_index, m.start_col, m.end_col, m.side));
 
         self.matches.clear();
         let query_lower = self.query.to_lowercase();
 
         for (i, line) in lines.iter().enumerate() {
             if !matches!(fullscreen, DiffFullscreen::NewOnly) {
-                self.push_line_matches(i, line.old_line.as_ref(), MatchPanel::Old, &query_lower);
+                self.push_line_matches(i, line.old_line.as_ref(), DiffSide::Old, &query_lower);
             }
             if !matches!(fullscreen, DiffFullscreen::OldOnly) {
-                self.push_line_matches(i, line.new_line.as_ref(), MatchPanel::New, &query_lower);
+                self.push_line_matches(i, line.new_line.as_ref(), DiffSide::New, &query_lower);
             }
         }
 
-        if let Some((line_idx, start, end, panel)) = prev_match {
+        if let Some((line_idx, start, end, side)) = prev_match {
             self.current_match = self.matches.iter().position(|m| {
                 m.line_index == line_idx
                     && m.start_col == start
                     && m.end_col == end
-                    && m.panel == panel
+                    && m.side == side
             });
 
             if self.current_match.is_none() && !self.matches.is_empty() {
@@ -282,12 +276,12 @@ impl SearchState {
     pub fn get_matches_for_line(
         &self,
         line_index: usize,
-        panel: MatchPanel,
+        side: DiffSide,
     ) -> Vec<(usize, usize, bool)> {
         self.matches
             .iter()
             .enumerate()
-            .filter(|(_, m)| m.line_index == line_index && m.panel == panel)
+            .filter(|(_, m)| m.line_index == line_index && m.side == side)
             .map(|(idx, m)| (m.start_col, m.end_col, self.current_match == Some(idx)))
             .collect()
     }

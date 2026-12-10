@@ -5,9 +5,7 @@ use tree_sitter::{Parser, Tree};
 
 use crate::diff::context::get_language_context;
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
-use crate::diff::{
-    hunk_lines_on, ComputedDiff, DiffFullscreen, DiffLine, DiffPanelFocus, LineStats,
-};
+use crate::diff::{hunk_lines_on, ComputedDiff, DiffFullscreen, DiffLine, DiffSide, LineStats};
 use crate::review::{AnnotationTarget, Thread};
 use crate::ui::coordinates::{CursorPosition, Selection, SelectionMode};
 
@@ -33,19 +31,16 @@ pub enum HunkThreads<'a> {
 }
 
 pub fn find_thread_anchor_row(rows: &[DiffLine], target: &AnnotationTarget) -> Option<usize> {
-    let AnnotationTarget::LineRange {
-        panel, end_line, ..
-    } = target
-    else {
+    let AnnotationTarget::LineRange { side, end_line, .. } = target else {
         return None;
     };
     rows.iter()
-        .position(|dl| dl.line_number(*panel) == Some(*end_line))
+        .position(|dl| dl.line_number(*side) == Some(*end_line))
 }
 
 pub fn thread_row_span(rows: &[DiffLine], target: &AnnotationTarget) -> Option<(usize, usize)> {
     let AnnotationTarget::LineRange {
-        panel,
+        side,
         start_line,
         end_line,
     } = target
@@ -56,7 +51,7 @@ pub fn thread_row_span(rows: &[DiffLine], target: &AnnotationTarget) -> Option<(
     let start_row = rows[..=end_row]
         .iter()
         .position(|dl| {
-            dl.line_number(*panel)
+            dl.line_number(*side)
                 .is_some_and(|n| n >= *start_line && n <= *end_line)
         })
         .unwrap_or(end_row);
@@ -69,20 +64,18 @@ fn thread_overlaps_hunk(
     filename: &str,
     thread: &Thread,
 ) -> bool {
-    [DiffPanelFocus::New, DiffPanelFocus::Old]
-        .into_iter()
-        .any(|panel| {
-            hunk_lines_on(rows, hunk_start, panel).is_some_and(|(start_line, end_line)| {
-                thread.overlaps(
-                    filename,
-                    &AnnotationTarget::LineRange {
-                        panel,
-                        start_line,
-                        end_line,
-                    },
-                )
-            })
+    [DiffSide::New, DiffSide::Old].into_iter().any(|side| {
+        hunk_lines_on(rows, hunk_start, side).is_some_and(|(start_line, end_line)| {
+            thread.overlaps(
+                filename,
+                &AnnotationTarget::LineRange {
+                    side,
+                    start_line,
+                    end_line,
+                },
+            )
         })
+    })
 }
 
 #[derive(Debug, Default)]
@@ -382,7 +375,7 @@ impl AppState {
         ));
     }
 
-    fn thread_line_ranges(&self) -> Vec<(DiffPanelFocus, RangeInclusive<usize>)> {
+    fn thread_line_ranges(&self) -> Vec<(DiffSide, RangeInclusive<usize>)> {
         let Some(diff) = self.file_diffs.get(self.current_file) else {
             return Vec::new();
         };
@@ -394,10 +387,10 @@ impl AppState {
             .filter(|thread| thread.filename == diff.filename)
             .filter_map(|thread| match &thread.target {
                 AnnotationTarget::LineRange {
-                    panel,
+                    side,
                     start_line,
                     end_line,
-                } => Some((*panel, *start_line..=*end_line)),
+                } => Some((*side, *start_line..=*end_line)),
                 AnnotationTarget::File => None,
             })
             .collect()
@@ -405,8 +398,8 @@ impl AppState {
 
     fn rebuild_rows_keeping_in_place(&mut self, anchor_row: usize) {
         let line_of = |row: &DiffLine| {
-            let line_on = |panel: DiffPanelFocus| row.line_number(panel).map(|line| (panel, line));
-            line_on(DiffPanelFocus::New).or_else(|| line_on(DiffPanelFocus::Old))
+            let line_on = |side: DiffSide| row.line_number(side).map(|line| (side, line));
+            line_on(DiffSide::New).or_else(|| line_on(DiffSide::Old))
         };
         let scroll = self.scroll as usize;
         let previous_rows = self.side_by_side_ref();
@@ -423,9 +416,9 @@ impl AppState {
         if rows.len() == previous_row_count {
             return;
         }
-        let scroll_keeping_anchor = anchor.map(|(rows_below_top, (panel, line))| {
+        let scroll_keeping_anchor = anchor.map(|(rows_below_top, (side, line))| {
             rows.iter()
-                .position(|row| row.line_number(panel).is_some_and(|shown| shown >= line))
+                .position(|row| row.line_number(side).is_some_and(|shown| shown >= line))
                 .unwrap_or(rows.len().saturating_sub(1))
                 .saturating_sub(rows_below_top)
         });
@@ -600,21 +593,16 @@ impl AppState {
     }
 
     pub fn clear_selection(&mut self) {
-        self.diff_panel_focus = DiffPanelFocus::None;
+        self.diff_panel_focus = None;
         self.selection = Selection::default();
         self.line_select = None;
         self.is_dragging = false;
     }
 
-    pub fn start_selection(
-        &mut self,
-        panel: DiffPanelFocus,
-        pos: CursorPosition,
-        mode: SelectionMode,
-    ) {
-        self.diff_panel_focus = panel;
+    pub fn start_selection(&mut self, side: DiffSide, pos: CursorPosition, mode: SelectionMode) {
+        self.diff_panel_focus = Some(side);
         self.selection = Selection {
-            panel,
+            side: Some(side),
             anchor: pos,
             head: pos,
             mode,
@@ -623,11 +611,11 @@ impl AppState {
         self.is_dragging = true;
     }
 
-    pub fn start_keyboard_line_select(&mut self, panel: DiffPanelFocus, line: usize) {
-        self.diff_panel_focus = panel;
+    pub fn start_keyboard_line_select(&mut self, side: DiffSide, line: usize) {
+        self.diff_panel_focus = Some(side);
         let pos = CursorPosition { line, column: 0 };
         self.selection = Selection {
-            panel,
+            side: Some(side),
             anchor: pos,
             head: pos,
             mode: SelectionMode::Line,

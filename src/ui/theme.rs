@@ -2,7 +2,9 @@ use std::io::IsTerminal;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use ratatui::prelude::Color;
+use ratatui::prelude::{Color, Span, Style};
+
+use crate::diff::highlight::{HighlightKind, HighlightSpan};
 
 static THEME: OnceLock<Theme> = OnceLock::new();
 
@@ -92,6 +94,72 @@ pub struct SyntaxColors {
     pub label: Color,
     pub punctuation: Color,
     pub default_text: Color,
+}
+
+impl SyntaxColors {
+    pub const fn color(&self, kind: HighlightKind) -> Color {
+        match kind {
+            HighlightKind::Comment => self.comment,
+            HighlightKind::Keyword => self.keyword,
+            HighlightKind::String => self.string,
+            HighlightKind::Number => self.number,
+            HighlightKind::Function => self.function,
+            HighlightKind::FunctionMacro => self.function_macro,
+            HighlightKind::Type => self.r#type,
+            HighlightKind::VariableBuiltin => self.variable_builtin,
+            HighlightKind::VariableMember => self.variable_member,
+            HighlightKind::Module => self.module,
+            HighlightKind::Operator => self.operator,
+            HighlightKind::Tag => self.tag,
+            HighlightKind::Attribute => self.attribute,
+            HighlightKind::Label => self.label,
+            HighlightKind::Punctuation => self.punctuation,
+            HighlightKind::VariableParameter | HighlightKind::Default => self.default_text,
+        }
+    }
+
+    pub fn render_line_spans<'a>(
+        &self,
+        tokens: &[HighlightSpan],
+        bg: Option<Color>,
+    ) -> Vec<Span<'a>> {
+        let bg_color = bg.unwrap_or(Color::Reset);
+        let mut prev_fg = None;
+        tokens
+            .iter()
+            .map(|token| {
+                let fg = self.resolve_token_fg(token, prev_fg);
+                prev_fg = Some(fg);
+                Span::styled(token.text.clone(), Style::default().fg(fg).bg(bg_color))
+            })
+            .collect()
+    }
+
+    pub fn render_styled_spans(
+        &self,
+        tokens: &[HighlightSpan],
+        base_style: Style,
+    ) -> Vec<Span<'static>> {
+        tokens
+            .iter()
+            .map(|token| {
+                let fg = token
+                    .kind
+                    .map_or(self.default_text, |kind| self.color(kind));
+                Span::styled(token.text.clone(), base_style.fg(fg))
+            })
+            .collect()
+    }
+
+    fn resolve_token_fg(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Color {
+        match token.kind {
+            Some(kind) => self.color(kind),
+            None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
+                prev_fg.unwrap_or(self.default_text)
+            }
+            None => self.default_text,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -1396,5 +1464,21 @@ mod tests {
                 assert!(matches!(theme.agent_color(name), Color::Rgb(_, _, _)));
             }
         }
+    }
+
+    #[test]
+    fn test_whitespace_spans_inherit_previous_foreground() {
+        use crate::diff::highlight::FileHighlighter;
+
+        let t = Theme::lumiere_dark();
+        let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
+        let line1 = t.syntax.render_line_spans(hl.line_tokens(1), None);
+        let def_idx = line1
+            .iter()
+            .position(|s| s.content == "def")
+            .expect("def token");
+        assert_eq!(line1[def_idx].style.fg, Some(t.syntax.keyword));
+        assert_eq!(line1[def_idx + 1].content, " ");
+        assert_eq!(line1[def_idx + 1].style.fg, Some(t.syntax.keyword));
     }
 }

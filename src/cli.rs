@@ -3,24 +3,7 @@ use std::path::PathBuf;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::review::agent::AgentHostKind;
-use crate::vcs::{CommitReference, VcsBackendType};
-
-#[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug)]
-pub enum VcsOverride {
-    /// Use git backend
-    Git,
-    /// Use jj (Jujutsu) backend
-    Jj,
-}
-
-impl From<VcsOverride> for VcsBackendType {
-    fn from(vcs: VcsOverride) -> Self {
-        match vcs {
-            VcsOverride::Git => VcsBackendType::Git,
-            VcsOverride::Jj => VcsBackendType::Jj,
-        }
-    }
-}
+use crate::vcs::{CommitReference, VcsKind};
 
 /// How much of each changed file the diff shows.
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, serde::Deserialize)]
@@ -48,7 +31,7 @@ pub struct Cli {
 
     /// Version control system to use (auto-detected if not specified)
     #[arg(value_enum, long = "vcs")]
-    pub vcs: Option<VcsOverride>,
+    pub vcs: Option<VcsKind>,
 
     #[command(subcommand)]
     pub command: Commands,
@@ -59,7 +42,7 @@ pub enum Commands {
     /// Launch interactive side-by-side diff viewer
     Diff {
         /// Revision or range (e.g. HEAD~3..HEAD, main..feature, origin/main...-),
-        /// or a GitHub PR number or URL (e.g. 123 or <https://github.com/owner/repo/pull/123>)
+        /// or a GitHub PR URL (e.g. <https://github.com/owner/repo/pull/123>)
         #[arg(value_parser = clap::value_parser!(CommitReference))]
         reference: Option<CommitReference>,
 
@@ -109,7 +92,7 @@ pub enum Commands {
 
         /// Target pane or terminal ID of the coding agent that answers review comments
         /// (default: the latest active agent at this repository or folder)
-        #[arg(long = "agent-target", alias = "agent-block", value_name = "TARGET")]
+        #[arg(long = "agent-target", value_name = "TARGET")]
         agent_target: Option<String>,
     },
     /// Read and answer the review threads written in `lumiere diff`
@@ -223,13 +206,13 @@ mod tests {
             Cli::try_parse_from(["lumiere", "--vcs", "git", "diff"])
                 .unwrap()
                 .vcs,
-            Some(VcsOverride::Git)
+            Some(VcsKind::Git)
         );
         assert_eq!(
             Cli::try_parse_from(["lumiere", "--vcs", "jj", "diff"])
                 .unwrap()
                 .vcs,
-            Some(VcsOverride::Jj)
+            Some(VcsKind::Jj)
         );
         assert_eq!(Cli::try_parse_from(["lumiere", "diff"]).unwrap().vcs, None);
     }
@@ -288,7 +271,7 @@ mod tests {
     }
 
     #[test]
-    fn test_diff_agent_target_and_legacy_alias_parse() {
+    fn test_diff_agent_target_and_hosts_parse() {
         let target_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
             Commands::Diff { agent_target, .. } => agent_target,
             _ => panic!("expected diff command"),
@@ -298,10 +281,7 @@ mod tests {
             target_of(&["lumiere", "diff", "--agent-target", "pane-1"]),
             Some("pane-1".to_string())
         );
-        assert_eq!(
-            target_of(&["lumiere", "diff", "--agent-block", "block:1"]),
-            Some("block:1".to_string())
-        );
+        assert!(Cli::try_parse_from(["lumiere", "diff", "--agent-block", "block:1"]).is_err());
 
         let host_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
             Commands::Diff { agent_host, .. } => agent_host,

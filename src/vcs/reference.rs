@@ -3,36 +3,58 @@ use std::str::FromStr;
 
 use thiserror::Error;
 
+/// Parsed CLI/compare commit specification. Omitted range endpoints (`None`)
+/// are resolved against the active VCS backend's working-copy parent (`HEAD` or `@-`).
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum CommitReference {
     Single(String),
     Range {
-        from: String,
-        to: String,
+        from: Option<String>,
+        to: Option<String>,
     },
     TripleDots {
-        from: String,
-        to: String,
+        from: Option<String>,
+        to: Option<String>,
     },
     /// Range from a ref to the working tree (`<from>..-`).
     RangeToWorkingTree {
-        from: String,
+        from: Option<String>,
     },
     /// Range from the merge base of a ref and the working-copy parent to the
     /// working tree (`<from>...-`).
     MergeBaseToWorkingTree {
-        from: String,
+        from: Option<String>,
     },
+}
+
+impl CommitReference {
+    pub fn resolve_endpoint<'a>(endpoint: Option<&'a str>, default_parent: &'a str) -> &'a str {
+        endpoint.unwrap_or(default_parent)
+    }
 }
 
 impl fmt::Display for CommitReference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Single(s) => f.write_str(s),
-            Self::Range { from, to } => write!(f, "{from}..{to}"),
-            Self::TripleDots { from, to } => write!(f, "{from}...{to}"),
-            Self::RangeToWorkingTree { from } => write!(f, "{from}..-"),
-            Self::MergeBaseToWorkingTree { from } => write!(f, "{from}...-"),
+            Self::Range { from, to } => write!(
+                f,
+                "{}..{}",
+                from.as_deref().unwrap_or(""),
+                to.as_deref().unwrap_or("")
+            ),
+            Self::TripleDots { from, to } => write!(
+                f,
+                "{}...{}",
+                from.as_deref().unwrap_or(""),
+                to.as_deref().unwrap_or("")
+            ),
+            Self::RangeToWorkingTree { from } => {
+                write!(f, "{}..-", from.as_deref().unwrap_or(""))
+            }
+            Self::MergeBaseToWorkingTree { from } => {
+                write!(f, "{}...-", from.as_deref().unwrap_or(""))
+            }
         }
     }
 }
@@ -41,6 +63,10 @@ impl fmt::Display for CommitReference {
 pub enum ReferenceParseError {
     #[error("empty reference string")]
     Empty,
+}
+
+fn non_empty(s: &str) -> Option<String> {
+    (!s.is_empty()).then(|| s.to_string())
 }
 
 impl FromStr for CommitReference {
@@ -52,28 +78,22 @@ impl FromStr for CommitReference {
         }
 
         if let Some((from, to)) = s.split_once("...") {
-            let from = if from.is_empty() { "HEAD" } else { from };
+            let from = non_empty(from);
             if to == "-" {
-                return Ok(Self::MergeBaseToWorkingTree {
-                    from: from.to_string(),
-                });
+                return Ok(Self::MergeBaseToWorkingTree { from });
             }
-            let to = if to.is_empty() { "HEAD" } else { to };
             Ok(Self::TripleDots {
-                from: from.to_string(),
-                to: to.to_string(),
+                from,
+                to: non_empty(to),
             })
         } else if let Some((from, to)) = s.split_once("..") {
-            let from = if from.is_empty() { "HEAD" } else { from };
+            let from = non_empty(from);
             if to == "-" {
-                return Ok(Self::RangeToWorkingTree {
-                    from: from.to_string(),
-                });
+                return Ok(Self::RangeToWorkingTree { from });
             }
-            let to = if to.is_empty() { "HEAD" } else { to };
             Ok(Self::Range {
-                from: from.to_string(),
-                to: to.to_string(),
+                from,
+                to: non_empty(to),
             })
         } else {
             Ok(Self::Single(s.to_string()))
@@ -92,70 +112,66 @@ mod tests {
             (
                 "main..feature",
                 CommitReference::Range {
-                    from: "main".to_string(),
-                    to: "feature".to_string(),
+                    from: Some("main".to_string()),
+                    to: Some("feature".to_string()),
                 },
                 "main..feature",
             ),
             (
                 "develop..",
                 CommitReference::Range {
-                    from: "develop".to_string(),
-                    to: "HEAD".to_string(),
+                    from: Some("develop".to_string()),
+                    to: None,
                 },
-                "develop..HEAD",
+                "develop..",
             ),
             (
                 "..feature",
                 CommitReference::Range {
-                    from: "HEAD".to_string(),
-                    to: "feature".to_string(),
+                    from: None,
+                    to: Some("feature".to_string()),
                 },
-                "HEAD..feature",
+                "..feature",
             ),
             (
                 "main...feature",
                 CommitReference::TripleDots {
-                    from: "main".to_string(),
-                    to: "feature".to_string(),
+                    from: Some("main".to_string()),
+                    to: Some("feature".to_string()),
                 },
                 "main...feature",
             ),
             (
                 "main..-",
                 CommitReference::RangeToWorkingTree {
-                    from: "main".to_string(),
+                    from: Some("main".to_string()),
                 },
                 "main..-",
             ),
             (
                 "..-",
-                CommitReference::RangeToWorkingTree {
-                    from: "HEAD".to_string(),
-                },
-                "HEAD..-",
+                CommitReference::RangeToWorkingTree { from: None },
+                "..-",
             ),
             (
                 "origin/main...-",
                 CommitReference::MergeBaseToWorkingTree {
-                    from: "origin/main".to_string(),
+                    from: Some("origin/main".to_string()),
                 },
                 "origin/main...-",
             ),
             (
                 "...-",
-                CommitReference::MergeBaseToWorkingTree {
-                    from: "HEAD".to_string(),
-                },
-                "HEAD...-",
+                CommitReference::MergeBaseToWorkingTree { from: None },
+                "...-",
             ),
             ("@", CommitReference::Single("@".to_string()), "@"),
             ("@-", CommitReference::Single("@-".to_string()), "@-"),
             (
                 "@-..@",
                 CommitReference::Range {
-                    from: "@-".to_string(),
-                    to: "@".to_string(),
+                    from: Some("@-".to_string()),
+                    to: Some("@".to_string()),
                 },
                 "@-..@",
             ),
@@ -166,6 +182,12 @@ mod tests {
             assert_eq!(parsed, expected, "input: {input}");
             assert_eq!(parsed.to_string(), displayed, "display: {input}");
         }
+
+        assert_eq!(CommitReference::resolve_endpoint(None, "@-"), "@-");
+        assert_eq!(
+            CommitReference::resolve_endpoint(Some("main"), "HEAD"),
+            "main"
+        );
 
         assert!(matches!(
             "".parse::<CommitReference>(),

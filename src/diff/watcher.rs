@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use git2::Repository;
 use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
+
+use crate::vcs::WatchSpec;
 
 const GATHERING_TIME: Duration = Duration::from_millis(500);
 
@@ -24,16 +25,35 @@ pub struct WatchHandle(Arc<Mutex<RecommendedWatcher>>);
 
 struct WatchedTree {
     root: PathBuf,
-    repository: Repository,
+    ignored_dir_names: Vec<&'static str>,
+    metadata_non_recursive: Vec<PathBuf>,
+    metadata_recursive: Vec<PathBuf>,
+    is_ignored: Box<dyn Fn(&Path) -> bool + Send>,
 }
 
 impl WatchedTree {
+    fn from_spec(spec: WatchSpec) -> Result<Self, PathBuf> {
+        match spec.is_ignored {
+            Some(is_ignored) => Ok(Self {
+                root: spec.root,
+                ignored_dir_names: spec.ignored_dir_names,
+                metadata_non_recursive: spec.metadata_non_recursive,
+                metadata_recursive: spec.metadata_recursive,
+                is_ignored,
+            }),
+            None => Err(spec.root),
+        }
+    }
+
     fn is_reviewed_folder(&self, folder: &Path) -> bool {
         let Ok(relative) = folder.strip_prefix(&self.root) else {
             return false;
         };
-        folder.file_name().is_some_and(|name| name != ".git")
-            && !self.repository.is_path_ignored(relative).unwrap_or(false)
+        let is_excluded_name = folder
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| self.ignored_dir_names.contains(&name));
+        !is_excluded_name && !(self.is_ignored)(relative)
     }
 
     fn watch(&self, watcher: &mut RecommendedWatcher, folder: &Path) -> notify::Result<()> {
@@ -47,25 +67,18 @@ impl WatchedTree {
         Ok(())
     }
 
-    fn watch_git_metadata(&self, watcher: &mut RecommendedWatcher) {
-        let git_dir = self.repository.path();
-        let common_dir = self.repository.commondir();
-        let _ = watcher.watch(git_dir, RecursiveMode::NonRecursive);
-        if common_dir != git_dir {
-            let _ = watcher.watch(common_dir, RecursiveMode::NonRecursive);
+    fn watch_metadata(&self, watcher: &mut RecommendedWatcher) {
+        for dir in &self.metadata_non_recursive {
+            let _ = watcher.watch(dir, RecursiveMode::NonRecursive);
         }
-        let refs_dir = common_dir.join("refs");
-        if refs_dir.is_dir() {
-            let _ = watcher.watch(&refs_dir, RecursiveMode::Recursive);
+        for dir in &self.metadata_recursive {
+            let _ = watcher.watch(dir, RecursiveMode::Recursive);
         }
     }
 }
 
-/// Watch `root` and report relative changed paths.
-///
-/// On Linux (per-folder inotify watches), gitignored folders are skipped and
-/// `.git` metadata plus `refs/` are watched for commits/checkouts/staging.
-pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)> {
+/// Watch a repository described by `spec` and report relative changed paths.
+pub fn setup_watcher(spec: WatchSpec) -> Option<(WatchHandle, Receiver<WatchEvent>)> {
     let (changed_path_tx, changed_path_rx) = mpsc::channel::<PathBuf>();
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<notify::Event>| {
@@ -80,20 +93,20 @@ pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)>
         Config::default().with_event_kinds(EventKindMask::CORE),
     )
     .ok()?;
-    let repository = cfg!(target_os = "linux")
-        .then(|| Repository::open(root).ok())
-        .flatten();
-    let tree = repository.map(|repository| WatchedTree {
-        root: root.to_path_buf(),
-        repository,
-    });
-    match &tree {
-        Some(tree) => {
-            tree.watch(&mut watcher, root).ok()?;
-            tree.watch_git_metadata(&mut watcher);
+
+    let root = spec.root.clone();
+    let tree = match WatchedTree::from_spec(spec) {
+        Ok(tree) => {
+            tree.watch(&mut watcher, &root).ok()?;
+            tree.watch_metadata(&mut watcher);
+            Some(tree)
         }
-        None => watcher.watch(root, RecursiveMode::Recursive).ok()?,
-    }
+        Err(root) => {
+            watcher.watch(&root, RecursiveMode::Recursive).ok()?;
+            None
+        }
+    };
+
     let watcher = Arc::new(Mutex::new(watcher));
     let watcher_of_new_folders = Arc::downgrade(&watcher);
     let watch_if_new_folder = move |path: &Path| {
@@ -110,7 +123,6 @@ pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)>
     };
 
     let (event_tx, event_rx) = mpsc::channel();
-    let root = root.to_path_buf();
     let relative_to_root = move |path: PathBuf| {
         path.strip_prefix(&root)
             .unwrap_or(&path)
@@ -140,6 +152,18 @@ pub fn setup_watcher(root: &Path) -> Option<(WatchHandle, Receiver<WatchEvent>)>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::vcs::test_utils::git;
+    use crate::vcs::{GitBackend, VcsBackend};
+
+    fn plain_spec(root: &Path) -> WatchSpec {
+        WatchSpec {
+            root: root.to_path_buf(),
+            ignored_dir_names: Vec::new(),
+            metadata_non_recursive: Vec::new(),
+            metadata_recursive: Vec::new(),
+            is_ignored: None,
+        }
+    }
 
     fn wait_for_path(events: &Receiver<WatchEvent>, expected: &str) {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -160,7 +184,7 @@ mod tests {
         let root_path = root.path().canonicalize().expect("canonical temp dir");
         fs::create_dir(root_path.join("src")).expect("create src");
         let file = root_path.join("src").join("a.rs");
-        let (_handle, events) = setup_watcher(&root_path).expect("watcher");
+        let (_handle, events) = setup_watcher(plain_spec(&root_path)).expect("watcher");
 
         // Write after starting the watcher and wait for that batch so macOS
         // FSEvents flushes pre-watch temp-dir setup events before the read check.
@@ -182,14 +206,15 @@ mod tests {
         assert_eq!(event.changed_files, HashSet::from(["src/a.rs".to_string()]));
     }
 
-    fn repository_with_an_ignored_folder() -> (tempfile::TempDir, PathBuf) {
+    fn repository_with_an_ignored_folder() -> (tempfile::TempDir, PathBuf, GitBackend) {
         let root = tempfile::tempdir().expect("temp dir");
         let root_path = root.path().canonicalize().expect("canonical temp dir");
-        Repository::init(&root_path).expect("git init");
+        git(&root_path, &["init"]);
         fs::write(root_path.join(".gitignore"), ".venv/\n").expect("write .gitignore");
         fs::create_dir(root_path.join("src")).expect("create src");
         fs::create_dir_all(root_path.join(".venv/lib")).expect("create .venv/lib");
-        (root, root_path)
+        let backend = GitBackend::new(&root_path).expect("open git repo");
+        (root, root_path, backend)
     }
 
     fn changed_files(events: &Receiver<WatchEvent>) -> Option<HashSet<String>> {
@@ -202,8 +227,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn test_changes_in_a_folder_git_ignores_are_not_reported() {
-        let (_root, root_path) = repository_with_an_ignored_folder();
-        let (_handle, events) = setup_watcher(&root_path).expect("watcher");
+        let (_root, root_path, backend) = repository_with_an_ignored_folder();
+        let (_handle, events) = setup_watcher(backend.watch_spec()).expect("watcher");
 
         fs::write(root_path.join(".venv/lib/module.py"), "x = 1\n").expect("write ignored file");
         fs::create_dir(root_path.join(".venv/lib/package")).expect("create ignored folder");
@@ -218,8 +243,8 @@ mod tests {
 
     #[test]
     fn test_a_change_in_a_folder_created_during_the_review_is_reported() {
-        let (_root, root_path) = repository_with_an_ignored_folder();
-        let (_handle, events) = setup_watcher(&root_path).expect("watcher");
+        let (_root, root_path, backend) = repository_with_an_ignored_folder();
+        let (_handle, events) = setup_watcher(backend.watch_spec()).expect("watcher");
 
         fs::create_dir_all(root_path.join("src/new/deeper")).expect("create folders");
         wait_for_path(&events, "src/new");
@@ -234,8 +259,8 @@ mod tests {
     #[test]
     #[cfg(target_os = "linux")]
     fn test_what_git_writes_on_a_commit_or_checkout_is_reported() {
-        let (_root, root_path) = repository_with_an_ignored_folder();
-        let (_handle, events) = setup_watcher(&root_path).expect("watcher");
+        let (_root, root_path, backend) = repository_with_an_ignored_folder();
+        let (_handle, events) = setup_watcher(backend.watch_spec()).expect("watcher");
 
         fs::write(root_path.join(".git/index"), "").expect("write the index");
         assert_eq!(

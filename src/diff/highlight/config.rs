@@ -41,183 +41,358 @@ pub const HIGHLIGHT_NAMES: &[&str] = &[
     "variable.member",
 ];
 
+/// Theme-agnostic syntax token category produced by Tree-sitter highlighting.
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HighlightKind {
+    Default,
+    Comment,
+    Keyword,
+    String,
+    Number,
+    Function,
+    FunctionMacro,
+    Type,
+    VariableBuiltin,
+    VariableParameter,
+    VariableMember,
+    Module,
+    Operator,
+    Tag,
+    Attribute,
+    Label,
+    Punctuation,
+}
+
+pub fn highlight_kind(index: usize) -> HighlightKind {
+    match HIGHLIGHT_NAMES.get(index) {
+        Some(&"comment") => HighlightKind::Comment,
+        Some(&"keyword") => HighlightKind::Keyword,
+        Some(&"string" | &"string.special") => HighlightKind::String,
+        Some(&"number" | &"constant" | &"constant.builtin") => HighlightKind::Number,
+        Some(&"function" | &"function.builtin" | &"function.method") => HighlightKind::Function,
+        Some(&"function.macro") => HighlightKind::FunctionMacro,
+        Some(&"type" | &"type.builtin" | &"constructor") => HighlightKind::Type,
+        Some(&"variable.builtin") => HighlightKind::VariableBuiltin,
+        Some(&"variable.parameter") => HighlightKind::VariableParameter,
+        Some(&"variable.member" | &"property") => HighlightKind::VariableMember,
+        Some(&"module") => HighlightKind::Module,
+        Some(&"operator") => HighlightKind::Operator,
+        Some(&"tag") => HighlightKind::Tag,
+        Some(&"attribute") => HighlightKind::Attribute,
+        Some(&"label") => HighlightKind::Label,
+        Some(&"punctuation" | &"punctuation.bracket" | &"punctuation.delimiter") => {
+            HighlightKind::Punctuation
+        }
+        _ => HighlightKind::Default,
+    }
+}
+
+const RUST_CONTEXT_KINDS: &[&str] = &[
+    "function_item",
+    "impl_item",
+    "struct_item",
+    "enum_item",
+    "trait_item",
+    "mod_item",
+    "match_expression",
+    "for_expression",
+    "while_expression",
+    "loop_expression",
+    "if_expression",
+    "closure_expression",
+];
+
+const TYPESCRIPT_CONTEXT_KINDS: &[&str] = &[
+    "function_declaration",
+    "method_definition",
+    "class_declaration",
+    "interface_declaration",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "if_statement",
+    "switch_statement",
+    "try_statement",
+    "arrow_function",
+    "function_expression",
+];
+
+const JAVASCRIPT_CONTEXT_KINDS: &[&str] = &[
+    "function_declaration",
+    "method_definition",
+    "class_declaration",
+    "for_statement",
+    "for_in_statement",
+    "while_statement",
+    "do_statement",
+    "if_statement",
+    "switch_statement",
+    "try_statement",
+    "arrow_function",
+    "function_expression",
+];
+
+const PYTHON_CONTEXT_KINDS: &[&str] = &[
+    "function_definition",
+    "class_definition",
+    "for_statement",
+    "while_statement",
+    "if_statement",
+    "try_statement",
+    "with_statement",
+    "match_statement",
+];
+
+const GO_CONTEXT_KINDS: &[&str] = &[
+    "function_declaration",
+    "method_declaration",
+    "type_declaration",
+    "for_statement",
+    "if_statement",
+    "expression_switch_statement",
+    "type_switch_statement",
+    "select_statement",
+];
+
+const CSHARP_CONTEXT_KINDS: &[&str] = &[
+    "namespace_declaration",
+    "class_declaration",
+    "struct_declaration",
+    "interface_declaration",
+    "enum_declaration",
+    "record_declaration",
+    "method_declaration",
+    "constructor_declaration",
+    "property_declaration",
+    "for_statement",
+    "foreach_statement",
+    "while_statement",
+    "do_statement",
+    "if_statement",
+    "switch_statement",
+    "try_statement",
+    "using_statement",
+    "lock_statement",
+];
+
 pub struct LanguageConfig {
     pub config: HighlightConfiguration,
 }
 
-struct Language {
+pub struct LanguageContext {
+    pub language: tree_sitter::Language,
+    context_kind_ids: Vec<u16>,
+}
+
+impl LanguageContext {
+    pub fn is_context_kind(&self, kind_id: u16) -> bool {
+        self.context_kind_ids.contains(&kind_id)
+    }
+}
+
+struct LanguageSpec {
     extensions: &'static [&'static str],
     name: &'static str,
     grammar: fn() -> tree_sitter::Language,
     highlights: &'static str,
+    context_kinds: &'static [&'static str],
     config: OnceLock<Option<LanguageConfig>>,
+    context: OnceLock<Option<LanguageContext>>,
 }
 
-impl Language {
+impl LanguageSpec {
     const fn new(
         extensions: &'static [&'static str],
         name: &'static str,
         grammar: fn() -> tree_sitter::Language,
         highlights: &'static str,
+        context_kinds: &'static [&'static str],
     ) -> Self {
         Self {
             extensions,
             name,
             grammar,
             highlights,
+            context_kinds,
             config: OnceLock::new(),
+            context: OnceLock::new(),
         }
     }
 
     fn config(&self) -> Option<&LanguageConfig> {
         self.config
             .get_or_init(|| {
-                match HighlightConfiguration::new(
-                    (self.grammar)(),
-                    self.name,
-                    self.highlights,
-                    "",
-                    "",
-                ) {
-                    Ok(mut config) => {
+                HighlightConfiguration::new((self.grammar)(), self.name, self.highlights, "", "")
+                    .ok()
+                    .map(|mut config| {
                         config.configure(HIGHLIGHT_NAMES);
-                        Some(LanguageConfig { config })
-                    }
-                    Err(err) => {
-                        #[cfg(debug_assertions)]
-                        #[expect(
-                            clippy::print_stderr,
-                            reason = "debug-only warning when tree-sitter query fails to compile"
-                        )]
-                        {
-                            eprintln!(
-                                "[WARN] Failed to load {} highlight config: {err:?}",
-                                self.name
-                            );
-                        }
-                        let _ = err;
-                        None
-                    }
-                }
+                        LanguageConfig { config }
+                    })
+            })
+            .as_ref()
+    }
+
+    fn context(&self) -> Option<&LanguageContext> {
+        if self.context_kinds.is_empty() {
+            return None;
+        }
+        self.context
+            .get_or_init(|| {
+                let language = (self.grammar)();
+                let context_kind_ids = self
+                    .context_kinds
+                    .iter()
+                    .filter_map(|name| {
+                        let id = language.id_for_node_kind(name, true);
+                        (id != 0).then_some(id)
+                    })
+                    .collect();
+                Some(LanguageContext {
+                    language,
+                    context_kind_ids,
+                })
             })
             .as_ref()
     }
 }
 
-static LANGUAGES: [Language; 19] = [
-    Language::new(
+/// Unified Tree-sitter language registry initialized lazily per language so opening
+/// one file only compiles the grammar it needs.
+static LANGUAGES: [LanguageSpec; 19] = [
+    LanguageSpec::new(
         &["ts"],
         "typescript",
         || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         TS_HIGHLIGHTS,
+        TYPESCRIPT_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["tsx"],
         "tsx",
         || tree_sitter_typescript::LANGUAGE_TSX.into(),
         TSX_HIGHLIGHTS,
+        TYPESCRIPT_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["js", "jsx"],
         "javascript",
         || tree_sitter_javascript::LANGUAGE.into(),
         JS_HIGHLIGHTS,
+        JAVASCRIPT_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["rs"],
         "rust",
         || tree_sitter_rust::LANGUAGE.into(),
         RUST_HIGHLIGHTS,
+        RUST_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["json"],
         "json",
         || tree_sitter_json::LANGUAGE.into(),
         JSON_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["py"],
         "python",
         || tree_sitter_python::LANGUAGE.into(),
         PYTHON_HIGHLIGHTS,
+        PYTHON_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["go"],
         "go",
         || tree_sitter_go::LANGUAGE.into(),
         GO_HIGHLIGHTS,
+        GO_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["css"],
         "css",
         || tree_sitter_css::LANGUAGE.into(),
         CSS_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["html"],
         "html",
         || tree_sitter_html::LANGUAGE.into(),
         HTML_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["toml"],
         "toml",
         || tree_sitter_toml_ng::LANGUAGE.into(),
         TOML_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["sh", "bash"],
         "bash",
         || tree_sitter_bash::LANGUAGE.into(),
         BASH_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["md", "mdx"],
         "markdown",
         || tree_sitter_md::LANGUAGE.into(),
         MD_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["cs"],
         "c_sharp",
         || tree_sitter_c_sharp::LANGUAGE.into(),
         CSHARP_HIGHLIGHTS,
+        CSHARP_CONTEXT_KINDS,
     ),
-    Language::new(
+    LanguageSpec::new(
         &["rb"],
         "ruby",
         || tree_sitter_ruby::LANGUAGE.into(),
         RUBY_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["ex", "exs"],
         "elixir",
         || tree_sitter_elixir::LANGUAGE.into(),
         ELIXIR_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["java"],
         "java",
         || tree_sitter_java::LANGUAGE.into(),
         JAVA_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["zig"],
         "zig",
         || tree_sitter_zig::LANGUAGE.into(),
         ZIG_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["c", "h"],
         "c",
         || tree_sitter_c::LANGUAGE.into(),
         C_HIGHLIGHTS,
+        &[],
     ),
-    Language::new(
+    LanguageSpec::new(
         &["cpp", "cc", "cxx", "hpp", "hh", "hxx"],
         "cpp",
         || tree_sitter_cpp::LANGUAGE.into(),
         CPP_HIGHLIGHTS,
+        &[],
     ),
 ];
 
@@ -225,7 +400,14 @@ pub fn config_for_extension(extension: &str) -> Option<&'static LanguageConfig> 
     LANGUAGES
         .iter()
         .find(|language| language.extensions.contains(&extension))
-        .and_then(Language::config)
+        .and_then(LanguageSpec::config)
+}
+
+pub fn context_for_extension(extension: &str) -> Option<&'static LanguageContext> {
+    LANGUAGES
+        .iter()
+        .find(|language| language.extensions.contains(&extension))
+        .and_then(LanguageSpec::context)
 }
 
 pub fn config_for_language(tag: &str) -> Option<&'static LanguageConfig> {
@@ -241,7 +423,7 @@ pub fn config_for_language(tag: &str) -> Option<&'static LanguageConfig> {
     LANGUAGES
         .iter()
         .find(|language| language.name == canonical || language.extensions.contains(&canonical))
-        .and_then(Language::config)
+        .and_then(LanguageSpec::config)
 }
 
 #[cfg(test)]
@@ -249,13 +431,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_every_language_has_rules_that_compile() {
+    fn test_every_language_has_valid_highlight_and_context_rules() {
         for language in &LANGUAGES {
             for extension in language.extensions {
                 assert!(
                     config_for_extension(extension).is_some(),
                     "no highlighting for .{} ({})",
                     extension,
+                    language.name
+                );
+            }
+            if !language.context_kinds.is_empty() {
+                let ctx = language.context().expect("context rules compile");
+                assert_eq!(
+                    ctx.context_kind_ids.len(),
+                    language.context_kinds.len(),
+                    "unknown context node kind in {}",
                     language.name
                 );
             }

@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 
-use crate::diff::{DiffFullscreen, DiffLine, DiffPanelFocus};
+use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
 #[derive(Clone, Debug)]
@@ -32,7 +32,7 @@ pub enum SelectionMode {
 
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct Selection {
-    pub panel: DiffPanelFocus,
+    pub side: Option<DiffSide>,
     pub anchor: CursorPosition,
     pub head: CursorPosition,
     pub mode: SelectionMode,
@@ -50,7 +50,7 @@ impl Selection {
     }
 
     pub fn is_active(&self) -> bool {
-        self.mode != SelectionMode::None && self.panel != DiffPanelFocus::None
+        self.mode != SelectionMode::None && self.side.is_some()
     }
 
     pub fn has_visible_selection(&self) -> bool {
@@ -117,7 +117,7 @@ impl PanelLayout {
         }
     }
 
-    pub fn panel_at_x(&self, x: u16) -> Option<DiffPanelFocus> {
+    pub fn panel_at_x(&self, x: u16) -> Option<DiffSide> {
         let in_old = self.old_panel_width > 0
             && x >= self.old_panel_x
             && x < self.old_panel_x + self.old_panel_width;
@@ -126,13 +126,13 @@ impl PanelLayout {
             && x < self.new_panel_x + self.new_panel_width;
 
         match self.diff_fullscreen {
-            DiffFullscreen::OldOnly => in_old.then_some(DiffPanelFocus::Old),
-            DiffFullscreen::NewOnly => in_new.then_some(DiffPanelFocus::New),
+            DiffFullscreen::OldOnly => in_old.then_some(DiffSide::Old),
+            DiffFullscreen::NewOnly => in_new.then_some(DiffSide::New),
             DiffFullscreen::None => {
                 if in_old {
-                    Some(DiffPanelFocus::Old)
+                    Some(DiffSide::Old)
                 } else if in_new {
-                    Some(DiffPanelFocus::New)
+                    Some(DiffSide::New)
                 } else {
                     None
                 }
@@ -140,38 +140,35 @@ impl PanelLayout {
         }
     }
 
-    pub fn is_in_gutter(&self, x: u16, panel: DiffPanelFocus) -> bool {
-        let (panel_x, panel_width) = match panel {
-            DiffPanelFocus::Old => (self.old_panel_x, self.old_panel_width),
-            DiffPanelFocus::New => (self.new_panel_x, self.new_panel_width),
-            DiffPanelFocus::None => return false,
+    pub fn is_in_gutter(&self, x: u16, side: DiffSide) -> bool {
+        let (panel_x, panel_width) = match side {
+            DiffSide::Old => (self.old_panel_x, self.old_panel_width),
+            DiffSide::New => (self.new_panel_x, self.new_panel_width),
         };
         if panel_width == 0 {
             return false;
         }
         let rel_x = x.saturating_sub(panel_x);
-        rel_x < self.content_x_offset(panel)
+        rel_x < self.content_x_offset(side)
     }
 
-    pub fn content_x_offset(&self, panel: DiffPanelFocus) -> u16 {
-        match panel {
-            DiffPanelFocus::Old => self.focus_indicator_width + self.gutter_width,
-            DiffPanelFocus::New => {
+    pub fn content_x_offset(&self, side: DiffSide) -> u16 {
+        match side {
+            DiffSide::Old => self.focus_indicator_width + self.gutter_width,
+            DiffSide::New => {
                 if self.diff_fullscreen == DiffFullscreen::NewOnly {
                     self.focus_indicator_width + self.gutter_width
                 } else {
                     self.gutter_width
                 }
             }
-            DiffPanelFocus::None => 0,
         }
     }
 
-    pub fn panel_x(&self, panel: DiffPanelFocus) -> u16 {
-        match panel {
-            DiffPanelFocus::Old => self.old_panel_x,
-            DiffPanelFocus::New => self.new_panel_x,
-            DiffPanelFocus::None => 0,
+    pub fn panel_x(&self, side: DiffSide) -> u16 {
+        match side {
+            DiffSide::Old => self.old_panel_x,
+            DiffSide::New => self.new_panel_x,
         }
     }
 }
@@ -210,10 +207,10 @@ pub fn extract_selected_text(selection: &Selection, side_by_side: &[DiffLine]) -
         .take(end.line + 1)
         .skip(start.line)
     {
-        let line_content = match selection.panel {
-            DiffPanelFocus::Old => diff_line.old_line.as_ref().map(|(_, text)| text.as_str()),
-            DiffPanelFocus::New => diff_line.new_line.as_ref().map(|(_, text)| text.as_str()),
-            DiffPanelFocus::None => None,
+        let line_content = match selection.side {
+            Some(DiffSide::Old) => diff_line.old_line.as_ref().map(|(_, text)| text.as_str()),
+            Some(DiffSide::New) => diff_line.new_line.as_ref().map(|(_, text)| text.as_str()),
+            None => None,
         };
 
         let Some(text) = line_content else {
@@ -259,7 +256,7 @@ mod tests {
         let rows = compute_side_by_side("", "café → 世界\nsecond résumé line\n", 4);
 
         let single_line = Selection {
-            panel: DiffPanelFocus::New,
+            side: Some(DiffSide::New),
             anchor: CursorPosition { line: 0, column: 3 },
             head: CursorPosition { line: 0, column: 9 },
             mode: SelectionMode::Character,
@@ -270,7 +267,7 @@ mod tests {
         );
 
         let reversed_multiline = Selection {
-            panel: DiffPanelFocus::New,
+            side: Some(DiffSide::New),
             anchor: CursorPosition {
                 line: 1,
                 column: 13,
@@ -284,7 +281,7 @@ mod tests {
         );
 
         let line_mode = Selection {
-            panel: DiffPanelFocus::New,
+            side: Some(DiffSide::New),
             anchor: CursorPosition { line: 0, column: 0 },
             head: CursorPosition { line: 1, column: 0 },
             mode: SelectionMode::Line,
@@ -299,7 +296,7 @@ mod tests {
     fn test_has_visible_selection_ignores_zero_width_character_clicks() {
         let pos = CursorPosition { line: 2, column: 4 };
         let empty_click = Selection {
-            panel: DiffPanelFocus::New,
+            side: Some(DiffSide::New),
             anchor: pos,
             head: pos,
             mode: SelectionMode::Character,

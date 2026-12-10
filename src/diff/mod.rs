@@ -4,15 +4,13 @@ pub mod github;
 pub mod highlight;
 pub mod watcher;
 
-use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::collections::HashSet;
 use std::ops::RangeInclusive;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::thread;
 
-use crate::review::agent::AgentHostKind;
-use crate::vcs::{compute_git_diff_stats, CommitReference, StackedEntry, VcsBackend};
+use crate::vcs::{ChangedFile, CommitReference, StackedEntry, TreeRef, VcsBackend};
 
 pub use crate::vcs::FileStatus;
 pub use algo::{
@@ -21,42 +19,14 @@ pub use algo::{
     HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
-pub use github::PrInfo;
+pub use github::{PrInfo, PrLoadProgress};
 
-pub struct DiffOptions {
+/// Pure VCS diff selection query (independent of UI, theme, or agent settings).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DiffQuery {
     pub reference: Option<CommitReference>,
-    pub pr: Option<String>,
-    pub detect_pr: bool,
-    pub file: Option<Vec<String>>,
-    pub watch: bool,
-    pub theme: Option<String>,
+    pub file_filter: Option<Vec<String>>,
     pub stacked: bool,
-    pub focus: Option<String>,
-    pub origin: Option<String>,
-    pub show_sidebar: bool,
-    pub settings: DiffViewSettings,
-    pub agent_host: Option<AgentHostKind>,
-    pub agent_target: Option<String>,
-}
-
-impl Default for DiffOptions {
-    fn default() -> Self {
-        Self {
-            reference: None,
-            pr: None,
-            detect_pr: false,
-            file: None,
-            watch: false,
-            theme: None,
-            stacked: false,
-            focus: None,
-            origin: None,
-            show_sidebar: true,
-            settings: DiffViewSettings::default(),
-            agent_host: None,
-            agent_target: None,
-        }
-    }
 }
 
 pub struct FileDiff {
@@ -113,13 +83,13 @@ impl FileDiff {
     }
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum DiffSource {
     #[default]
     Eager,
     Vcs {
-        old_ref: String,
-        new_ref: Option<String>,
+        from: TreeRef,
+        to: TreeRef,
     },
 }
 
@@ -131,23 +101,19 @@ pub struct StatsUpdate {
 
 pub fn spawn_stats_job(
     generation: u64,
-    repo_root: PathBuf,
     source: &DiffSource,
     file_filter: Option<Vec<String>>,
+    backend: &dyn VcsBackend,
     tx: Sender<StatsUpdate>,
 ) {
-    let DiffSource::Vcs { old_ref, new_ref } = source else {
+    let DiffSource::Vcs { from, to } = source else {
         return;
     };
-    let old_ref = old_ref.clone();
-    let new_ref = new_ref.clone();
+    let Some(job) = backend.stats_job(from, to, file_filter) else {
+        return;
+    };
     thread::spawn(move || {
-        if let Some((added, removed)) = compute_git_diff_stats(
-            &repo_root,
-            &old_ref,
-            new_ref.as_deref(),
-            file_filter.as_deref(),
-        ) {
+        if let Some((added, removed)) = job() {
             let _ = tx.send(StatsUpdate {
                 generation,
                 added,
@@ -223,6 +189,25 @@ pub struct InlineSegment {
     pub emphasized: bool,
 }
 
+/// Which side of a side-by-side diff (`old` = left/base, `new` = right/target).
+/// Serialized as `"old"` / `"new"` in stored review JSON files.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+impl DiffSide {
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Old => Self::New,
+            Self::New => Self::Old,
+        }
+    }
+}
+
 pub struct DiffLine {
     pub old_line: Option<(usize, String)>,
     pub new_line: Option<(usize, String)>,
@@ -245,10 +230,10 @@ impl DiffLine {
         }
     }
 
-    pub fn line_number(&self, panel: DiffPanelFocus) -> Option<usize> {
-        match panel {
-            DiffPanelFocus::Old => self.old_line.as_ref().map(|(n, _)| *n),
-            DiffPanelFocus::New | DiffPanelFocus::None => self.new_line.as_ref().map(|(n, _)| *n),
+    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
+        match side {
+            DiffSide::Old => self.old_line.as_ref().map(|(n, _)| *n),
+            DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
         }
     }
 }
@@ -265,16 +250,6 @@ pub enum ChangeType {
 pub struct LineStats {
     pub added: usize,
     pub removed: usize,
-}
-
-/// Which panel side of the diff is targeted. Serialized in stored review JSON files.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum DiffPanelFocus {
-    #[default]
-    None,
-    Old,
-    New,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -294,7 +269,7 @@ pub struct ComputedDiff {
     pub stats: LineStats,
     pub max_old_width: usize,
     pub max_new_width: usize,
-    pub pinned_ranges: Vec<(DiffPanelFocus, RangeInclusive<usize>)>,
+    pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
 }
 
 impl ComputedDiff {
@@ -302,15 +277,15 @@ impl ComputedDiff {
         file_index: usize,
         diff: &FileDiff,
         settings: &DiffViewSettings,
-        pinned_ranges: Vec<(DiffPanelFocus, RangeInclusive<usize>)>,
+        pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
     ) -> Self {
         let mut rows =
             compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
         let stats = compute_line_stats(&rows);
         if settings.hunks_only {
             rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
-                pinned_ranges.iter().any(|(panel, lines)| {
-                    row.line_number(*panel)
+                pinned_ranges.iter().any(|(side, lines)| {
+                    row.line_number(*side)
                         .is_some_and(|line| lines.contains(&line))
                 })
             });
@@ -356,65 +331,69 @@ pub fn get_current_branch(backend: &dyn VcsBackend) -> String {
         .unwrap_or_else(|| "unknown".to_string())
 }
 
-pub enum DiffRefs {
-    WorkingTree,
-    Single(String),
-    Range { from: String, to: String },
-    RangeToWorkingTree { from: String },
-}
-
-impl DiffRefs {
-    pub fn resolve_with_warning(
-        reference: Option<&CommitReference>,
-        backend: &dyn VcsBackend,
-    ) -> (Self, Option<String>) {
-        match reference {
-            None => (Self::WorkingTree, None),
-            Some(CommitReference::Single(sha)) => (Self::Single(sha.clone()), None),
-            Some(CommitReference::Range { from, to }) => (
-                Self::Range {
-                    from: from.clone(),
-                    to: to.clone(),
-                },
-                None,
+fn resolve_tree_pair(
+    reference: Option<&CommitReference>,
+    backend: &dyn VcsBackend,
+) -> (TreeRef, TreeRef, Option<String>) {
+    let default_parent = backend.working_copy_parent_ref();
+    match reference {
+        None => (
+            TreeRef::Commit(default_parent.to_string()),
+            TreeRef::WorkingTree,
+            None,
+        ),
+        Some(CommitReference::Single(sha)) => (
+            backend.parent_tree_ref(sha).unwrap_or(TreeRef::Empty),
+            TreeRef::Commit(sha.clone()),
+            None,
+        ),
+        Some(CommitReference::Range { from, to }) => (
+            TreeRef::Commit(
+                CommitReference::resolve_endpoint(from.as_deref(), default_parent).to_string(),
             ),
-            Some(CommitReference::TripleDots { from, to }) => {
-                match backend.get_merge_base(from, to) {
-                    Ok(merge_base) => (
-                        Self::Range {
-                            from: merge_base,
-                            to: to.clone(),
-                        },
-                        None,
-                    ),
-                    Err(e) => (
-                        Self::Range {
-                            from: from.clone(),
-                            to: to.clone(),
-                        },
-                        Some(format!(
-                            "no merge-base for {from}...{to} ({e}); using {from}"
-                        )),
-                    ),
-                }
-            }
-            Some(CommitReference::RangeToWorkingTree { from }) => {
-                (Self::RangeToWorkingTree { from: from.clone() }, None)
-            }
-            Some(CommitReference::MergeBaseToWorkingTree { from }) => {
-                match backend.get_merge_base(from, backend.working_copy_parent_ref()) {
-                    Ok(merge_base) => (Self::RangeToWorkingTree { from: merge_base }, None),
-                    Err(e) => (
-                        Self::RangeToWorkingTree { from: from.clone() },
-                        Some(format!("no merge-base for {from}...- ({e}); using {from}")),
-                    ),
-                }
+            TreeRef::Commit(
+                CommitReference::resolve_endpoint(to.as_deref(), default_parent).to_string(),
+            ),
+            None,
+        ),
+        Some(CommitReference::TripleDots { from, to }) => {
+            let from_ref = CommitReference::resolve_endpoint(from.as_deref(), default_parent);
+            let to_ref = CommitReference::resolve_endpoint(to.as_deref(), default_parent);
+            match backend.get_merge_base(from_ref, to_ref) {
+                Ok(merge_base) => (
+                    TreeRef::Commit(merge_base),
+                    TreeRef::Commit(to_ref.to_string()),
+                    None,
+                ),
+                Err(e) => (
+                    TreeRef::Commit(from_ref.to_string()),
+                    TreeRef::Commit(to_ref.to_string()),
+                    Some(format!(
+                        "no merge-base for {from_ref}...{to_ref} ({e}); using {from_ref}"
+                    )),
+                ),
             }
         }
-    }
-
-    pub fn from_options(options: &DiffOptions, backend: &dyn VcsBackend) -> Self {
-        Self::resolve_with_warning(options.reference.as_ref(), backend).0
+        Some(CommitReference::RangeToWorkingTree { from }) => (
+            TreeRef::Commit(
+                CommitReference::resolve_endpoint(from.as_deref(), default_parent).to_string(),
+            ),
+            TreeRef::WorkingTree,
+            None,
+        ),
+        Some(CommitReference::MergeBaseToWorkingTree { from }) => {
+            let from_ref = CommitReference::resolve_endpoint(from.as_deref(), default_parent);
+            match backend.get_merge_base(from_ref, default_parent) {
+                Ok(merge_base) => (TreeRef::Commit(merge_base), TreeRef::WorkingTree, None),
+                Err(e) => (
+                    TreeRef::Commit(from_ref.to_string()),
+                    TreeRef::WorkingTree,
+                    Some(format!(
+                        "no merge-base for {from_ref}...- ({e}); using {from_ref}"
+                    )),
+                ),
+            }
+        }
     }
 }
 
@@ -422,16 +401,23 @@ pub fn validate_reference(
     reference: Option<&CommitReference>,
     backend: &dyn VcsBackend,
 ) -> Result<(), String> {
+    let default_parent = backend.working_copy_parent_ref();
     let revisions: Vec<&str> = match reference {
         None => Vec::new(),
         Some(CommitReference::Single(rev)) => vec![rev.as_str()],
         Some(CommitReference::Range { from, to } | CommitReference::TripleDots { from, to }) => {
-            vec![from.as_str(), to.as_str()]
+            vec![
+                CommitReference::resolve_endpoint(from.as_deref(), default_parent),
+                CommitReference::resolve_endpoint(to.as_deref(), default_parent),
+            ]
         }
         Some(
             CommitReference::RangeToWorkingTree { from }
             | CommitReference::MergeBaseToWorkingTree { from },
-        ) => vec![from.as_str()],
+        ) => vec![CommitReference::resolve_endpoint(
+            from.as_deref(),
+            default_parent,
+        )],
     };
     for revision in revisions {
         backend
@@ -441,132 +427,28 @@ pub fn validate_reference(
     Ok(())
 }
 
-fn changed_files_with_status(
-    refs: &DiffRefs,
+fn changed_files_for_pair(
+    from: &TreeRef,
+    to: &TreeRef,
     file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
-) -> Vec<(String, FileStatus)> {
-    let files: Vec<(String, FileStatus)> = match refs {
-        DiffRefs::Single(sha) => backend
-            .get_changed_files_with_status(sha)
-            .unwrap_or_default(),
-        DiffRefs::Range { from, to } => backend
-            .get_range_changed_files_with_status(from, to)
-            .unwrap_or_default(),
-        DiffRefs::WorkingTree => backend
-            .get_working_tree_changed_files_with_status()
-            .unwrap_or_default(),
-        DiffRefs::RangeToWorkingTree { from } => {
-            let head_ref = backend.working_copy_parent_ref();
-            let range_files = backend
-                .get_range_changed_files_with_status(from, head_ref)
-                .unwrap_or_default();
-            let wt_files = backend
-                .get_working_tree_changed_files_with_status()
-                .unwrap_or_default();
-            let mut merged: Vec<Option<(String, FileStatus)>> = Vec::new();
-            let mut index_by_path: HashMap<String, usize> = HashMap::new();
-            for (path, status) in range_files {
-                index_by_path.insert(path.clone(), merged.len());
-                merged.push(Some((path, status)));
-            }
-            let mut overlap_indices: Vec<usize> = Vec::new();
-            let mut seen_overlap: HashSet<usize> = HashSet::new();
-            for (path, wt_status) in wt_files {
-                if let Some(&idx) = index_by_path.get(&path) {
-                    if seen_overlap.insert(idx) {
-                        overlap_indices.push(idx);
-                    }
-                } else {
-                    index_by_path.insert(path.clone(), merged.len());
-                    merged.push(Some((path, wt_status)));
-                }
-            }
-            if !overlap_indices.is_empty() {
-                reconcile_overlap_with_workdir(from, &mut merged, &overlap_indices, backend);
-            }
-            merged.into_iter().flatten().collect()
-        }
-    };
-
+) -> Vec<ChangedFile> {
+    let files = backend.changed_files(from, to).unwrap_or_default();
     match file_filter {
         Some(filter) => files
             .into_iter()
-            .filter(|(f, _)| filter.contains(f))
+            .filter(|file| filter.contains(&file.path))
             .collect(),
         None => files,
     }
 }
 
-fn reconcile_overlap_with_workdir(
-    from: &str,
-    merged: &mut [Option<(String, FileStatus)>],
-    overlap_indices: &[usize],
-    backend: &dyn VcsBackend,
-) {
-    let old_contents = {
-        let overlap_paths: Vec<&Path> = overlap_indices
-            .iter()
-            .filter_map(|&idx| merged[idx].as_ref().map(|(p, _)| Path::new(p.as_str())))
-            .collect();
-        backend.get_files_content_at_ref(from, &overlap_paths)
-    };
-    let root = backend.working_tree_root();
-    for (&idx, old_content) in overlap_indices.iter().zip(old_contents) {
-        let Some((path, _)) = merged[idx].as_ref() else {
-            continue;
-        };
-        let full_path = root.join(path);
-        let new_content = match fs::symlink_metadata(&full_path) {
-            Ok(meta) if meta.is_file() => Some(fs::read_to_string(&full_path).ok()),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
-            Ok(_) | Err(_) => Some(None),
-        };
-        let net_status = match (old_content, new_content) {
-            (None, None) => None,
-            (None, Some(_)) => Some(FileStatus::Added),
-            (Some(_), None) => Some(FileStatus::Deleted),
-            (Some(old), Some(Some(new))) if old == new => None,
-            (Some(_), Some(_)) => Some(FileStatus::Modified),
-        };
-        match net_status {
-            Some(status) => {
-                if let Some(entry) = merged[idx].as_mut() {
-                    entry.1 = status;
-                }
-            }
-            None => merged[idx] = None,
-        }
-    }
-}
-
-pub fn get_changed_files(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<String> {
-    let refs = DiffRefs::from_options(options, backend);
-    changed_files_with_status(&refs, options.file.as_deref(), backend)
+pub fn get_changed_files(query: &DiffQuery, backend: &dyn VcsBackend) -> Vec<String> {
+    let (from, to, _) = resolve_tree_pair(query.reference.as_ref(), backend);
+    changed_files_for_pair(&from, &to, query.file_filter.as_deref(), backend)
         .into_iter()
-        .map(|(path, _)| path)
+        .map(|file| file.path)
         .collect()
-}
-
-fn vcs_source_for(refs: &DiffRefs, backend: &dyn VcsBackend) -> DiffSource {
-    let old_ref = match refs {
-        DiffRefs::Single(sha) => backend.get_parent_ref_or_empty(sha).unwrap_or_default(),
-        DiffRefs::Range { from, .. } | DiffRefs::RangeToWorkingTree { from } => from.clone(),
-        DiffRefs::WorkingTree => backend.working_copy_parent_ref().to_string(),
-    };
-    let new_ref = match refs {
-        DiffRefs::Single(sha) => Some(sha.clone()),
-        DiffRefs::Range { to, .. } => Some(to.clone()),
-        DiffRefs::WorkingTree | DiffRefs::RangeToWorkingTree { .. } => None,
-    };
-    DiffSource::Vcs { old_ref, new_ref }
 }
 
 pub fn load_file_content(
@@ -574,31 +456,7 @@ pub fn load_file_content(
     source: &DiffSource,
     backend: &dyn VcsBackend,
 ) -> bool {
-    if diff.loaded {
-        return false;
-    }
-    let DiffSource::Vcs { old_ref, new_ref } = source else {
-        diff.loaded = true;
-        return false;
-    };
-    let path = Path::new(&diff.filename);
-    let old_content = if old_ref.is_empty() {
-        String::new()
-    } else {
-        backend
-            .get_file_content_at_ref(old_ref, path)
-            .unwrap_or_default()
-    };
-    let new_content = match new_ref {
-        Some(to) => backend
-            .get_file_content_at_ref(to, path)
-            .unwrap_or_default(),
-        None => {
-            fs::read_to_string(backend.working_tree_root().join(&diff.filename)).unwrap_or_default()
-        }
-    };
-    diff.apply_contents(old_content, new_content);
-    true
+    load_selected_file_contents(std::slice::from_mut(diff), &[0], source, backend)
 }
 
 pub fn load_selected_file_contents(
@@ -607,7 +465,7 @@ pub fn load_selected_file_contents(
     source: &DiffSource,
     backend: &dyn VcsBackend,
 ) -> bool {
-    let DiffSource::Vcs { old_ref, new_ref } = source else {
+    let DiffSource::Vcs { from, to } = source else {
         return false;
     };
     let mut seen = HashSet::new();
@@ -623,29 +481,16 @@ pub fn load_selected_file_contents(
         .iter()
         .map(|&i| Path::new(diffs[i].filename.as_str()))
         .collect();
-    let old_contents: Vec<String> = if old_ref.is_empty() {
-        vec![String::new(); unloaded_indices.len()]
-    } else {
-        backend
-            .get_files_content_at_ref(old_ref, &paths)
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect()
-    };
-    let new_contents: Vec<String> = match new_ref {
-        Some(to) => backend
-            .get_files_content_at_ref(to, &paths)
-            .into_iter()
-            .map(Option::unwrap_or_default)
-            .collect(),
-        None => {
-            let root = backend.working_tree_root();
-            unloaded_indices
-                .iter()
-                .map(|&i| fs::read_to_string(root.join(&diffs[i].filename)).unwrap_or_default())
-                .collect()
-        }
-    };
+    let old_contents: Vec<String> = backend
+        .read_files(from, &paths)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
+    let new_contents: Vec<String> = backend
+        .read_files(to, &paths)
+        .into_iter()
+        .map(Option::unwrap_or_default)
+        .collect();
     for ((idx, old_content), new_content) in unloaded_indices
         .into_iter()
         .zip(old_contents)
@@ -665,27 +510,29 @@ pub fn load_all_file_contents(
     load_selected_file_contents(diffs, &all_indices, source, backend);
 }
 
-fn pending_diffs_for_refs(
-    refs: &DiffRefs,
+fn pending_diffs_for_pair(
+    from: TreeRef,
+    to: TreeRef,
     file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    let files = changed_files_with_status(refs, file_filter, backend);
-    let source = vcs_source_for(refs, backend);
+    let files = changed_files_for_pair(&from, &to, file_filter, backend);
     let diffs = files
         .into_iter()
-        .map(|(filename, status)| FileDiff::pending(filename, status))
+        .map(|file| FileDiff::pending(file.path, file.status))
         .collect();
-    (diffs, source)
+    (diffs, DiffSource::Vcs { from, to })
 }
 
-fn load_lazy_for_refs(
-    refs: &DiffRefs,
+fn load_lazy_for_pair(
+    from: TreeRef,
+    to: TreeRef,
     file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    let (mut diffs, source) = pending_diffs_for_refs(refs, file_filter, backend);
-    if backend.name() != "git" {
+    let supports_bg_stats = backend.stats_job(&from, &to, None).is_some();
+    let (mut diffs, source) = pending_diffs_for_pair(from, to, file_filter, backend);
+    if !supports_bg_stats {
         load_all_file_contents(&mut diffs, &source, backend);
         return (diffs, DiffSource::Eager);
     }
@@ -693,44 +540,40 @@ fn load_lazy_for_refs(
 }
 
 pub fn load_lazy_file_diffs(
-    options: &DiffOptions,
+    query: &DiffQuery,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    let refs = DiffRefs::from_options(options, backend);
-    load_lazy_for_refs(&refs, options.file.as_deref(), backend)
+    let (from, to, _) = resolve_tree_pair(query.reference.as_ref(), backend);
+    load_lazy_for_pair(from, to, query.file_filter.as_deref(), backend)
 }
 
 pub fn load_lazy_file_diffs_with_warning(
-    options: &DiffOptions,
+    query: &DiffQuery,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource, Option<String>) {
-    let (refs, warning) = DiffRefs::resolve_with_warning(options.reference.as_ref(), backend);
-    let (diffs, source) = load_lazy_for_refs(&refs, options.file.as_deref(), backend);
+    let (from, to, warning) = resolve_tree_pair(query.reference.as_ref(), backend);
+    let (diffs, source) = load_lazy_for_pair(from, to, query.file_filter.as_deref(), backend);
     (diffs, source, warning)
-}
-
-pub fn load_lazy_single_commit_diffs(
-    commit_id: &str,
-    file_filter: &Option<Vec<String>>,
-    backend: &dyn VcsBackend,
-) -> (Vec<FileDiff>, DiffSource) {
-    load_lazy_for_refs(
-        &DiffRefs::Single(commit_id.to_string()),
-        file_filter.as_deref(),
-        backend,
-    )
 }
 
 pub fn load_lazy_stacked_entry_diffs(
     entry: &StackedEntry,
-    file_filter: &Option<Vec<String>>,
+    file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    let refs = match entry {
-        StackedEntry::Commit(commit) => DiffRefs::Single(commit.commit_id.clone()),
-        StackedEntry::WorkingTree => DiffRefs::WorkingTree,
+    let (from, to) = match entry {
+        StackedEntry::Commit(commit) => (
+            backend
+                .parent_tree_ref(&commit.commit_id)
+                .unwrap_or(TreeRef::Empty),
+            TreeRef::Commit(commit.commit_id.clone()),
+        ),
+        StackedEntry::WorkingTree => (
+            TreeRef::Commit(backend.working_copy_parent_ref().to_string()),
+            TreeRef::WorkingTree,
+        ),
     };
-    load_lazy_for_refs(&refs, file_filter.as_deref(), backend)
+    load_lazy_for_pair(from, to, file_filter, backend)
 }
 
 pub fn resolve_stacked_entries(
@@ -741,26 +584,33 @@ pub fn resolve_stacked_entries(
     let Some(reference) = reference else {
         return Ok(Vec::new());
     };
+    let default_parent = backend.working_copy_parent_ref();
     let (from, to, include_working_tree) = match reference {
         CommitReference::Single(_) => return Ok(Vec::new()),
-        CommitReference::Range { from, to } => (from.clone(), to.clone(), false),
+        CommitReference::Range { from, to } => (
+            CommitReference::resolve_endpoint(from.as_deref(), default_parent).to_string(),
+            CommitReference::resolve_endpoint(to.as_deref(), default_parent).to_string(),
+            false,
+        ),
         CommitReference::TripleDots { from, to } => {
+            let from_ref = CommitReference::resolve_endpoint(from.as_deref(), default_parent);
+            let to_ref = CommitReference::resolve_endpoint(to.as_deref(), default_parent);
             let base = backend
-                .get_merge_base(from, to)
-                .unwrap_or_else(|_| from.clone());
-            (base, to.clone(), false)
+                .get_merge_base(from_ref, to_ref)
+                .unwrap_or_else(|_| from_ref.to_string());
+            (base, to_ref.to_string(), false)
         }
         CommitReference::RangeToWorkingTree { from } => (
-            from.clone(),
-            backend.working_copy_parent_ref().to_string(),
+            CommitReference::resolve_endpoint(from.as_deref(), default_parent).to_string(),
+            default_parent.to_string(),
             true,
         ),
         CommitReference::MergeBaseToWorkingTree { from } => {
-            let head = backend.working_copy_parent_ref();
+            let from_ref = CommitReference::resolve_endpoint(from.as_deref(), default_parent);
             let base = backend
-                .get_merge_base(from, head)
-                .unwrap_or_else(|_| from.clone());
-            (base, head.to_string(), true)
+                .get_merge_base(from_ref, default_parent)
+                .unwrap_or_else(|_| from_ref.to_string());
+            (base, default_parent.to_string(), true)
         }
     };
 
@@ -771,8 +621,9 @@ pub fn resolve_stacked_entries(
         .map(StackedEntry::Commit)
         .collect();
 
+    let wt_from = TreeRef::Commit(default_parent.to_string());
     if include_working_tree
-        && !changed_files_with_status(&DiffRefs::WorkingTree, file_filter, backend).is_empty()
+        && !changed_files_for_pair(&wt_from, &TreeRef::WorkingTree, file_filter, backend).is_empty()
     {
         entries.push(StackedEntry::WorkingTree);
     }
@@ -780,29 +631,30 @@ pub fn resolve_stacked_entries(
     Ok(entries)
 }
 
-pub fn load_file_diffs(options: &DiffOptions, backend: &dyn VcsBackend) -> Vec<FileDiff> {
-    let refs = DiffRefs::from_options(options, backend);
-    let (mut diffs, source) = pending_diffs_for_refs(&refs, options.file.as_deref(), backend);
+pub fn load_file_diffs(query: &DiffQuery, backend: &dyn VcsBackend) -> Vec<FileDiff> {
+    let (from, to, _) = resolve_tree_pair(query.reference.as_ref(), backend);
+    let (mut diffs, source) =
+        pending_diffs_for_pair(from, to, query.file_filter.as_deref(), backend);
     load_all_file_contents(&mut diffs, &source, backend);
     diffs
 }
 
 pub fn load_single_commit_diffs(
     commit_id: &str,
-    file_filter: &Option<Vec<String>>,
+    file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
 ) -> Vec<FileDiff> {
-    let (mut diffs, source) = pending_diffs_for_refs(
-        &DiffRefs::Single(commit_id.to_string()),
-        file_filter.as_deref(),
-        backend,
-    );
+    let from = backend.parent_tree_ref(commit_id).unwrap_or(TreeRef::Empty);
+    let to = TreeRef::Commit(commit_id.to_string());
+    let (mut diffs, source) = pending_diffs_for_pair(from, to, file_filter, backend);
     load_all_file_contents(&mut diffs, &source, backend);
     diffs
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use tempfile::TempDir;
 
     use super::*;
@@ -817,10 +669,10 @@ mod tests {
         dir
     }
 
-    fn options_for(reference: Option<CommitReference>) -> DiffOptions {
-        DiffOptions {
+    fn query_for(reference: Option<CommitReference>) -> DiffQuery {
+        DiffQuery {
             reference,
-            ..DiffOptions::default()
+            ..DiffQuery::default()
         }
     }
 
@@ -837,7 +689,7 @@ mod tests {
         fs::write(p.join("new_dir/file2.txt"), "file 2\n").unwrap();
 
         let backend = GitBackend::new(p).unwrap();
-        let diffs = load_file_diffs(&options_for(None), &backend);
+        let diffs = load_file_diffs(&query_for(None), &backend);
 
         let file1 = diffs
             .iter()
@@ -866,8 +718,8 @@ mod tests {
 
         let backend = GitBackend::new(p).unwrap();
         let diffs = load_file_diffs(
-            &options_for(Some(CommitReference::RangeToWorkingTree {
-                from: "HEAD~1".to_string(),
+            &query_for(Some(CommitReference::RangeToWorkingTree {
+                from: Some("HEAD~1".to_string()),
             })),
             &backend,
         );
@@ -906,16 +758,13 @@ mod tests {
         let commits = backend.get_commits_in_range("HEAD~2", "HEAD").unwrap();
         assert_eq!(commits.len(), 2);
 
-        let filtered = load_single_commit_diffs(
-            &commits[0].commit_id,
-            &Some(vec!["a.txt".to_string()]),
-            &backend,
-        );
+        let filter = ["a.txt".to_string()];
+        let filtered = load_single_commit_diffs(&commits[0].commit_id, Some(&filter), &backend);
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].status, FileStatus::Added);
         assert_eq!(filtered[0].new_content, "commit A\n");
 
-        let modified = load_single_commit_diffs(&commits[1].commit_id, &None, &backend);
+        let modified = load_single_commit_diffs(&commits[1].commit_id, None, &backend);
         assert_eq!(modified.len(), 1);
         assert_eq!(modified[0].status, FileStatus::Modified);
         assert_eq!(modified[0].old_content, "commit A\n");
@@ -946,7 +795,7 @@ mod tests {
 
         let backend = GitBackend::new(p).unwrap();
         let filenames_for = |reference: CommitReference| -> Vec<String> {
-            let mut names: Vec<String> = load_file_diffs(&options_for(Some(reference)), &backend)
+            let mut names: Vec<String> = load_file_diffs(&query_for(Some(reference)), &backend)
                 .into_iter()
                 .map(|d| d.filename)
                 .collect();
@@ -956,20 +805,31 @@ mod tests {
 
         assert_eq!(
             filenames_for(CommitReference::MergeBaseToWorkingTree {
-                from: "trunk".to_string(),
+                from: Some("trunk".to_string()),
             }),
             vec!["feature.txt", "uncommitted.txt"],
         );
         assert_eq!(
             filenames_for(CommitReference::RangeToWorkingTree {
-                from: "trunk".to_string(),
+                from: Some("trunk".to_string()),
             }),
             vec!["feature.txt", "trunk-only.txt", "uncommitted.txt"],
         );
         assert_eq!(
+            filenames_for(CommitReference::RangeToWorkingTree { from: None }),
+            vec!["uncommitted.txt"],
+        );
+        assert_eq!(
+            filenames_for(CommitReference::Range {
+                from: Some("trunk".to_string()),
+                to: None,
+            }),
+            vec!["feature.txt", "trunk-only.txt"],
+        );
+        assert_eq!(
             validate_reference(
                 Some(&CommitReference::MergeBaseToWorkingTree {
-                    from: "missing".to_string(),
+                    from: Some("missing".to_string()),
                 }),
                 &backend,
             ),
@@ -991,8 +851,8 @@ mod tests {
         fs::write(p.join("added.rs"), "new1\nnew2\nnew3\n").unwrap();
 
         let backend = GitBackend::new(p).unwrap();
-        let options = options_for(None);
-        let (mut lazy_diffs, source) = load_lazy_file_diffs(&options, &backend);
+        let query = query_for(None);
+        let (mut lazy_diffs, source) = load_lazy_file_diffs(&query, &backend);
 
         assert_eq!(lazy_diffs.len(), 3);
         assert!(lazy_diffs
@@ -1030,15 +890,15 @@ mod tests {
         load_all_file_contents(&mut lazy_diffs, &source, &backend);
         assert!(lazy_diffs.iter().all(|d| d.loaded));
 
-        let DiffSource::Vcs { old_ref, new_ref } = &source else {
+        let DiffSource::Vcs { from, to } = &source else {
             panic!("expected Vcs diff source");
         };
-        let git_stats = compute_git_diff_stats(p, old_ref, new_ref.as_deref(), None).unwrap();
+        let bg_stats = backend.stats_job(from, to, None).expect("stats job")().unwrap();
         let eager_stats = lazy_diffs.iter().fold((0usize, 0usize), |(a, r), d| {
             let (da, dr) = count_added_removed(&d.old_content, &d.new_content);
             (a + da, r + dr)
         });
-        assert_eq!(git_stats, eager_stats);
+        assert_eq!(bg_stats, eager_stats);
     }
 
     #[test]
@@ -1061,10 +921,10 @@ mod tests {
         git(p, &["commit", "-m", "feature changes"]);
 
         let backend = GitBackend::new(p).unwrap();
-        let options = options_for(Some(CommitReference::RangeToWorkingTree {
-            from: "HEAD~1".to_string(),
+        let query = query_for(Some(CommitReference::RangeToWorkingTree {
+            from: Some("HEAD~1".to_string()),
         }));
-        let (initial, _) = load_lazy_file_diffs(&options, &backend);
+        let (initial, _) = load_lazy_file_diffs(&query, &backend);
         assert_eq!(initial.len(), 5);
 
         fs::write(p.join("reverted.txt"), "base\n").unwrap();
@@ -1072,7 +932,7 @@ mod tests {
         fs::write(p.join("deleted_restored.txt"), "same\n").unwrap();
         fs::write(p.join("deleted_changed.txt"), "new\n").unwrap();
 
-        let (reloaded, _) = load_lazy_file_diffs(&options, &backend);
+        let (reloaded, _) = load_lazy_file_diffs(&query, &backend);
         let mut results: Vec<(String, FileStatus)> = reloaded
             .into_iter()
             .map(|diff| (diff.filename, diff.status))
@@ -1108,7 +968,7 @@ mod tests {
 
         let backend = GitBackend::new(p).unwrap();
         let merge_base_ref = CommitReference::MergeBaseToWorkingTree {
-            from: "trunk".to_string(),
+            from: Some("trunk".to_string()),
         };
 
         assert!(resolve_stacked_entries(None, None, &backend)

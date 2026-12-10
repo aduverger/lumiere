@@ -1,39 +1,14 @@
-mod config;
+pub(crate) mod config;
 mod queries;
 
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::Path;
 
-use ratatui::prelude::*;
 use tree_sitter_highlight::{HighlightEvent, Highlighter};
 
-use crate::ui::theme;
-use config::{config_for_extension, config_for_language, LanguageConfig, HIGHLIGHT_NAMES};
-
-pub fn highlight_color(index: usize) -> Color {
-    let syntax = &theme::get().syntax;
-    match HIGHLIGHT_NAMES.get(index) {
-        Some(&"comment") => syntax.comment,
-        Some(&"keyword") => syntax.keyword,
-        Some(&"string" | &"string.special") => syntax.string,
-        Some(&"number" | &"constant" | &"constant.builtin") => syntax.number,
-        Some(&"function" | &"function.builtin" | &"function.method") => syntax.function,
-        Some(&"function.macro") => syntax.function_macro,
-        Some(&"type" | &"type.builtin" | &"constructor") => syntax.r#type,
-        Some(&"variable.builtin") => syntax.variable_builtin,
-        Some(&"variable.member" | &"property") => syntax.variable_member,
-        Some(&"module") => syntax.module,
-        Some(&"operator") => syntax.operator,
-        Some(&"tag") => syntax.tag,
-        Some(&"attribute") => syntax.attribute,
-        Some(&"label") => syntax.label,
-        Some(&"punctuation" | &"punctuation.bracket" | &"punctuation.delimiter") => {
-            syntax.punctuation
-        }
-        _ => syntax.default_text,
-    }
-}
+pub use config::HighlightKind;
+use config::{config_for_extension, config_for_language, highlight_kind, LanguageConfig};
 
 /// Above 1 MB, whole-file parsing takes long enough to be felt (~0.15s/MB per side).
 const WHOLE_FILE_PARSE_LIMIT: usize = 1024 * 1024;
@@ -42,33 +17,68 @@ pub fn too_large_to_parse(old_content: &str, new_content: &str) -> bool {
     old_content.len().max(new_content.len()) > WHOLE_FILE_PARSE_LIMIT
 }
 
+/// A single source text slice with its optional syntax category (`None` = unhighlighted).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HighlightSpan {
+    pub text: String,
+    pub kind: Option<HighlightKind>,
+}
+
 fn get_config_for_file(filename: &str) -> Option<&'static LanguageConfig> {
     let ext = Path::new(filename).extension().and_then(|e| e.to_str())?;
     config_for_extension(ext)
 }
 
-fn highlight_code(code: &str, filename: &str) -> Vec<(String, Option<usize>)> {
+thread_local! {
+    static THREAD_HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
+}
+
+fn plain_line(line: &str) -> Vec<HighlightSpan> {
+    if line.is_empty() {
+        Vec::new()
+    } else {
+        vec![HighlightSpan {
+            text: line.to_string(),
+            kind: None,
+        }]
+    }
+}
+
+fn plain_lines(code: &str) -> Vec<HighlightSpan> {
+    code.lines()
+        .map(|l| HighlightSpan {
+            text: l.to_string(),
+            kind: None,
+        })
+        .collect()
+}
+
+/// Highlights a single line or short fragment using `filename` to select the grammar.
+pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
     let Some(lang_config) = get_config_for_file(filename) else {
-        return code.lines().map(|l| (l.to_string(), None)).collect();
+        return plain_lines(code);
     };
 
-    SNIPPET_HIGHLIGHTER.with(|cell| {
+    THREAD_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
             highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
         else {
-            return code.lines().map(|l| (l.to_string(), None)).collect();
+            return plain_lines(code);
         };
 
         let mut result = Vec::new();
-        let mut stack: Vec<usize> = Vec::new();
+        let mut stack: Vec<HighlightKind> = Vec::new();
 
         for event in highlights.flatten() {
             match event {
                 HighlightEvent::Source { start, end } => {
-                    result.push((code[start..end].to_string(), stack.last().copied()));
+                    result.push(HighlightSpan {
+                        text: code[start..end].to_string(),
+                        kind: stack.last().copied(),
+                    });
                 }
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
+                HighlightEvent::HighlightStart(h) => stack.push(highlight_kind(h.0)),
                 HighlightEvent::HighlightEnd => {
                     stack.pop();
                 }
@@ -78,23 +88,10 @@ fn highlight_code(code: &str, filename: &str) -> Vec<(String, Option<usize>)> {
     })
 }
 
-/// Pre-computed highlights for an entire file, organized by 1-based line number.
+/// Pre-computed syntax tokens for an entire file, organized by 1-based line number.
 #[derive(Default)]
 pub struct FileHighlighter {
-    line_highlights: HashMap<usize, Vec<(String, Option<usize>)>>,
-}
-
-fn resolve_span_fg(
-    text: &str,
-    highlight_idx: Option<usize>,
-    prev_fg: Option<Color>,
-    default_fg: Color,
-) -> Color {
-    match highlight_idx {
-        Some(idx) => highlight_color(idx),
-        None if text.bytes().all(|b| b == b' ' || b == b'\t') => prev_fg.unwrap_or(default_fg),
-        None => default_fg,
-    }
+    line_highlights: HashMap<usize, Vec<HighlightSpan>>,
 }
 
 impl FileHighlighter {
@@ -103,70 +100,59 @@ impl FileHighlighter {
             return Self::default();
         };
 
-        let mut highlighter = Highlighter::new();
-        let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, content.as_bytes(), None, None, |_| {
-                None
-            })
-        else {
-            return Self::default();
-        };
+        THREAD_HIGHLIGHTER.with(|cell| {
+            let mut highlighter = cell.borrow_mut();
+            let Ok(highlights) =
+                highlighter.highlight(&lang_config.config, content.as_bytes(), None, None, |_| {
+                    None
+                })
+            else {
+                return Self::default();
+            };
 
-        let mut line_starts = vec![0usize];
-        for (i, b) in content.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push(i + 1);
-            }
-        }
-
-        let byte_to_line = |byte_offset: usize| -> usize {
-            match line_starts.binary_search(&byte_offset) {
-                Ok(line) => line + 1,
-                Err(line) => line,
-            }
-        };
-
-        let mut line_highlights: HashMap<usize, Vec<(String, Option<usize>)>> = HashMap::new();
-        let mut stack: Vec<usize> = Vec::new();
-
-        for event in highlights.flatten() {
-            match event {
-                HighlightEvent::Source { start, end } => {
-                    append_file_source_spans(
-                        &mut line_highlights,
-                        &content[start..end],
-                        stack.last().copied(),
-                        byte_to_line(start),
-                    );
-                }
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
-                HighlightEvent::HighlightEnd => {
-                    stack.pop();
+            let mut line_starts = vec![0usize];
+            for (i, b) in content.bytes().enumerate() {
+                if b == b'\n' {
+                    line_starts.push(i + 1);
                 }
             }
-        }
 
-        Self { line_highlights }
+            let byte_to_line = |byte_offset: usize| -> usize {
+                match line_starts.binary_search(&byte_offset) {
+                    Ok(line) => line + 1,
+                    Err(line) => line,
+                }
+            };
+
+            let mut line_highlights: HashMap<usize, Vec<HighlightSpan>> = HashMap::new();
+            let mut stack: Vec<HighlightKind> = Vec::new();
+
+            for event in highlights.flatten() {
+                match event {
+                    HighlightEvent::Source { start, end } => {
+                        append_file_source_spans(
+                            &mut line_highlights,
+                            &content[start..end],
+                            stack.last().copied(),
+                            byte_to_line(start),
+                        );
+                    }
+                    HighlightEvent::HighlightStart(h) => stack.push(highlight_kind(h.0)),
+                    HighlightEvent::HighlightEnd => {
+                        stack.pop();
+                    }
+                }
+            }
+
+            Self { line_highlights }
+        })
     }
 
-    pub fn get_line_spans<'a>(&self, line_number: usize, bg: Option<Color>) -> Vec<Span<'a>> {
-        let bg_color = bg.unwrap_or(Color::Reset);
-        let default_fg = theme::get().syntax.default_text;
-
+    /// Borrow pre-computed syntax spans for 1-based `line_number`.
+    pub fn line_tokens(&self, line_number: usize) -> &[HighlightSpan] {
         self.line_highlights
             .get(&line_number)
-            .map(|spans| {
-                let mut prev_fg = None;
-                spans
-                    .iter()
-                    .map(|(text, highlight_idx)| {
-                        let fg = resolve_span_fg(text, *highlight_idx, prev_fg, default_fg);
-                        prev_fg = Some(fg);
-                        Span::styled(text.clone(), Style::default().fg(fg).bg(bg_color))
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
+            .map_or(&[], Vec::as_slice)
     }
 
     #[cfg(test)]
@@ -175,73 +161,41 @@ impl FileHighlighter {
     }
 }
 
-pub fn highlight_line_spans<'a>(line: &str, filename: &str, bg: Option<Color>) -> Vec<Span<'a>> {
-    let highlighted = highlight_code(line, filename);
-    let bg_color = bg.unwrap_or(Color::Reset);
-    let default_fg = theme::get().syntax.default_text;
-    let mut prev_fg = None;
-
-    highlighted
-        .into_iter()
-        .map(|(text, highlight_idx)| {
-            let fg = resolve_span_fg(&text, highlight_idx, prev_fg, default_fg);
-            prev_fg = Some(fg);
-            Span::styled(text, Style::default().fg(fg).bg(bg_color))
-        })
-        .collect()
-}
-
-thread_local! {
-    static SNIPPET_HIGHLIGHTER: RefCell<Highlighter> = RefCell::new(Highlighter::new());
-}
-
-fn plain_code_lines(code: &str, base_style: Style) -> Vec<Vec<Span<'static>>> {
-    let style = base_style.fg(theme::get().syntax.default_text);
-    code.split('\n')
-        .map(|line| {
-            if line.is_empty() {
-                Vec::new()
-            } else {
-                vec![Span::styled(line.to_string(), style)]
-            }
-        })
-        .collect()
-}
-
 /// Highlights `code` line by line using `language` when provided, else `fallback_filename`.
 pub fn highlight_code_lines(
     code: &str,
     language: Option<&str>,
     fallback_filename: &str,
-    base_style: Style,
-) -> Vec<Vec<Span<'static>>> {
+) -> Vec<Vec<HighlightSpan>> {
     let lang_config = match language.map(str::trim).filter(|tag| !tag.is_empty()) {
         Some(tag) => config_for_language(tag),
         None => get_config_for_file(fallback_filename),
     };
     let Some(lang_config) = lang_config else {
-        return plain_code_lines(code, base_style);
+        return code.split('\n').map(plain_line).collect();
     };
 
-    let default_fg = theme::get().syntax.default_text;
-    SNIPPET_HIGHLIGHTER.with(|cell| {
+    THREAD_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
             highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
         else {
-            return plain_code_lines(code, base_style);
+            return code.split('\n').map(plain_line).collect();
         };
 
-        let mut lines: Vec<Vec<Span<'static>>> = vec![Vec::new()];
-        let mut stack: Vec<usize> = Vec::new();
+        let mut lines: Vec<Vec<HighlightSpan>> = vec![Vec::new()];
+        let mut stack: Vec<HighlightKind> = Vec::new();
 
         for event in highlights.flatten() {
             match event {
                 HighlightEvent::Source { start, end } => {
-                    let fg = stack.last().copied().map_or(default_fg, highlight_color);
-                    append_snippet_source_spans(&mut lines, &code[start..end], base_style.fg(fg));
+                    append_snippet_source_spans(
+                        &mut lines,
+                        &code[start..end],
+                        stack.last().copied(),
+                    );
                 }
-                HighlightEvent::HighlightStart(h) => stack.push(h.0),
+                HighlightEvent::HighlightStart(h) => stack.push(highlight_kind(h.0)),
                 HighlightEvent::HighlightEnd => {
                     stack.pop();
                 }
@@ -252,9 +206,9 @@ pub fn highlight_code_lines(
 }
 
 fn append_file_source_spans(
-    line_highlights: &mut HashMap<usize, Vec<(String, Option<usize>)>>,
+    line_highlights: &mut HashMap<usize, Vec<HighlightSpan>>,
     text: &str,
-    highlight: Option<usize>,
+    kind: Option<HighlightKind>,
     start_line: usize,
 ) {
     let mut current_line = start_line;
@@ -266,19 +220,29 @@ fn append_file_source_spans(
             line_highlights
                 .entry(current_line)
                 .or_default()
-                .push((part.to_string(), highlight));
+                .push(HighlightSpan {
+                    text: part.to_string(),
+                    kind,
+                });
         }
     }
 }
 
-fn append_snippet_source_spans(lines: &mut Vec<Vec<Span<'static>>>, text: &str, style: Style) {
+fn append_snippet_source_spans(
+    lines: &mut Vec<Vec<HighlightSpan>>,
+    text: &str,
+    kind: Option<HighlightKind>,
+) {
     for (i, part) in text.split('\n').enumerate() {
         if i > 0 {
             lines.push(Vec::new());
         }
         if !part.is_empty() {
             if let Some(current) = lines.last_mut() {
-                current.push(Span::styled(part.to_string(), style));
+                current.push(HighlightSpan {
+                    text: part.to_string(),
+                    kind,
+                });
             }
         }
     }
@@ -292,20 +256,18 @@ mod tests {
     fn test_rust_doc_comment_and_operator_highlighting() {
         let code =
             "/// Outer doc\n//! Inner doc\nfn main() {\n    let x = 1 / 2;\n    let y = !true;\n}";
-        let result = highlight_code(code, "test.rs");
-        let comment_idx = HIGHLIGHT_NAMES.iter().position(|&n| n == "comment");
-        let operator_idx = HIGHLIGHT_NAMES.iter().position(|&n| n == "operator");
+        let result = highlight_line(code, "test.rs");
 
         assert_eq!(
-            result.iter().find(|(t, _)| *t == "/").map(|(_, h)| h),
-            Some(&comment_idx)
+            result.iter().find(|s| s.text == "/").map(|s| s.kind),
+            Some(Some(HighlightKind::Comment))
         );
         assert!(result
             .iter()
-            .any(|(t, h)| t.contains('/') && *h == operator_idx));
+            .any(|s| s.text.contains('/') && s.kind == Some(HighlightKind::Operator)));
         assert!(result
             .iter()
-            .any(|(t, h)| t.contains('!') && *h == operator_idx));
+            .any(|s| s.text.contains('!') && s.kind == Some(HighlightKind::Operator)));
     }
 
     #[test]
@@ -314,87 +276,53 @@ mod tests {
         let highlighter = FileHighlighter::new(code, "test.ts");
         assert!(!highlighter.is_empty());
 
-        let comment_color = highlight_color(
-            HIGHLIGHT_NAMES
-                .iter()
-                .position(|&n| n == "comment")
-                .unwrap(),
-        );
         for line_num in 1..=4 {
-            let spans = highlighter.get_line_spans(line_num, None);
-            assert!(!spans.is_empty());
-            assert!(spans.iter().all(|s| s.style.fg == Some(comment_color)));
+            let tokens = highlighter.line_tokens(line_num);
+            assert!(!tokens.is_empty());
+            assert!(tokens
+                .iter()
+                .all(|s| s.kind == Some(HighlightKind::Comment)));
         }
-        let line5 = highlighter.get_line_spans(5, None);
-        assert!(line5.iter().any(|s| s.content.contains("function")));
+        let line5 = highlighter.line_tokens(5);
+        assert!(line5.iter().any(|s| s.text.contains("function")));
     }
 
     #[test]
     fn test_zig_payload_binding_and_cpp_keywords() {
         let zig = "pub fn unwrap(maybe: ?u32) void {\n    if (maybe) |value| {}\n}\n";
-        let param_idx = HIGHLIGHT_NAMES
-            .iter()
-            .position(|&n| n == "variable.parameter")
-            .unwrap();
-        let raw = highlight_code(zig, "test.zig");
+        let raw = highlight_line(zig, "test.zig");
         let binding = raw
             .windows(3)
-            .find(|w| w[0].0 == "|" && w[1].0 == "value" && w[2].0 == "|")
+            .find(|w| w[0].text == "|" && w[1].text == "value" && w[2].text == "|")
             .expect("payload binding");
-        assert_eq!(binding[1].1, Some(param_idx));
+        assert_eq!(binding[1].kind, Some(HighlightKind::VariableParameter));
 
         let cpp = "namespace ns { template<typename T> T add(T a, T b) { return a + b; } }";
-        let kw_idx = HIGHLIGHT_NAMES.iter().position(|&n| n == "keyword");
-        let cpp_hl = highlight_code(cpp, "test.cpp");
-        assert!(cpp_hl.iter().any(|(t, h)| t == "template" && *h == kw_idx));
-        assert!(cpp_hl.iter().any(|(t, h)| t == "namespace" && *h == kw_idx));
+        let cpp_hl = highlight_line(cpp, "test.cpp");
+        assert!(cpp_hl
+            .iter()
+            .any(|s| s.text == "template" && s.kind == Some(HighlightKind::Keyword)));
+        assert!(cpp_hl
+            .iter()
+            .any(|s| s.text == "namespace" && s.kind == Some(HighlightKind::Keyword)));
     }
 
     #[test]
     fn test_highlight_code_lines_for_inline_fragments_and_fences() {
-        let t = theme::get();
-        let bg = t.ui.surface_code;
-        let base = Style::default().bg(bg).bold();
+        let py_lines = highlight_code_lines("def xxx", None, "src/app.py");
+        let def_span = py_lines[0].iter().find(|s| s.text == "def").unwrap();
+        assert_eq!(def_span.kind, Some(HighlightKind::Keyword));
 
-        let py_lines = highlight_code_lines("def xxx", None, "src/app.py", base);
-        let def_span = py_lines[0].iter().find(|s| s.content == "def").unwrap();
-        assert_eq!(def_span.style.fg, Some(t.syntax.keyword));
-        assert_eq!(def_span.style.bg, Some(bg));
-        assert!(def_span.style.add_modifier.contains(Modifier::BOLD));
-
-        let override_lines = highlight_code_lines(
-            "fn main() {}\n\nlet x = 1;",
-            Some("rust"),
-            "src/app.py",
-            Style::default(),
-        );
+        let override_lines =
+            highlight_code_lines("fn main() {}\n\nlet x = 1;", Some("rust"), "src/app.py");
         assert_eq!(override_lines.len(), 3);
         assert!(override_lines[0]
             .iter()
-            .any(|s| s.content == "fn" && s.style.fg == Some(t.syntax.keyword)));
+            .any(|s| s.text == "fn" && s.kind == Some(HighlightKind::Keyword)));
         assert!(override_lines[1].is_empty());
 
-        let unknown_lines = highlight_code_lines(
-            "SELECT * FROM t",
-            Some("sql"),
-            "src/app.py",
-            Style::default().bg(bg),
-        );
-        assert_eq!(unknown_lines[0][0].style.fg, Some(t.syntax.default_text));
-        assert_eq!(unknown_lines[0][0].style.bg, Some(bg));
-    }
-
-    #[test]
-    fn test_whitespace_spans_inherit_previous_foreground() {
-        let t = theme::get();
-        let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
-        let line1 = hl.get_line_spans(1, None);
-        let def_idx = line1
-            .iter()
-            .position(|s| s.content == "def")
-            .expect("def token");
-        assert_eq!(line1[def_idx].style.fg, Some(t.syntax.keyword));
-        assert_eq!(line1[def_idx + 1].content, " ");
-        assert_eq!(line1[def_idx + 1].style.fg, Some(t.syntax.keyword));
+        let unknown_lines = highlight_code_lines("SELECT * FROM t", Some("sql"), "src/app.py");
+        assert_eq!(unknown_lines[0][0].text, "SELECT * FROM t");
+        assert_eq!(unknown_lines[0][0].kind, None);
     }
 }

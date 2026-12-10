@@ -1,8 +1,8 @@
 use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
-use crate::diff::highlight::{highlight_line_spans, FileHighlighter};
-use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffPanelFocus, InlineSegment};
+use crate::diff::highlight::{highlight_line, FileHighlighter};
+use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffSide, InlineSegment};
 use crate::ui::coordinates::{Selection, SelectionMode};
 use crate::ui::markdown::expand_tabs_in_spans;
 use crate::ui::theme;
@@ -85,10 +85,10 @@ pub fn hidden_lines_label(hidden_lines: usize) -> String {
     format!("⋯ {hidden_lines} unchanged lines")
 }
 
-pub fn top_line_position(rows: &[DiffLine], scroll: usize, panel: DiffPanelFocus) -> usize {
+pub fn top_line_position(rows: &[DiffLine], scroll: usize, side: DiffSide) -> usize {
     rows.iter()
         .skip(scroll)
-        .find_map(|row| row.line_number(panel))
+        .find_map(|row| row.line_number(side))
         .map_or(0, |line| line - 1)
 }
 
@@ -118,15 +118,13 @@ pub fn render_context_lines(
                 Style::default().fg(t.ui.line_number).bg(context_bg),
             )];
             let hl_spans = expand_tabs_in_spans(
-                highlighter.get_line_spans(cl.line_number, Some(context_bg)),
+                t.syntax
+                    .render_line_spans(highlighter.line_tokens(cl.line_number), Some(context_bg)),
                 tab_width,
             );
             if hl_spans.is_empty() {
-                spans.extend(highlight_line_spans(
-                    &cl.content,
-                    filename,
-                    Some(context_bg),
-                ));
+                let tokens = highlight_line(&cl.content, filename);
+                spans.extend(t.syntax.render_line_spans(&tokens, Some(context_bg)));
             } else {
                 spans.extend(hl_spans);
             }
@@ -195,14 +193,16 @@ pub struct LineHighlightParams<'a> {
 pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static>> {
     let t = theme::get();
     let base_spans = if let (Some(hl), Some(line_num)) = (params.highlighter, params.line_number) {
-        let spans = hl.get_line_spans(line_num, params.line_bg);
-        if spans.is_empty() {
-            highlight_line_spans(params.text, params.filename, params.line_bg)
+        let tokens = hl.line_tokens(line_num);
+        if tokens.is_empty() {
+            let fallback = highlight_line(params.text, params.filename);
+            t.syntax.render_line_spans(&fallback, params.line_bg)
         } else {
-            spans
+            t.syntax.render_line_spans(tokens, params.line_bg)
         }
     } else {
-        highlight_line_spans(params.text, params.filename, params.line_bg)
+        let fallback = highlight_line(params.text, params.filename);
+        t.syntax.render_line_spans(&fallback, params.line_bg)
     };
     let base_spans = expand_tabs_in_spans(base_spans, params.tab_width);
 
@@ -307,10 +307,10 @@ pub fn blend_with_selection(base: Color) -> Color {
 #[inline]
 pub fn get_selection_range_for_line(
     line_idx: usize,
-    panel: DiffPanelFocus,
+    side: DiffSide,
     selection: &Selection,
 ) -> Option<(usize, usize)> {
-    if !selection.is_active() || selection.panel != panel {
+    if !selection.is_active() || selection.side != Some(side) {
         return None;
     }
     let (start, end) = selection.normalized_range();

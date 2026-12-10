@@ -228,9 +228,10 @@ pub fn render_code_snippet(
     let normalized = code.replace("\r\n", "\n");
     let trimmed = normalized.strip_suffix('\n').unwrap_or(&normalized);
     let code_style = Style::default().bg(t.ui.surface_code);
-    let highlighted_lines = highlight_code_lines(trimmed, None, filename, code_style);
+    let highlighted_lines = highlight_code_lines(trimmed, None, filename);
     let mut rows = Vec::new();
-    for line_spans in highlighted_lines {
+    for line_tokens in highlighted_lines {
+        let line_spans = t.syntax.render_styled_spans(&line_tokens, code_style);
         rows.extend(wrap_code_line(line_spans, &[], &[], width, tab_width, t));
     }
     rows
@@ -589,10 +590,13 @@ impl MarkdownRenderer<'_> {
         let normalized = buf.content.replace("\r\n", "\n");
         let code = normalized.strip_suffix('\n').unwrap_or(&normalized);
         let code_style = Style::default().bg(self.theme.ui.surface_code);
-        let highlighted_lines =
-            highlight_code_lines(code, buf.language.as_deref(), self.filename, code_style);
+        let highlighted_lines = highlight_code_lines(code, buf.language.as_deref(), self.filename);
 
-        for line_spans in highlighted_lines {
+        for line_tokens in highlighted_lines {
+            let line_spans = self
+                .theme
+                .syntax
+                .render_styled_spans(&line_tokens, code_style);
             let (first_prefix, cont_prefix) = self.take_prefixes();
             let wrapped = wrap_code_line(
                 line_spans,

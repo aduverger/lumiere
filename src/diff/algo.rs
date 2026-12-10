@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use super::{
-    expand_tabs, ChangeType, DiffFullscreen, DiffLine, DiffPanelFocus, InlineSegment, LineStats,
+    expand_tabs, ChangeType, DiffFullscreen, DiffLine, DiffSide, InlineSegment, LineStats,
 };
 
 fn has_meaningful_content(s: &str) -> bool {
@@ -383,13 +383,13 @@ fn push_hidden_run(result: &mut Vec<DiffLine>, hidden_run: &mut Vec<DiffLine>) {
 pub fn hunk_lines_on(
     rows: &[DiffLine],
     hunk_start: usize,
-    panel: DiffPanelFocus,
+    side: DiffSide,
 ) -> Option<(usize, usize)> {
     let mut lines = rows
         .iter()
         .skip(hunk_start)
         .take_while(|row| !matches!(row.change_type, ChangeType::Equal))
-        .filter_map(|row| row.line_number(panel));
+        .filter_map(|row| row.line_number(side));
     let start_line = lines.next()?;
     Some((start_line, lines.last().unwrap_or(start_line)))
 }
@@ -400,14 +400,14 @@ pub fn hunk_comment_lines(
     rows: &[DiffLine],
     hunk_start: usize,
     fullscreen: DiffFullscreen,
-) -> Option<(DiffPanelFocus, usize, usize)> {
+) -> Option<(DiffSide, usize, usize)> {
     let (shown_side, other_side) = match fullscreen {
-        DiffFullscreen::OldOnly => (DiffPanelFocus::Old, DiffPanelFocus::New),
-        _ => (DiffPanelFocus::New, DiffPanelFocus::Old),
+        DiffFullscreen::OldOnly => (DiffSide::Old, DiffSide::New),
+        _ => (DiffSide::New, DiffSide::Old),
     };
-    [shown_side, other_side].into_iter().find_map(|panel| {
-        let (start_line, end_line) = hunk_lines_on(rows, hunk_start, panel)?;
-        Some((panel, start_line, end_line))
+    [shown_side, other_side].into_iter().find_map(|side| {
+        let (start_line, end_line) = hunk_lines_on(rows, hunk_start, side)?;
+        Some((side, start_line, end_line))
     })
 }
 

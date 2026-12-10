@@ -9,8 +9,8 @@ use std::collections::{HashMap, HashSet};
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
     count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
-    load_selected_file_contents, ComputedDiff, DiffFullscreen, DiffOptions, DiffPanelFocus,
-    DiffSource, DiffViewSettings, FileDiff,
+    load_selected_file_contents, ComputedDiff, DiffFullscreen, DiffQuery, DiffSide, DiffSource,
+    DiffViewSettings, FileDiff,
 };
 use crate::review::{ReviewStore, StoreStamp, Thread, ViewedScope};
 use crate::search::SearchState;
@@ -77,7 +77,7 @@ pub struct AppState {
     pub vcs_name: &'static str,
     pub current_branch: String,
     pub diff_reference: Option<String>,
-    pub diff_panel_focus: DiffPanelFocus,
+    pub diff_panel_focus: Option<DiffSide>,
     pub selection: Selection,
     pub line_select: Option<LineSelectMode>,
     pub is_dragging: bool,
@@ -204,7 +204,7 @@ impl AppState {
             vcs_name: "git",
             current_branch: "unknown".to_string(),
             diff_reference: None,
-            diff_panel_focus: DiffPanelFocus::default(),
+            diff_panel_focus: None,
             selection: Selection::default(),
             line_select: None,
             is_dragging: false,
@@ -228,31 +228,38 @@ impl AppState {
     }
 
     pub fn for_repo(
-        options: &DiffOptions,
+        query: &DiffQuery,
+        settings: DiffViewSettings,
+        show_sidebar: bool,
         file_diffs: Vec<FileDiff>,
         backend: &dyn VcsBackend,
         focus_file: Option<&str>,
     ) -> Self {
-        Self::for_repo_lazy(options, file_diffs, DiffSource::Eager, backend, focus_file)
+        Self::for_repo_lazy(
+            query,
+            settings,
+            show_sidebar,
+            file_diffs,
+            DiffSource::Eager,
+            backend,
+            focus_file,
+        )
     }
 
     pub fn for_repo_lazy(
-        options: &DiffOptions,
+        query: &DiffQuery,
+        settings: DiffViewSettings,
+        show_sidebar: bool,
         file_diffs: Vec<FileDiff>,
         diff_source: DiffSource,
         backend: &dyn VcsBackend,
         focus_file: Option<&str>,
     ) -> Self {
-        let mut state = Self::build_state(
-            file_diffs,
-            focus_file,
-            options.settings.clone(),
-            diff_source,
-        );
-        state.show_sidebar = options.show_sidebar;
+        let mut state = Self::build_state(file_diffs, focus_file, settings, diff_source);
+        state.show_sidebar = show_sidebar;
         state.set_vcs_name(backend.name());
         state.refresh_branch(backend);
-        state.set_diff_reference(options.reference.as_ref().map(ToString::to_string));
+        state.set_diff_reference(query.reference.as_ref().map(ToString::to_string));
         if state.current_file < state.file_diffs.len()
             && !state.file_diffs[state.current_file].loaded
         {

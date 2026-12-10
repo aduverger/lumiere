@@ -8,11 +8,10 @@ use ratatui::{
 use crate::diff::context::compute_context_lines;
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_comment_lines, ChangeType, DiffFullscreen, DiffLine, DiffPanelFocus, FileDiff,
-    InlineSegment, PrInfo,
+    hunk_comment_lines, ChangeType, DiffFullscreen, DiffLine, DiffSide, FileDiff, InlineSegment,
+    PrInfo,
 };
 use crate::review::AnnotationTarget;
-use crate::search::MatchPanel;
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::state::{thread_row_span, AppState, DiffFocus, FocusedPanel, LineSelectMode};
@@ -118,19 +117,16 @@ fn active_highlighted_thread_id<'a>(state: &'a AppState, filename: &str) -> Opti
         .map(|t| t.id.as_str())
 }
 
-fn focused_thread_line_span(
-    state: &AppState,
-    filename: &str,
-) -> Option<(usize, usize, DiffPanelFocus)> {
+fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, usize, DiffSide)> {
     let thread_id = state.focused_thread_id()?;
     let thread = state
         .thread_by_id(thread_id)
         .filter(|t| t.filename == filename)?;
-    let AnnotationTarget::LineRange { panel, .. } = thread.target else {
+    let AnnotationTarget::LineRange { side, .. } = thread.target else {
         return None;
     };
     let (start_row, end_row) = thread_row_span(state.side_by_side_ref(), &thread.target)?;
-    Some((start_row, end_row, panel))
+    Some((start_row, end_row, side))
 }
 
 fn footer_focus_for(state: &AppState, diff: &FileDiff) -> FooterFocus {
@@ -440,14 +436,13 @@ enum SinglePanelKind {
 
 struct SinglePanelRowCtx<'a> {
     kind: SinglePanelKind,
-    panel_focus: DiffPanelFocus,
-    match_panel: MatchPanel,
+    side: DiffSide,
     highlighter: &'a FileHighlighter,
     gutter_bg_base: Color,
     gutter_fg: Color,
     row_target_width: usize,
-    ann_index_ranges: &'a [(usize, usize, DiffPanelFocus)],
-    focused_thread_span: Option<(usize, usize, DiffPanelFocus)>,
+    ann_index_ranges: &'a [(usize, usize, DiffSide)],
+    focused_thread_span: Option<(usize, usize, DiffSide)>,
 }
 
 fn push_single_panel_row(
@@ -467,7 +462,7 @@ fn push_single_panel_row(
         return;
     };
     let bg = t.ui.bg;
-    let selection_range = get_selection_range_for_line(line_idx, ctx.panel_focus, &state.selection);
+    let selection_range = get_selection_range_for_line(line_idx, ctx.side, &state.selection);
     let in_annotation = is_in_ann_range(line_idx, None, ctx.ann_index_ranges);
     let in_focused_thread = ctx
         .focused_thread_span
@@ -492,9 +487,7 @@ fn push_single_panel_row(
             Style::default().fg(ctx.gutter_fg).bg(gutter_bg),
         ),
     ];
-    let matches = state
-        .search_state
-        .get_matches_for_line(line_idx, ctx.match_panel);
+    let matches = state.search_state.get_matches_for_line(line_idx, ctx.side);
     let content_spans = highlight_diff_line(&LineHighlightParams {
         text,
         filename,
@@ -530,13 +523,10 @@ fn append_single_panel_line_slots<'a, 'b, 'e>(
     slot_overlays: &mut Vec<(usize, &'a OverlaySlot<'b, 'e>)>,
 ) {
     for slot in line_slots {
-        let AnnotationTarget::LineRange {
-            panel, end_line, ..
-        } = slot.target()
-        else {
+        let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
             continue;
         };
-        if diff_line.line_number(*panel) != Some(*end_line) {
+        if diff_line.line_number(*side) != Some(*end_line) {
             continue;
         }
         let num_ann_lines = slot.height();
@@ -549,10 +539,9 @@ fn append_single_panel_line_slots<'a, 'b, 'e>(
 
 struct SinglePanelConfig<'a> {
     title: &'static str,
-    panel_focus: DiffPanelFocus,
-    match_panel: MatchPanel,
+    side: DiffSide,
     source: &'a str,
-    tree_map: &'a std::collections::HashMap<String, tree_sitter::Tree>,
+    tree: Option<&'a tree_sitter::Tree>,
     highlighter: &'a FileHighlighter,
     gutter_bg_base: Color,
     gutter_fg: Color,
@@ -568,20 +557,18 @@ impl<'a> SinglePanelConfig<'a> {
         match kind {
             SinglePanelKind::Added => Self {
                 title: " [2] New File ",
-                panel_focus: DiffPanelFocus::New,
-                match_panel: MatchPanel::New,
+                side: DiffSide::New,
                 source: &diff.new_content,
-                tree_map: &input.state.cached_trees.new_file_trees,
+                tree: input.state.cached_trees.new_file_trees.get(&diff.filename),
                 highlighter: input.new_highlighter,
                 gutter_bg_base: t.diff.added_gutter_bg,
                 gutter_fg: t.diff.added_gutter_fg,
             },
             SinglePanelKind::Deleted => Self {
                 title: " [2] Deleted File ",
-                panel_focus: DiffPanelFocus::Old,
-                match_panel: MatchPanel::Old,
+                side: DiffSide::Old,
                 source: &diff.old_content,
-                tree_map: &input.state.cached_trees.old_file_trees,
+                tree: input.state.cached_trees.old_file_trees.get(&diff.filename),
                 highlighter: input.old_highlighter,
                 gutter_bg_base: t.diff.deleted_gutter_bg,
                 gutter_fg: t.diff.deleted_gutter_fg,
@@ -637,8 +624,8 @@ fn render_single_panel(
     let context = compute_context_lines(
         cfg.source,
         &diff.filename,
-        cfg.tree_map,
-        top_line_position(side_by_side, scroll_usize, cfg.panel_focus),
+        cfg.tree,
+        top_line_position(side_by_side, scroll_usize, cfg.side),
         &state.settings.context,
         state.settings.tab_width,
     );
@@ -677,8 +664,7 @@ fn render_single_panel(
     let ann_index_ranges = compute_target_index_ranges(&line_slots, side_by_side);
     let row_ctx = SinglePanelRowCtx {
         kind,
-        panel_focus: cfg.panel_focus,
-        match_panel: cfg.match_panel,
+        side: cfg.side,
         highlighter: cfg.highlighter,
         gutter_bg_base: cfg.gutter_bg_base,
         gutter_fg: cfg.gutter_fg,
@@ -748,7 +734,7 @@ struct PanelRowParams<'a> {
     gutter_bg: Option<Color>,
     gutter_fg: Option<Color>,
     word_bg: Color,
-    match_panel: MatchPanel,
+    side: DiffSide,
     line_idx: usize,
     highlighter: &'a FileHighlighter,
     row_target_width: usize,
@@ -812,7 +798,7 @@ fn render_panel_row(
 
     let matches = state
         .search_state
-        .get_matches_for_line(params.line_idx, params.match_panel);
+        .get_matches_for_line(params.line_idx, params.side);
     let emphasis_storage = (matches!(params.change_type, ChangeType::Modified)
         && !params.hunk_viewed)
         .then_some(params.segments)
@@ -855,11 +841,11 @@ struct SideBySideRowCtx<'a> {
     old_row_target_width: usize,
     new_row_target_width: usize,
     focused_hunk: Option<usize>,
-    commented_side: Option<DiffPanelFocus>,
-    focused_thread_span: Option<(usize, usize, DiffPanelFocus)>,
+    commented_side: Option<DiffSide>,
+    focused_thread_span: Option<(usize, usize, DiffSide)>,
     hunks: &'a [usize],
     viewed_hunks: &'a HashSet<usize>,
-    ann_index_ranges: &'a [(usize, usize, DiffPanelFocus)],
+    ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
     filename: &'a str,
 }
@@ -928,44 +914,30 @@ fn resolve_row_focus_and_style(
             style.new_bg = Some(bg);
         }
     }
-    let thread_focus_on_old = row_ctx.focused_thread_span.is_some_and(|(s, e, panel)| {
-        line_idx >= s
-            && line_idx <= e
-            && panel == DiffPanelFocus::Old
-            && diff_line.old_line.is_some()
+    let thread_focus_on_old = row_ctx.focused_thread_span.is_some_and(|(s, e, side)| {
+        line_idx >= s && line_idx <= e && side == DiffSide::Old && diff_line.old_line.is_some()
     });
-    let thread_focus_on_new = row_ctx.focused_thread_span.is_some_and(|(s, e, panel)| {
-        line_idx >= s
-            && line_idx <= e
-            && panel != DiffPanelFocus::Old
-            && diff_line.new_line.is_some()
+    let thread_focus_on_new = row_ctx.focused_thread_span.is_some_and(|(s, e, side)| {
+        line_idx >= s && line_idx <= e && side == DiffSide::New && diff_line.new_line.is_some()
     });
     let focus_on_old = thread_focus_on_old
         || (in_focused
             && match row_ctx.commented_side {
-                Some(DiffPanelFocus::Old) => diff_line.old_line.is_some(),
+                Some(DiffSide::Old) => diff_line.old_line.is_some(),
                 _ => !row_ctx.has_new,
             });
     let focus_on_new = thread_focus_on_new
         || (in_focused
             && match row_ctx.commented_side {
-                Some(DiffPanelFocus::New) => diff_line.new_line.is_some(),
+                Some(DiffSide::New) => diff_line.new_line.is_some(),
                 _ => !row_ctx.has_old,
             });
     let flags = SideBySideRowFlags {
         hunk_viewed,
         focus_on_old,
         focus_on_new,
-        old_in_annotation: is_in_ann_range(
-            line_idx,
-            Some(DiffPanelFocus::Old),
-            row_ctx.ann_index_ranges,
-        ),
-        new_in_annotation: is_in_ann_range(
-            line_idx,
-            Some(DiffPanelFocus::New),
-            row_ctx.ann_index_ranges,
-        ),
+        old_in_annotation: is_in_ann_range(line_idx, Some(DiffSide::Old), row_ctx.ann_index_ranges),
+        new_in_annotation: is_in_ann_range(line_idx, Some(DiffSide::New), row_ctx.ann_index_ranges),
     };
     (style, flags)
 }
@@ -981,9 +953,9 @@ fn render_side_by_side_panel_pair(
 ) {
     let state = row_ctx.input.state;
     let old_selection_range =
-        get_selection_range_for_line(line_idx, DiffPanelFocus::Old, &state.selection);
+        get_selection_range_for_line(line_idx, DiffSide::Old, &state.selection);
     let new_selection_range =
-        get_selection_range_for_line(line_idx, DiffPanelFocus::New, &state.selection);
+        get_selection_range_for_line(line_idx, DiffSide::New, &state.selection);
 
     if row_ctx.has_old {
         render_panel_row(
@@ -1002,7 +974,7 @@ fn render_side_by_side_panel_pair(
                 gutter_bg: style.old_gutter_bg,
                 gutter_fg: style.old_gutter_fg,
                 word_bg: t.diff.deleted_word_bg,
-                match_panel: MatchPanel::Old,
+                side: DiffSide::Old,
                 line_idx,
                 highlighter: row_ctx.input.old_highlighter,
                 row_target_width: row_ctx.old_row_target_width,
@@ -1030,7 +1002,7 @@ fn render_side_by_side_panel_pair(
                 gutter_bg: style.new_gutter_bg,
                 gutter_fg: style.new_gutter_fg,
                 word_bg: t.diff.added_word_bg,
-                match_panel: MatchPanel::New,
+                side: DiffSide::New,
                 line_idx,
                 highlighter: row_ctx.input.new_highlighter,
                 row_target_width: row_ctx.new_row_target_width,
@@ -1143,13 +1115,10 @@ fn append_side_by_side_line_slots<'a, 'b, 'e>(
     has_new: bool,
 ) {
     for slot in line_slots {
-        let AnnotationTarget::LineRange {
-            panel, end_line, ..
-        } = slot.target()
-        else {
+        let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
             continue;
         };
-        if diff_line.line_number(*panel) != Some(*end_line) {
+        if diff_line.line_number(*side) != Some(*end_line) {
             continue;
         }
         let num_lines = slot.height();
@@ -1224,10 +1193,10 @@ fn paint_shared_border_overlays(
     }
     let buf = frame.buffer_mut();
     for &(line_pos, slot) in slot_overlays {
-        let AnnotationTarget::LineRange { panel, .. } = slot.target() else {
+        let AnnotationTarget::LineRange { side, .. } = slot.target() else {
             continue;
         };
-        if !matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None) {
+        if *side != DiffSide::New {
             continue;
         }
         let color = if slot.is_focused() {
@@ -1255,16 +1224,16 @@ fn prepare_side_by_side_header_rows<'a, 'b, 'e>(
     let old_context = compute_context_lines(
         &diff.old_content,
         &diff.filename,
-        &state.cached_trees.old_file_trees,
-        top_line_position(side_by_side, scroll_usize, DiffPanelFocus::Old),
+        state.cached_trees.old_file_trees.get(&diff.filename),
+        top_line_position(side_by_side, scroll_usize, DiffSide::Old),
         &state.settings.context,
         state.settings.tab_width,
     );
     let new_context = compute_context_lines(
         &diff.new_content,
         &diff.filename,
-        &state.cached_trees.new_file_trees,
-        top_line_position(side_by_side, scroll_usize, DiffPanelFocus::New),
+        state.cached_trees.new_file_trees.get(&diff.filename),
+        top_line_position(side_by_side, scroll_usize, DiffSide::New),
         &state.settings.context,
         state.settings.tab_width,
     );
@@ -1519,7 +1488,7 @@ mod tests {
         let (thread_id, _) = state.add_thread(
             "src/lib.rs".into(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 15,
                 end_line: 15,
             },
@@ -1666,7 +1635,7 @@ mod tests {
         added.add_thread(
             "new.rs".into(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 2,
                 end_line: 2,
             },
@@ -1781,12 +1750,12 @@ mod tests {
         );
 
         let pos = CursorPosition { line: 0, column: 2 };
-        state.start_selection(DiffPanelFocus::New, pos, SelectionMode::Character);
+        state.start_selection(DiffSide::New, pos, SelectionMode::Character);
         state.end_drag();
         let (click_screen, _) = render_state(&mut state, 120, 12);
         assert!(!click_screen.contains("i comment · y copy · esc clear"));
 
-        state.start_selection(DiffPanelFocus::New, pos, SelectionMode::Line);
+        state.start_selection(DiffSide::New, pos, SelectionMode::Line);
         state.end_drag();
         let (line_screen, _) = render_state(&mut state, 120, 12);
         assert!(line_screen.contains("i comment · y copy · esc clear"));
@@ -1806,7 +1775,7 @@ mod tests {
         let (outdated_id, _) = state.add_thread(
             "src/lib.rs".into(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 15,
                 end_line: 15,
             },
@@ -1858,7 +1827,7 @@ mod tests {
         let (new_tid, _) = added.add_thread(
             "new.rs".into(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 2,
                 end_line: 2,
             },

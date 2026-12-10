@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 
 use crate::diff::context::count_context_lines;
-use crate::diff::{DiffFullscreen, DiffPanelFocus};
+use crate::diff::{DiffFullscreen, DiffSide};
 use crate::review::AnnotationTarget;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::state::{find_thread_anchor_row, thread_row_span, AppState};
@@ -115,11 +115,11 @@ impl DiffPaneGeometry {
                     suppress_gutter: false,
                 }
             }
-            AnnotationTarget::LineRange { panel, .. } => {
-                let is_new_panel = matches!(panel, DiffPanelFocus::New | DiffPanelFocus::None);
-                let panel_area = match panel {
-                    DiffPanelFocus::Old => self.old_area.unwrap_or(self.main_area),
-                    _ => self.new_area.unwrap_or(self.main_area),
+            AnnotationTarget::LineRange { side, .. } => {
+                let is_new_panel = matches!(side, DiffSide::New);
+                let panel_area = match side {
+                    DiffSide::Old => self.old_area.unwrap_or(self.main_area),
+                    DiffSide::New => self.new_area.unwrap_or(self.main_area),
                 };
                 OverlayRenderTarget {
                     x: panel_area.x + 1,
@@ -506,38 +506,38 @@ impl<'a> DiffViewport<'a> {
         }
         let rows = self.state.side_by_side_ref();
         let ctx_cfg = &self.state.settings.context;
-        let panel_context = |panel, source, trees| {
+        let panel_context = |side, source, tree| {
             count_context_lines(
                 source,
                 &diff.filename,
-                trees,
-                top_line_position(rows, scroll, panel),
+                tree,
+                top_line_position(rows, scroll, side),
                 ctx_cfg,
             )
         };
 
         if diff.is_new_file() {
             panel_context(
-                DiffPanelFocus::New,
+                DiffSide::New,
                 &diff.new_content,
-                &self.state.cached_trees.new_file_trees,
+                self.state.cached_trees.new_file_trees.get(&diff.filename),
             )
         } else if diff.is_deleted_file() {
             panel_context(
-                DiffPanelFocus::Old,
+                DiffSide::Old,
                 &diff.old_content,
-                &self.state.cached_trees.old_file_trees,
+                self.state.cached_trees.old_file_trees.get(&diff.filename),
             )
         } else {
             let old_len = panel_context(
-                DiffPanelFocus::Old,
+                DiffSide::Old,
                 &diff.old_content,
-                &self.state.cached_trees.old_file_trees,
+                self.state.cached_trees.old_file_trees.get(&diff.filename),
             );
             let new_len = panel_context(
-                DiffPanelFocus::New,
+                DiffSide::New,
                 &diff.new_content,
-                &self.state.cached_trees.new_file_trees,
+                self.state.cached_trees.new_file_trees.get(&diff.filename),
             );
             old_len.max(new_len)
         }
@@ -691,7 +691,7 @@ mod tests {
         state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 3,
                 end_line: 3,
             },
@@ -707,7 +707,7 @@ mod tests {
         let editor = AnnotationEditor::new(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 100,
                 end_line: 100,
             },
@@ -762,7 +762,7 @@ mod tests {
         let editor = AnnotationEditor::new(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 2,
                 end_line: 60,
             },
@@ -781,7 +781,7 @@ mod tests {
         let near_top = AnnotationEditor::new(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 3,
                 end_line: 5,
             },
@@ -808,7 +808,7 @@ mod tests {
         let (thread_id, _) = state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 20,
                 end_line: 20,
             },
@@ -849,7 +849,7 @@ mod tests {
         let nested_editor = AnnotationEditor::new(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 50,
                 end_line: 50,
             },
@@ -878,7 +878,7 @@ mod tests {
         let (top_id, _) = state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 3,
                 end_line: 3,
             },
@@ -887,7 +887,7 @@ mod tests {
         let (far_id, _) = state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 60,
                 end_line: 60,
             },
@@ -933,7 +933,7 @@ mod tests {
         state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 4,
                 end_line: 4,
             },
@@ -942,7 +942,7 @@ mod tests {
         state.add_thread(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 9,
                 end_line: 9,
             },

@@ -3,7 +3,7 @@ use ratatui::{
     widgets::{Clear, Paragraph},
 };
 
-use crate::diff::{DiffLine, DiffPanelFocus};
+use crate::diff::{DiffLine, DiffSide};
 use crate::review::{AnnotationTarget, Thread};
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
@@ -341,11 +341,11 @@ fn thread_rows(
 pub fn compute_target_index_ranges(
     slots: &[OverlaySlot],
     side_by_side: &[DiffLine],
-) -> Vec<(usize, usize, DiffPanelFocus)> {
+) -> Vec<(usize, usize, DiffSide)> {
     let mut ranges = Vec::new();
     for slot in slots {
         let AnnotationTarget::LineRange {
-            panel,
+            side,
             start_line,
             end_line,
         } = slot.target()
@@ -356,7 +356,7 @@ pub fn compute_target_index_ranges(
         let mut last_idx = None;
         for (idx, dl) in side_by_side.iter().enumerate() {
             if dl
-                .line_number(*panel)
+                .line_number(*side)
                 .is_some_and(|n| n >= *start_line && n <= *end_line)
             {
                 first_idx.get_or_insert(idx);
@@ -364,7 +364,7 @@ pub fn compute_target_index_ranges(
             }
         }
         if let (Some(first), Some(last)) = (first_idx, last_idx) {
-            ranges.push((first, last, *panel));
+            ranges.push((first, last, *side));
         }
     }
     ranges
@@ -372,11 +372,11 @@ pub fn compute_target_index_ranges(
 
 pub fn is_in_ann_range(
     sbs_idx: usize,
-    panel: Option<DiffPanelFocus>,
-    ranges: &[(usize, usize, DiffPanelFocus)],
+    side: Option<DiffSide>,
+    ranges: &[(usize, usize, DiffSide)],
 ) -> bool {
-    ranges.iter().any(|(first, last, ann_panel)| {
-        sbs_idx >= *first && sbs_idx <= *last && panel.is_none_or(|p| *ann_panel == p)
+    ranges.iter().any(|(first, last, ann_side)| {
+        sbs_idx >= *first && sbs_idx <= *last && side.is_none_or(|s| *ann_side == s)
     })
 }
 
@@ -610,7 +610,7 @@ mod tests {
         let long_line_thread = Thread::new(
             "src/app.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 1,
                 end_line: 1,
             },

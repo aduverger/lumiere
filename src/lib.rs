@@ -22,17 +22,18 @@ use clap::Parser;
 
 use crate::cli::{Cli, Commands, ReviewAction, ThreadAction};
 use crate::config::LumiereConfig;
-use crate::diff::DiffOptions;
+use crate::diff::DiffQuery;
 use crate::error::LumiereError;
 use crate::review::{cli as thread_cli, Workspace};
-use crate::vcs::VcsBackendType;
+use crate::ui::UiLaunchOptions;
+use crate::vcs::VcsKind;
 
 pub fn run() -> Result<(), LumiereError> {
     let cli = Cli::parse();
     let config = LumiereConfig::build(&cli)?;
 
     let cwd = std::env::current_dir()?;
-    let vcs_override = cli.vcs.map(VcsBackendType::from);
+    let vcs_override = cli.vcs;
 
     match cli.command {
         Commands::Diff {
@@ -50,14 +51,16 @@ pub fn run() -> Result<(), LumiereError> {
             agent_host,
             agent_target,
         } => {
-            let options = DiffOptions {
-                reference,
+            let options = UiLaunchOptions {
+                query: DiffQuery {
+                    reference,
+                    file_filter: file,
+                    stacked,
+                },
                 pr,
                 detect_pr,
-                file,
                 watch: watch || config.watch,
                 theme: theme.or(config.theme.clone()),
-                stacked,
                 focus,
                 origin,
                 show_sidebar: config.sidebar,
@@ -105,7 +108,7 @@ pub fn run() -> Result<(), LumiereError> {
 fn run_thread_action(
     action: ThreadAction,
     cwd: &std::path::Path,
-    vcs_override: Option<VcsBackendType>,
+    vcs_override: Option<VcsKind>,
 ) -> Result<String, LumiereError> {
     let output = match action {
         ThreadAction::List {
@@ -169,7 +172,7 @@ fn run_thread_action(
 fn repositories_at(
     cwd: &std::path::Path,
     repo: Option<&std::path::Path>,
-    vcs_override: Option<VcsBackendType>,
+    vcs_override: Option<VcsKind>,
 ) -> Result<Vec<thread_cli::ReviewRepository>, LumiereError> {
     thread_cli::repositories_at(repo.unwrap_or(cwd), vcs_override)
         .map_err(LumiereError::CommandError)
@@ -178,7 +181,7 @@ fn repositories_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::DiffPanelFocus;
+    use crate::diff::DiffSide;
     use crate::review::{
         current_review_target, AnnotationTarget, Comment, CommentState, ReviewStore, Thread,
     };
@@ -202,7 +205,7 @@ mod tests {
         let thread = Thread::new(
             "a.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 1,
                 end_line: 1,
             },
@@ -226,7 +229,7 @@ mod tests {
                 repo: Some(root.to_path_buf()),
                 author: Some(raw_author.to_string()),
             };
-            run_thread_action(reply, root, Some(VcsBackendType::Git)).unwrap();
+            run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
         }
 
         let review = store.load().unwrap();

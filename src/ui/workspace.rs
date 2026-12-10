@@ -4,9 +4,10 @@
 use std::fmt::Write;
 use std::path::{Path, PathBuf};
 
-use crate::diff::{load_lazy_file_diffs, DiffOptions};
+use crate::diff::{load_lazy_file_diffs, DiffQuery};
 use crate::review::{resolve_review_target, Workspace};
 use crate::ui::state::AppState;
+use crate::ui::UiLaunchOptions;
 use crate::vcs::{CommitReference, VcsBackend};
 
 struct ParkedRepository {
@@ -136,20 +137,22 @@ impl<'a> WorkspaceSession<'a> {
     pub fn switch_to(
         &mut self,
         index: usize,
-        options: &mut DiffOptions,
+        options: &mut UiLaunchOptions,
         state: &mut AppState,
     ) -> Result<&'a dyn VcsBackend, String> {
         if index == self.active {
             return self.workspace.backend(index);
         }
 
+        self.workspace.backend(index)?.refresh();
+
         let (backend, mut next_state, next_reference, next_stacked) =
             match self.parked_states[index].take() {
                 Some(mut parked) => {
                     let backend = self.workspace.backend(index)?;
-                    let check_options =
-                        repo_diff_options(options, parked.reference.clone(), parked.stacked);
-                    let next_target = resolve_review_target(Some(&check_options), None, backend);
+                    let check_query =
+                        repo_diff_query(&options.query, parked.reference.clone(), parked.stacked);
+                    let next_target = resolve_review_target(Some(&check_query), None, backend);
                     let target_changed = parked
                         .state
                         .review_target()
@@ -159,29 +162,30 @@ impl<'a> WorkspaceSession<'a> {
                     (backend, parked.state, parked.reference, parked.stacked)
                 }
                 None => {
-                    let initial_options =
-                        repo_diff_options(options, self.default_reference.clone(), false);
-                    let backend = self.workspace.reviewable_backend(index, &initial_options)?;
-                    let (file_diffs, diff_source) = load_lazy_file_diffs(&initial_options, backend);
+                    let initial_query =
+                        repo_diff_query(&options.query, self.default_reference.clone(), false);
+                    let backend = self.workspace.reviewable_backend(index, &initial_query)?;
+                    let (file_diffs, diff_source) = load_lazy_file_diffs(&initial_query, backend);
                     let mut review_state = AppState::for_repo_lazy(
-                        &initial_options,
+                        &initial_query,
+                        options.settings.clone(),
+                        options.show_sidebar,
                         file_diffs,
                         diff_source,
                         backend,
                         None,
                     );
-                    let review_target =
-                        resolve_review_target(Some(&initial_options), None, backend);
+                    let review_target = resolve_review_target(Some(&initial_query), None, backend);
                     review_state.attach_review_store(review_target, backend);
-                    (backend, review_state, initial_options.reference, false)
+                    (backend, review_state, initial_query.reference, false)
                 }
             };
         next_state.watching = state.watching;
         next_state.set_hunks_only(state.settings.hunks_only, 0);
         next_state.set_unviewed_only(state.unviewed_only);
 
-        let prev_reference = std::mem::replace(&mut options.reference, next_reference);
-        let prev_stacked = std::mem::replace(&mut options.stacked, next_stacked);
+        let prev_reference = std::mem::replace(&mut options.query.reference, next_reference);
+        let prev_stacked = std::mem::replace(&mut options.query.stacked, next_stacked);
         let prev_state = std::mem::replace(state, next_state);
         self.parked_states[self.active] = Some(ParkedRepository {
             state: prev_state,
@@ -207,18 +211,15 @@ impl<'a> WorkspaceSession<'a> {
     }
 }
 
-fn repo_diff_options(
-    base: &DiffOptions,
+fn repo_diff_query(
+    base: &DiffQuery,
     reference: Option<CommitReference>,
     stacked: bool,
-) -> DiffOptions {
-    DiffOptions {
+) -> DiffQuery {
+    DiffQuery {
         reference,
         stacked,
-        file: base.file.clone(),
-        show_sidebar: base.show_sidebar,
-        settings: base.settings.clone(),
-        ..DiffOptions::default()
+        file_filter: base.file_filter.clone(),
     }
 }
 
@@ -249,15 +250,18 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::diff::{DiffPanelFocus, FileDiff};
+    use crate::diff::{DiffSide, FileDiff};
     use crate::review::AnnotationTarget;
     use crate::vcs::test_utils::git;
     use crate::vcs::CommitReference;
 
-    fn options_for(reference: Option<CommitReference>) -> DiffOptions {
-        DiffOptions {
-            reference,
-            ..DiffOptions::default()
+    fn options_for(reference: Option<CommitReference>) -> UiLaunchOptions {
+        UiLaunchOptions {
+            query: DiffQuery {
+                reference,
+                ..DiffQuery::default()
+            },
+            ..UiLaunchOptions::default()
         }
     }
 
@@ -284,13 +288,21 @@ mod tests {
 
     fn open_session<'a>(
         workspace: &'a Workspace,
-        options: &DiffOptions,
+        options: &UiLaunchOptions,
     ) -> (WorkspaceSession<'a>, AppState) {
         let backend = workspace.backend(0).expect("backend");
-        let (file_diffs, diff_source) = load_lazy_file_diffs(options, backend);
-        let state = AppState::for_repo_lazy(options, file_diffs, diff_source, backend, None);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
+        let state = AppState::for_repo_lazy(
+            &options.query,
+            options.settings.clone(),
+            options.show_sidebar,
+            file_diffs,
+            diff_source,
+            backend,
+            None,
+        );
         (
-            WorkspaceSession::new(workspace, 0, options.reference.clone()),
+            WorkspaceSession::new(workspace, 0, options.query.reference.clone()),
             state,
         )
     }
@@ -299,7 +311,7 @@ mod tests {
         state.add_thread(
             filename.to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 1,
                 end_line: 1,
             },
@@ -355,7 +367,7 @@ mod tests {
         git(&api, &["checkout", "-b", "only-in-api"]);
         create_repository(root.path(), "web");
         let mut options = options_for(Some(CommitReference::RangeToWorkingTree {
-            from: "only-in-api".to_string(),
+            from: Some("only-in-api".to_string()),
         }));
         let workspace = Workspace::discover(root.path(), None).expect("workspace");
         let (mut session, mut state) = open_session(&workspace, &options);
@@ -412,14 +424,21 @@ mod tests {
 
         {
             let backend = workspace.backend(0).expect("api backend");
-            let (file_diffs, diff_source) = load_lazy_file_diffs(&options, backend);
-            let mut state =
-                AppState::for_repo_lazy(&options, file_diffs, diff_source, backend, None);
+            let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
+            let mut state = AppState::for_repo_lazy(
+                &options.query,
+                options.settings.clone(),
+                options.show_sidebar,
+                file_diffs,
+                diff_source,
+                backend,
+                None,
+            );
             state.attach_review_store(
-                resolve_review_target(Some(&options), None, backend),
+                resolve_review_target(Some(&options.query), None, backend),
                 backend,
             );
-            let mut session = WorkspaceSession::new(&workspace, 0, options.reference.clone());
+            let mut session = WorkspaceSession::new(&workspace, 0, options.query.reference.clone());
 
             state.set_files_viewed(&[0], true, Some(backend));
             annotate(&mut state, "api.txt", "workspace note");
@@ -436,11 +455,18 @@ mod tests {
 
         // Opening `api/` standalone later sees the exact same review created in workspace mode.
         let standalone_api = crate::vcs::GitBackend::new(&api_dir).expect("standalone api");
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, &standalone_api);
-        let mut standalone =
-            AppState::for_repo_lazy(&options, file_diffs, diff_source, &standalone_api, None);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, &standalone_api);
+        let mut standalone = AppState::for_repo_lazy(
+            &options.query,
+            options.settings.clone(),
+            options.show_sidebar,
+            file_diffs,
+            diff_source,
+            &standalone_api,
+            None,
+        );
         standalone.attach_review_store(
-            resolve_review_target(Some(&options), None, &standalone_api),
+            resolve_review_target(Some(&options.query), None, &standalone_api),
             &standalone_api,
         );
         assert!(standalone.viewed_files.contains(&0));
@@ -449,14 +475,21 @@ mod tests {
 
         // Reopening workspace also restores `web/`.
         let api_backend = workspace.backend(0).expect("api backend");
-        let (file_diffs, diff_source) = load_lazy_file_diffs(&options, api_backend);
-        let mut reopened =
-            AppState::for_repo_lazy(&options, file_diffs, diff_source, api_backend, None);
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, api_backend);
+        let mut reopened = AppState::for_repo_lazy(
+            &options.query,
+            options.settings.clone(),
+            options.show_sidebar,
+            file_diffs,
+            diff_source,
+            api_backend,
+            None,
+        );
         reopened.attach_review_store(
-            resolve_review_target(Some(&options), None, api_backend),
+            resolve_review_target(Some(&options.query), None, api_backend),
             api_backend,
         );
-        let mut session = WorkspaceSession::new(&workspace, 0, options.reference.clone());
+        let mut session = WorkspaceSession::new(&workspace, 0, options.query.reference.clone());
         session
             .switch_to(1, &mut options, &mut reopened)
             .expect("switch to web");
@@ -487,21 +520,21 @@ mod tests {
         let (mut session, mut state) = open_session(&workspace, &options);
 
         let api_ref = Some(CommitReference::RangeToWorkingTree {
-            from: "HEAD~1".to_string(),
+            from: Some("HEAD~1".to_string()),
         });
-        options.reference = api_ref.clone();
+        options.query.reference = api_ref.clone();
         state.set_diff_reference(api_ref.as_ref().map(ToString::to_string));
 
         session
             .switch_to(1, &mut options, &mut state)
             .expect("switch to web");
-        assert_eq!(options.reference, None);
+        assert_eq!(options.query.reference, None);
         assert_eq!(state.diff_reference, None);
 
         session
             .switch_to(0, &mut options, &mut state)
             .expect("switch back to api");
-        assert_eq!(options.reference, api_ref);
+        assert_eq!(options.query.reference, api_ref);
         assert_eq!(state.diff_reference.as_deref(), Some("HEAD~1..-"));
     }
 }

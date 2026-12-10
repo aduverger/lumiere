@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 use super::store::{current_review_target, Review, ReviewStore, ReviewTarget};
 use super::thread::{AnnotationTarget, Comment, Thread};
 use super::workspace::Workspace;
-use crate::vcs::{self, VcsBackendType};
+use crate::vcs::{self, VcsKind};
 
 pub struct ReviewRepository {
     name: String,
@@ -20,7 +20,7 @@ pub struct ReviewRepository {
 
 pub fn repositories_at(
     path: &Path,
-    vcs_override: Option<VcsBackendType>,
+    vcs_override: Option<VcsKind>,
 ) -> Result<Vec<ReviewRepository>, String> {
     if let Some(workspace) = Workspace::discover(path, vcs_override) {
         return Ok(workspace
@@ -121,10 +121,10 @@ fn thread_json(repository: &ReviewRepository, target: &ReviewTarget, thread: &Th
     let (side, start_line, end_line) = match &thread.target {
         AnnotationTarget::File => (Value::Null, Value::Null, Value::Null),
         AnnotationTarget::LineRange {
-            panel,
+            side,
             start_line,
             end_line,
-        } => (json!(panel), json!(start_line), json!(end_line)),
+        } => (json!(side), json!(start_line), json!(end_line)),
     };
     json!({
         "id": thread.id,
@@ -436,7 +436,7 @@ mod tests {
     use tempfile::TempDir;
 
     use super::*;
-    use crate::diff::DiffPanelFocus;
+    use crate::diff::DiffSide;
     use crate::review::{diff_fingerprint, CommentState, ViewedFileState, ViewedScope};
     use crate::vcs::test_utils::git;
     use crate::vcs::{GitBackend, VcsBackend};
@@ -463,7 +463,7 @@ mod tests {
         let thread = Thread::new(
             "src/api.rs".to_string(),
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 start_line: 2,
                 end_line: 2,
             },

@@ -10,12 +10,11 @@ use crate::diff::github::{mark_file_as_viewed_async, unmark_file_as_viewed_async
 use crate::diff::watcher::setup_watcher;
 use crate::diff::{
     hunk_comment_lines, hunk_lines_on, load_lazy_stacked_entry_diffs, resolve_stacked_entries,
-    DiffFullscreen, DiffLine, DiffPanelFocus,
+    DiffFullscreen, DiffLine, DiffSide,
 };
 use crate::review::agent::{AgentLink, AgentRequest, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
 use crate::search::global::GlobalSearchState;
-use crate::search::MatchPanel;
 use crate::ui::coordinates::{
     extract_selected_text, rect_contains, CursorPosition, PanelLayout, SelectionMode,
 };
@@ -45,31 +44,24 @@ fn lines_are_selected(state: &AppState) -> bool {
     state.selection.is_active() && !matches!(state.selection.mode, SelectionMode::None)
 }
 
-fn other_diff_panel(panel: DiffPanelFocus) -> DiffPanelFocus {
-    match panel {
-        DiffPanelFocus::Old => DiffPanelFocus::New,
-        DiffPanelFocus::New | DiffPanelFocus::None => DiffPanelFocus::Old,
-    }
+fn is_selectable_row(row: &DiffLine, side: DiffSide) -> bool {
+    row.hidden_lines == 0 && row.line_number(side).is_some()
 }
 
-fn is_selectable_row(row: &DiffLine, panel: DiffPanelFocus) -> bool {
-    row.hidden_lines == 0 && row.line_number(panel).is_some()
-}
-
-fn nearest_selectable_row(rows: &[DiffLine], panel: DiffPanelFocus, from: usize) -> Option<usize> {
+fn nearest_selectable_row(rows: &[DiffLine], side: DiffSide, from: usize) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
     let start = from.min(rows.len() - 1);
-    if is_selectable_row(&rows[start], panel) {
+    if is_selectable_row(&rows[start], side) {
         return Some(start);
     }
     for offset in 1..rows.len() {
-        if start + offset < rows.len() && is_selectable_row(&rows[start + offset], panel) {
+        if start + offset < rows.len() && is_selectable_row(&rows[start + offset], side) {
             return Some(start + offset);
         }
         if let Some(prev) = start.checked_sub(offset) {
-            if is_selectable_row(&rows[prev], panel) {
+            if is_selectable_row(&rows[prev], side) {
                 return Some(prev);
             }
         }
@@ -79,7 +71,7 @@ fn nearest_selectable_row(rows: &[DiffLine], panel: DiffPanelFocus, from: usize)
 
 fn step_selectable_row(
     rows: &[DiffLine],
-    panel: DiffPanelFocus,
+    side: DiffSide,
     current: usize,
     delta: isize,
 ) -> Option<usize> {
@@ -89,27 +81,27 @@ fn step_selectable_row(
     let len = rows.len();
     if delta.abs() == 1 {
         if delta > 0 {
-            ((current + 1)..len).find(|&i| is_selectable_row(&rows[i], panel))
+            ((current + 1)..len).find(|&i| is_selectable_row(&rows[i], side))
         } else {
             (0..current)
                 .rev()
-                .find(|&i| is_selectable_row(&rows[i], panel))
+                .find(|&i| is_selectable_row(&rows[i], side))
         }
     } else if delta > 0 {
         let target = current.saturating_add(delta as usize).min(len - 1);
         (target..len)
-            .find(|&i| is_selectable_row(&rows[i], panel))
+            .find(|&i| is_selectable_row(&rows[i], side))
             .or_else(|| {
                 ((current + 1)..=target)
                     .rev()
-                    .find(|&i| is_selectable_row(&rows[i], panel))
+                    .find(|&i| is_selectable_row(&rows[i], side))
             })
     } else {
         let target = current.saturating_sub(delta.unsigned_abs());
         (0..=target)
             .rev()
-            .find(|&i| is_selectable_row(&rows[i], panel))
-            .or_else(|| (target..current).find(|&i| is_selectable_row(&rows[i], panel)))
+            .find(|&i| is_selectable_row(&rows[i], side))
+            .or_else(|| (target..current).find(|&i| is_selectable_row(&rows[i], side)))
     }
 }
 
@@ -211,12 +203,12 @@ fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u16) {
 
 fn find_sbs_index_for_line(
     side_by_side: &[DiffLine],
-    panel: DiffPanelFocus,
+    side: DiffSide,
     line_num: usize,
 ) -> Option<usize> {
     side_by_side
         .iter()
-        .position(|dl| dl.line_number(panel) == Some(line_num))
+        .position(|dl| dl.line_number(side) == Some(line_num))
 }
 
 pub fn agent_picker(agent: &AgentLink) -> Modal {
@@ -251,20 +243,20 @@ pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarge
     let filename = state.file_diffs.get(state.current_file)?.filename.clone();
 
     if lines_are_selected(state) {
-        let panel = state.selection.panel;
+        let side = state.selection.side?;
         let sel_start = state.selection.anchor.line.min(state.selection.head.line);
         let sel_end = state.selection.anchor.line.max(state.selection.head.line);
 
         state.ensure_cache();
         let sbs = state.side_by_side_ref();
         let mut line_numbers = (sel_start..=sel_end)
-            .filter_map(|idx| sbs.get(idx).and_then(|dl| dl.line_number(panel)));
+            .filter_map(|idx| sbs.get(idx).and_then(|dl| dl.line_number(side)));
         let start_line = line_numbers.next()?;
         let end_line = line_numbers.next_back().unwrap_or(start_line);
         return Some((
             filename,
             AnnotationTarget::LineRange {
-                panel,
+                side,
                 start_line,
                 end_line,
             },
@@ -285,13 +277,13 @@ pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarge
 
     state.ensure_cache();
     let hunk_start = state.hunks_ref().get(hunk_index).copied().unwrap_or(0);
-    let (panel, start_line, end_line) =
+    let (side, start_line, end_line) =
         hunk_comment_lines(state.side_by_side_ref(), hunk_start, state.diff_fullscreen)
-            .unwrap_or((DiffPanelFocus::New, 1, 1));
+            .unwrap_or((DiffSide::New, 1, 1));
     Some((
         filename,
         AnnotationTarget::LineRange {
-            panel,
+            side,
             start_line,
             end_line,
         },
@@ -322,15 +314,15 @@ pub fn thread_at_cursor<'a>(
                 if let Some(thread) = state.thread_at(filename, target, true) {
                     return Some(thread);
                 }
-                let AnnotationTarget::LineRange { panel, .. } = target else {
+                let AnnotationTarget::LineRange { side, .. } = target else {
                     return None;
                 };
                 let hunk_start = *state.hunks_ref().get(*hunk_idx)?;
-                let other_side = other_diff_panel(*panel);
+                let other_side = side.other();
                 let (start_line, end_line) =
                     hunk_lines_on(state.side_by_side_ref(), hunk_start, other_side)?;
                 let other_side_of_hunk = AnnotationTarget::LineRange {
-                    panel: other_side,
+                    side: other_side,
                     start_line,
                     end_line,
                 };
@@ -364,10 +356,10 @@ pub fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
             state.scroll = 0;
         }
         AnnotationTarget::LineRange {
-            panel, start_line, ..
+            side, start_line, ..
         } => {
             if let Some(first_row) =
-                find_sbs_index_for_line(state.side_by_side_ref(), panel, start_line)
+                find_sbs_index_for_line(state.side_by_side_ref(), side, start_line)
             {
                 state.scroll = first_row as u16;
             }
@@ -697,7 +689,7 @@ impl App<'_> {
                 let watcher = self
                     .state
                     .watching
-                    .then(|| setup_watcher(self.backend.working_tree_root()))
+                    .then(|| setup_watcher(self.backend.watch_spec()))
                     .flatten();
                 self.state.watching = watcher.is_some();
                 (self.watch_handle, self.watch_rx) = watcher.unzip();
@@ -718,19 +710,15 @@ impl App<'_> {
         &mut self,
         file_index: usize,
         line_no: usize,
-        panel: MatchPanel,
+        side: DiffSide,
         term_size: Rect,
     ) {
         self.focus_file_in_sidebar(file_index, term_size.height);
-        let panel = match panel {
-            MatchPanel::Old => DiffPanelFocus::Old,
-            MatchPanel::New => DiffPanelFocus::New,
-        };
         self.state.ensure_cache();
-        let mut row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
+        let mut row = find_sbs_index_for_line(self.state.side_by_side_ref(), side, line_no);
         if row.is_none() && self.state.settings.hunks_only {
             self.state.set_hunks_only(false, 0);
-            row = find_sbs_index_for_line(self.state.side_by_side_ref(), panel, line_no);
+            row = find_sbs_index_for_line(self.state.side_by_side_ref(), side, line_no);
             self.set_notice("full file: the match is outside the hunks");
         }
         if let Some(target_row) = row {
@@ -861,9 +849,9 @@ impl App<'_> {
             ModalResult::JumpToLine {
                 file_index,
                 line_no,
-                panel,
+                side,
             } => {
-                self.jump_to_search_line(file_index, line_no, panel, term_size);
+                self.jump_to_search_line(file_index, line_no, side, term_size);
             }
             ModalResult::Selected(selected_index, _) => {
                 self.active_modal = None;
@@ -889,11 +877,15 @@ impl App<'_> {
         if new_index >= self.state.stacked_commits.len() {
             return false;
         }
+        self.backend.refresh();
         self.state.save_stacked_viewed_files();
         self.state.current_commit_index = new_index;
         if let Some(entry) = self.state.stacked_commits.get(new_index).cloned() {
-            let (file_diffs, diff_source) =
-                load_lazy_stacked_entry_diffs(&entry, &self.options.file, self.backend);
+            let (file_diffs, diff_source) = load_lazy_stacked_entry_diffs(
+                &entry,
+                self.options.query.file_filter.as_deref(),
+                self.backend,
+            );
             self.state
                 .reload_lazy(file_diffs, diff_source, None, self.backend);
             self.state.refresh_branch(self.backend);
@@ -928,19 +920,20 @@ impl App<'_> {
             self.set_notice("compare is unavailable in PR mode");
             return;
         }
+        self.backend.refresh();
         let branches = self.backend.list_branches().unwrap_or_default();
         let default_base = self.backend.default_base_branch();
         let commits = resolve_stacked_entries(
-            self.options.reference.as_ref(),
-            self.options.file.as_deref(),
+            self.options.query.reference.as_ref(),
+            self.options.query.file_filter.as_deref(),
             self.backend,
         )
         .unwrap_or_default();
         self.active_modal = Some(Modal::compare(CompareModalInput {
-            current_reference: self.options.reference.as_ref(),
+            current_reference: self.options.query.reference.as_ref(),
             stacked_mode: self.state.stacked_mode,
             current_commit_index: self.state.current_commit_index,
-            vcs_name: self.state.vcs_name,
+            working_copy_spec_label: self.backend.working_copy_spec_label(),
             branches,
             default_base,
             commits,
@@ -1109,9 +1102,11 @@ impl App<'_> {
         if !self.state.is_dragging || self.state.file_diffs.is_empty() {
             return;
         }
-        let panel = self.state.selection.panel;
+        let Some(side) = self.state.selection.side else {
+            return;
+        };
         let content_start_y = header_height + 1;
-        if panel == DiffPanelFocus::None || mouse.row < content_start_y {
+        if mouse.row < content_start_y {
             return;
         }
         let layout = PanelLayout::calculate(
@@ -1125,7 +1120,7 @@ impl App<'_> {
         let adjusted_y = self.state.adjust_for_overlay_gaps_clamped(content_y);
         let sbs_len = self.state.side_by_side_ref().len();
         let line = (self.state.scroll as usize + adjusted_y).min(sbs_len.saturating_sub(1));
-        let column = self.mouse_column_to_content(&layout, panel, mouse.column);
+        let column = self.mouse_column_to_content(&layout, side, mouse.column);
         self.state.extend_selection(CursorPosition { line, column });
     }
 
@@ -1270,14 +1265,9 @@ impl App<'_> {
         }
     }
 
-    fn mouse_column_to_content(
-        &self,
-        layout: &PanelLayout,
-        panel: DiffPanelFocus,
-        column: u16,
-    ) -> usize {
-        let rel_x = column.saturating_sub(layout.panel_x(panel));
-        let content_offset = layout.content_x_offset(panel);
+    fn mouse_column_to_content(&self, layout: &PanelLayout, side: DiffSide, column: u16) -> usize {
+        let rel_x = column.saturating_sub(layout.panel_x(side));
+        let content_offset = layout.content_x_offset(side);
         if rel_x >= content_offset {
             (rel_x - content_offset + self.state.h_scroll) as usize
         } else {
@@ -1351,9 +1341,9 @@ impl App<'_> {
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
             return;
         };
-        let (has_side, hidden_panel) = match target {
-            DiffFullscreen::NewOnly => (!diff.new_content.is_empty(), DiffPanelFocus::Old),
-            DiffFullscreen::OldOnly => (!diff.old_content.is_empty(), DiffPanelFocus::New),
+        let (has_side, hidden_side) = match target {
+            DiffFullscreen::NewOnly => (!diff.new_content.is_empty(), DiffSide::Old),
+            DiffFullscreen::OldOnly => (!diff.old_content.is_empty(), DiffSide::New),
             DiffFullscreen::None => return,
         };
         if !has_side {
@@ -1364,7 +1354,7 @@ impl App<'_> {
         } else {
             target
         };
-        if self.state.diff_fullscreen == target && self.state.selection.panel == hidden_panel {
+        if self.state.diff_fullscreen == target && self.state.selection.side == Some(hidden_side) {
             self.state.clear_selection();
         }
         self.state.mark_search_dirty();
@@ -1380,7 +1370,7 @@ impl App<'_> {
             self.watch_rx = None;
             return;
         }
-        if let Some((handle, rx)) = setup_watcher(self.backend.working_tree_root()) {
+        if let Some((handle, rx)) = setup_watcher(self.backend.watch_spec()) {
             self.watch_handle = Some(handle);
             self.watch_rx = Some(rx);
         } else {
@@ -1855,19 +1845,19 @@ impl App<'_> {
                 .copied()
                 .filter(|&row| viewport.is_row_visible(row, scroll))
                 .map(|row| {
-                    let panel = hunk_comment_lines(rows, row, self.state.diff_fullscreen)
-                        .map_or(DiffPanelFocus::New, |(p, _, _)| p);
-                    (panel, row)
+                    let side = hunk_comment_lines(rows, row, self.state.diff_fullscreen)
+                        .map_or(DiffSide::New, |(s, _, _)| s);
+                    (side, row)
                 }),
             Some(DiffFocus::Thread(thread_id)) => {
                 self.state
                     .thread_by_id(thread_id)
                     .and_then(|thread| match thread.target {
-                        AnnotationTarget::LineRange { panel, .. } => {
+                        AnnotationTarget::LineRange { side, .. } => {
                             let (start_row, _) = thread_row_span(rows, &thread.target)?;
                             viewport
                                 .is_row_visible(start_row, scroll)
-                                .then_some((panel, start_row))
+                                .then_some((side, start_row))
                         }
                         AnnotationTarget::File => None,
                     })
@@ -1875,10 +1865,10 @@ impl App<'_> {
             None => None,
         };
 
-        let default_panel = match effective_fullscreen {
-            DiffFullscreen::OldOnly => DiffPanelFocus::Old,
-            DiffFullscreen::NewOnly => DiffPanelFocus::New,
-            DiffFullscreen::None => preferred.map_or(DiffPanelFocus::New, |(panel, _)| panel),
+        let default_side = match effective_fullscreen {
+            DiffFullscreen::OldOnly => DiffSide::Old,
+            DiffFullscreen::NewOnly => DiffSide::New,
+            DiffFullscreen::None => preferred.map_or(DiffSide::New, |(side, _)| side),
         };
         let target_row = preferred.map_or_else(
             || {
@@ -1889,17 +1879,17 @@ impl App<'_> {
             |(_, row)| row,
         );
 
-        let picked = nearest_selectable_row(rows, default_panel, target_row)
-            .map(|row| (default_panel, row))
+        let picked = nearest_selectable_row(rows, default_side, target_row)
+            .map(|row| (default_side, row))
             .or_else(|| {
                 (effective_fullscreen == DiffFullscreen::None).then(|| {
-                    let other = other_diff_panel(default_panel);
+                    let other = default_side.other();
                     nearest_selectable_row(rows, other, target_row).map(|row| (other, row))
                 })?
             });
 
-        if let Some((panel, row)) = picked {
-            self.state.start_keyboard_line_select(panel, row);
+        if let Some((side, row)) = picked {
+            self.state.start_keyboard_line_select(side, row);
             self.scroll_to_line_select_row(row, term_size);
         }
     }
@@ -1923,33 +1913,35 @@ impl App<'_> {
         self.scroll_to_line_select_row(target_row, term_size);
     }
 
-    fn switch_line_select_panel(&mut self, target_panel: DiffPanelFocus, term_size: Rect) -> bool {
+    fn switch_line_select_panel(&mut self, target_side: DiffSide, term_size: Rect) -> bool {
         let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
             return false;
         };
         if diff.effective_fullscreen(self.state.diff_fullscreen) != DiffFullscreen::None {
             return false;
         }
-        if self.state.selection.panel == target_panel {
+        if self.state.selection.side == Some(target_side) {
             return false;
         }
         self.state.ensure_cache();
         let head_line = self.state.selection.head.line;
         let Some(row) =
-            nearest_selectable_row(self.state.side_by_side_ref(), target_panel, head_line)
+            nearest_selectable_row(self.state.side_by_side_ref(), target_side, head_line)
         else {
             return false;
         };
-        self.state.start_keyboard_line_select(target_panel, row);
+        self.state.start_keyboard_line_select(target_side, row);
         self.scroll_to_line_select_row(row, term_size);
         true
     }
 
     fn step_line_select(&mut self, delta: isize, extend_range: bool, term_size: Rect) {
-        let panel = self.state.selection.panel;
+        let Some(side) = self.state.selection.side else {
+            return;
+        };
         let head = self.state.selection.head.line;
         self.state.ensure_cache();
-        if let Some(target) = step_selectable_row(self.state.side_by_side_ref(), panel, head, delta)
+        if let Some(target) = step_selectable_row(self.state.side_by_side_ref(), side, head, delta)
         {
             self.move_line_select(target, extend_range, term_size);
         }
@@ -1965,13 +1957,15 @@ impl App<'_> {
     }
 
     fn jump_line_select_to_edge(&mut self, to_start: bool, term_size: Rect) {
-        let panel = self.state.selection.panel;
+        let Some(side) = self.state.selection.side else {
+            return;
+        };
         self.state.ensure_cache();
         let rows = self.state.side_by_side_ref();
         let target = if to_start {
-            rows.iter().position(|row| is_selectable_row(row, panel))
+            rows.iter().position(|row| is_selectable_row(row, side))
         } else {
-            rows.iter().rposition(|row| is_selectable_row(row, panel))
+            rows.iter().rposition(|row| is_selectable_row(row, side))
         };
         if let Some(row) = target {
             self.move_line_select(row, false, term_size);
@@ -2002,10 +1996,11 @@ impl App<'_> {
                 self.step_line_select(-1, true, term_size);
                 true
             }
-            KeyCode::Tab => {
-                let other = other_diff_panel(self.state.selection.panel);
-                self.switch_line_select_panel(other, term_size)
-            }
+            KeyCode::Tab => self
+                .state
+                .selection
+                .side
+                .is_some_and(|side| self.switch_line_select_panel(side.other(), term_size)),
             _ => false,
         }
     }
@@ -2067,8 +2062,8 @@ impl App<'_> {
                 self.jump_line_select_to_edge(false, term_size);
                 true
             }
-            Action::ScrollLeft => self.switch_line_select_panel(DiffPanelFocus::Old, term_size),
-            Action::ScrollRight => self.switch_line_select_panel(DiffPanelFocus::New, term_size),
+            Action::ScrollLeft => self.switch_line_select_panel(DiffSide::Old, term_size),
+            Action::ScrollRight => self.switch_line_select_panel(DiffSide::New, term_size),
             _ => false,
         }
     }
@@ -2400,27 +2395,27 @@ mod tests {
             assert_eq!(state.focused_hunk(), Some(0));
             target_at_cursor(&mut state).expect("target").1
         };
-        let lines = |panel, start_line, end_line| AnnotationTarget::LineRange {
-            panel,
+        let lines = |side, start_line, end_line| AnnotationTarget::LineRange {
+            side,
             start_line,
             end_line,
         };
 
         assert_eq!(
             hunk_target("keep\nkeep\na\nb\nc\nd\nend\n", "keep\nkeep\nA\nB\nend\n"),
-            lines(DiffPanelFocus::New, 3, 4)
+            lines(DiffSide::New, 3, 4)
         );
         assert_eq!(
             hunk_target("keep\nend\n", "keep\nnew 1\nnew 2\nend\n"),
-            lines(DiffPanelFocus::New, 2, 3)
+            lines(DiffSide::New, 2, 3)
         );
         assert_eq!(
             hunk_target("keep\ngone 1\ngone 2\nend\n", "keep\nend\n"),
-            lines(DiffPanelFocus::Old, 2, 3)
+            lines(DiffSide::Old, 2, 3)
         );
         assert_eq!(
             hunk_target("gone 1\ngone 2\n", ""),
-            lines(DiffPanelFocus::Old, 1, 2)
+            lines(DiffSide::Old, 1, 2)
         );
 
         let old_panel_target = |old_content: &str, new_content: &str| {
@@ -2430,11 +2425,11 @@ mod tests {
         };
         assert_eq!(
             old_panel_target("keep\nkeep\na\nb\nc\nd\nend\n", "keep\nkeep\nA\nB\nend\n"),
-            lines(DiffPanelFocus::Old, 3, 6)
+            lines(DiffSide::Old, 3, 6)
         );
         assert_eq!(
             old_panel_target("keep\nend\n", "keep\nnew 1\nnew 2\nend\n"),
-            lines(DiffPanelFocus::New, 2, 3)
+            lines(DiffSide::New, 2, 3)
         );
     }
 
@@ -2451,7 +2446,7 @@ mod tests {
         assert!(matches!(
             target,
             AnnotationTarget::LineRange {
-                panel: DiffPanelFocus::New,
+                side: DiffSide::New,
                 ..
             }
         ));
@@ -2542,7 +2537,7 @@ mod tests {
             None,
         );
         let on_line = |line: usize| AnnotationTarget::LineRange {
-            panel: DiffPanelFocus::New,
+            side: DiffSide::New,
             start_line: line,
             end_line: line,
         };
@@ -2551,7 +2546,7 @@ mod tests {
 
         assert!(show_thread(&mut state, &thread_id));
         let top_row = &state.side_by_side_ref()[state.scroll as usize];
-        assert_eq!(top_row.line_number(DiffPanelFocus::New), Some(30));
+        assert_eq!(top_row.line_number(DiffSide::New), Some(30));
         assert_eq!(state.diff_focus, Some(DiffFocus::Thread(thread_id)));
     }
 

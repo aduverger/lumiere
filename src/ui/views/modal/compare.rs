@@ -52,7 +52,7 @@ pub struct CompareModalInput<'a> {
     pub current_reference: Option<&'a CommitReference>,
     pub stacked_mode: bool,
     pub current_commit_index: usize,
-    pub vcs_name: &'static str,
+    pub working_copy_spec_label: &'static str,
     pub branches: Vec<BranchRef>,
     pub default_base: Option<String>,
     pub commits: Vec<StackedEntry>,
@@ -76,7 +76,7 @@ impl CompareModalState {
     pub fn new(input: CompareModalInput<'_>) -> Self {
         let presets = build_presets(
             input.current_reference,
-            input.vcs_name,
+            input.working_copy_spec_label,
             &input.branches,
             input.default_base.as_deref(),
         );
@@ -589,17 +589,13 @@ impl CompareModalState {
 
 fn build_presets(
     current_reference: Option<&CommitReference>,
-    vcs_name: &'static str,
+    working_copy_spec_label: &'static str,
     branches: &[BranchRef],
     default_base: Option<&str>,
 ) -> Vec<ComparePreset> {
     let mut presets = vec![ComparePreset {
         label: "Working tree".to_string(),
-        detail: if vcs_name == "jj" {
-            "@-..@".to_string()
-        } else {
-            "HEAD..-".to_string()
-        },
+        detail: working_copy_spec_label.to_string(),
         reference: None,
         is_active: current_reference.is_none(),
     }];
@@ -607,7 +603,7 @@ fn build_presets(
     let is_active_merge_base = |name: &str| {
         matches!(
             current_reference,
-            Some(CommitReference::MergeBaseToWorkingTree { from }) if from == name
+            Some(CommitReference::MergeBaseToWorkingTree { from }) if from.as_deref() == Some(name)
         )
     };
 
@@ -622,7 +618,7 @@ fn build_presets(
                 label: base.to_string(),
                 detail: "...-".to_string(),
                 reference: Some(CommitReference::MergeBaseToWorkingTree {
-                    from: base.to_string(),
+                    from: Some(base.to_string()),
                 }),
                 is_active: is_active_merge_base(base),
             });
@@ -637,7 +633,7 @@ fn build_presets(
             label: branch.name.clone(),
             detail: "...-".to_string(),
             reference: Some(CommitReference::MergeBaseToWorkingTree {
-                from: branch.name.clone(),
+                from: Some(branch.name.clone()),
             }),
             is_active: is_active_merge_base(&branch.name),
         });
