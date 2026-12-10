@@ -193,9 +193,12 @@ impl DiffPaneGeometry {
             return usize::MAX;
         }
         let code_x = (rel_x - prefix) as usize;
+        let offset = code_x
+            .saturating_sub(col_span.continuation_indent as usize)
+            .min(col_span.char_len as usize);
         col_span
             .col_start
-            .saturating_add(code_x.saturating_sub(col_span.continuation_indent as usize))
+            .saturating_add(offset)
             .saturating_add(h_scroll as usize)
     }
 

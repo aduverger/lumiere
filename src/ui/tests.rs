@@ -2652,8 +2652,8 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     git(p, &["init"]);
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
-    let old = "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda\nshort_second\nthird_line\n";
-    let new = "alpha beta gamma delta epsilon zeta eta theta iota kappa UPDATED\nshort_second_new\nthird_line\n";
+    let old = "alpha beta superlongwordthatwrapsbeforeitfits\nshort_second\nthird_line\n";
+    let new = "alpha beta superlongwordthatwrapsbeforeitfits\nshort_second_new\nthird_line\n";
     std::fs::write(p.join("wrap.rs"), old).unwrap();
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
@@ -2723,6 +2723,17 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     let drag = MouseEventKind::Drag(MouseButton::Left);
     let up = MouseEventKind::Up(MouseButton::Left);
 
+    // Trailing blank cells on word-wrapped row 0 clamp to row 0's end ("alpha beta"), not row 1.
+    let row0_right_x = new_inner.x + new_inner.width - 1;
+    send_mouse(&mut app, down, new_code_x, top_y);
+    send_mouse(&mut app, drag, row0_right_x, top_y);
+    send_mouse(&mut app, up, row0_right_x, top_y);
+    assert_eq!(
+        coordinates::extract_selected_text(&app.state.selection, app.state.side_by_side_ref())
+            .as_deref(),
+        Some("pha beta")
+    );
+
     send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
     assert_eq!(app.state.selection.side, Some(DiffSide::New));
     assert_eq!(app.state.selection.mode, SelectionMode::Character);
@@ -2733,6 +2744,7 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     let line1_y = top_y + line1_visual as u16;
     send_mouse(&mut app, drag, new_code_x, ann_y);
     assert_eq!(app.state.selection.head.line, 0);
+    assert_eq!(app.state.selection.head.column, usize::MAX);
     send_mouse(&mut app, drag, new_code_x, line1_y);
     assert_eq!(app.state.selection.head.line, 1);
     send_mouse(&mut app, up, new_code_x, line1_y);

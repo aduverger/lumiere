@@ -569,7 +569,11 @@ pub fn push_wrapped_diff_line(
     if chars.is_empty() {
         lines.push(Line::from(pad_line_bg(prefix_spans, target_width, bg)));
         if let Some(spans_out) = wrap_spans {
-            spans_out.push(VisualColumnSpan::default());
+            spans_out.push(VisualColumnSpan {
+                col_start: 0,
+                continuation_indent: 0,
+                char_len: 0,
+            });
         }
         return;
     }
@@ -607,6 +611,7 @@ pub fn push_wrapped_diff_line(
             spans_out.push(VisualColumnSpan {
                 col_start: start,
                 continuation_indent: if first { 0 } else { indent as u16 },
+                char_len: take.min(u16::MAX as usize) as u16,
             });
         }
 

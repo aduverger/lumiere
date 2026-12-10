@@ -10,18 +10,31 @@ pub struct ThreadHitRect {
 }
 
 /// Column mapping for one rendered visual row of a possibly wrapped diff line on one side.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VisualColumnSpan {
     /// Starting 0-based character column in the expanded line (`usize::MAX` for blank padding rows).
     pub col_start: usize,
     /// Leading visual indent spaces added on wrapped continuation rows (`0` on the first row).
     pub continuation_indent: u16,
+    /// Rendered source character count on this visual row (`u16::MAX` when unwrapped).
+    pub char_len: u16,
+}
+
+impl Default for VisualColumnSpan {
+    fn default() -> Self {
+        Self {
+            col_start: 0,
+            continuation_indent: 0,
+            char_len: u16::MAX,
+        }
+    }
 }
 
 impl VisualColumnSpan {
     pub const PADDING: Self = Self {
         col_start: usize::MAX,
         continuation_indent: 0,
+        char_len: 0,
     };
 }
 
@@ -101,7 +114,7 @@ impl FrameHitMap {
                     preceding_diff_row: Some(line_idx),
                 } => Some(DiffRowHit {
                     line_idx,
-                    col_span: VisualColumnSpan::default(),
+                    col_span: VisualColumnSpan::PADDING,
                 }),
                 VisualRow::NonDiff {
                     preceding_diff_row: None,
