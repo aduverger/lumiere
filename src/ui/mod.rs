@@ -2,7 +2,9 @@ pub mod coordinates;
 pub mod editor;
 pub mod input;
 pub mod keybindings;
+mod line_select;
 pub mod markdown;
+mod mouse;
 mod program_status;
 pub mod spinner;
 pub mod state;
@@ -41,21 +43,18 @@ use crate::diff::{
     DiffViewSettings, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
-use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, ReviewScope};
+use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, AgentTarget, ReviewScope};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
 use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::input::{
-    agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
-    inline_editor_for,
-};
 use crate::ui::keybindings::{Action, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
+use crate::ui::text::count_of;
 use crate::ui::views::{
     render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, OverlayCache,
-    ReviewStatus,
+    PickerKind, ReviewStatus,
 };
 use crate::ui::workspace::WorkspaceSession;
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
@@ -216,16 +215,76 @@ impl Default for UiLaunchOptions {
     }
 }
 
-pub enum Picker {
-    Repository,
-    Agent,
-    Quit,
-}
-
 pub enum LoopAction {
     Continue,
     Quit,
     OpenExternalEditor,
+}
+
+pub(crate) fn editor_words(editor: &str) -> Vec<String> {
+    shlex::split(editor)
+        .filter(|words| !words.is_empty())
+        .unwrap_or_else(|| vec![editor.to_string()])
+}
+
+pub(crate) fn inline_editor_for<'a>(
+    active_modal: Option<&Modal>,
+    annotation_editor: Option<&'a AnnotationEditor>,
+) -> Option<&'a AnnotationEditor> {
+    let thread_modal_open = active_modal.is_some_and(Modal::is_thread_view);
+    (!thread_modal_open).then_some(annotation_editor).flatten()
+}
+
+pub(crate) fn agent_picker(agent: &AgentLink) -> Modal {
+    agent_picker_with_selection(agent, None)
+}
+
+fn agent_picker_with_selection(agent: &AgentLink, highlighted: Option<&HighlightedAgent>) -> Modal {
+    let targets = agent.known_candidates();
+    let attached_selected = || {
+        targets
+            .iter()
+            .position(|target| Some(target.id.as_str()) == agent.attached_id())
+            .map_or(0, |index| index + 1)
+    };
+    let selected = match highlighted {
+        Some(HighlightedAgent::Auto) => 0,
+        Some(HighlightedAgent::Target(id)) => targets
+            .iter()
+            .position(|target| target.id == *id)
+            .map_or_else(attached_selected, |index| index + 1),
+        None => attached_selected(),
+    };
+    let mut items = vec!["none".to_string()];
+    items.extend(targets.iter().map(AgentTarget::picker_label));
+    Modal::select(PickerKind::Agent, "Agents", items, selected)
+}
+
+pub(crate) fn close_deleted_thread_modal(
+    state: &AppState,
+    active_modal: &mut Option<Modal>,
+    annotation_editor: &mut Option<AnnotationEditor>,
+) -> bool {
+    let Some(Modal {
+        content: ModalContent::ThreadView(view),
+    }) = active_modal.as_ref()
+    else {
+        return false;
+    };
+    if state.thread_by_id(&view.thread_id).is_some() {
+        return false;
+    }
+    let closed_id = view.thread_id.clone();
+    let reopen_tab = view.return_to_tab.filter(|_| !state.threads.is_empty());
+    *active_modal = reopen_tab.map(|tab| Modal::annotations(tab, None));
+    if annotation_editor
+        .as_ref()
+        .and_then(|e| e.thread_id.as_deref())
+        == Some(closed_id.as_str())
+    {
+        *annotation_editor = None;
+    }
+    true
 }
 
 pub struct App<'a> {
@@ -236,8 +295,7 @@ pub struct App<'a> {
     pub backend: &'a dyn VcsBackend,
     pub workspace_session: Option<WorkspaceSession<'a>>,
     pub active_modal: Option<Modal>,
-    pub open_picker: Option<Picker>,
-    pub annotation_editor: Option<AnnotationEditor<'static>>,
+    pub annotation_editor: Option<AnnotationEditor>,
     pub pending_watch_event: Option<WatchEvent>,
     pub pending_events: VecDeque<Event>,
     pub send_annotations_on_exit: bool,
@@ -327,7 +385,6 @@ impl<'a> App<'a> {
             backend,
             workspace_session,
             active_modal: None,
-            open_picker: None,
             annotation_editor: None,
             pending_watch_event: None,
             pending_events: VecDeque::new(),
@@ -408,11 +465,13 @@ impl<'a> App<'a> {
     }
 
     fn highlighted_agent_picker_target(&self) -> Option<HighlightedAgent> {
-        if !matches!(self.open_picker, Some(Picker::Agent)) {
-            return None;
-        }
         let Some(Modal {
-            content: ModalContent::Select { selected, .. },
+            content:
+                ModalContent::Select {
+                    kind: PickerKind::Agent,
+                    selected,
+                    ..
+                },
         }) = &self.active_modal
         else {
             return None;
@@ -431,12 +490,16 @@ impl<'a> App<'a> {
     }
 
     fn refresh_open_agent_picker(&mut self, highlighted: Option<&HighlightedAgent>) {
-        if matches!(self.open_picker, Some(Picker::Agent)) {
-            let target_ref = highlighted.map(|selection| match selection {
-                HighlightedAgent::Auto => None,
-                HighlightedAgent::Target(id) => Some(id.as_str()),
-            });
-            self.active_modal = Some(agent_picker_with_selection(&self.agent, target_ref));
+        if matches!(
+            &self.active_modal,
+            Some(Modal {
+                content: ModalContent::Select {
+                    kind: PickerKind::Agent,
+                    ..
+                },
+            })
+        ) {
+            self.active_modal = Some(agent_picker_with_selection(&self.agent, highlighted));
             self.dirty = true;
         }
     }
@@ -712,7 +775,7 @@ impl<'a> App<'a> {
                     self.state.diff_reference.as_deref(),
                     compare_key.as_deref(),
                 );
-                if let Some(ref modal) = self.active_modal {
+                if let Some(ref mut modal) = self.active_modal {
                     modal.render(
                         frame,
                         &self.state.file_diffs,
@@ -775,7 +838,7 @@ impl<'a> App<'a> {
                 &mut self.overlay_cache,
             );
 
-            if let Some(ref modal) = self.active_modal {
+            if let Some(ref mut modal) = self.active_modal {
                 modal.render(
                     frame,
                     &self.state.file_diffs,

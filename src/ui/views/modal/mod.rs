@@ -1,7 +1,11 @@
 pub mod compare;
 mod global_search;
+#[cfg(test)]
+mod tests;
 pub mod thread;
 pub mod threads_list;
+
+use std::borrow::Cow;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
@@ -18,12 +22,24 @@ use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
 use crate::ui::text::erase_word_backward;
-use crate::ui::theme;
+use crate::ui::theme::{self, Theme};
 
 pub use compare::{CompareModalInput, CompareModalState, CompareTab};
 pub use global_search::GlobalSearchModalState;
 pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickerKind {
+    Repository,
+    Agent,
+    Quit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConfirmAction {
+    ExportQueuedOnExit,
+}
 
 #[derive(Clone)]
 pub struct FilePickerItem {
@@ -39,10 +55,12 @@ pub enum ModalContent {
         message: String,
     },
     Confirm {
+        action: ConfirmAction,
         title: String,
         message: String,
     },
     Select {
+        kind: PickerKind,
         title: String,
         items: Vec<String>,
         selected: usize,
@@ -76,8 +94,11 @@ pub struct Modal {
 #[derive(Clone)]
 pub enum ModalResult {
     Dismissed,
-    Confirmed,
-    Selected(usize, String),
+    Confirmed(ConfirmAction),
+    Selected {
+        kind: PickerKind,
+        index: usize,
+    },
     FileSelected(usize),
     JumpToLine {
         file_index: usize,
@@ -158,6 +179,114 @@ pub(super) fn rounded_block(title: &str) -> Block<'static> {
         .style(Style::default().bg(t.ui.bg))
 }
 
+pub(super) struct TabBadge<'a> {
+    pub label: Cow<'a, str>,
+    pub active: bool,
+    pub accent: bool,
+}
+
+pub(super) fn render_tab_header(
+    frame: &mut Frame,
+    inner: Rect,
+    tabs: &[TabBadge<'_>],
+    t: &Theme,
+) -> Rect {
+    let chunks = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(inner);
+
+    let mut tab_spans: Vec<Span<'static>> = Vec::with_capacity(tabs.len() * 2);
+    for (idx, tab) in tabs.iter().enumerate() {
+        if idx > 0 {
+            tab_spans.push(Span::raw(" "));
+        }
+        let style = if tab.active {
+            Style::default()
+                .fg(t.ui.text_primary)
+                .bg(t.ui.selection_bg)
+                .bold()
+        } else if tab.accent {
+            Style::default().fg(t.ui.accent_muted)
+        } else {
+            Style::default().fg(t.ui.text_muted)
+        };
+        tab_spans.push(Span::styled(format!(" {} ", tab.label), style));
+    }
+    frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
+
+    let rule = Paragraph::new(Span::styled(
+        "─".repeat(inner.width as usize),
+        Style::default().fg(t.ui.border),
+    ));
+    frame.render_widget(rule, chunks[1]);
+
+    chunks[3]
+}
+
+pub(super) fn render_vertical_scrollbar(
+    frame: &mut Frame,
+    area: Rect,
+    content_len: usize,
+    visible_len: usize,
+    position: usize,
+    t: &Theme,
+) {
+    if content_len <= visible_len {
+        return;
+    }
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(Style::default().fg(t.ui.border))
+        .thumb_symbol("█")
+        .thumb_style(Style::default().fg(t.ui.text_muted));
+    let mut state = ScrollbarState::new(content_len.saturating_sub(visible_len)).position(position);
+    frame.render_stateful_widget(scrollbar, area, &mut state);
+}
+
+pub(super) struct QueryInputStyle<'a> {
+    pub prompt: &'a str,
+    pub placeholder: Option<&'a str>,
+    pub cursor: &'a str,
+    pub cursor_color: Color,
+}
+
+pub(super) fn render_query_input(
+    frame: &mut Frame,
+    area: Rect,
+    query: &str,
+    style: &QueryInputStyle<'_>,
+    t: &Theme,
+) {
+    let line = if query.is_empty() {
+        if let Some(placeholder) = style.placeholder {
+            Line::from(vec![
+                Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
+                Span::styled(placeholder, Style::default().fg(t.ui.text_muted)),
+            ])
+        } else {
+            Line::from(vec![
+                Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
+                Span::styled(style.cursor, Style::default().fg(style.cursor_color)),
+            ])
+        }
+    } else {
+        Line::from(vec![
+            Span::styled(style.prompt, Style::default().fg(t.ui.accent).bold()),
+            Span::styled(query, Style::default().fg(t.ui.text_primary)),
+            Span::styled(style.cursor, Style::default().fg(style.cursor_color)),
+        ])
+    };
+    frame.render_widget(Paragraph::new(line), area);
+}
+
 fn dim_backdrop(frame: &mut Frame, area: Rect) {
     let t = theme::get();
     let buf = frame.buffer_mut();
@@ -182,18 +311,29 @@ impl Modal {
         }
     }
 
-    pub fn confirm(title: impl Into<String>, message: impl Into<String>) -> Self {
+    pub fn confirm(
+        action: ConfirmAction,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) -> Self {
         Self {
             content: ModalContent::Confirm {
+                action,
                 title: title.into(),
                 message: message.into(),
             },
         }
     }
 
-    pub fn select(title: impl Into<String>, items: Vec<String>, selected: usize) -> Self {
+    pub fn select(
+        kind: PickerKind,
+        title: impl Into<String>,
+        items: Vec<String>,
+        selected: usize,
+    ) -> Self {
         Self {
             content: ModalContent::Select {
+                kind,
                 title: title.into(),
                 items,
                 selected,
@@ -291,7 +431,7 @@ impl Modal {
 
     pub fn editor_rect(&self) -> Option<Rect> {
         match &self.content {
-            ModalContent::ThreadView(view) => view.last_editor_rect.get(),
+            ModalContent::ThreadView(view) => view.last_editor_rect,
             _ => None,
         }
     }
@@ -364,7 +504,7 @@ impl Modal {
     }
 
     pub fn render(
-        &self,
+        &mut self,
         frame: &mut Frame,
         file_diffs: &[FileDiff],
         threads: &[Thread],
@@ -372,7 +512,7 @@ impl Modal {
     ) {
         let area = frame.area();
 
-        if let ModalContent::GlobalSearch { title, state } = &self.content {
+        if let ModalContent::GlobalSearch { title, state } = &mut self.content {
             frame.render_widget(Clear, area);
             state.render(frame, area, title, file_diffs);
             return;
@@ -387,17 +527,18 @@ impl Modal {
         dim_backdrop(frame, area);
         frame.render_widget(Clear, modal_area);
 
-        match &self.content {
+        match &mut self.content {
             ModalContent::Info { title, message } => {
                 render_info(frame, modal_area, title, message);
             }
-            ModalContent::Confirm { title, message } => {
+            ModalContent::Confirm { title, message, .. } => {
                 render_confirm(frame, modal_area, title, message);
             }
             ModalContent::Select {
                 title,
                 items,
                 selected,
+                ..
             } => {
                 render_select(frame, modal_area, title, items, *selected);
             }
@@ -433,10 +574,7 @@ impl Modal {
                 if let Some(thread) = threads.iter().find(|t| t.id == view.thread_id) {
                     view.render(frame, modal_area, thread, editor);
                 } else {
-                    view.last_max_scroll.set(0);
-                    view.last_visible_height.set(0);
-                    view.last_editor_rect.set(None);
-                    view.last_reply_box_rect.set(None);
+                    view.clear_layout_cache();
                 }
             }
             ModalContent::Compare(state) => state.render(frame, modal_area),
@@ -507,12 +645,15 @@ impl Modal {
             ModalContent::Info { .. } => {
                 (key.code == KeyCode::Enter).then_some(ModalResult::Dismissed)
             }
-            ModalContent::Confirm { .. } => {
-                (key.code == KeyCode::Enter).then_some(ModalResult::Confirmed)
+            ModalContent::Confirm { action, .. } => {
+                (key.code == KeyCode::Enter).then_some(ModalResult::Confirmed(*action))
             }
             ModalContent::Select {
-                items, selected, ..
-            } => handle_select_input(key, items, selected),
+                kind,
+                items,
+                selected,
+                ..
+            } => handle_select_input(key, *kind, items.len(), selected),
             ModalContent::KeyBindings {
                 sections,
                 active_tab,
@@ -536,12 +677,13 @@ impl Modal {
 
 fn handle_select_input(
     key: KeyEvent,
-    items: &[String],
+    kind: PickerKind,
+    item_count: usize,
     selected: &mut usize,
 ) -> Option<ModalResult> {
     match key.code {
         KeyCode::Down | KeyCode::Char('j') => {
-            if *selected < items.len().saturating_sub(1) {
+            if *selected < item_count.saturating_sub(1) {
                 *selected += 1;
             }
             None
@@ -550,11 +692,10 @@ fn handle_select_input(
             *selected = selected.saturating_sub(1);
             None
         }
-        KeyCode::Enter => {
-            let idx = *selected;
-            let value = items.get(idx).cloned().unwrap_or_default();
-            Some(ModalResult::Selected(idx, value))
-        }
+        KeyCode::Enter => Some(ModalResult::Selected {
+            kind,
+            index: *selected,
+        }),
         _ => None,
     }
 }
@@ -780,39 +921,16 @@ fn render_keybindings(
         return;
     }
 
-    let chunks = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(inner);
-    let (tab_area, top_rule, body_area) = (chunks[0], chunks[1], chunks[3]);
-
-    let mut tab_spans: Vec<Span<'static>> = Vec::with_capacity(sections.len() * 2);
-    for (i, section) in sections.iter().enumerate() {
-        if i > 0 {
-            tab_spans.push(Span::raw(" "));
-        }
-        let style = if i == active_tab {
-            Style::default()
-                .fg(t.ui.text_primary)
-                .bg(t.ui.selection_bg)
-                .bold()
-        } else {
-            Style::default().fg(t.ui.text_muted)
-        };
-        tab_spans.push(Span::styled(format!(" {} ", section.title), style));
-    }
-    frame.render_widget(Paragraph::new(Line::from(tab_spans)), tab_area);
-
-    let rule = Paragraph::new(Span::styled(
-        "─".repeat(inner.width as usize),
-        Style::default().fg(t.ui.border),
-    ));
-    frame.render_widget(rule, top_rule);
+    let tabs: Vec<TabBadge<'_>> = sections
+        .iter()
+        .enumerate()
+        .map(|(i, section)| TabBadge {
+            label: Cow::Borrowed(section.title),
+            active: i == active_tab,
+            accent: false,
+        })
+        .collect();
+    let body_area = render_tab_header(frame, inner, &tabs, t);
 
     let key_width = keybindings_key_width(sections);
     let lines: Vec<Line> = sections
@@ -836,7 +954,7 @@ fn render_keybindings(
         })
         .unwrap_or_default();
 
-    let content_height = lines.len() as u16;
+    let content_height = lines.len();
     let content_area = Rect::new(
         body_area.x,
         body_area.y,
@@ -845,20 +963,14 @@ fn render_keybindings(
     );
     frame.render_widget(Paragraph::new(lines).scroll((scroll, 0)), content_area);
 
-    let visible_height = body_area.height;
-    if content_height > visible_height {
-        let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-            .begin_symbol(None)
-            .end_symbol(None)
-            .track_symbol(Some("│"))
-            .track_style(Style::default().fg(t.ui.border))
-            .thumb_symbol("█")
-            .thumb_style(Style::default().fg(t.ui.text_muted));
-        let mut scrollbar_state =
-            ScrollbarState::new(content_height.saturating_sub(visible_height) as usize)
-                .position(scroll as usize);
-        frame.render_stateful_widget(scrollbar, body_area, &mut scrollbar_state);
-    }
+    render_vertical_scrollbar(
+        frame,
+        body_area,
+        content_height,
+        body_area.height as usize,
+        scroll as usize,
+        t,
+    );
 }
 
 fn render_file_picker(
@@ -884,12 +996,18 @@ fn render_file_picker(
         ])
         .split(inner);
 
-    let input_line = Line::from(vec![
-        Span::styled("> ", Style::default().fg(t.ui.accent).bold()),
-        Span::styled(query, Style::default().fg(t.ui.text_primary)),
-        Span::styled("_", Style::default().fg(t.ui.text_muted)),
-    ]);
-    frame.render_widget(Paragraph::new(input_line), chunks[0]);
+    render_query_input(
+        frame,
+        chunks[0],
+        query,
+        &QueryInputStyle {
+            prompt: "> ",
+            placeholder: None,
+            cursor: "_",
+            cursor_color: t.ui.text_muted,
+        },
+        t,
+    );
 
     let visible_count = chunks[2].height as usize;
     let scroll_offset = if selected >= visible_count {
@@ -969,813 +1087,4 @@ fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -
 
 fn calculate_keybindings_visible_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
     keybindings_modal_height(terminal_height, sections).saturating_sub(KEYBINDINGS_CHROME_ROWS + 2)
-}
-
-#[cfg(test)]
-mod tests {
-    use ratatui::backend::TestBackend;
-    use ratatui::Terminal;
-
-    use super::*;
-    use crate::diff::DiffSide;
-    use crate::review::{AnnotationTarget, Comment, CommentState};
-    use crate::ui::keybindings::KeyBind;
-
-    fn drawn_with_editor(
-        modal: &Modal,
-        threads: &[Thread],
-        editor: Option<&AnnotationEditor>,
-        columns: u16,
-        rows: u16,
-    ) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("terminal");
-        terminal
-            .draw(|frame| modal.render(frame, &[], threads, editor))
-            .expect("draw");
-        terminal
-            .backend()
-            .buffer()
-            .content
-            .iter()
-            .map(buffer::Cell::symbol)
-            .collect::<Vec<_>>()
-            .join("")
-    }
-
-    #[test]
-    fn test_the_help_shows_its_longest_row_in_full_when_the_terminal_has_room() {
-        let description = "Comment on the selection, the hunk or the file, or reply to a thread";
-        let sections = vec![
-            KeyBindSection {
-                title: "General",
-                bindings: vec![KeyBind {
-                    key: "q".to_string(),
-                    description: "Quit",
-                }],
-            },
-            KeyBindSection {
-                title: "Threads",
-                bindings: vec![
-                    KeyBind {
-                        key: "{ / } or opt+up/down".to_string(),
-                        description,
-                    },
-                    KeyBind {
-                        key: "i".to_string(),
-                        description: "Reply",
-                    },
-                ],
-            },
-        ];
-        let mut help = Modal::keybindings("Keybindings", sections, 0);
-        let general_screen = drawn_with_editor(&help, &[], None, 120, 20);
-        assert!(general_screen.contains("General"));
-        assert!(general_screen.contains("Threads"));
-        assert!(general_screen.contains("Quit"));
-        assert!(!general_screen.contains(description));
-
-        help.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20, &[]);
-        let threads_screen = drawn_with_editor(&help, &[], None, 120, 20);
-        assert!(threads_screen.contains(description));
-        assert!(!threads_screen.contains("Quit"));
-    }
-
-    #[test]
-    #[expect(
-        clippy::too_many_lines,
-        clippy::cognitive_complexity,
-        reason = "exercises j/k navigation across all modal variants"
-    )]
-    fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
-        let mut select = Modal::select("Pick", vec!["a".into(), "b".into(), "c".into()], 0);
-        select.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            20,
-            &[],
-        );
-        assert!(matches!(
-            select.content,
-            ModalContent::Select { selected: 1, .. }
-        ));
-        select.handle_input(
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
-            20,
-            &[],
-        );
-        assert!(matches!(
-            select.content,
-            ModalContent::Select { selected: 0, .. }
-        ));
-
-        let mut picker = Modal::file_picker(
-            "Find File",
-            vec![
-                FilePickerItem {
-                    name: "a_b.rs".into(),
-                    file_index: 0,
-                    status: FileStatus::Modified,
-                    viewed: false,
-                },
-                FilePickerItem {
-                    name: "b.rs".into(),
-                    file_index: 1,
-                    status: FileStatus::Modified,
-                    viewed: false,
-                },
-            ],
-        );
-        picker.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-            20,
-            &[],
-        );
-        assert!(matches!(
-            picker.content,
-            ModalContent::FilePicker { selected: 1, .. }
-        ));
-        picker.handle_input(
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            20,
-            &[],
-        );
-        assert!(matches!(
-            picker.content,
-            ModalContent::FilePicker { selected: 0, .. }
-        ));
-        picker.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-            20,
-            &[],
-        );
-        picker.handle_input(
-            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE),
-            20,
-            &[],
-        );
-        assert!(matches!(
-            picker.content,
-            ModalContent::FilePicker { selected: 0, .. }
-        ));
-        assert!(matches!(
-            picker.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
-            Some(ModalResult::FileSelected(1))
-        ));
-
-        let t1 = Thread::new(
-            "src/a.rs".into(),
-            AnnotationTarget::File,
-            None,
-            Comment::human("first".into(), CommentState::Sent),
-        );
-        let t2 = Thread::new(
-            "src/b.rs".into(),
-            AnnotationTarget::File,
-            None,
-            Comment::human("second".into(), CommentState::Sent),
-        );
-        let list_threads = vec![t1.clone(), t2.clone()];
-        let mut list = Modal::annotations(ThreadsTab::Open, None);
-        list.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            20,
-            &list_threads,
-        );
-        assert!(matches!(
-            &list.content,
-            ModalContent::Annotations(state) if state.selected_id.as_deref() == Some(t1.id.as_str())
-        ));
-        list.handle_input(
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
-            20,
-            &list_threads,
-        );
-        assert!(matches!(
-            &list.content,
-            ModalContent::Annotations(state) if state.selected_id.as_deref() == Some(t2.id.as_str())
-        ));
-
-        let mut gs_lines = String::new();
-        for n in 1..=40 {
-            use std::fmt::Write;
-            let _ = writeln!(gs_lines, "item {n}");
-        }
-        let gs = GlobalSearchModalState::new(
-            &[FileDiff::from_contents(
-                "a.rs".into(),
-                String::new(),
-                gs_lines,
-            )],
-            &DiffViewSettings::default(),
-        );
-        let mut search = Modal::global_search("Search", gs);
-        search.handle_input(
-            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
-            24,
-            &[],
-        );
-        search.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        );
-        assert!(matches!(
-            &search.content,
-            ModalContent::GlobalSearch { state, .. } if state.selected == 1
-        ));
-        search.handle_input(
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        );
-        assert!(matches!(
-            &search.content,
-            ModalContent::GlobalSearch { state, .. } if state.selected == 0
-        ));
-        search.handle_input(
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        );
-        let gs_half = match &search.content {
-            ModalContent::GlobalSearch { state, .. } => state.selected,
-            _ => unreachable!(),
-        };
-        search.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
-        search.handle_input(
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-            24,
-            &[],
-        );
-        let gs_full = match &search.content {
-            ModalContent::GlobalSearch { state, .. } => state.selected,
-            _ => unreachable!(),
-        };
-        assert!(
-            gs_full > gs_half,
-            "GlobalSearch PageDown ({gs_full}) should exceed Ctrl+d ({gs_half})"
-        );
-
-        let mut thread = Thread::new(
-            "src/app.rs".into(),
-            AnnotationTarget::File,
-            None,
-            Comment::human(
-                (1..=40)
-                    .map(|n| format!("row {n}"))
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-                CommentState::Sent,
-            ),
-        );
-        thread
-            .comments
-            .push(Comment::agent("end".into(), "pi".into()));
-        let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
-        drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            24,
-            &[],
-        );
-        let after_j = match &modal.content {
-            ModalContent::ThreadView(v) => v.scroll,
-            _ => unreachable!(),
-        };
-        assert_eq!(after_j, 1);
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('k'), KeyModifiers::NONE),
-            24,
-            &[],
-        );
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        );
-        let after_half = match &modal.content {
-            ModalContent::ThreadView(v) => v.scroll,
-            _ => unreachable!(),
-        };
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 24, &[]);
-        modal.handle_input(
-            KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE),
-            24,
-            &[],
-        );
-        let after_full = match &modal.content {
-            ModalContent::ThreadView(v) => v.scroll,
-            _ => unreachable!(),
-        };
-        assert!(
-            after_full > after_half,
-            "PageDown ({after_full}) should exceed Ctrl+d ({after_half})"
-        );
-    }
-
-    #[test]
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "exercises thread modal scrolling and editor docking lifecycle"
-    )]
-    fn test_thread_view_opens_at_bottom_scrolls_and_docks_editor() {
-        let anchor = (1..=10)
-            .map(|n| format!("let v{n} = {n};"))
-            .collect::<Vec<_>>()
-            .join("\n");
-        let mut thread = Thread::new(
-            "src/app.rs".to_string(),
-            AnnotationTarget::LineRange {
-                side: DiffSide::New,
-                start_line: 10,
-                end_line: 19,
-            },
-            Some(anchor),
-            Comment::human("comment-01 opening".to_string(), CommentState::Sent),
-        );
-        for i in 2..=8 {
-            thread.comments.push(Comment::agent(
-                format!("comment-{i:02} body line\nsecond line {i}"),
-                "pi".to_string(),
-            ));
-        }
-
-        let mut modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
-
-        let initial = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
-        assert!(initial.contains("src/app.rs:L10-19 [new] · 8 comments"));
-        assert!(initial.contains("comment-08 body line"));
-        assert!(!initial.contains("comment-01 opening"));
-        assert!(initial.contains("Reply... (i / enter)"));
-        assert!(modal.editor_rect().is_none());
-        let reply_rect = match &modal.content {
-            ModalContent::ThreadView(view) => view.last_reply_box_rect.get().expect("reply rect"),
-            _ => unreachable!(),
-        };
-        assert_eq!(
-            modal.thread_reply_hit(reply_rect.x + 2, reply_rect.y + 1),
-            Some(thread.id.as_str())
-        );
-        assert_eq!(modal.thread_reply_hit(0, 0), None);
-
-        modal.handle_input(KeyEvent::new(KeyCode::Home, KeyModifiers::NONE), 20, &[]);
-        let at_top = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
-        assert!(at_top.contains("let v1 = 1;"));
-        assert!(at_top.contains("let v8 = 8;"));
-        assert!(!at_top.contains("let v9 = 9;"));
-        assert!(at_top.contains("⋯ 2 more anchored lines"));
-
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('G'), KeyModifiers::NONE),
-            20,
-            &[],
-        );
-        let back_at_bottom = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
-        assert!(back_at_bottom.contains("comment-08 body line"));
-
-        let wheel_up = MouseEvent {
-            kind: MouseEventKind::ScrollUp,
-            column: 45,
-            row: 10,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(modal.handle_mouse(wheel_up, 90, 20));
-        let scrolled_up = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 20);
-        assert!(!scrolled_up.contains("second line 8"));
-
-        let press =
-            |m: &mut Modal, code| m.handle_input(KeyEvent::new(code, KeyModifiers::NONE), 20, &[]);
-        assert!(
-            matches!(press(&mut modal, KeyCode::Char('i')), Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id)
-        );
-        assert!(
-            matches!(press(&mut modal, KeyCode::Enter), Some(ModalResult::ThreadReply { ref thread_id }) if thread_id == &thread.id)
-        );
-        assert!(
-            matches!(press(&mut modal, KeyCode::Char('x')), Some(ModalResult::ThreadToggleResolved { ref thread_id }) if thread_id == &thread.id)
-        );
-        assert!(
-            matches!(press(&mut modal, KeyCode::Char('g')), Some(ModalResult::AnnotationJump { ref annotation_id }) if annotation_id == &thread.id)
-        );
-        assert!(matches!(
-            press(&mut modal, KeyCode::Esc),
-            Some(ModalResult::Dismissed)
-        ));
-
-        thread.comments.push(Comment::human(
-            "unsent draft text".to_string(),
-            CommentState::Draft,
-        ));
-        modal.pin_thread_to_bottom();
-        let live_reply = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
-        assert!(live_reply.contains("unsent draft text"));
-        assert!(live_reply.contains("Continue draft... (i / enter)"));
-
-        thread.comments.last_mut().unwrap().state = CommentState::Queued;
-        let queued_reply = drawn_with_editor(&modal, std::slice::from_ref(&thread), None, 90, 24);
-        assert!(queued_reply.contains("Edit queued comment... (i / enter)"));
-
-        let editor = AnnotationEditor::for_thread(&thread);
-        let with_editor =
-            drawn_with_editor(&modal, std::slice::from_ref(&thread), Some(&editor), 90, 24);
-        assert!(modal.editor_rect().is_some());
-        assert_eq!(
-            modal.thread_reply_hit(reply_rect.x + 2, reply_rect.y + 1),
-            None
-        );
-        assert!(with_editor.contains("Enter send"));
-        assert!(with_editor.contains("comment-08 body line"));
-        assert_eq!(with_editor.matches("unsent draft text").count(), 1);
-    }
-
-    #[test]
-    fn test_floating_modal_dims_backdrop_and_pads_thread_top() {
-        let t = theme::get();
-        let thread = Thread::new(
-            "src/app.rs".to_string(),
-            AnnotationTarget::File,
-            None,
-            Comment::human("hello".to_string(), CommentState::Sent),
-        );
-        let modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
-        let mut terminal = Terminal::new(TestBackend::new(80, 20)).expect("terminal");
-        terminal
-            .draw(|frame| {
-                let area = frame.area();
-                frame.render_widget(
-                    Paragraph::new("bg")
-                        .style(Style::default().fg(t.ui.added).bg(t.diff.added_bg).bold()),
-                    area,
-                );
-                modal.render(frame, &[], std::slice::from_ref(&thread), None);
-            })
-            .expect("draw");
-
-        let buf = terminal.backend().buffer();
-        let outside = buf.cell((0, 0)).unwrap();
-        assert_eq!(outside.fg, t.ui.text_muted);
-        assert_eq!(outside.bg, t.ui.bg);
-        assert_eq!(outside.modifier, Modifier::DIM);
-
-        let (modal_x, modal_y) = (0..20u16)
-            .find_map(|y| {
-                (0..80u16).find_map(|x| (buf.cell((x, y))?.symbol() == "╭").then_some((x, y)))
-            })
-            .expect("modal top-left border");
-        let modal_right = (modal_x..80u16)
-            .find(|&x| buf.cell((x, modal_y)).is_some_and(|c| c.symbol() == "╮"))
-            .expect("modal top-right border");
-        let top_pad_row = modal_y + 1;
-        for x in (modal_x + 1)..modal_right {
-            assert_eq!(buf.cell((x, top_pad_row)).unwrap().symbol(), " ");
-        }
-    }
-
-    #[test]
-    fn test_thread_modal_colors_status_badges_separates_comments_and_pads_horizontally() {
-        let t = theme::get();
-        let mut thread = Thread::new(
-            "src/app.rs".to_string(),
-            AnnotationTarget::File,
-            None,
-            Comment::human("first turn".to_string(), CommentState::Sent),
-        );
-        thread.outdated = true;
-        thread.resolved = true;
-        thread
-            .comments
-            .push(Comment::agent("second turn".to_string(), "pi".to_string()));
-
-        let modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
-        let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
-        terminal
-            .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-
-        let (modal_x, modal_y) = (0..20u16)
-            .find_map(|y| {
-                (0..90u16).find_map(|x| (buf.cell((x, y))?.symbol() == "╭").then_some((x, y)))
-            })
-            .expect("modal top-left");
-        let title_row: String = (0..90u16)
-            .map(|x| buf.cell((x, modal_y)).unwrap().symbol())
-            .collect();
-        let col_of = |needle: &str| {
-            let byte_offset = title_row.find(needle).expect("badge in title");
-            title_row[..byte_offset].chars().count() as u16
-        };
-        let outdated_x = col_of("outdated");
-        let resolved_x = col_of("resolved");
-        assert_eq!(buf.cell((outdated_x, modal_y)).unwrap().symbol(), "o");
-        assert_eq!(buf.cell((outdated_x, modal_y)).unwrap().fg, t.ui.modified);
-        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().symbol(), "r");
-        assert_eq!(buf.cell((resolved_x, modal_y)).unwrap().fg, t.ui.added);
-
-        let rows: Vec<String> = (0..20u16)
-            .map(|y| {
-                (0..90u16)
-                    .map(|x| buf.cell((x, y)).unwrap().symbol())
-                    .collect()
-            })
-            .collect();
-        let first_turn_y = rows
-            .iter()
-            .position(|row| row.contains("first turn"))
-            .expect("first turn row") as u16;
-        assert_eq!(buf.cell((modal_x + 1, first_turn_y)).unwrap().symbol(), " ");
-        assert_eq!(buf.cell((modal_x + 2, first_turn_y)).unwrap().symbol(), " ");
-        assert_eq!(buf.cell((modal_x + 3, first_turn_y)).unwrap().symbol(), "f");
-
-        let divider_y = first_turn_y + 1;
-        assert_eq!(buf.cell((modal_x + 3, divider_y)).unwrap().symbol(), "─");
-        assert_eq!(buf.cell((modal_x + 3, divider_y)).unwrap().fg, t.ui.border);
-
-        let mut narrow = Terminal::new(TestBackend::new(20, 12)).expect("narrow terminal");
-        narrow
-            .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
-            .expect("narrow draw");
-    }
-
-    fn sample_inbox_threads() -> Vec<Thread> {
-        let mut first = Thread::new(
-            "src/ui/mod.rs".to_string(),
-            AnnotationTarget::LineRange {
-                side: DiffSide::New,
-                start_line: 10,
-                end_line: 14,
-            },
-            Some("fn render_card()".to_string()),
-            Comment::human("Normalize unit conversion?".to_string(), CommentState::Sent),
-        );
-        first.created_at = 100;
-        first.comments[0].created_at = 100;
-        let mut reply = Comment::agent(
-            "Converted to MWh before summing.".to_string(),
-            "agy".to_string(),
-        );
-        reply.created_at = 300;
-        first.add_agent_reply(reply);
-
-        let mut second = Thread::new(
-            "src/diff/mod.rs".to_string(),
-            AnnotationTarget::LineRange {
-                side: DiffSide::Old,
-                start_line: 4,
-                end_line: 4,
-            },
-            Some("let stale = true;".to_string()),
-            Comment::human("Remove old flag".to_string(), CommentState::Sent),
-        );
-        second.created_at = 200;
-        second.comments[0].created_at = 200;
-
-        let mut resolved = Thread::new(
-            "a/b/c/manufacturing.py".to_string(),
-            AnnotationTarget::File,
-            None,
-            Comment::human("Done item".to_string(), CommentState::Sent),
-        );
-        resolved.resolved = true;
-
-        vec![second, first, resolved]
-    }
-
-    #[test]
-    fn test_threads_inbox_renders_two_line_cards_disambiguated_paths_and_harness_colors() {
-        let t = theme::get();
-        let threads = sample_inbox_threads();
-        let modal = Modal::annotations(ThreadsTab::Open, None);
-        let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
-        terminal
-            .draw(|frame| modal.render(frame, &[], &threads, None))
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-        let screen: String = buf.content.iter().map(buffer::Cell::symbol).collect();
-
-        assert!(screen.contains("Open (2)"));
-        assert!(screen.contains("Unread (1)"));
-        assert!(screen.contains("Resolved (1)"));
-        assert!(screen.contains("Normalize unit conversion?"));
-        assert!(screen.contains("ui/mod.rs:L10-14"));
-        assert!(!screen.contains("[new]"));
-        assert!(screen.contains("2 msgs"));
-        assert!(screen.contains("agy: Converted to MWh"));
-        assert!(screen.contains("diff/mod.rs:L4 [old]"));
-        assert!(screen.contains("let stale = true;"));
-
-        let (sel_x, sel_y) = (0..20u16)
-            .find_map(|y| {
-                (0..100u16).find_map(|x| (buf.cell((x, y))?.symbol() == "▌").then_some((x, y)))
-            })
-            .expect("selected card accent bar");
-        let bar = buf.cell((sel_x, sel_y)).unwrap();
-        assert_eq!(bar.fg, t.ui.accent);
-        assert_eq!(bar.bg, t.ui.selection_bg);
-        assert_eq!(buf.cell((sel_x - 1, sel_y)).unwrap().symbol(), " ");
-        let dot = buf.cell((sel_x + 1, sel_y)).unwrap();
-        assert_eq!(dot.symbol(), "●");
-        assert_eq!(dot.fg, t.ui.accent);
-
-        assert_eq!(buf.cell((sel_x, sel_y - 1)).unwrap().symbol(), " ");
-        let open_tab_cell = buf.cell((sel_x + 1, sel_y - 3)).unwrap();
-        assert_eq!(open_tab_cell.symbol(), "O");
-        assert_eq!(open_tab_cell.fg, t.ui.text_primary);
-        assert_eq!(open_tab_cell.bg, t.ui.selection_bg);
-
-        let bottom_row: String = (0..100u16)
-            .map(|x| buf.cell((x, sel_y + 1)).unwrap().symbol())
-            .collect();
-        let agy_col = bottom_row[..bottom_row.find("agy").expect("agent label")]
-            .chars()
-            .count() as u16;
-        assert_eq!(
-            buf.cell((agy_col, sel_y + 1)).unwrap().fg,
-            t.agent_color("agy")
-        );
-    }
-
-    #[test]
-    fn test_threads_inbox_tab_filtering_switches_between_unread_and_resolved() {
-        let threads = sample_inbox_threads();
-        let mut modal = Modal::annotations(ThreadsTab::Open, None);
-
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE),
-            20,
-            &threads,
-        );
-        let unread_screen = drawn_with_editor(&modal, &threads, None, 100, 20);
-        assert!(unread_screen.contains("Normalize unit conversion?"));
-        assert!(!unread_screen.contains("Remove old flag"));
-
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
-            20,
-            &threads,
-        );
-        let resolved_screen = drawn_with_editor(&modal, &threads, None, 100, 20);
-        assert!(resolved_screen.contains("Done item"));
-        assert!(resolved_screen.contains("manufacturing.py [file]"));
-        assert!(!resolved_screen.contains("a/b/c/"));
-    }
-
-    #[test]
-    fn test_threads_inbox_mouse_scroll_persists_and_draft_does_not_mask_newer_reply() {
-        let mut threads: Vec<Thread> = (0..6)
-            .map(|i| {
-                let mut t = Thread::new(
-                    format!("src/f{i}.rs"),
-                    AnnotationTarget::File,
-                    None,
-                    Comment::human(format!("Topic {i:02}"), CommentState::Sent),
-                );
-                t.created_at = 100 + i as u64;
-                t.comments[0].created_at = 100 + i as u64;
-                t
-            })
-            .collect();
-
-        // Thread 5 has an older trailing draft and a newer unread agent reply inserted before it.
-        let mut draft = Comment::human("wip draft".to_string(), CommentState::Draft);
-        draft.created_at = 200;
-        threads[5].comments.push(draft);
-        let mut reply = Comment::agent("fresh answer".to_string(), "pi".to_string());
-        reply.created_at = 500;
-        threads[5].add_agent_reply(reply);
-
-        let mut modal = Modal::annotations(ThreadsTab::Open, None);
-        let initial = drawn_with_editor(&modal, &threads, None, 100, 14);
-        assert!(initial.contains("Topic 05"));
-        assert!(initial.contains("pi: fresh answer"));
-        assert!(!initial.contains("you: wip draft"));
-        assert!(!initial.contains("Topic 00"));
-
-        let wheel = |kind| MouseEvent {
-            kind,
-            column: 50,
-            row: 7,
-            modifiers: KeyModifiers::NONE,
-        };
-        for _ in 0..4 {
-            assert!(modal.handle_mouse(wheel(MouseEventKind::ScrollDown), 100, 14));
-        }
-        let scrolled = drawn_with_editor(&modal, &threads, None, 100, 14);
-        assert!(scrolled.contains("Topic 00"));
-        assert!(!scrolled.contains("Topic 05"));
-
-        // Keyboard navigation resumes following selection back into view.
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
-            14,
-            &threads,
-        );
-        let after_key = drawn_with_editor(&modal, &threads, None, 100, 14);
-        assert!(after_key.contains("Topic 04"));
-    }
-
-    fn long_preview_thread(
-        line: usize,
-        created_at: u64,
-        outdated: bool,
-        title: &str,
-        reply_body: &str,
-        reply_at: u64,
-    ) -> Thread {
-        let mut thread = Thread::new(
-            "src/concrete.py".to_string(),
-            AnnotationTarget::LineRange {
-                side: DiffSide::New,
-                start_line: line,
-                end_line: line,
-            },
-            None,
-            Comment::human(title.to_string(), CommentState::Sent),
-        );
-        thread.created_at = created_at;
-        thread.comments[0].created_at = created_at;
-        thread.outdated = outdated;
-        let mut reply = Comment::agent(reply_body.to_string(), "agy".to_string());
-        reply.created_at = reply_at;
-        thread.add_agent_reply(reply);
-        thread
-    }
-
-    #[test]
-    fn test_threads_inbox_caps_titles_aligns_bottom_margin_and_strips_markdown() {
-        let threads = vec![
-            long_preview_thread(
-                33,
-                200,
-                true,
-                "**First** I thought these 3 sub-categories were already defined somewhere as they are the only ones",
-                "In EMI-2874, generic `\"crane\"` scenario forms are hardcoded per element and should remain explicit.",
-                400,
-            ),
-            long_preview_thread(
-                71,
-                100,
-                false,
-                "Why do we need a `\"crane\"` default here when every caller already provides an explicit fallback value?",
-                "We need the `\"crane\"` default for two distinct backwards-compatibility reasons across legacy payloads.",
-                300,
-            ),
-        ];
-
-        let modal = Modal::annotations(ThreadsTab::Open, None);
-        let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
-        terminal
-            .draw(|frame| modal.render(frame, &[], &threads, None))
-            .expect("draw");
-        let buf = terminal.backend().buffer();
-        let rows: Vec<String> = (0..20u16)
-            .map(|y| {
-                (0..120u16)
-                    .map(|x| buf.cell((x, y)).unwrap().symbol())
-                    .collect()
-            })
-            .collect();
-
-        let first_title_y = rows
-            .iter()
-            .position(|row| row.contains("First I thought these 3 sub-categories"))
-            .expect("first card title row");
-        let second_title_y = rows
-            .iter()
-            .position(|row| row.contains("Why do we need a \"crane\" default"))
-            .expect("second card title row");
-
-        let screen = rows.join("\n");
-        assert!(!screen.contains("**First**"));
-        assert!(!screen.contains("`\"crane\"`"));
-
-        let first_top = &rows[first_title_y];
-        let first_ellipsis_x = first_top.chars().position(|c| c == '…').expect("title cap");
-        let outdated_x = first_top[..first_top.find("outdated").expect("outdated tag")]
-            .chars()
-            .count();
-
-        let second_ellipsis_x = rows[second_title_y]
-            .chars()
-            .position(|c| c == '…')
-            .expect("second title cap");
-        assert_eq!(first_ellipsis_x, second_ellipsis_x);
-
-        let first_bottom_ellipsis_x = rows[first_title_y + 1]
-            .chars()
-            .position(|c| c == '…')
-            .expect("first bottom ellipsis");
-        let second_bottom_ellipsis_x = rows[second_title_y + 1]
-            .chars()
-            .position(|c| c == '…')
-            .expect("second bottom ellipsis");
-        assert_eq!(first_bottom_ellipsis_x, second_bottom_ellipsis_x);
-        assert!(first_ellipsis_x < first_bottom_ellipsis_x);
-        assert!(first_bottom_ellipsis_x + 3 < outdated_x);
-
-        let mut narrow = Terminal::new(TestBackend::new(44, 16)).expect("narrow terminal");
-        narrow
-            .draw(|frame| modal.render(frame, &[], &threads, None))
-            .expect("narrow draw");
-    }
 }

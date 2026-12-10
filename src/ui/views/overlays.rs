@@ -63,7 +63,7 @@ pub enum OverlaySlot<'c, 'a, 'e> {
         rows: &'c [Line<'static>],
         focused: bool,
     },
-    Editor(&'e AnnotationEditor<'e>),
+    Editor(&'e AnnotationEditor),
 }
 
 impl OverlaySlot<'_, '_, '_> {
@@ -172,7 +172,7 @@ impl OverlayCache {
     pub fn build_file_slots<'c, 'a, 'e>(
         &'c mut self,
         threads: &'a [Thread],
-        editor: Option<&'e AnnotationEditor<'e>>,
+        editor: Option<&'e AnnotationEditor>,
         ctx: &FileOverlayCtx<'_>,
         width_for: &dyn Fn(&AnnotationTarget) -> u16,
     ) -> FileOverlaySlots<'c, 'a, 'e> {
@@ -221,7 +221,7 @@ impl OverlayCache {
     fn refresh_file_entries(
         &mut self,
         threads: &[Thread],
-        editor: Option<&AnnotationEditor<'_>>,
+        editor: Option<&AnnotationEditor>,
         ctx: &FileOverlayCtx<'_>,
         open_file_threads: usize,
         width_for: &dyn Fn(&AnnotationTarget) -> u16,
@@ -281,7 +281,7 @@ impl OverlayCache {
     fn collect_level_slots<'c, 'a, 'e>(
         &'c self,
         threads: &'a [Thread],
-        editor: Option<&'e AnnotationEditor<'e>>,
+        editor: Option<&'e AnnotationEditor>,
         ctx: &FileOverlayCtx<'_>,
         file_level: bool,
     ) -> Vec<OverlaySlot<'c, 'a, 'e>> {

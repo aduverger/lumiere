@@ -1,4 +1,3 @@
-use std::cell::RefCell;
 use std::collections::HashMap;
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
@@ -14,7 +13,7 @@ use crate::diff::{
 use crate::search::global::{GlobalSearchEntry, GlobalSearchIndex, ScoredResult};
 use crate::ui::text::{erase_word_backward, expand_tabs_in_spans};
 use crate::ui::theme::{self, Theme, ThemeMode};
-use crate::ui::views::modal::ModalResult;
+use crate::ui::views::modal::{render_query_input, ModalResult, QueryInputStyle};
 
 pub struct GlobalSearchModalState {
     index: GlobalSearchIndex,
@@ -26,8 +25,8 @@ pub struct GlobalSearchModalState {
     preview_scroll_y: i32,
     preview_scroll_x: usize,
     tab_width: usize,
-    sbs_cache: RefCell<HashMap<usize, Vec<DiffLine>>>,
-    highlighter_cache: RefCell<HashMap<(usize, DiffSide), FileHighlighter>>,
+    sbs_cache: HashMap<usize, Vec<DiffLine>>,
+    highlighter_cache: HashMap<(usize, DiffSide), FileHighlighter>,
 }
 
 impl GlobalSearchModalState {
@@ -42,16 +41,16 @@ impl GlobalSearchModalState {
             preview_scroll_y: 0,
             preview_scroll_x: 0,
             tab_width: settings.tab_width,
-            sbs_cache: RefCell::new(HashMap::new()),
-            highlighter_cache: RefCell::new(HashMap::new()),
+            sbs_cache: HashMap::new(),
+            highlighter_cache: HashMap::new(),
         }
     }
 
     pub fn rebuild(&mut self, file_diffs: &[FileDiff], tab_width: usize) {
         self.index = GlobalSearchIndex::build(file_diffs, tab_width);
         self.tab_width = tab_width;
-        self.sbs_cache.borrow_mut().clear();
-        self.highlighter_cache.borrow_mut().clear();
+        self.sbs_cache.clear();
+        self.highlighter_cache.clear();
         self.refilter();
     }
 
@@ -87,53 +86,13 @@ impl GlobalSearchModalState {
         }
     }
 
-    fn with_sbs<R>(
-        &self,
-        file_index: usize,
-        file_diffs: &[FileDiff],
-        f: impl FnOnce(&[DiffLine]) -> R,
-    ) -> R {
-        if !self.sbs_cache.borrow().contains_key(&file_index) {
-            if let Some(file) = file_diffs.get(file_index) {
-                let sbs =
-                    compute_side_by_side(&file.old_content, &file.new_content, self.tab_width);
-                self.sbs_cache.borrow_mut().insert(file_index, sbs);
-            }
+    fn ensure_sbs(&mut self, file_index: usize, file_diffs: &[FileDiff]) {
+        if let Some(file) = file_diffs.get(file_index) {
+            let tab_width = self.tab_width;
+            self.sbs_cache.entry(file_index).or_insert_with(|| {
+                compute_side_by_side(&file.old_content, &file.new_content, tab_width)
+            });
         }
-        let cache = self.sbs_cache.borrow();
-        f(cache.get(&file_index).map_or(&[], Vec::as_slice))
-    }
-
-    fn highlighted_spans(
-        &self,
-        file_index: usize,
-        side: DiffSide,
-        line_no: usize,
-        file_diffs: &[FileDiff],
-        row_bg: Color,
-        t: &Theme,
-    ) -> Vec<Span<'static>> {
-        let key = (file_index, side);
-        if !self.highlighter_cache.borrow().contains_key(&key) {
-            let Some(file) = file_diffs.get(file_index) else {
-                return Vec::new();
-            };
-            let content = match side {
-                DiffSide::Old => &file.old_content,
-                DiffSide::New => &file.new_content,
-            };
-            let highlighter = if too_large_to_parse(&file.old_content, &file.new_content) {
-                FileHighlighter::default()
-            } else {
-                FileHighlighter::new(content, &file.filename)
-            };
-            self.highlighter_cache.borrow_mut().insert(key, highlighter);
-        }
-        let cache = self.highlighter_cache.borrow();
-        cache.get(&key).map_or_else(Vec::new, |h| {
-            t.syntax
-                .render_line_spans(h.line_tokens(line_no), Some(row_bg))
-        })
     }
 
     fn push_char(&mut self, c: char) {
@@ -358,7 +317,7 @@ impl GlobalSearchModalState {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect, title: &str, file_diffs: &[FileDiff]) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect, title: &str, file_diffs: &[FileDiff]) {
         let t = theme::get();
         let cols = Layout::default()
             .direction(Direction::Horizontal)
@@ -391,12 +350,18 @@ impl GlobalSearchModalState {
             ])
             .split(results_inner);
 
-        let prompt_line = Line::from(vec![
-            Span::styled("❯ ", Style::default().fg(t.ui.accent).bold()),
-            Span::styled(&self.query, Style::default().fg(t.ui.text_primary)),
-            Span::styled("█", Style::default().fg(t.ui.accent)),
-        ]);
-        frame.render_widget(Paragraph::new(prompt_line), left_rows[0]);
+        render_query_input(
+            frame,
+            left_rows[0],
+            &self.query,
+            &QueryInputStyle {
+                prompt: "❯ ",
+                placeholder: None,
+                cursor: "█",
+                cursor_color: t.ui.accent,
+            },
+            t,
+        );
 
         let sep = "─".repeat(left_rows[1].width as usize);
         frame.render_widget(
@@ -564,7 +529,8 @@ struct PreviewRowMeta {
 
 fn collect_preview_rows(
     sbs: &[DiffLine],
-    entry: &GlobalSearchEntry,
+    match_sbs_idx: usize,
+    match_side: DiffSide,
 ) -> (Vec<PreviewRowMeta>, Option<usize>) {
     let mut metas: Vec<PreviewRowMeta> = Vec::with_capacity(sbs.len() + sbs.len() / 4);
     let mut pending: Vec<PreviewRowMeta> = Vec::new();
@@ -579,9 +545,9 @@ fn collect_preview_rows(
         };
 
     for (sbs_idx, sbs_line) in sbs.iter().enumerate() {
-        let is_match_row = sbs_idx == entry.sbs_line_index;
-        let old_cursor = is_match_row && entry.side == DiffSide::Old;
-        let new_cursor = is_match_row && entry.side == DiffSide::New;
+        let is_match_row = sbs_idx == match_sbs_idx;
+        let old_cursor = is_match_row && match_side == DiffSide::Old;
+        let new_cursor = is_match_row && match_side == DiffSide::New;
         match sbs_line.change_type {
             ChangeType::Equal => {
                 for p in pending.drain(..) {
@@ -649,10 +615,37 @@ fn collect_preview_rows(
     (metas, cursor_idx)
 }
 
+fn highlighted_spans(
+    cache: &mut HashMap<(usize, DiffSide), FileHighlighter>,
+    file_index: usize,
+    side: DiffSide,
+    line_no: usize,
+    file_diffs: &[FileDiff],
+    row_bg: Color,
+    t: &Theme,
+) -> Vec<Span<'static>> {
+    let Some(file) = file_diffs.get(file_index) else {
+        return Vec::new();
+    };
+    let highlighter = cache.entry((file_index, side)).or_insert_with(|| {
+        let content = match side {
+            DiffSide::Old => &file.old_content,
+            DiffSide::New => &file.new_content,
+        };
+        if too_large_to_parse(&file.old_content, &file.new_content) {
+            FileHighlighter::default()
+        } else {
+            FileHighlighter::new(content, &file.filename)
+        }
+    });
+    t.syntax
+        .render_line_spans(highlighter.line_tokens(line_no), Some(row_bg))
+}
+
 fn render_preview_pane(
     frame: &mut Frame,
     area: Rect,
-    state: &GlobalSearchModalState,
+    state: &mut GlobalSearchModalState,
     file_diffs: &[FileDiff],
     t: &Theme,
 ) {
@@ -660,7 +653,10 @@ fn render_preview_pane(
         return;
     }
 
-    let Some(entry) = state.current_entry() else {
+    let Some((file_index, match_sbs_idx, match_side)) = state
+        .current_entry()
+        .map(|entry| (entry.file_index, entry.sbs_line_index, entry.side))
+    else {
         if !state.query.is_empty() {
             let msg = Line::from(Span::styled(
                 "  no matches",
@@ -674,69 +670,72 @@ fn render_preview_pane(
     let body_width = area.width as usize;
     let body_height = area.height as usize;
 
-    state.with_sbs(entry.file_index, file_diffs, |sbs| {
-        let (metas, cursor_idx) = collect_preview_rows(sbs, entry);
-        let total_rows = metas.len();
-        let base_drop = cursor_idx.map_or(0, |i| i.saturating_sub(body_height / 2));
-        let max_drop = total_rows.saturating_sub(body_height);
-        let drop = ((base_drop as i32 + state.preview_scroll_y).max(0) as usize).min(max_drop);
-        let end = (drop + body_height).min(total_rows);
+    state.ensure_sbs(file_index, file_diffs);
+    let sbs = state
+        .sbs_cache
+        .get(&file_index)
+        .map_or(&[][..], Vec::as_slice);
+    let (metas, cursor_idx) = collect_preview_rows(sbs, match_sbs_idx, match_side);
+    let total_rows = metas.len();
+    let base_drop = cursor_idx.map_or(0, |i| i.saturating_sub(body_height / 2));
+    let max_drop = total_rows.saturating_sub(body_height);
+    let drop = ((base_drop as i32 + state.preview_scroll_y).max(0) as usize).min(max_drop);
+    let end = (drop + body_height).min(total_rows);
 
-        let lines: Vec<Line> = metas[drop..end]
-            .iter()
-            .filter_map(|m| {
-                let sbs_line = sbs.get(m.sbs_idx)?;
-                let (line_no, text, sym, row_bg, gutter_bg, side) = match m.side {
-                    DiffSide::Old => {
-                        let (ln, text) = sbs_line.old_line.as_ref()?;
-                        (
-                            *ln,
-                            text.as_str(),
-                            '-',
-                            t.diff.deleted_bg,
-                            t.diff.deleted_gutter_bg,
-                            DiffSide::Old,
-                        )
-                    }
-                    DiffSide::New => {
-                        let (ln, text) = sbs_line.new_line.as_ref()?;
-                        let (sym, row_bg, gutter_bg) = match sbs_line.change_type {
-                            ChangeType::Equal => (' ', t.ui.bg, t.ui.bg),
-                            ChangeType::Insert | ChangeType::Modified => {
-                                ('+', t.diff.added_bg, t.diff.added_gutter_bg)
-                            }
-                            ChangeType::Delete => return None,
-                        };
-                        (*ln, text.as_str(), sym, row_bg, gutter_bg, DiffSide::New)
-                    }
-                };
-                Some(make_preview_row(
-                    &PreviewRowInput {
-                        state,
-                        file_diffs,
-                        file_index: entry.file_index,
-                        side,
-                        line_no,
-                        text,
-                        sym,
-                        row_bg,
-                        gutter_bg,
-                        is_cursor: m.is_cursor,
-                        width: body_width,
-                        scroll_x: state.preview_scroll_x,
-                        tab_width: state.tab_width,
-                    },
-                    t,
-                ))
-            })
-            .collect();
+    let highlighter_cache = &mut state.highlighter_cache;
+    let lines: Vec<Line> = metas[drop..end]
+        .iter()
+        .filter_map(|m| {
+            let sbs_line = sbs.get(m.sbs_idx)?;
+            let (line_no, text, sym, row_bg, gutter_bg, side) = match m.side {
+                DiffSide::Old => {
+                    let (ln, text) = sbs_line.old_line.as_ref()?;
+                    (
+                        *ln,
+                        text.as_str(),
+                        '-',
+                        t.diff.deleted_bg,
+                        t.diff.deleted_gutter_bg,
+                        DiffSide::Old,
+                    )
+                }
+                DiffSide::New => {
+                    let (ln, text) = sbs_line.new_line.as_ref()?;
+                    let (sym, row_bg, gutter_bg) = match sbs_line.change_type {
+                        ChangeType::Equal => (' ', t.ui.bg, t.ui.bg),
+                        ChangeType::Insert | ChangeType::Modified => {
+                            ('+', t.diff.added_bg, t.diff.added_gutter_bg)
+                        }
+                        ChangeType::Delete => return None,
+                    };
+                    (*ln, text.as_str(), sym, row_bg, gutter_bg, DiffSide::New)
+                }
+            };
+            Some(make_preview_row(
+                highlighter_cache,
+                &PreviewRowInput {
+                    file_diffs,
+                    file_index,
+                    side,
+                    line_no,
+                    text,
+                    sym,
+                    row_bg,
+                    gutter_bg,
+                    is_cursor: m.is_cursor,
+                    width: body_width,
+                    scroll_x: state.preview_scroll_x,
+                    tab_width: state.tab_width,
+                },
+                t,
+            ))
+        })
+        .collect();
 
-        frame.render_widget(Paragraph::new(lines), area);
-    });
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 struct PreviewRowInput<'a> {
-    state: &'a GlobalSearchModalState,
     file_diffs: &'a [FileDiff],
     file_index: usize,
     side: DiffSide,
@@ -751,7 +750,11 @@ struct PreviewRowInput<'a> {
     tab_width: usize,
 }
 
-fn make_preview_row(input: &PreviewRowInput<'_>, t: &Theme) -> Line<'static> {
+fn make_preview_row(
+    highlighter_cache: &mut HashMap<(usize, DiffSide), FileHighlighter>,
+    input: &PreviewRowInput<'_>,
+    t: &Theme,
+) -> Line<'static> {
     let (row_bg, gutter_bg) = if input.is_cursor {
         (
             cursor_row_bg(input.row_bg, t),
@@ -775,7 +778,8 @@ fn make_preview_row(input: &PreviewRowInput<'_>, t: &Theme) -> Line<'static> {
     let gutter_text = format!("{:>4} ", input.line_no);
     let gutter_style = Style::default().fg(gutter_fg).bg(gutter_bg);
 
-    let highlighted = input.state.highlighted_spans(
+    let highlighted = highlighted_spans(
+        highlighter_cache,
         input.file_index,
         input.side,
         input.line_no,
@@ -876,7 +880,7 @@ mod tests {
         state.handle_input(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE), 24);
         assert_eq!(state.results.len(), 1);
 
-        let draw = |state: &GlobalSearchModalState, files: &[FileDiff]| {
+        let draw = |state: &mut GlobalSearchModalState, files: &[FileDiff]| {
             let mut terminal = Terminal::new(TestBackend::new(100, 16)).expect("terminal");
             terminal
                 .draw(|frame| state.render(frame, frame.area(), "Search", files))
@@ -890,7 +894,7 @@ mod tests {
                 .collect::<String>()
         };
 
-        let first_screen = draw(&state, &diffs);
+        let first_screen = draw(&mut state, &diffs);
         assert!(first_screen.contains("src/lib.rs:1"));
         assert!(first_screen.contains("target_alpha"));
 
@@ -903,7 +907,7 @@ mod tests {
         assert_eq!(state.query, "tar");
         assert_eq!(state.results.len(), 1);
 
-        let rebuilt_screen = draw(&state, &updated);
+        let rebuilt_screen = draw(&mut state, &updated);
         assert!(rebuilt_screen.contains("src/renamed.rs:1"));
         assert!(rebuilt_screen.contains("target_beta"));
     }

@@ -39,7 +39,7 @@ pub struct DiffRenderInput<'a> {
     pub pr_info: Option<&'a PrInfo>,
     pub old_highlighter: &'a FileHighlighter,
     pub new_highlighter: &'a FileHighlighter,
-    pub editor: Option<&'a AnnotationEditor<'a>>,
+    pub editor: Option<&'a AnnotationEditor>,
     pub review: &'a ReviewStatus<'a>,
 }
 
@@ -200,7 +200,7 @@ fn render_binary_panel(
 fn build_diff_overlay_slots<'c, 'a>(
     overlay_cache: &'c mut OverlayCache,
     state: &'a AppState,
-    editor: Option<&'a AnnotationEditor<'a>>,
+    editor: Option<&'a AnnotationEditor>,
     filename: &str,
     geometry: &DiffPaneGeometry,
     visible_height: usize,

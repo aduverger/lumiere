@@ -1,9 +1,7 @@
 use std::fmt::Write;
 use std::time::Instant;
 
-use crossterm::event::{
-    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
-};
+use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind};
 use ratatui::layout::Rect;
 
 use crate::diff::github::{mark_file_as_viewed_async, unmark_file_as_viewed_async};
@@ -12,106 +10,26 @@ use crate::diff::{
     hunk_comment_lines, hunk_lines_on, load_lazy_stacked_entry_diffs, resolve_stacked_entries,
     DiffFullscreen, DiffLine, DiffSide,
 };
-use crate::review::agent::{AgentLink, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
-use crate::ui::coordinates::{extract_selected_text, rect_contains, CursorPosition, SelectionMode};
+use crate::ui::coordinates::{extract_selected_text, SelectionMode};
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{
-    is_child_path, thread_row_span, AppState, DiffFocus, FocusedPanel, HunkThreads, LineSelectMode,
-    SidebarItem,
+    is_child_path, AppState, DiffFocus, FocusedPanel, HunkThreads, SidebarItem,
 };
-use crate::ui::text::erase_word_backward;
+use crate::ui::text::{count_of, erase_word_backward};
 use crate::ui::views::{
-    ordered_threads_for_tab, CompareModalInput, DiffPaneGeometry, DiffViewport, FilePickerItem,
-    GlobalSearchModalState, Modal, ModalContent, ModalResult, ThreadsTab,
+    ordered_threads_for_tab, CompareModalInput, ConfirmAction, DiffPaneGeometry, DiffViewport,
+    FilePickerItem, GlobalSearchModalState, Modal, ModalContent, ModalResult, PickerKind,
+    ThreadsTab,
 };
-use crate::ui::{App, LoopAction, Picker};
-
-pub fn count_of(count: usize, noun: &str) -> String {
-    format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
-}
-
-pub fn editor_words(editor: &str) -> Vec<String> {
-    shlex::split(editor)
-        .filter(|words| !words.is_empty())
-        .unwrap_or_else(|| vec![editor.to_string()])
-}
-
-pub(crate) fn inline_editor_for<'a>(
-    active_modal: Option<&Modal>,
-    annotation_editor: Option<&'a AnnotationEditor<'static>>,
-) -> Option<&'a AnnotationEditor<'static>> {
-    let thread_modal_open = active_modal.is_some_and(Modal::is_thread_view);
-    (!thread_modal_open).then_some(annotation_editor).flatten()
-}
+use crate::ui::{agent_picker, inline_editor_for, App, LoopAction};
 
 fn lines_are_selected(state: &AppState) -> bool {
     state.selection.is_active() && !matches!(state.selection.mode, SelectionMode::None)
 }
 
-fn is_selectable_row(row: &DiffLine, side: DiffSide) -> bool {
-    row.hidden_lines == 0 && row.line_number(side).is_some()
-}
-
-fn nearest_selectable_row(rows: &[DiffLine], side: DiffSide, from: usize) -> Option<usize> {
-    if rows.is_empty() {
-        return None;
-    }
-    let start = from.min(rows.len() - 1);
-    if is_selectable_row(&rows[start], side) {
-        return Some(start);
-    }
-    for offset in 1..rows.len() {
-        if start + offset < rows.len() && is_selectable_row(&rows[start + offset], side) {
-            return Some(start + offset);
-        }
-        if let Some(prev) = start.checked_sub(offset) {
-            if is_selectable_row(&rows[prev], side) {
-                return Some(prev);
-            }
-        }
-    }
-    None
-}
-
-fn step_selectable_row(
-    rows: &[DiffLine],
-    side: DiffSide,
-    current: usize,
-    delta: isize,
-) -> Option<usize> {
-    if rows.is_empty() || delta == 0 {
-        return None;
-    }
-    let len = rows.len();
-    if delta.abs() == 1 {
-        if delta > 0 {
-            ((current + 1)..len).find(|&i| is_selectable_row(&rows[i], side))
-        } else {
-            (0..current)
-                .rev()
-                .find(|&i| is_selectable_row(&rows[i], side))
-        }
-    } else if delta > 0 {
-        let target = current.saturating_add(delta as usize).min(len - 1);
-        (target..len)
-            .find(|&i| is_selectable_row(&rows[i], side))
-            .or_else(|| {
-                ((current + 1)..=target)
-                    .rev()
-                    .find(|&i| is_selectable_row(&rows[i], side))
-            })
-    } else {
-        let target = current.saturating_sub(delta.unsigned_abs());
-        (0..=target)
-            .rev()
-            .find(|&i| is_selectable_row(&rows[i], side))
-            .or_else(|| (target..current).find(|&i| is_selectable_row(&rows[i], side)))
-    }
-}
-
-fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
+pub(super) fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize) {
     if visible_height == 0 || state.sidebar_visible.is_empty() {
         state.sidebar_scroll = 0;
         return;
@@ -166,7 +84,7 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
     old_overflow.max(new_overflow).min(u16::MAX as usize) as u16
 }
 
-fn clamp_h_scroll(state: &mut AppState, term_width: u16) {
+pub(super) fn clamp_h_scroll(state: &mut AppState, term_width: u16) {
     let max = max_h_scroll(state, term_width);
     if state.h_scroll > max {
         state.h_scroll = max;
@@ -192,7 +110,7 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
     max_label.saturating_sub(inner_width).min(u16::MAX as usize) as u16
 }
 
-fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u16) {
+pub(super) fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u16) {
     let max = max_sidebar_h_scroll(state, term_width);
     if state.sidebar_h_scroll > max {
         state.sidebar_h_scroll = max;
@@ -207,34 +125,6 @@ fn find_sbs_index_for_line(
     side_by_side
         .iter()
         .position(|dl| dl.line_number(side) == Some(line_num))
-}
-
-pub fn agent_picker(agent: &AgentLink) -> Modal {
-    agent_picker_with_selection(agent, None)
-}
-
-pub fn agent_picker_with_selection(
-    agent: &AgentLink,
-    highlighted_id: Option<Option<&str>>,
-) -> Modal {
-    let targets = agent.known_candidates();
-    let attached_selected = || {
-        targets
-            .iter()
-            .position(|target| Some(target.id.as_str()) == agent.attached_id())
-            .map_or(0, |index| index + 1)
-    };
-    let selected = match highlighted_id {
-        Some(None) => 0,
-        Some(Some(id)) => targets
-            .iter()
-            .position(|target| target.id == id)
-            .map_or_else(attached_selected, |index| index + 1),
-        None => attached_selected(),
-    };
-    let mut items = vec!["none".to_string()];
-    items.extend(targets.iter().map(AgentTarget::picker_label));
-    Modal::select("Agents", items, selected)
 }
 
 pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarget)> {
@@ -398,33 +288,6 @@ fn remove_edited_comment(state: &mut AppState, editor: &AnnotationEditor) {
     }
 }
 
-pub fn close_deleted_thread_modal(
-    state: &AppState,
-    active_modal: &mut Option<Modal>,
-    annotation_editor: &mut Option<AnnotationEditor>,
-) -> bool {
-    let Some(Modal {
-        content: ModalContent::ThreadView(view),
-    }) = active_modal.as_ref()
-    else {
-        return false;
-    };
-    if state.thread_by_id(&view.thread_id).is_some() {
-        return false;
-    }
-    let closed_id = view.thread_id.clone();
-    let reopen_tab = view.return_to_tab.filter(|_| !state.threads.is_empty());
-    *active_modal = reopen_tab.map(|tab| Modal::annotations(tab, None));
-    if annotation_editor
-        .as_ref()
-        .and_then(|e| e.thread_id.as_deref())
-        == Some(closed_id.as_str())
-    {
-        *annotation_editor = None;
-    }
-    true
-}
-
 pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
     let reopen = match active_modal.as_ref() {
         Some(Modal {
@@ -438,7 +301,12 @@ pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
 }
 
 impl App<'_> {
-    fn dismiss_editor_on_outside_click(&mut self, column: u16, row: u16, term_size: Rect) {
+    pub(super) fn dismiss_editor_on_outside_click(
+        &mut self,
+        column: u16,
+        row: u16,
+        term_size: Rect,
+    ) {
         if !self.hit_map.is_in_editor(column, row) {
             if let Some(result) = self
                 .annotation_editor
@@ -502,7 +370,7 @@ impl App<'_> {
             }
         }
     }
-    fn inline_editor(&self) -> Option<&AnnotationEditor<'static>> {
+    fn inline_editor(&self) -> Option<&AnnotationEditor> {
         inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref())
     }
 
@@ -510,23 +378,7 @@ impl App<'_> {
         DiffPaneGeometry::sidebar_visible_height_for(term_height, self.state.stacked_mode)
     }
 
-    fn geometry(&self, term_size: Rect) -> DiffPaneGeometry {
-        let effective_fullscreen = self
-            .state
-            .file_diffs
-            .get(self.state.current_file)
-            .map_or(self.state.diff_fullscreen, |d| {
-                d.effective_fullscreen(self.state.diff_fullscreen)
-            });
-        DiffPaneGeometry::calculate(
-            term_size,
-            self.state.stacked_mode,
-            self.state.show_sidebar,
-            effective_fullscreen,
-        )
-    }
-
-    fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
+    pub(super) fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
         self.state.ensure_cache();
         let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
         DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache)
@@ -536,7 +388,7 @@ impl App<'_> {
         self.diff_viewport(term_size).max_scroll()
     }
 
-    fn clamp_scroll(&mut self, target: usize, term_size: Rect) -> u16 {
+    pub(super) fn clamp_scroll(&mut self, target: usize, term_size: Rect) -> u16 {
         let total_rows = self.state.total_lines();
         let viewport_height =
             DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
@@ -651,18 +503,23 @@ impl App<'_> {
         }
     }
 
-    fn handle_picker_selection(&mut self, selected_index: usize, term_size: Rect) -> LoopAction {
-        match self.open_picker.take() {
-            Some(Picker::Repository) => {
+    fn handle_picker_selection(
+        &mut self,
+        kind: PickerKind,
+        selected_index: usize,
+        term_size: Rect,
+    ) -> LoopAction {
+        match kind {
+            PickerKind::Repository => {
                 self.switch_workspace_repository(selected_index, term_size);
             }
-            Some(Picker::Agent) => {
+            PickerKind::Agent => {
                 let target = selected_index
                     .checked_sub(1)
                     .and_then(|idx| self.agent.known_candidates().get(idx).cloned());
                 self.agent.set_target(target);
             }
-            Some(Picker::Quit) => match selected_index {
+            PickerKind::Quit => match selected_index {
                 0 if self.agent.is_attached() => match self.send_queued(None) {
                     Ok(_) => return LoopAction::Quit,
                     Err(error) => {
@@ -676,7 +533,6 @@ impl App<'_> {
                 1 => return LoopAction::Quit,
                 _ => {}
             },
-            None => {}
         }
         LoopAction::Continue
     }
@@ -730,7 +586,11 @@ impl App<'_> {
         self.active_modal = None;
     }
 
-    fn open_thread_view(&mut self, thread_id: String, return_to_tab: Option<ThreadsTab>) {
+    pub(super) fn open_thread_view(
+        &mut self,
+        thread_id: String,
+        return_to_tab: Option<ThreadsTab>,
+    ) {
         let unread_queue = if return_to_tab == Some(ThreadsTab::Unread) {
             ordered_threads_for_tab(&self.state.threads, ThreadsTab::Unread)
                 .into_iter()
@@ -843,7 +703,7 @@ impl App<'_> {
             ModalResult::ThreadSwitch { thread_id, forward } => {
                 self.switch_thread_view(&thread_id, forward);
             }
-            ModalResult::Confirmed => {
+            ModalResult::Confirmed(ConfirmAction::ExportQueuedOnExit) => {
                 self.send_annotations_on_exit = true;
                 return LoopAction::Quit;
             }
@@ -854,9 +714,9 @@ impl App<'_> {
             } => {
                 self.jump_to_search_line(file_index, line_no, side, term_size);
             }
-            ModalResult::Selected(selected_index, _) => {
+            ModalResult::Selected { kind, index } => {
                 self.active_modal = None;
-                return self.handle_picker_selection(selected_index, term_size);
+                return self.handle_picker_selection(kind, index, term_size);
             }
             ModalResult::CompareSelect { reference } => {
                 let result = self.apply_compare_reference(reference);
@@ -868,13 +728,12 @@ impl App<'_> {
             }
             ModalResult::Dismissed => {
                 dismiss_modal(&self.state, &mut self.active_modal);
-                self.open_picker = None;
             }
         }
         LoopAction::Continue
     }
 
-    fn navigate_stacked_commit(&mut self, new_index: usize) -> bool {
+    pub(super) fn navigate_stacked_commit(&mut self, new_index: usize) -> bool {
         if new_index >= self.state.stacked_commits.len() {
             return false;
         }
@@ -952,292 +811,6 @@ impl App<'_> {
         }
     }
 
-    fn handle_modal_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
-        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
-            if self.annotation_editor.is_some() {
-                self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
-                return;
-            }
-            let reply_thread = self
-                .active_modal
-                .as_ref()
-                .and_then(|modal| modal.thread_reply_hit(mouse.column, mouse.row))
-                .and_then(|thread_id| self.state.thread_by_id(thread_id));
-            if let Some(thread) = reply_thread {
-                self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
-                return;
-            }
-        }
-        if let Some(ref mut modal) = self.active_modal {
-            modal.handle_mouse(mouse, term_size.width, term_size.height);
-        }
-    }
-
-    fn handle_sidebar_left_click(&mut self, row: u16, geometry: &DiffPaneGeometry) {
-        let Some(inner) = geometry.sidebar_inner_rect() else {
-            return;
-        };
-        if row < inner.y || row >= inner.y.saturating_add(inner.height) {
-            return;
-        }
-        self.state.clear_selection();
-        let clicked_row = (row - inner.y) as usize + self.state.sidebar_scroll;
-        let Some(item) = self.state.sidebar_item_at_visible(clicked_row).cloned() else {
-            return;
-        };
-        self.state.sidebar_selected = clicked_row;
-        match item {
-            SidebarItem::File { file_index, .. } => {
-                self.state.focused_panel = FocusedPanel::DiffView;
-                self.state.select_file_loaded(file_index, self.backend);
-            }
-            SidebarItem::Directory { path, .. } => {
-                self.state.focused_panel = FocusedPanel::Sidebar;
-                self.state.toggle_directory(&path);
-                ensure_sidebar_visible(&mut self.state, inner.height as usize);
-            }
-        }
-    }
-
-    fn handle_diff_left_click(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
-        self.state.focused_panel = FocusedPanel::DiffView;
-        self.state.clear_selection();
-        let Some(panel) = geometry.panel_at_x(mouse.column) else {
-            return;
-        };
-        let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
-            return;
-        };
-        if hit.line_idx >= self.state.side_by_side_ref().len() {
-            return;
-        }
-        let h_scroll = if self.state.settings.wrap {
-            0
-        } else {
-            self.state.h_scroll
-        };
-        let column = geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span);
-        let mode = if geometry.is_in_gutter(mouse.column, panel) {
-            SelectionMode::Line
-        } else {
-            SelectionMode::Character
-        };
-        self.state.start_selection(
-            panel,
-            CursorPosition {
-                line: hit.line_idx,
-                column,
-            },
-            mode,
-        );
-    }
-
-    fn handle_left_click(
-        &mut self,
-        mouse: MouseEvent,
-        term_size: Rect,
-        geometry: &DiffPaneGeometry,
-    ) {
-        if self.annotation_editor.is_some() {
-            self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
-            return;
-        }
-
-        if let Some(thread_id) = self
-            .hit_map
-            .thread_at(mouse.column, mouse.row)
-            .map(str::to_owned)
-        {
-            self.open_thread_view(thread_id, None);
-            return;
-        }
-
-        if geometry
-            .header_area
-            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
-        {
-            if mouse.column < 4 && self.state.current_commit_index > 0 {
-                self.navigate_stacked_commit(self.state.current_commit_index - 1);
-            } else if mouse.column >= term_size.width.saturating_sub(4)
-                && self.state.current_commit_index
-                    < self.state.stacked_commits.len().saturating_sub(1)
-            {
-                self.navigate_stacked_commit(self.state.current_commit_index + 1);
-            }
-        } else if geometry
-            .sidebar_area
-            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
-        {
-            self.handle_sidebar_left_click(mouse.row, geometry);
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row)
-            && !self.state.file_diffs.is_empty()
-        {
-            self.handle_diff_left_click(mouse, geometry);
-        } else if mouse.column >= geometry.main_area.x {
-            self.state.focused_panel = FocusedPanel::DiffView;
-        }
-    }
-
-    fn handle_left_drag(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
-        if !self.state.is_dragging || self.state.file_diffs.is_empty() {
-            return;
-        }
-        let Some(side) = self.state.selection.side else {
-            return;
-        };
-        if mouse.row < self.hit_map.diff_content_top_y {
-            return;
-        }
-        let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
-            return;
-        };
-        let sbs_len = self.state.side_by_side_ref().len();
-        if sbs_len == 0 {
-            return;
-        }
-        let line = hit.line_idx.min(sbs_len - 1);
-        let h_scroll = if self.state.settings.wrap {
-            0
-        } else {
-            self.state.h_scroll
-        };
-        let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
-        self.state.extend_selection(CursorPosition { line, column });
-    }
-
-    fn handle_vertical_scroll(
-        &mut self,
-        mouse: MouseEvent,
-        term_size: Rect,
-        geometry: &DiffPaneGeometry,
-    ) {
-        let step = self.state.settings.scroll_lines.max(1) as i32;
-        let mut scroll_delta: i32 = match mouse.kind {
-            MouseEventKind::ScrollDown => step,
-            MouseEventKind::ScrollUp => -step,
-            _ => 0,
-        };
-        while let Some(Event::Mouse(next)) = self.pending_events.front() {
-            match next.kind {
-                MouseEventKind::ScrollDown => {
-                    scroll_delta += step;
-                    self.pending_events.pop_front();
-                }
-                MouseEventKind::ScrollUp => {
-                    scroll_delta -= step;
-                    self.pending_events.pop_front();
-                }
-                _ => break,
-            }
-        }
-        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
-            return;
-        }
-        if geometry
-            .sidebar_area
-            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
-        {
-            let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
-            if scroll_delta > 0 {
-                self.state.sidebar_scroll =
-                    (self.state.sidebar_scroll + scroll_delta as usize).min(max_sidebar_scroll);
-            } else {
-                self.state.sidebar_scroll = self
-                    .state
-                    .sidebar_scroll
-                    .saturating_sub((-scroll_delta) as usize);
-            }
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
-            if scroll_delta > 0 {
-                let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
-                self.state.scroll = self.clamp_scroll(target, term_size);
-            } else {
-                self.state.scroll = self.state.scroll.saturating_sub((-scroll_delta) as u16);
-            }
-        }
-    }
-
-    fn handle_horizontal_scroll(
-        &mut self,
-        mouse: MouseEvent,
-        term_size: Rect,
-        geometry: &DiffPaneGeometry,
-    ) {
-        let mut h_delta: i32 = match mouse.kind {
-            MouseEventKind::ScrollRight => 4,
-            MouseEventKind::ScrollLeft => -4,
-            _ => 0,
-        };
-        while let Some(Event::Mouse(next)) = self.pending_events.front() {
-            match next.kind {
-                MouseEventKind::ScrollRight => {
-                    h_delta += 4;
-                    self.pending_events.pop_front();
-                }
-                MouseEventKind::ScrollLeft => {
-                    h_delta -= 4;
-                    self.pending_events.pop_front();
-                }
-                _ => break,
-            }
-        }
-        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
-            return;
-        }
-        if geometry
-            .sidebar_area
-            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
-        {
-            if h_delta > 0 {
-                self.state.sidebar_h_scroll =
-                    self.state.sidebar_h_scroll.saturating_add(h_delta as u16);
-                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-            } else {
-                self.state.sidebar_h_scroll = self
-                    .state
-                    .sidebar_h_scroll
-                    .saturating_sub((-h_delta) as u16);
-            }
-        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
-            if self.state.settings.wrap {
-                self.state.h_scroll = 0;
-            } else if h_delta > 0 {
-                self.state.h_scroll = self.state.h_scroll.saturating_add(h_delta as u16);
-                clamp_h_scroll(&mut self.state, term_size.width);
-            } else {
-                self.state.h_scroll = self.state.h_scroll.saturating_sub((-h_delta) as u16);
-            }
-        }
-    }
-
-    fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
-        if self.active_modal.is_some() {
-            self.handle_modal_mouse(mouse, term_size);
-            return;
-        }
-
-        let geometry = self.geometry(term_size);
-
-        match mouse.kind {
-            MouseEventKind::Down(MouseButton::Left) => {
-                self.handle_left_click(mouse, term_size, &geometry);
-            }
-            MouseEventKind::Drag(MouseButton::Left) => {
-                self.handle_left_drag(mouse, &geometry);
-            }
-            MouseEventKind::Up(MouseButton::Left) => {
-                self.state.end_drag();
-            }
-            MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                self.handle_vertical_scroll(mouse, term_size, &geometry);
-            }
-            MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                self.handle_horizontal_scroll(mouse, term_size, &geometry);
-            }
-            _ => {}
-        }
-    }
-
     fn handle_quit_key(&mut self) -> LoopAction {
         let queued = self.queued_total();
         if queued == 0 {
@@ -1250,6 +823,7 @@ impl App<'_> {
             format!("Write {queued_comments} to stdout and exit")
         };
         self.active_modal = Some(Modal::select(
+            PickerKind::Quit,
             "Queued comments",
             vec![
                 send_and_exit,
@@ -1258,7 +832,6 @@ impl App<'_> {
             ],
             0,
         ));
-        self.open_picker = Some(Picker::Quit);
         LoopAction::Continue
     }
 
@@ -1433,7 +1006,11 @@ impl App<'_> {
                  Use this to pipe feedback back to a coding agent.",
                 count_of(queued, "queued comment"),
             );
-            self.active_modal = Some(Modal::confirm("Send comments", msg));
+            self.active_modal = Some(Modal::confirm(
+                ConfirmAction::ExportQueuedOnExit,
+                "Send comments",
+                msg,
+            ));
         }
     }
 
@@ -1726,16 +1303,15 @@ impl App<'_> {
             Action::SwitchRepo => {
                 if let Some(session) = &self.workspace_session {
                     self.active_modal = Some(Modal::select(
+                        PickerKind::Repository,
                         "Repositories",
                         session.picker_items(&self.state),
                         session.active(),
                     ));
-                    self.open_picker = Some(Picker::Repository);
                 }
             }
             Action::ChooseAgent => {
                 self.active_modal = Some(agent_picker(&self.agent));
-                self.open_picker = Some(Picker::Agent);
                 self.agent.request_candidates();
             }
             Action::SendComments => self.handle_send_key(),
@@ -1767,141 +1343,6 @@ impl App<'_> {
         }
     }
 
-    fn scroll_to_line_select_row(&mut self, row: usize, term_size: Rect) {
-        let current = self.state.scroll as usize;
-        if let Some(target) = self.diff_viewport(term_size).scroll_to_row(row, current) {
-            self.state.scroll = target.min(u16::MAX as usize) as u16;
-        }
-    }
-
-    fn enter_line_select(&mut self, term_size: Rect) {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
-            return;
-        };
-        if diff.is_binary {
-            return;
-        }
-        let effective_fullscreen = diff.effective_fullscreen(self.state.diff_fullscreen);
-        self.state.ensure_cache();
-        let rows = self.state.side_by_side_ref();
-        if rows.is_empty() {
-            return;
-        }
-
-        let scroll = self.state.scroll as usize;
-        let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
-        let viewport = DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache);
-
-        let preferred = match self.state.diff_focus.as_ref() {
-            Some(DiffFocus::Hunk(hunk_idx)) => self
-                .state
-                .hunks_ref()
-                .get(*hunk_idx)
-                .copied()
-                .filter(|&row| viewport.is_row_visible(row, scroll))
-                .map(|row| {
-                    let side = hunk_comment_lines(rows, row, self.state.diff_fullscreen)
-                        .map_or(DiffSide::New, |(s, _, _)| s);
-                    (side, row)
-                }),
-            Some(DiffFocus::Thread(thread_id)) => {
-                self.state
-                    .thread_by_id(thread_id)
-                    .and_then(|thread| match thread.target {
-                        AnnotationTarget::LineRange { side, .. } => {
-                            let (start_row, _) = thread_row_span(rows, &thread.target)?;
-                            viewport
-                                .is_row_visible(start_row, scroll)
-                                .then_some((side, start_row))
-                        }
-                        AnnotationTarget::File => None,
-                    })
-            }
-            None => None,
-        };
-
-        let default_side = match effective_fullscreen {
-            DiffFullscreen::OldOnly => DiffSide::Old,
-            DiffFullscreen::NewOnly => DiffSide::New,
-            DiffFullscreen::None => preferred.map_or(DiffSide::New, |(side, _)| side),
-        };
-        let target_row = preferred.map_or_else(
-            || {
-                viewport
-                    .middle_visible_row(scroll)
-                    .unwrap_or_else(|| scroll.min(rows.len() - 1))
-            },
-            |(_, row)| row,
-        );
-
-        let picked = nearest_selectable_row(rows, default_side, target_row)
-            .map(|row| (default_side, row))
-            .or_else(|| {
-                (effective_fullscreen == DiffFullscreen::None).then(|| {
-                    let other = default_side.other();
-                    nearest_selectable_row(rows, other, target_row).map(|row| (other, row))
-                })?
-            });
-
-        if let Some((side, row)) = picked {
-            self.state.start_keyboard_line_select(side, row);
-            self.scroll_to_line_select_row(row, term_size);
-        }
-    }
-
-    fn move_line_select(&mut self, target_row: usize, extend_range: bool, term_size: Rect) {
-        if extend_range {
-            self.state.line_select = Some(LineSelectMode::Range);
-        }
-        let pos = CursorPosition {
-            line: target_row,
-            column: 0,
-        };
-        match self.state.line_select {
-            Some(LineSelectMode::Range) => self.state.selection.head = pos,
-            Some(LineSelectMode::Cursor) => {
-                self.state.selection.anchor = pos;
-                self.state.selection.head = pos;
-            }
-            None => return,
-        }
-        self.scroll_to_line_select_row(target_row, term_size);
-    }
-
-    fn switch_line_select_panel(&mut self, target_side: DiffSide, term_size: Rect) -> bool {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
-            return false;
-        };
-        if diff.effective_fullscreen(self.state.diff_fullscreen) != DiffFullscreen::None {
-            return false;
-        }
-        if self.state.selection.side == Some(target_side) {
-            return false;
-        }
-        self.state.ensure_cache();
-        let head_line = self.state.selection.head.line;
-        let Some(row) =
-            nearest_selectable_row(self.state.side_by_side_ref(), target_side, head_line)
-        else {
-            return false;
-        };
-        self.state.start_keyboard_line_select(target_side, row);
-        self.scroll_to_line_select_row(row, term_size);
-        true
-    }
-
-    fn step_line_select(&mut self, delta: isize, extend_range: bool, term_size: Rect) {
-        let Some(side) = self.state.selection.side else {
-            return;
-        };
-        let head = self.state.selection.head.line;
-        self.state.ensure_cache();
-        if let Some(target) = step_selectable_row(self.state.side_by_side_ref(), side, head, delta)
-        {
-            self.move_line_select(target, extend_range, term_size);
-        }
-    }
-
     fn jump_to_top(&mut self, term_height: u16) {
         if self.state.focused_panel == FocusedPanel::Sidebar {
             self.state.sidebar_selected = 0;
@@ -1909,118 +1350,6 @@ impl App<'_> {
             ensure_sidebar_visible(&mut self.state, sidebar_height);
         } else {
             self.state.scroll = 0;
-        }
-    }
-
-    fn jump_line_select_to_edge(&mut self, to_start: bool, term_size: Rect) {
-        let Some(side) = self.state.selection.side else {
-            return;
-        };
-        self.state.ensure_cache();
-        let rows = self.state.side_by_side_ref();
-        let target = if to_start {
-            rows.iter().position(|row| is_selectable_row(row, side))
-        } else {
-            rows.iter().rposition(|row| is_selectable_row(row, side))
-        };
-        if let Some(row) = target {
-            self.move_line_select(row, false, term_size);
-        }
-    }
-
-    fn handle_line_select_raw_key(&mut self, key: KeyEvent, term_size: Rect) -> bool {
-        let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
-        let alt = key.modifiers.contains(KeyModifiers::ALT);
-        let shift = key.modifiers.contains(KeyModifiers::SHIFT);
-        if ctrl || alt {
-            return false;
-        }
-        match key.code {
-            KeyCode::Down if shift => {
-                self.step_line_select(1, true, term_size);
-                true
-            }
-            KeyCode::Up if shift => {
-                self.step_line_select(-1, true, term_size);
-                true
-            }
-            KeyCode::Char('J') => {
-                self.step_line_select(1, true, term_size);
-                true
-            }
-            KeyCode::Char('K') => {
-                self.step_line_select(-1, true, term_size);
-                true
-            }
-            KeyCode::Tab => self
-                .state
-                .selection
-                .side
-                .is_some_and(|side| self.switch_line_select_panel(side.other(), term_size)),
-            _ => false,
-        }
-    }
-
-    fn handle_line_select_action(
-        &mut self,
-        action: Action,
-        visible_height: usize,
-        term_size: Rect,
-    ) -> bool {
-        match action {
-            Action::LineSelect => {
-                match self.state.line_select {
-                    Some(LineSelectMode::Cursor) => {
-                        self.state.line_select = Some(LineSelectMode::Range);
-                    }
-                    Some(LineSelectMode::Range) => {
-                        let pos = self.state.selection.head;
-                        self.state.selection.anchor = pos;
-                        self.state.line_select = Some(LineSelectMode::Cursor);
-                    }
-                    None => {}
-                }
-                true
-            }
-            Action::ScrollDown => {
-                self.step_line_select(1, false, term_size);
-                true
-            }
-            Action::ScrollUp => {
-                self.step_line_select(-1, false, term_size);
-                true
-            }
-            Action::HalfPageDown => {
-                let step = visible_height.div_ceil(2) as isize;
-                self.step_line_select(step, false, term_size);
-                true
-            }
-            Action::HalfPageUp => {
-                let step = -(visible_height.div_ceil(2) as isize);
-                self.step_line_select(step, false, term_size);
-                true
-            }
-            Action::PageDown => {
-                let step = visible_height.saturating_sub(2).max(1) as isize;
-                self.step_line_select(step, false, term_size);
-                true
-            }
-            Action::PageUp => {
-                let step = -(visible_height.saturating_sub(2).max(1) as isize);
-                self.step_line_select(step, false, term_size);
-                true
-            }
-            Action::JumpTop => {
-                self.jump_line_select_to_edge(true, term_size);
-                true
-            }
-            Action::JumpBottom => {
-                self.jump_line_select_to_edge(false, term_size);
-                true
-            }
-            Action::ScrollLeft => self.switch_line_select_panel(DiffSide::Old, term_size),
-            Action::ScrollRight => self.switch_line_select_panel(DiffSide::New, term_size),
-            _ => false,
         }
     }
 
@@ -2314,6 +1643,7 @@ fn generate_file_anchor(filename: &str) -> String {
 mod tests {
     use super::*;
     use crate::diff::FileDiff;
+    use crate::ui::{close_deleted_thread_modal, editor_words};
 
     #[test]
     fn test_an_editor_value_is_split_into_its_program_and_arguments() {

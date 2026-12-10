@@ -260,7 +260,7 @@ struct EditorAnchor {
 
 fn collect_viewport_overlays(
     state: &AppState,
-    editor: Option<&AnnotationEditor<'_>>,
+    editor: Option<&AnnotationEditor>,
     diff: Option<&crate::diff::FileDiff>,
     geometry: &DiffPaneGeometry,
     viewport_height: usize,
@@ -328,7 +328,7 @@ pub struct DiffViewport<'a> {
 impl<'a> DiffViewport<'a> {
     pub fn new(
         state: &'a AppState,
-        editor: Option<&AnnotationEditor<'_>>,
+        editor: Option<&AnnotationEditor>,
         term_size: Rect,
         overlay_cache: &mut OverlayCache,
     ) -> Self {

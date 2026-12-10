@@ -1,15 +1,18 @@
+use std::borrow::Cow;
+
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
-    widgets::{
-        List, ListItem, Padding, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
-    },
+    widgets::{List, ListItem, Padding, Paragraph},
 };
 
 use crate::search::fuzzy_filter_multi;
 use crate::ui::text::{erase_word_backward, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
-use crate::ui::views::modal::{rounded_block, ModalResult};
+use crate::ui::views::modal::{
+    render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
+    QueryInputStyle, TabBadge,
+};
 use crate::vcs::{BranchRef, CommitReference, StackedEntry};
 
 const MODAL_MAX_WIDTH: u16 = 86;
@@ -225,6 +228,13 @@ impl CompareModalState {
         }
     }
 
+    fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.query);
+        self.error = None;
+        self.compare_selected = 0;
+        self.rebuild_filtered_rows();
+    }
+
     fn handle_compare_input(
         &mut self,
         key: KeyEvent,
@@ -245,28 +255,21 @@ impl CompareModalState {
             }
             KeyCode::Enter => self.submit_compare_selection(),
             KeyCode::Backspace if alt => {
-                erase_word_backward(&mut self.query);
-                self.error = None;
-                self.rebuild_filtered_rows();
+                self.edit_query(erase_word_backward);
                 None
             }
             KeyCode::Char('w') if ctrl => {
-                erase_word_backward(&mut self.query);
-                self.error = None;
-                self.rebuild_filtered_rows();
+                self.edit_query(erase_word_backward);
                 None
             }
             KeyCode::Backspace => {
-                self.query.pop();
-                self.error = None;
-                self.rebuild_filtered_rows();
+                self.edit_query(|q| {
+                    q.pop();
+                });
                 None
             }
             KeyCode::Char(c) if !ctrl && !alt => {
-                self.query.push(c);
-                self.error = None;
-                self.compare_selected = 0;
-                self.rebuild_filtered_rows();
+                self.edit_query(|q| q.push(c));
                 None
             }
             _ => None,
@@ -368,51 +371,27 @@ impl CompareModalState {
             return;
         }
 
-        let chunks = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Length(1),
-                Constraint::Min(1),
-            ])
-            .split(inner);
-
-        self.render_tabs(frame, chunks[0], t);
-        let rule = Paragraph::new(Span::styled(
-            "─".repeat(inner.width as usize),
-            Style::default().fg(t.ui.border),
-        ));
-        frame.render_widget(rule, chunks[1]);
+        let tabs: Vec<TabBadge<'static>> = CompareTab::ALL
+            .iter()
+            .map(|tab| {
+                let label = match tab {
+                    CompareTab::Branches => Cow::Borrowed("Branches"),
+                    CompareTab::Commits if self.commits.is_empty() => Cow::Borrowed("Commits"),
+                    CompareTab::Commits => Cow::Owned(format!("Commits ({})", self.commits.len())),
+                };
+                TabBadge {
+                    label,
+                    active: *tab == self.active_tab,
+                    accent: false,
+                }
+            })
+            .collect();
+        let body_area = render_tab_header(frame, inner, &tabs, t);
 
         match self.active_tab {
-            CompareTab::Branches => self.render_compare_tab(frame, chunks[3], t),
-            CompareTab::Commits => self.render_commits_tab(frame, chunks[3], t),
+            CompareTab::Branches => self.render_compare_tab(frame, body_area, t),
+            CompareTab::Commits => self.render_commits_tab(frame, body_area, t),
         }
-    }
-
-    fn render_tabs(&self, frame: &mut Frame, area: Rect, t: &Theme) {
-        let mut spans: Vec<Span<'static>> = Vec::with_capacity(4);
-        for (i, tab) in CompareTab::ALL.iter().enumerate() {
-            if i > 0 {
-                spans.push(Span::raw(" "));
-            }
-            let label = match tab {
-                CompareTab::Branches => " Branches ".to_string(),
-                CompareTab::Commits if self.commits.is_empty() => " Commits ".to_string(),
-                CompareTab::Commits => format!(" Commits ({}) ", self.commits.len()),
-            };
-            let style = if *tab == self.active_tab {
-                Style::default()
-                    .fg(t.ui.text_primary)
-                    .bg(t.ui.selection_bg)
-                    .bold()
-            } else {
-                Style::default().fg(t.ui.text_muted)
-            };
-            spans.push(Span::styled(label, style));
-        }
-        frame.render_widget(Paragraph::new(Line::from(spans)), area);
     }
 
     fn render_compare_tab(&self, frame: &mut Frame, area: Rect, t: &Theme) {
@@ -425,22 +404,18 @@ impl CompareModalState {
             ])
             .split(area);
 
-        let input_line = if self.query.is_empty() {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(t.ui.accent).bold()),
-                Span::styled(
-                    "type a branch or range (e.g. main..HEAD)",
-                    Style::default().fg(t.ui.text_muted),
-                ),
-            ])
-        } else {
-            Line::from(vec![
-                Span::styled("> ", Style::default().fg(t.ui.accent).bold()),
-                Span::styled(self.query.as_str(), Style::default().fg(t.ui.text_primary)),
-                Span::styled("_", Style::default().fg(t.ui.text_muted)),
-            ])
-        };
-        frame.render_widget(Paragraph::new(input_line), chunks[0]);
+        render_query_input(
+            frame,
+            chunks[0],
+            &self.query,
+            &QueryInputStyle {
+                prompt: "> ",
+                placeholder: Some("type a branch or range (e.g. main..HEAD)"),
+                cursor: "_",
+                cursor_color: t.ui.text_muted,
+            },
+            t,
+        );
 
         if let Some(error) = &self.error {
             let err_text = truncate_with_ellipsis(error, chunks[1].width as usize);
@@ -493,7 +468,7 @@ impl CompareModalState {
             .collect();
 
         frame.render_widget(List::new(items), list_area);
-        render_scrollbar(
+        render_vertical_scrollbar(
             frame,
             list_area,
             self.filtered_rows.len(),
@@ -582,7 +557,7 @@ impl CompareModalState {
             .collect();
 
         frame.render_widget(List::new(items), body_area);
-        render_scrollbar(
+        render_vertical_scrollbar(
             frame,
             body_area,
             total_rows,
@@ -782,26 +757,4 @@ fn render_commit_row(
         Span::styled(" ".repeat(pad + 1), with_bg(Style::default())),
     ];
     ListItem::new(Line::from(spans))
-}
-
-fn render_scrollbar(
-    frame: &mut Frame,
-    area: Rect,
-    total: usize,
-    visible: usize,
-    offset: usize,
-    t: &Theme,
-) {
-    if total <= visible {
-        return;
-    }
-    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
-        .begin_symbol(None)
-        .end_symbol(None)
-        .track_symbol(Some("│"))
-        .thumb_symbol("┃")
-        .track_style(Style::default().fg(t.ui.border))
-        .thumb_style(Style::default().fg(t.ui.text_muted));
-    let mut state = ScrollbarState::new(total.saturating_sub(visible)).position(offset);
-    frame.render_stateful_widget(scrollbar, area, &mut state);
 }
