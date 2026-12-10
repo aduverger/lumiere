@@ -801,31 +801,42 @@ mod tests {
         };
         let mut cache = OverlayCache::default();
 
-        let without_editor =
-            cache.build_file_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
+        let mut threads = [thread];
+        let without_editor = cache.build_file_slots(&threads, None, &ctx, &width_for);
         assert_eq!(without_editor.file_slots.len(), 1);
         assert!(without_editor.file_slots[0].height() <= DEFAULT_MAX_INLINE_THREAD_ROWS);
         assert_eq!(cache.render_count(), 1);
 
-        // Repeated call with identical inputs hits the cache without re-rendering Markdown.
-        let cached_again =
-            cache.build_file_slots(std::slice::from_ref(&thread), None, &ctx, &width_for);
-        assert_eq!(cached_again.file_slots.len(), 1);
+        // Identical inputs hit the cache; focus change and comment edits invalidate it.
+        let _ = cache.build_file_slots(&threads, None, &ctx, &width_for);
         assert_eq!(cache.render_count(), 1);
 
-        let editor = AnnotationEditor::for_thread(&thread);
-        let with_editor = cache.build_file_slots(
-            std::slice::from_ref(&thread),
-            Some(&editor),
-            &ctx,
-            &width_for,
-        );
+        let focused_ctx = FileOverlayCtx {
+            focused_thread_id: Some(&threads[0].id),
+            ..ctx
+        };
+        let _ = cache.build_file_slots(&threads, None, &focused_ctx, &width_for);
+        assert_eq!(cache.render_count(), 2);
+
+        threads[0].comments[1].body = "edited follow up".to_string();
+        let edited = cache.build_file_slots(&threads, None, &ctx, &width_for);
+        let OverlaySlot::Saved { rows, .. } = &edited.file_slots[0] else {
+            panic!("expected saved thread slot");
+        };
+        assert!(rows
+            .iter()
+            .map(line_text)
+            .any(|l| l.contains("edited follow up")));
+        assert_eq!(cache.render_count(), 3);
+
+        let editor = AnnotationEditor::for_thread(&threads[0]);
+        let with_editor = cache.build_file_slots(&threads, Some(&editor), &ctx, &width_for);
         assert_eq!(with_editor.file_slots.len(), 2);
         let combined: usize = with_editor.file_slots.iter().map(OverlaySlot::height).sum();
         assert!(combined <= visible_height * 40 / 100);
-        assert_eq!(cache.render_count(), 2);
+        assert_eq!(cache.render_count(), 4);
 
-        let long_line_thread = Thread::new(
+        let line_threads = [Thread::new(
             "src/app.rs".to_string(),
             AnnotationTarget::LineRange {
                 side: DiffSide::New,
@@ -834,46 +845,28 @@ mod tests {
             },
             None,
             Comment::agent("line\n".repeat(40), "pi".to_string()),
-        );
-        let tall_line_ctx = FileOverlayCtx {
+        )];
+        let tall_ctx = FileOverlayCtx {
             visible_height: 60,
             ..ctx
         };
-        let tall_line_slots = cache.build_file_slots(
-            std::slice::from_ref(&long_line_thread),
-            None,
-            &tall_line_ctx,
-            &width_for,
-        );
-        assert_eq!(tall_line_slots.line_slots.len(), 1);
-        assert_eq!(
-            tall_line_slots.line_slots[0].height(),
-            DEFAULT_MAX_INLINE_THREAD_ROWS
-        );
+        let tall = cache.build_file_slots(&line_threads, None, &tall_ctx, &width_for);
+        assert_eq!(tall.line_slots.len(), 1);
+        assert_eq!(tall.line_slots[0].height(), DEFAULT_MAX_INLINE_THREAD_ROWS);
 
-        let custom_cap_ctx = FileOverlayCtx {
+        let custom_ctx = FileOverlayCtx {
             max_inline_rows: 16,
-            ..tall_line_ctx
+            ..tall_ctx
         };
-        let custom_cap_slots = cache.build_file_slots(
-            std::slice::from_ref(&long_line_thread),
-            None,
-            &custom_cap_ctx,
-            &width_for,
-        );
-        assert_eq!(custom_cap_slots.line_slots[0].height(), 16);
+        let custom = cache.build_file_slots(&line_threads, None, &custom_ctx, &width_for);
+        assert_eq!(custom.line_slots[0].height(), 16);
 
-        let small_line_ctx = FileOverlayCtx {
+        let small_ctx = FileOverlayCtx {
             visible_height: 8,
-            ..tall_line_ctx
+            ..tall_ctx
         };
-        let small_line_slots = cache.build_file_slots(
-            std::slice::from_ref(&long_line_thread),
-            None,
-            &small_line_ctx,
-            &width_for,
-        );
-        assert!(small_line_slots.line_slots[0].height() < DEFAULT_MAX_INLINE_THREAD_ROWS);
-        assert!(small_line_slots.line_slots[0].height() <= small_line_ctx.visible_height);
+        let small = cache.build_file_slots(&line_threads, None, &small_ctx, &width_for);
+        assert!(small.line_slots[0].height() < DEFAULT_MAX_INLINE_THREAD_ROWS);
+        assert!(small.line_slots[0].height() <= small_ctx.visible_height);
     }
 }
