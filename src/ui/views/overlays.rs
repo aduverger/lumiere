@@ -104,7 +104,7 @@ pub struct FileOverlaySlots<'c, 'a, 'e> {
     pub line_slots: Vec<OverlaySlot<'c, 'a, 'e>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct ThreadRenderKey {
     rows_width: usize,
     max_rows: usize,
@@ -112,9 +112,8 @@ struct ThreadRenderKey {
     focused: bool,
     resolved: bool,
     outdated: bool,
-    edited_comment: Option<String>,
     comments_len: usize,
-    comments_hash: u64,
+    content_hash: u64,
 }
 
 impl ThreadRenderKey {
@@ -127,6 +126,7 @@ impl ThreadRenderKey {
         focused: bool,
     ) -> Self {
         let mut hasher = DefaultHasher::new();
+        edited_comment.hash(&mut hasher);
         for comment in &thread.comments {
             comment.id.hash(&mut hasher);
             std::mem::discriminant(&comment.author).hash(&mut hasher);
@@ -142,9 +142,8 @@ impl ThreadRenderKey {
             focused,
             resolved: thread.resolved,
             outdated: thread.outdated,
-            edited_comment: edited_comment.map(str::to_owned),
             comments_len: thread.comments.len(),
-            comments_hash: hasher.finish(),
+            content_hash: hasher.finish(),
         }
     }
 }

@@ -38,7 +38,7 @@ pub fn editor_words(editor: &str) -> Vec<String> {
         .unwrap_or_else(|| vec![editor.to_string()])
 }
 
-fn inline_editor_for<'a>(
+pub(crate) fn inline_editor_for<'a>(
     active_modal: Option<&Modal>,
     annotation_editor: Option<&'a AnnotationEditor<'static>>,
 ) -> Option<&'a AnnotationEditor<'static>> {

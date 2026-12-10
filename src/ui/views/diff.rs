@@ -574,13 +574,12 @@ fn resolve_row_focus_and_style(
     t: &theme::Theme,
 ) -> (DiffLineStyle, DiffRowFlags) {
     let bg = t.ui.bg;
-    let in_focused = !row_ctx.whole_file_single_panel
-        && is_in_focused_hunk(
-            row_ctx.hunks,
-            row_ctx.focused_hunk,
-            line_idx,
-            diff_line.change_type,
-        );
+    let in_focused = is_in_focused_hunk(
+        row_ctx.hunks,
+        row_ctx.focused_hunk,
+        line_idx,
+        diff_line.change_type,
+    );
     let hunk_viewed = !row_ctx.whole_file_single_panel
         && !matches!(diff_line.change_type, ChangeType::Equal)
         && row_ctx

@@ -47,6 +47,7 @@ use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::input::{
     agent_picker_with_selection, close_deleted_thread_modal, count_of, editor_words,
+    inline_editor_for,
 };
 use crate::ui::keybindings::{Action, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
@@ -753,13 +754,8 @@ impl<'a> App<'a> {
             notice: self.notice.as_ref().map(|(text, _)| text.as_str()),
         };
 
-        let thread_modal_open = self
-            .active_modal
-            .as_ref()
-            .is_some_and(Modal::is_thread_view);
-        let inline_editor = (!thread_modal_open)
-            .then_some(self.annotation_editor.as_ref())
-            .flatten();
+        let inline_editor =
+            inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
 
         let mut hit_map = FrameHitMap::default();
         let mut modal_editor_rect = None;
