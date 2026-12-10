@@ -2998,6 +2998,17 @@ fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
     assert!(app.state.unviewed_only);
     assert!(!app.state.session.diff_settings.hunks_only);
 
+    // Confirming the already-active repo is a no-op that preserves view state.
+    app.state.scroll = 4;
+    app.state.collapsed_dirs.insert("src".to_string());
+    let stats_gen_before = app.stats_generation;
+    app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+    assert_eq!(app.state.scroll, 4);
+    assert!(app.state.collapsed_dirs.contains("src"));
+    assert_eq!(app.stats_generation, stats_gen_before);
+
     // Open repository picker (`R`) and switch from `api` to `web`.
     app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
     assert!(matches!(

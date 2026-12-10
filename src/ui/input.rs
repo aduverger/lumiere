@@ -562,6 +562,9 @@ impl App<'_> {
         let Some(session) = self.workspace_session.as_mut() else {
             return;
         };
+        if selected_index == session.active() {
+            return;
+        }
         match session.switch_to(selected_index, &mut self.state.session) {
             Ok(repository_backend) => {
                 self.backend = repository_backend;

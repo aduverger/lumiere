@@ -229,6 +229,9 @@ impl AppState {
         backend: Option<&dyn VcsBackend>,
     ) {
         self.session.set_files_viewed(file_indices, viewed, backend);
+        if backend.is_some() {
+            self.sync_sidebar_statuses();
+        }
         if self.unviewed_only {
             self.rebuild_sidebar_visible();
         }
