@@ -10,14 +10,14 @@ mod reference;
 pub mod test_utils;
 
 pub use backend::{
-    BranchRef, ChangedFile, FileStatus, IgnoreMatcher, StackedCommitInfo, StackedEntry, StatsJob,
-    TreeRef, VcsBackend, VcsError, WatchSpec,
+    BranchRef, ChangedFile, FileStatus, IgnoreMatcher, StackedCommitInfo, StackedEntry, TreeRef,
+    VcsBackend, VcsError, WatchSpec,
 };
 pub use detection::{detect_vcs_kind, vcs_kind_at, VcsKind};
 pub use git::GitBackend;
 #[cfg(feature = "jj")]
 pub use jj::JjBackend;
-pub use reference::{CommitReference, ReferenceParseError};
+pub use reference::CommitReference;
 
 use std::path::Path;
 

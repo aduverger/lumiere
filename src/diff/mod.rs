@@ -19,7 +19,7 @@ pub use algo::{
     HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
-pub use github::{PrInfo, PrLoadProgress};
+pub use github::PrInfo;
 
 /// Pure VCS diff selection query (independent of UI, theme, or agent settings).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -152,33 +152,21 @@ pub fn expand_tabs(s: &str, tab_width: usize) -> String {
 }
 
 pub const DEFAULT_TAB_WIDTH: usize = 4;
-pub const DEFAULT_SCROLL_LINES: usize = 3;
-pub const DEFAULT_MAX_INLINE_THREAD_ROWS: usize = 10;
-pub const DEFAULT_MAX_ANCHOR_PREVIEW_LINES: usize = 8;
 
+/// Diff-engine settings governing row pairing, tab expansion, and hunk folding.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct DiffViewSettings {
-    pub context: ContextConfig,
+pub struct DiffSettings {
     pub tab_width: usize,
     pub hunk_context: usize,
-    pub wrap: bool,
     pub hunks_only: bool,
-    pub scroll_lines: usize,
-    pub max_inline_thread_rows: usize,
-    pub max_anchor_preview_lines: usize,
 }
 
-impl Default for DiffViewSettings {
+impl Default for DiffSettings {
     fn default() -> Self {
         Self {
-            context: ContextConfig::default(),
             tab_width: DEFAULT_TAB_WIDTH,
             hunk_context: HUNK_CONTEXT_ROWS,
-            wrap: false,
             hunks_only: true,
-            scroll_lines: DEFAULT_SCROLL_LINES,
-            max_inline_thread_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
-            max_anchor_preview_lines: DEFAULT_MAX_ANCHOR_PREVIEW_LINES,
         }
     }
 }
@@ -278,7 +266,7 @@ impl ComputedDiff {
     pub fn build(
         file_index: usize,
         diff: &FileDiff,
-        settings: &DiffViewSettings,
+        settings: &DiffSettings,
         pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
     ) -> Self {
         let mut rows =
@@ -633,6 +621,7 @@ pub fn resolve_stacked_entries(
     Ok(entries)
 }
 
+#[cfg(test)]
 pub fn load_file_diffs(query: &DiffQuery, backend: &dyn VcsBackend) -> Vec<FileDiff> {
     let (from, to, _) = resolve_tree_pair(query.reference.as_ref(), backend);
     let (mut diffs, source) =
@@ -641,6 +630,7 @@ pub fn load_file_diffs(query: &DiffQuery, backend: &dyn VcsBackend) -> Vec<FileD
     diffs
 }
 
+#[cfg(test)]
 pub fn load_single_commit_diffs(
     commit_id: &str,
     file_filter: Option<&[String]>,

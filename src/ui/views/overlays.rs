@@ -776,7 +776,7 @@ mod tests {
 
     #[test]
     fn test_build_slots_reserves_height_for_editor_and_caps_file_threads() {
-        use crate::diff::DEFAULT_MAX_INLINE_THREAD_ROWS;
+        use crate::config::DEFAULT_MAX_INLINE_THREAD_ROWS;
 
         let t = theme::get();
         let mut thread = Thread::new(

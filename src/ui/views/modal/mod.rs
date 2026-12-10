@@ -16,15 +16,16 @@ use ratatui::{
     },
 };
 
-use crate::diff::{DiffSide, DiffViewSettings, FileDiff, FileStatus};
+use crate::diff::{DiffSide, FileDiff, FileStatus};
 use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
 use crate::ui::text::erase_word_backward;
 use crate::ui::theme::{self, Theme};
+use crate::ui::UiSettings;
 
-pub use compare::{CompareModalInput, CompareModalState, CompareTab};
+pub use compare::{CompareModalInput, CompareModalState};
 pub use global_search::GlobalSearchModalState;
 pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
@@ -391,13 +392,15 @@ impl Modal {
 
     pub fn thread_view(
         thread_id: String,
-        settings: &DiffViewSettings,
+        tab_width: usize,
+        ui_settings: &UiSettings,
         return_to_tab: Option<ThreadsTab>,
     ) -> Self {
         Self {
             content: ModalContent::ThreadView(ThreadViewState::new(
                 thread_id,
-                settings,
+                tab_width,
+                ui_settings,
                 return_to_tab,
             )),
         }

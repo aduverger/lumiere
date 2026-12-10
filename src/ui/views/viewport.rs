@@ -18,12 +18,12 @@ pub const EDITOR_TOP_CONTEXT: usize = 5;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DiffPaneGeometry {
-    pub header_area: Option<Rect>,
-    pub sidebar_area: Option<Rect>,
-    pub main_area: Rect,
-    pub footer_area: Rect,
-    pub old_area: Option<Rect>,
-    pub new_area: Option<Rect>,
+    pub header: Option<Rect>,
+    pub sidebar: Option<Rect>,
+    pub main: Rect,
+    pub footer: Rect,
+    pub old: Option<Rect>,
+    pub new: Option<Rect>,
 }
 
 impl DiffPaneGeometry {
@@ -86,12 +86,12 @@ impl DiffPaneGeometry {
         };
 
         Self {
-            header_area,
-            sidebar_area,
-            main_area,
-            footer_area,
-            old_area,
-            new_area,
+            header: header_area,
+            sidebar: sidebar_area,
+            main: main_area,
+            footer: footer_area,
+            old: old_area,
+            new: new_area,
         }
     }
 
@@ -104,7 +104,7 @@ impl DiffPaneGeometry {
     }
 
     pub fn sidebar_inner_rect(&self) -> Option<Rect> {
-        self.sidebar_area.map(|a| {
+        self.sidebar.map(|a| {
             Rect::new(
                 a.x.saturating_add(1),
                 a.y.saturating_add(1),
@@ -115,20 +115,20 @@ impl DiffPaneGeometry {
     }
 
     pub fn viewport_height(&self) -> usize {
-        self.main_area.height.saturating_sub(2) as usize
+        self.main.height.saturating_sub(2) as usize
     }
 
     pub fn diff_content_top_y(&self) -> u16 {
-        self.main_area.y.saturating_add(1)
+        self.main.y.saturating_add(1)
     }
 
     pub fn is_side_by_side(&self) -> bool {
-        self.old_area.is_some() && self.new_area.is_some()
+        self.old.is_some() && self.new.is_some()
     }
 
     pub fn panel_inner_rect(&self, side: DiffSide) -> Option<Rect> {
         match side {
-            DiffSide::Old => self.old_area.map(|a| {
+            DiffSide::Old => self.old.map(|a| {
                 Rect::new(
                     a.x.saturating_add(1),
                     a.y.saturating_add(1),
@@ -136,8 +136,8 @@ impl DiffPaneGeometry {
                     a.height.saturating_sub(2),
                 )
             }),
-            DiffSide::New => self.new_area.map(|a| {
-                let left_border = u16::from(self.old_area.is_none());
+            DiffSide::New => self.new.map(|a| {
+                let left_border = u16::from(self.old.is_none());
                 Rect::new(
                     a.x.saturating_add(left_border),
                     a.y.saturating_add(1),
@@ -151,7 +151,7 @@ impl DiffPaneGeometry {
     pub fn panel_prefix_width(&self, side: DiffSide) -> u16 {
         match side {
             DiffSide::Old => Self::INDICATOR_WIDTH + Self::GUTTER_WIDTH,
-            DiffSide::New if self.old_area.is_none() => Self::INDICATOR_WIDTH + Self::GUTTER_WIDTH,
+            DiffSide::New if self.old.is_none() => Self::INDICATOR_WIDTH + Self::GUTTER_WIDTH,
             DiffSide::New => Self::GUTTER_WIDTH,
         }
     }
@@ -206,8 +206,8 @@ impl DiffPaneGeometry {
         let is_side_by_side = self.is_side_by_side();
         match target {
             AnnotationTarget::File => {
-                let render_area = self.old_area.or(self.new_area).unwrap_or(self.main_area);
-                let width = match (self.old_area, self.new_area) {
+                let render_area = self.old.or(self.new).unwrap_or(self.main);
+                let width = match (self.old, self.new) {
                     (Some(old), Some(new)) => old.width.saturating_add(new.width).saturating_sub(2),
                     _ => render_area.width.saturating_sub(2),
                 };
@@ -215,21 +215,21 @@ impl DiffPaneGeometry {
                     x: render_area.x + 1,
                     start_y: render_area.y + 1,
                     width,
-                    max_area: self.main_area,
+                    max_area: self.main,
                     suppress_gutter: false,
                 }
             }
             AnnotationTarget::LineRange { side, .. } => {
                 let is_new_panel = matches!(side, DiffSide::New);
                 let panel_area = match side {
-                    DiffSide::Old => self.old_area.unwrap_or(self.main_area),
-                    DiffSide::New => self.new_area.unwrap_or(self.main_area),
+                    DiffSide::Old => self.old.unwrap_or(self.main),
+                    DiffSide::New => self.new.unwrap_or(self.main),
                 };
                 OverlayRenderTarget {
                     x: panel_area.x + 1,
                     start_y: panel_area.y + 1,
                     width: panel_area.width.saturating_sub(2),
-                    max_area: self.main_area,
+                    max_area: self.main,
                     suppress_gutter: is_new_panel && is_side_by_side,
                 }
             }
@@ -271,7 +271,11 @@ fn collect_viewport_overlays(
     };
     let rows = state.side_by_side_ref();
     let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
-        || state.threads.iter().any(|t| t.filename == diff.filename);
+        || state
+            .session
+            .threads
+            .iter()
+            .any(|t| t.filename == diff.filename);
     if !has_overlays || rows.is_empty() {
         return (0, Vec::new(), None);
     }
@@ -281,12 +285,12 @@ fn collect_viewport_overlays(
     let ctx = FileOverlayCtx {
         filename: &diff.filename,
         visible_height: viewport_height,
-        tab_width: state.settings.tab_width,
-        max_inline_rows: state.settings.max_inline_thread_rows,
+        tab_width: state.session.diff_settings.tab_width,
+        max_inline_rows: state.ui_settings.max_inline_thread_rows,
         focused_thread_id: state.highlighted_thread_id(&diff.filename),
         theme: t,
     };
-    let slots = overlay_cache.build_file_slots(&state.threads, editor, &ctx, &slot_width);
+    let slots = overlay_cache.build_file_slots(&state.session.threads, editor, &ctx, &slot_width);
     let file_slots_height_total = file_slots_height(&slots.file_slots);
 
     let mut row_overlay_heights: Vec<(usize, usize)> = Vec::new();
@@ -332,13 +336,13 @@ impl<'a> DiffViewport<'a> {
         term_size: Rect,
         overlay_cache: &mut OverlayCache,
     ) -> Self {
-        let diff = state.file_diffs.get(state.current_file);
+        let diff = state.session.file_diffs.get(state.current_file);
         let effective_fullscreen = diff.map_or(state.diff_fullscreen, |d| {
             d.effective_fullscreen(state.diff_fullscreen)
         });
         let geometry = DiffPaneGeometry::calculate(
             term_size,
-            state.stacked_mode,
+            state.session.is_stacked(),
             state.show_sidebar,
             effective_fullscreen,
         );
@@ -373,6 +377,7 @@ impl<'a> DiffViewport<'a> {
             .min(total_rows - 1)
     }
 
+    #[cfg(test)]
     pub fn height(&self) -> usize {
         self.viewport_height
     }
@@ -514,9 +519,10 @@ impl<'a> DiffViewport<'a> {
         if self.viewport_height == 0 {
             return None;
         }
-        let diff = self.state.file_diffs.get(self.state.current_file)?;
+        let diff = self.state.session.file_diffs.get(self.state.current_file)?;
         let thread = self
             .state
+            .session
             .thread_by_id(thread_id)
             .filter(|t| t.filename == diff.filename)?;
 
@@ -552,7 +558,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     fn row_base_height(&self, row_idx: usize) -> usize {
-        if !self.state.settings.wrap {
+        if !self.state.ui_settings.wrap {
             return 1;
         }
         let Some(diff_line) = self.state.side_by_side_ref().get(row_idx) else {
@@ -562,10 +568,10 @@ impl<'a> DiffViewport<'a> {
             return 1;
         }
 
-        let tab_width = self.state.settings.tab_width;
+        let tab_width = self.state.session.diff_settings.tab_width;
         let old_rows = self
             .geometry
-            .old_area
+            .old
             .and(diff_line.old_line.as_ref())
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
@@ -577,7 +583,7 @@ impl<'a> DiffViewport<'a> {
             });
         let new_rows = self
             .geometry
-            .new_area
+            .new
             .and(diff_line.new_line.as_ref())
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
@@ -595,17 +601,17 @@ impl<'a> DiffViewport<'a> {
     }
 
     fn context_count_at(&self, scroll: usize) -> usize {
-        if !self.state.settings.context.enabled {
+        if !self.state.ui_settings.context.enabled {
             return 0;
         }
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return 0;
         };
         if diff.is_binary {
             return 0;
         }
         let rows = self.state.side_by_side_ref();
-        let ctx_cfg = &self.state.settings.context;
+        let ctx_cfg = &self.state.ui_settings.context;
         let panel_context = |side, source, tree| {
             count_context_lines(
                 source,
@@ -616,20 +622,28 @@ impl<'a> DiffViewport<'a> {
             )
         };
 
-        let old_len = if self.geometry.old_area.is_some() {
+        let old_len = if self.geometry.old.is_some() {
             panel_context(
                 DiffSide::Old,
                 &diff.old_content,
-                self.state.cached_trees.old_file_trees.get(&diff.filename),
+                self.state
+                    .session
+                    .cached_trees
+                    .old_file_trees
+                    .get(&diff.filename),
             )
         } else {
             0
         };
-        let new_len = if self.geometry.new_area.is_some() {
+        let new_len = if self.geometry.new.is_some() {
             panel_context(
                 DiffSide::New,
                 &diff.new_content,
-                self.state.cached_trees.new_file_trees.get(&diff.filename),
+                self.state
+                    .session
+                    .cached_trees
+                    .new_file_trees
+                    .get(&diff.filename),
             )
         } else {
             0
@@ -743,7 +757,7 @@ mod tests {
             )],
             None,
         );
-        state.settings.hunks_only = false;
+        state.session.diff_settings.hunks_only = false;
         state.invalidate_cache();
         state.ensure_cache();
         state
@@ -776,11 +790,13 @@ mod tests {
         assert_eq!(base_max, 100 - (27 - BOTTOM_OVERSCROLL));
 
         // Stacked mode consumes 1 row for the header -> viewport height drops by 1 -> max_scroll rises by 1.
-        state.stacked_mode = true;
+        state
+            .session
+            .enter_stacked_mode(vec![crate::vcs::StackedEntry::WorkingTree], 0);
         let stacked_vp = DiffViewport::new(&state, None, screen, &mut cache);
         assert_eq!(stacked_vp.height(), 26);
         assert_eq!(stacked_vp.max_scroll(), base_max + 1);
-        state.stacked_mode = false;
+        state.session.exit_stacked_mode();
 
         // A thread near the top of the file does not artificially inflate max_scroll at EOF.
         state.add_thread(
@@ -819,12 +835,14 @@ mod tests {
         let mut wrapped_state = state_with_lines(&wrapped_text, &wrapped_text);
         let unwrapped_max =
             DiffViewport::new(&wrapped_state, None, screen, &mut cache).max_scroll();
-        wrapped_state.settings.wrap = true;
+        wrapped_state.ui_settings.wrap = true;
         let wrapped_vp = DiffViewport::new(&wrapped_state, None, screen, &mut cache);
         let expected_rows = {
             let mut rendered = Vec::new();
-            let expanded =
-                crate::diff::expand_tabs(&long_wrapped, wrapped_state.settings.tab_width);
+            let expanded = crate::diff::expand_tabs(
+                &long_wrapped,
+                wrapped_state.session.diff_settings.tab_width,
+            );
             crate::ui::views::diff_lines::push_wrapped_diff_line(
                 &mut rendered,
                 vec![Span::raw(" "), Span::raw(" 100 ")],
@@ -913,11 +931,12 @@ mod tests {
             },
             "line 1\nline 2\nline 3\nline 4".to_string(),
         );
-        state.threads[0]
+        state.session.threads[0]
             .comments
             .push(Comment::agent("agent reply".to_string(), "pi".to_string()));
-        state.threads[0].comments[0].state = crate::review::CommentState::Sent;
-        let reply_editor = AnnotationEditor::for_thread(state.thread_by_id(&thread_id).unwrap());
+        state.session.threads[0].comments[0].state = crate::review::CommentState::Sent;
+        let reply_editor =
+            AnnotationEditor::for_thread(state.session.thread_by_id(&thread_id).unwrap());
         let reply_vp = DiffViewport::new(&state, Some(&reply_editor), screen, &mut cache);
         // At scroll = 12, row 19 + tall saved thread + 6-row editor overflows budget=19 -> scrolls down.
         let reply_target = reply_vp
@@ -1102,8 +1121,8 @@ mod tests {
             DiffPaneGeometry::sidebar_visible_height_for(screen.height, false) - 1
         );
 
-        let old_area = geom.old_area.unwrap();
-        let new_area = geom.new_area.unwrap();
+        let old_area = geom.old.unwrap();
+        let new_area = geom.new.unwrap();
         let shared_border_x = old_area.x + old_area.width - 1;
         assert_eq!(geom.panel_at_x(old_area.x), None);
         assert_eq!(geom.panel_at_x(old_area.x + 1), Some(DiffSide::Old));

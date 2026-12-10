@@ -6,6 +6,7 @@ use super::*;
 use crate::diff::{DiffSide, LineStats};
 use crate::review::{
     diff_fingerprint, AnnotationTarget, Comment, CommentState, ReviewTarget, ViewedFileState,
+    ViewedScope,
 };
 
 fn make_file_diff(filename: &str) -> FileDiff {
@@ -29,7 +30,7 @@ fn test_focus_selection_and_sidebar_ordering() {
     ];
     let focused = AppState::new(diffs, Some("src/lib.rs"));
     assert_eq!(
-        focused.file_diffs[focused.current_file].filename,
+        focused.session.file_diffs[focused.current_file].filename,
         "src/lib.rs"
     );
     assert!(matches!(
@@ -41,20 +42,23 @@ fn test_focus_selection_and_sidebar_ordering() {
         vec![make_file_diff("bbb.rs"), make_file_diff("aaa.rs")],
         None,
     );
-    assert_eq!(sorted.file_diffs[sorted.current_file].filename, "aaa.rs");
+    assert_eq!(
+        sorted.session.file_diffs[sorted.current_file].filename,
+        "aaa.rs"
+    );
 
     let fallback = AppState::new(
         vec![make_file_diff("bbb.rs"), make_file_diff("aaa.rs")],
         Some("nonexistent.rs"),
     );
     assert_eq!(
-        fallback.file_diffs[fallback.current_file].filename,
+        fallback.session.file_diffs[fallback.current_file].filename,
         "aaa.rs"
     );
 
     let empty = AppState::new(vec![], Some("any.rs"));
     assert_eq!(empty.current_file, 0);
-    assert!(empty.file_diffs.is_empty());
+    assert!(empty.session.file_diffs.is_empty());
 }
 
 #[test]
@@ -74,11 +78,13 @@ fn test_new_comments_are_queued_until_marked_sent() {
         CommentState::Draft,
     );
 
-    assert_eq!(state.queued_count(), 2);
-    assert_eq!(state.draft_count(), 1);
-    assert!(!state.threads[0].awaiting_agent());
+    assert_eq!(state.session.queued_count(), 2);
+    assert_eq!(state.session.draft_count(), 1);
+    assert!(!state.session.threads[0].awaiting_agent());
     assert_eq!(
-        state.queued_text_for_agent(Some((&thread_id, &comment_id))),
+        state
+            .session
+            .queued_text_for_agent(Some((&thread_id, &comment_id))),
         (
             format!(
                 "## Thread {thread_id} · a.rs line 1 (RIGHT)\n\n```\ncontent\n```\n\nyou: first"
@@ -86,19 +92,21 @@ fn test_new_comments_are_queued_until_marked_sent() {
             false,
         )
     );
-    let (all_queued, has_earlier) = state.queued_text_for_agent(None);
+    let (all_queued, has_earlier) = state.session.queued_text_for_agent(None);
     assert!(!has_earlier);
     assert_eq!(all_queued.matches("## Thread ").count(), 2);
     assert!(!all_queued.contains("unfinished draft"));
 
-    assert_eq!(state.mark_sent(Some((&thread_id, &comment_id))), 1);
-    assert_eq!(state.queued_count(), 1);
+    assert_eq!(state.session.mark_sent(Some((&thread_id, &comment_id))), 1);
+    assert_eq!(state.session.queued_count(), 1);
 
     let follow_up_id = state
         .add_reply(&thread_id, "and this?".to_string())
         .expect("reply");
     assert_eq!(
-        state.queued_text_for_agent(Some((&thread_id, &follow_up_id))),
+        state
+            .session
+            .queued_text_for_agent(Some((&thread_id, &follow_up_id))),
         (
             format!(
                 "## Thread {thread_id} · a.rs line 1 (RIGHT) · awaiting your reply · earlier comments: 1\n\nyou: and this?"
@@ -106,16 +114,23 @@ fn test_new_comments_are_queued_until_marked_sent() {
             true,
         )
     );
-    assert_eq!(state.mark_sent(Some((&thread_id, &follow_up_id))), 1);
-    assert!(state.threads[0].awaiting_agent());
-    assert_eq!(state.format_threads_for_export(true), "**a.rs**\n\nsecond");
+    assert_eq!(
+        state.session.mark_sent(Some((&thread_id, &follow_up_id))),
+        1
+    );
+    assert!(state.session.threads[0].awaiting_agent());
+    assert_eq!(
+        state.session.format_threads_for_export(true),
+        "**a.rs**\n\nsecond"
+    );
     assert!(!state
+        .session
         .format_threads_for_export(false)
         .contains("unfinished draft"));
 
-    assert_eq!(state.mark_sent(None), 1);
-    assert_eq!(state.mark_sent(None), 0);
-    assert_eq!(state.draft_count(), 1);
+    assert_eq!(state.session.mark_sent(None), 1);
+    assert_eq!(state.session.mark_sent(None), 0);
+    assert_eq!(state.session.draft_count(), 1);
 }
 
 #[test]
@@ -123,8 +138,8 @@ fn test_promoting_and_sending_older_draft_advances_latest_comment_past_agent_rep
     let mut state = AppState::new(vec![make_file_diff("a.rs")], None);
     let (thread_id, _) =
         state.add_thread("a.rs".to_string(), line_target(1), "initial".to_string());
-    state.mark_sent(None);
-    state.threads[0].comments[0].created_at = 50;
+    state.session.mark_sent(None);
+    state.session.threads[0].comments[0].created_at = 50;
 
     let draft_id = state
         .add_reply_with_state(
@@ -133,7 +148,7 @@ fn test_promoting_and_sending_older_draft_advances_latest_comment_past_agent_rep
             CommentState::Draft,
         )
         .expect("draft reply");
-    state.threads[0]
+    state.session.threads[0]
         .comments
         .iter_mut()
         .find(|comment| comment.id == draft_id)
@@ -142,23 +157,23 @@ fn test_promoting_and_sending_older_draft_advances_latest_comment_past_agent_rep
 
     let mut reply = Comment::agent("earlier answer".to_string(), "agy".to_string());
     reply.created_at = 200;
-    state.threads[0].add_agent_reply(reply);
+    state.session.threads[0].add_agent_reply(reply);
     assert_eq!(
-        state.threads[0]
+        state.session.threads[0]
             .latest_comment()
             .map(|comment| comment.body.as_str()),
         Some("earlier answer")
     );
 
-    state.update_comment(
+    state.session.update_comment(
         &thread_id,
         &draft_id,
         "final question",
         CommentState::Queued,
     );
-    assert_eq!(state.mark_sent(Some((&thread_id, &draft_id))), 1);
+    assert_eq!(state.session.mark_sent(Some((&thread_id, &draft_id))), 1);
 
-    let thread = &state.threads[0];
+    let thread = &state.session.threads[0];
     assert!(thread.awaiting_agent());
     assert_eq!(
         thread.latest_comment().map(|comment| comment.body.as_str()),
@@ -229,11 +244,12 @@ fn test_replying_reopens_thread_and_open_thread_wins_over_resolved() {
     let mut state = AppState::new(vec![make_file_diff("a.rs")], None);
     let (older_id, _) = state.add_thread("a.rs".to_string(), line_target(1), "first".to_string());
     state.toggle_thread_resolved(&older_id);
-    assert!(state.threads[0].resolved);
+    assert!(state.session.threads[0].resolved);
 
     let (newer_id, _) = state.add_thread("a.rs".to_string(), line_target(1), "second".to_string());
     let found = |state: &AppState| {
         state
+            .session
             .thread_at("a.rs", &line_target(1), true)
             .map(|t| t.id.clone())
     };
@@ -243,7 +259,7 @@ fn test_replying_reopens_thread_and_open_thread_wins_over_resolved() {
     assert_eq!(found(&state), Some(older_id.clone()));
 
     state.add_reply(&older_id, "one more thing".to_string());
-    assert!(!state.threads[0].resolved);
+    assert!(!state.session.threads[0].resolved);
 }
 
 #[test]
@@ -260,10 +276,13 @@ fn test_threads_persist_and_pick_up_external_replies() {
     };
     let mut state = open_state();
     let (thread_id, _) = state.add_thread("a.rs".to_string(), line_target(1), "why?".to_string());
-    state.mark_sent(None);
-    assert_eq!(state.threads[0].anchor_text.as_deref(), Some("content"));
+    state.session.mark_sent(None);
+    assert_eq!(
+        state.session.threads[0].anchor_text.as_deref(),
+        Some("content")
+    );
     let bodies = |state: &AppState| -> Vec<String> {
-        state.threads[0]
+        state.session.threads[0]
             .comments
             .iter()
             .map(|c| c.body.clone())
@@ -295,11 +314,12 @@ fn test_threads_persist_and_pick_up_external_replies() {
     // while `sync_viewed_files = false` (PR mode) preserves in-memory `viewed_files`.
     let mut peer = open_state();
     peer.set_files_viewed(&[0], true, None);
-    assert!(peer.toggle_hunk_viewed(0, 0, None));
+    assert!(peer.session.toggle_hunk_viewed(0, 0, None));
 
     assert!(state.reload_review_if_changed(None, true));
-    assert!(state.viewed_files.contains(&0));
+    assert!(state.session.viewed_files.contains(&0));
     assert!(state
+        .session
         .viewed_hunks
         .get("a.rs")
         .is_some_and(|hunks| hunks.contains(&0)));
@@ -309,23 +329,23 @@ fn test_threads_persist_and_pick_up_external_replies() {
         .clear()
         .unwrap();
     assert!(state.reload_review_if_changed(None, true));
-    assert!(state.threads.is_empty());
-    assert!(state.viewed_files.is_empty());
-    assert!(state.viewed_hunks.is_empty());
+    assert!(state.session.threads.is_empty());
+    assert!(state.session.viewed_files.is_empty());
+    assert!(state.session.viewed_hunks.is_empty());
 
     // With `sync_viewed_files = false` (PR mode), external clear drops hunks but leaves GitHub-synced `viewed_files`.
     let mut peer_pr = open_state();
     peer_pr.set_files_viewed(&[0], true, None);
-    assert!(peer_pr.toggle_hunk_viewed(0, 0, None));
+    assert!(peer_pr.session.toggle_hunk_viewed(0, 0, None));
     let mut pr_state = open_state();
-    pr_state.viewed_files.insert(0);
+    pr_state.session.viewed_files.insert(0);
     ReviewStore::for_repository(dir.path(), target)
         .unwrap()
         .clear()
         .unwrap();
     assert!(pr_state.reload_review_if_changed(None, false));
-    assert!(pr_state.viewed_files.contains(&0));
-    assert!(pr_state.viewed_hunks.is_empty());
+    assert!(pr_state.session.viewed_files.contains(&0));
+    assert!(pr_state.session.viewed_hunks.is_empty());
 }
 
 #[test]
@@ -333,8 +353,8 @@ fn test_reload_marks_removed_file_threads_outdated() {
     let mut state = AppState::new(vec![make_file_diff("a.rs")], None);
     state.add_thread("a.rs".to_string(), line_target(1), "first".to_string());
     state.reload(vec![make_file_diff("b.rs")], None);
-    assert_eq!(state.threads.len(), 1);
-    assert!(state.threads[0].outdated);
+    assert_eq!(state.session.threads.len(), 1);
+    assert!(state.session.threads[0].outdated);
 }
 
 fn python_file_diff(filename: &str, old_content: &str) -> FileDiff {
@@ -370,21 +390,45 @@ fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
 
     assert!(!state.current_file_is_too_large_to_parse());
     assert!(!state.get_highlighters().1.is_empty());
-    assert!(state.cached_trees.new_file_trees.contains_key("a_small.py"));
+    assert!(state
+        .session
+        .cached_trees
+        .new_file_trees
+        .contains_key("a_small.py"));
 
     state.select_file(1);
     assert!(state.current_file_is_too_large_to_parse());
     let (old_hl, new_hl) = state.get_highlighters();
     assert!(old_hl.is_empty() && new_hl.is_empty());
-    assert!(!state.cached_trees.old_file_trees.contains_key("b_large.py"));
-    assert!(!state.cached_trees.new_file_trees.contains_key("b_large.py"));
+    assert!(!state
+        .session
+        .cached_trees
+        .old_file_trees
+        .contains_key("b_large.py"));
+    assert!(!state
+        .session
+        .cached_trees
+        .new_file_trees
+        .contains_key("b_large.py"));
 
     let mut growing = AppState::new(vec![python_file_diff("a.py", &small_python_source())], None);
-    assert!(growing.cached_trees.new_file_trees.contains_key("a.py"));
+    assert!(growing
+        .session
+        .cached_trees
+        .new_file_trees
+        .contains_key("a.py"));
     growing.reload(vec![python_file_diff("a.py", &large_python_source())], None);
     growing.ensure_cache();
-    assert!(!growing.cached_trees.old_file_trees.contains_key("a.py"));
-    assert!(!growing.cached_trees.new_file_trees.contains_key("a.py"));
+    assert!(!growing
+        .session
+        .cached_trees
+        .old_file_trees
+        .contains_key("a.py"));
+    assert!(!growing
+        .session
+        .cached_trees
+        .new_file_trees
+        .contains_key("a.py"));
 }
 
 #[test]
@@ -435,20 +479,20 @@ fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store()
         None,
     );
     state.set_files_viewed(&[0, 1], true, None);
-    assert!(state.toggle_hunk_viewed(0, 0, None));
+    assert!(state.session.toggle_hunk_viewed(0, 0, None));
 
     // Watch reload with `a.rs` modified unmarks the file and invalidates the modified hunk.
     state.reload(
         vec![diff_a("v2\n"), diff_b("v1\n")],
         Some(&HashSet::from(["a.rs".to_string()])),
     );
-    assert!(!state.viewed_files.contains(&0));
-    assert!(!state.viewed_hunks.contains_key("a.rs"));
-    assert!(state.viewed_files.contains(&1));
+    assert!(!state.session.viewed_files.contains(&0));
+    assert!(!state.session.viewed_hunks.contains_key("a.rs"));
+    assert!(state.session.viewed_files.contains(&1));
 
     // Manual reload (`changed_files = None`) detects content change on `b.rs` via fingerprint.
     state.reload(vec![diff_a("v2\n"), diff_b("v2\n")], None);
-    assert!(!state.viewed_files.contains(&1));
+    assert!(!state.session.viewed_files.contains(&1));
 
     // Corrupt/newer schema version records error without breaking in-memory toggles.
     let store = ReviewStore::in_state_dir(state_dir.path(), repo_dir.path(), target);
@@ -486,11 +530,12 @@ fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store()
     let mut bad_state = AppState::new(vec![diff_a("v1\n")], None);
     bad_state.open_review_store(store, None);
     assert!(bad_state
+        .session
         .review_store_error
         .as_deref()
         .is_some_and(|err| err.contains("schema version 99")));
     bad_state.set_files_viewed(&[0], true, None);
-    assert!(bad_state.viewed_files.contains(&0));
+    assert!(bad_state.session.viewed_files.contains(&0));
     assert_eq!(std::fs::read_to_string(&review_json).unwrap(), newer);
 }
 
@@ -517,6 +562,7 @@ fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed()
     };
     let file_idx = |state: &AppState, path: &str| {
         state
+            .session
             .file_diffs
             .iter()
             .position(|d| d.filename == path)
@@ -655,6 +701,7 @@ fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi
         "outdated shown".into(),
     );
     state
+        .session
         .threads
         .iter_mut()
         .find(|t| t.id == outdated_shown)
@@ -663,6 +710,7 @@ fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi
     let (outdated_eof, _) =
         state.add_thread("mod.rs".to_string(), line_target(999), "past eof".into());
     state
+        .session
         .threads
         .iter_mut()
         .find(|t| t.id == outdated_eof)
@@ -695,6 +743,7 @@ fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi
 
     // New file: without threads, keeps single Hunk(0); with threads, steps directly through threads.
     let added_idx = state
+        .session
         .file_diffs
         .iter()
         .position(|d| d.filename == "added.rs")

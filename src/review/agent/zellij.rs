@@ -279,6 +279,7 @@ fn find_pane(
 }
 
 impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "zellij"
     }

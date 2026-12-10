@@ -229,6 +229,7 @@ impl<T> RexHost<T> {
 }
 
 impl<T: RexTransport> AgentHost for RexHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "rex"
     }

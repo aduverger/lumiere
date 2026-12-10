@@ -202,6 +202,7 @@ pub struct ReviewScope {
 }
 
 impl ReviewScope {
+    #[cfg(test)]
     pub fn direct(roots: Vec<PathBuf>) -> Self {
         Self {
             roots,
@@ -287,6 +288,7 @@ fn parent_workspace_for(repo_root: &Path, home_dir: Option<&Path>) -> Option<Pat
 /// owner PID against foreground PID) and returns `None` from `inspect_agent` when the agent
 /// is no longer running in that target.
 pub trait AgentHost: Send + Sync {
+    #[cfg(test)]
     fn name(&self) -> &'static str;
 
     /// Lists live agent targets matching `scope`, with direct matches ahead of any
@@ -334,6 +336,7 @@ pub enum AgentHostKind {
 struct NoopHost;
 
 impl AgentHost for NoopHost {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "none"
     }
@@ -769,6 +772,7 @@ impl AgentLink {
         Self::from_parts(host, ReviewScope::default(), review_path, None)
     }
 
+    #[cfg(test)]
     pub fn host_name(&self) -> &'static str {
         self.host.name()
     }

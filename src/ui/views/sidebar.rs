@@ -21,7 +21,7 @@ fn directory_view_status(state: &AppState, dir_path: &str) -> (bool, bool) {
         };
         if is_child_path(file_path, dir_path) {
             has_children = true;
-            if !state.viewed_files.contains(file_index) {
+            if !state.session.viewed_files.contains(file_index) {
                 all_children_viewed = false;
             }
         }
@@ -70,7 +70,7 @@ fn render_sidebar_row<'a>(
             ..
         } => {
             let indent = "  ".repeat(*depth);
-            let viewed = state.viewed_files.contains(file_index);
+            let viewed = state.session.viewed_files.contains(file_index);
             let marker = if viewed { "✓ " } else { "  " };
             let status_color = match status {
                 FileStatus::Modified => Some(t.ui.modified),
@@ -182,24 +182,24 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
             format!(
                 "· {}/{} ",
                 state.unviewed_file_count(),
-                state.file_diffs.len()
+                state.session.file_diffs.len()
             ),
             Style::default().fg(t.ui.accent),
         ));
     } else {
         title_spans.push(Span::styled(
-            format!("· {} ", state.file_diffs.len()),
+            format!("· {} ", state.session.file_diffs.len()),
             muted_style,
         ));
     }
-    if state.stats_ready {
+    if state.session.stats_ready {
         title_spans.push(Span::styled(
-            format!("+{}", state.total_added),
+            format!("+{}", state.session.total_added),
             Style::default().fg(t.ui.added),
         ));
         title_spans.push(Span::raw(" "));
         title_spans.push(Span::styled(
-            format!("-{}", state.total_removed),
+            format!("-{}", state.session.total_removed),
             Style::default().fg(t.ui.deleted),
         ));
         title_spans.push(Span::raw(" "));

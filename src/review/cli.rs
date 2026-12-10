@@ -27,12 +27,12 @@ pub fn repositories_at(
         return Ok(workspace
             .repositories()
             .iter()
-            .map(|repo| match &repo.backend {
+            .map(|repo| match repo.backend() {
                 Ok(backend) => ReviewRepository {
                     name: repo.name.clone(),
                     root: without_trailing_slash(backend.working_tree_root()),
                     common_dir: without_trailing_slash(backend.repository_common_dir()),
-                    active_target: current_review_target(backend.as_ref()),
+                    active_target: current_review_target(backend),
                 },
                 Err(_) => {
                     let root = without_trailing_slash(&repo.path);

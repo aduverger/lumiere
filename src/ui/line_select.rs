@@ -79,7 +79,7 @@ impl App<'_> {
     }
 
     pub(super) fn enter_line_select(&mut self, term_size: Rect) {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
         };
         if diff.is_binary {
@@ -108,19 +108,19 @@ impl App<'_> {
                         .map_or(DiffSide::New, |(s, _, _)| s);
                     (side, row)
                 }),
-            Some(DiffFocus::Thread(thread_id)) => {
-                self.state
-                    .thread_by_id(thread_id)
-                    .and_then(|thread| match thread.target {
-                        AnnotationTarget::LineRange { side, .. } => {
-                            let (start_row, _) = thread_row_span(rows, &thread.target)?;
-                            viewport
-                                .is_row_visible(start_row, scroll)
-                                .then_some((side, start_row))
-                        }
-                        AnnotationTarget::File => None,
-                    })
-            }
+            Some(DiffFocus::Thread(thread_id)) => self
+                .state
+                .session
+                .thread_by_id(thread_id)
+                .and_then(|thread| match thread.target {
+                    AnnotationTarget::LineRange { side, .. } => {
+                        let (start_row, _) = thread_row_span(rows, &thread.target)?;
+                        viewport
+                            .is_row_visible(start_row, scroll)
+                            .then_some((side, start_row))
+                    }
+                    AnnotationTarget::File => None,
+                }),
             None => None,
         };
 
@@ -173,7 +173,7 @@ impl App<'_> {
     }
 
     fn switch_line_select_panel(&mut self, target_side: DiffSide, term_size: Rect) -> bool {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return false;
         };
         if diff.effective_fullscreen(self.state.diff_fullscreen) != DiffFullscreen::None {

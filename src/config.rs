@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
 
@@ -6,14 +5,13 @@ use dirs::home_dir;
 use serde::Deserialize;
 
 use crate::cli::{Cli, ViewMode};
-use crate::diff::{
-    ContextConfig, DiffViewSettings, DEFAULT_MAX_ANCHOR_PREVIEW_LINES,
-    DEFAULT_MAX_INLINE_THREAD_ROWS, DEFAULT_SCROLL_LINES, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS,
-};
+use crate::diff::{DiffSettings, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS};
 use crate::error::LumiereError;
 use crate::review::agent::AgentHostKind;
-use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
-use crate::ui::theme::ThemePreset;
+
+pub const DEFAULT_SCROLL_LINES: usize = 3;
+pub const DEFAULT_MAX_INLINE_THREAD_ROWS: usize = 10;
+pub const DEFAULT_MAX_ANCHOR_PREVIEW_LINES: usize = 8;
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -66,7 +64,7 @@ struct RawConfig {
     sidebar: bool,
     diff: DiffConfig,
     annotations: AnnotationsConfig,
-    keys: BTreeMap<Action, KeyBindingSpec>,
+    keys: toml::Table,
 }
 
 impl Default for RawConfig {
@@ -78,25 +76,25 @@ impl Default for RawConfig {
             sidebar: true,
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
-            keys: BTreeMap::new(),
+            keys: toml::Table::new(),
         }
     }
 }
 
-/// Settings read from `~/.config/lumiere/config.toml`, or from the file
-/// given with `--config`. Command-line flags take precedence.
+/// UI-agnostic settings read from `~/.config/lumiere/config.toml` or `--config`.
+/// TUI-specific sections (`theme` preset validation and `[keys]`) are parsed by `ui`.
 #[derive(Debug, Clone)]
-pub struct LumiereConfig {
+pub struct CoreConfig {
     pub theme: Option<String>,
     pub agent_host: Option<AgentHostKind>,
     pub watch: bool,
     pub sidebar: bool,
     pub diff: DiffConfig,
     pub annotations: AnnotationsConfig,
-    pub keymap: KeyMap,
+    pub raw_keys: toml::Table,
 }
 
-impl Default for LumiereConfig {
+impl Default for CoreConfig {
     fn default() -> Self {
         Self {
             theme: None,
@@ -105,7 +103,7 @@ impl Default for LumiereConfig {
             sidebar: true,
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
-            keymap: KeyMap::default(),
+            raw_keys: toml::Table::new(),
         }
     }
 }
@@ -115,7 +113,7 @@ fn default_config_path() -> Option<PathBuf> {
     path.exists().then_some(path)
 }
 
-impl LumiereConfig {
+impl CoreConfig {
     pub fn build(cli: &Cli) -> Result<Self, LumiereError> {
         match cli
             .config
@@ -135,11 +133,6 @@ impl LumiereConfig {
         let raw: RawConfig = toml::from_str(contents)
             .map_err(|error| LumiereError::InvalidConfiguration(error.to_string()))?;
 
-        if let Some(ref theme) = raw.theme {
-            theme
-                .parse::<ThemePreset>()
-                .map_err(LumiereError::InvalidConfiguration)?;
-        }
         if raw.diff.tab_width == 0 {
             return Err(LumiereError::InvalidConfiguration(
                 "diff.tab_width must be at least 1".to_string(),
@@ -156,9 +149,6 @@ impl LumiereConfig {
             ));
         }
 
-        let keymap =
-            KeyMap::with_overrides(&raw.keys).map_err(LumiereError::InvalidConfiguration)?;
-
         Ok(Self {
             theme: raw.theme,
             agent_host: raw.agent_host,
@@ -166,27 +156,15 @@ impl LumiereConfig {
             sidebar: raw.sidebar,
             diff: raw.diff,
             annotations: raw.annotations,
-            keymap,
+            raw_keys: raw.keys,
         })
     }
 
-    pub fn diff_view_settings(
-        &self,
-        wrap_cli: bool,
-        view_cli: Option<ViewMode>,
-    ) -> DiffViewSettings {
-        DiffViewSettings {
-            context: ContextConfig {
-                enabled: self.diff.sticky_context,
-                max_lines: self.diff.sticky_context_max_lines,
-            },
+    pub fn diff_settings(&self, view_cli: Option<ViewMode>) -> DiffSettings {
+        DiffSettings {
             tab_width: self.diff.tab_width,
             hunk_context: self.diff.hunk_context,
-            wrap: wrap_cli || self.diff.wrap,
             hunks_only: view_cli.unwrap_or(self.diff.view) != ViewMode::Full,
-            scroll_lines: self.diff.scroll_lines,
-            max_inline_thread_rows: self.annotations.max_inline_rows,
-            max_anchor_preview_lines: self.annotations.max_anchor_preview_lines,
         }
     }
 }
@@ -196,14 +174,13 @@ mod tests {
     use std::path::Path;
 
     use clap::Parser;
-    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
     use super::*;
 
-    fn build_from(config_file: &Path) -> Result<LumiereConfig, LumiereError> {
+    fn build_from(config_file: &Path) -> Result<CoreConfig, LumiereError> {
         let config_file = config_file.to_str().expect("utf-8 path");
         let cli = Cli::try_parse_from(["lumiere", "--config", config_file, "diff"]).expect("cli");
-        LumiereConfig::build(&cli)
+        CoreConfig::build(&cli)
     }
 
     #[test]
@@ -244,31 +221,21 @@ next_file = ["}", "alt+down"]
         assert_eq!(config.agent_host, Some(AgentHostKind::Herdr));
         assert!(config.watch);
         assert!(!config.sidebar);
+        assert!(config.diff.wrap);
+        assert!(!config.diff.sticky_context);
+        assert_eq!(config.diff.sticky_context_max_lines, 8);
+        assert_eq!(config.diff.scroll_lines, 6);
+        assert_eq!(config.annotations.max_inline_rows, 16);
+        assert_eq!(config.annotations.max_anchor_preview_lines, 4);
+        assert_eq!(config.raw_keys.len(), 2);
 
-        let view = config.diff_view_settings(false, None);
-        assert!(!view.hunks_only);
-        assert!(view.wrap);
-        assert_eq!(view.tab_width, 2);
-        assert_eq!(view.hunk_context, 5);
-        assert!(!view.context.enabled);
-        assert_eq!(view.context.max_lines, 8);
-        assert_eq!(view.scroll_lines, 6);
-        assert_eq!(view.max_inline_thread_rows, 16);
-        assert_eq!(view.max_anchor_preview_lines, 4);
+        let diff = config.diff_settings(None);
+        assert!(!diff.hunks_only);
+        assert_eq!(diff.tab_width, 2);
+        assert_eq!(diff.hunk_context, 5);
 
-        // CLI overrides take precedence over config file values.
-        let cli_overridden = config.diff_view_settings(true, Some(ViewMode::Hunks));
+        let cli_overridden = config.diff_settings(Some(ViewMode::Hunks));
         assert!(cli_overridden.hunks_only);
-        assert!(cli_overridden.wrap);
-
-        let mut pending = None;
-        assert_eq!(
-            config.keymap.resolve(
-                &mut pending,
-                KeyEvent::new(KeyCode::Char('B'), KeyModifiers::SHIFT)
-            ),
-            Some(Action::Compare)
-        );
 
         fs::write(&settings_file, "").expect("write empty settings");
         let empty = build_from(&settings_file).expect("empty settings load");
@@ -276,10 +243,7 @@ next_file = ["}", "alt+down"]
         assert_eq!(empty.agent_host, None);
         assert!(!empty.watch);
         assert!(empty.sidebar);
-        assert_eq!(
-            empty.diff_view_settings(false, None),
-            DiffViewSettings::default()
-        );
+        assert_eq!(empty.diff_settings(None), DiffSettings::default());
     }
 
     #[test]
@@ -295,22 +259,17 @@ next_file = ["}", "alt+down"]
             ("rex", AgentHostKind::Rex),
             ("none", AgentHostKind::None),
         ] {
-            let parsed = LumiereConfig::parse_toml(&format!("agent_host = \"{raw}\"")).expect(raw);
+            let parsed = CoreConfig::parse_toml(&format!("agent_host = \"{raw}\"")).expect(raw);
             assert_eq!(parsed.agent_host, Some(expected));
         }
     }
 
     #[test]
-    fn test_toml_rejects_unknown_fields_bad_values_and_invalid_keys() {
+    fn test_toml_rejects_unknown_fields_and_bad_core_values() {
         for bad in [
             "wraap = true",
-            "theme = \"nonexistent\"",
             "[diff]\nunknown_option = 1",
             "[annotations]\nunknown_option = 1",
-            "[keys]\nnonexistent_action = \"x\"",
-            "[keys]\ncompare = \"not-a-key\"",
-            "[keys]\ntoggle_viewed = \" \"",
-            "[keys]\ncompare = \"b\"\nrefresh = \"b\"",
             "agent_host = \"invalid\"",
             "[diff]\nview = \"unified\"",
             "[diff]\ntab_width = 0",
@@ -320,7 +279,7 @@ next_file = ["}", "alt+down"]
         ] {
             assert!(
                 matches!(
-                    LumiereConfig::parse_toml(bad),
+                    CoreConfig::parse_toml(bad),
                     Err(LumiereError::InvalidConfiguration(_))
                 ),
                 "expected InvalidConfiguration for:\n{bad}"

@@ -7,8 +7,7 @@ use ratatui::layout::Rect;
 use crate::diff::github::{mark_file_as_viewed_async, unmark_file_as_viewed_async};
 use crate::diff::watcher::setup_watcher;
 use crate::diff::{
-    hunk_comment_lines, hunk_lines_on, load_lazy_stacked_entry_diffs, resolve_stacked_entries,
-    DiffFullscreen, DiffLine, DiffSide,
+    hunk_comment_lines, hunk_lines_on, resolve_stacked_entries, DiffFullscreen, DiffLine, DiffSide,
 };
 use crate::review::{AnnotationTarget, CommentState, Thread};
 use crate::ui::coordinates::{extract_selected_text, SelectionMode};
@@ -46,10 +45,10 @@ pub(super) fn ensure_sidebar_visible(state: &mut AppState, visible_height: usize
 }
 
 fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
-    if state.settings.wrap || state.file_diffs.is_empty() {
+    if state.ui_settings.wrap || state.session.file_diffs.is_empty() {
         return 0;
     }
-    let diff = &state.file_diffs[state.current_file];
+    let diff = &state.session.file_diffs[state.current_file];
     if diff.is_binary {
         return 0;
     }
@@ -57,7 +56,7 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
     let effective_fullscreen = diff.effective_fullscreen(state.diff_fullscreen);
     let geometry = DiffPaneGeometry::calculate(
         Rect::new(0, 0, term_width, 10),
-        state.stacked_mode,
+        state.session.is_stacked(),
         state.show_sidebar,
         effective_fullscreen,
     );
@@ -128,7 +127,12 @@ fn find_sbs_index_for_line(
 }
 
 pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarget)> {
-    let filename = state.file_diffs.get(state.current_file)?.filename.clone();
+    let filename = state
+        .session
+        .file_diffs
+        .get(state.current_file)?
+        .filename
+        .clone();
 
     if lines_are_selected(state) {
         let side = state.selection.side?;
@@ -152,7 +156,7 @@ pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarge
     }
 
     if let Some(thread_id) = state.focused_thread_id() {
-        if let Some(thread) = state.thread_by_id(thread_id) {
+        if let Some(thread) = state.session.thread_by_id(thread_id) {
             if thread.filename == filename {
                 return Some((filename, thread.target.clone()));
             }
@@ -185,11 +189,12 @@ pub fn thread_at_cursor<'a>(
     or_resolved: bool,
 ) -> Option<&'a Thread> {
     if lines_are_selected(state) {
-        return state.thread_at(filename, target, or_resolved);
+        return state.session.thread_at(filename, target, or_resolved);
     }
 
     match state.diff_focus.as_ref() {
         Some(DiffFocus::Thread(thread_id)) => state
+            .session
             .thread_by_id(thread_id)
             .filter(|t| t.filename == filename),
         Some(DiffFocus::Hunk(hunk_idx)) => match state.hunk_threads(*hunk_idx) {
@@ -199,7 +204,7 @@ pub fn thread_at_cursor<'a>(
                 if !or_resolved {
                     return None;
                 }
-                if let Some(thread) = state.thread_at(filename, target, true) {
+                if let Some(thread) = state.session.thread_at(filename, target, true) {
                     return Some(thread);
                 }
                 let AnnotationTarget::LineRange { side, .. } = target else {
@@ -214,7 +219,7 @@ pub fn thread_at_cursor<'a>(
                     start_line,
                     end_line,
                 };
-                state.thread_at(filename, &other_side_of_hunk, true)
+                state.session.thread_at(filename, &other_side_of_hunk, true)
             }
         },
         None => None,
@@ -228,12 +233,17 @@ pub fn thread_id_at_cursor(state: &mut AppState) -> Option<String> {
 }
 
 pub fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
-    let Some(thread) = state.thread_by_id(thread_id) else {
+    let Some(thread) = state.session.thread_by_id(thread_id) else {
         return false;
     };
     let filename = thread.filename.clone();
     let target = thread.target.clone();
-    let Some(file_index) = state.file_diffs.iter().position(|f| f.filename == filename) else {
+    let Some(file_index) = state
+        .session
+        .file_diffs
+        .iter()
+        .position(|f| f.filename == filename)
+    else {
         return false;
     };
     state.select_file(file_index);
@@ -267,7 +277,9 @@ fn save_comment(
     let body = editor.content();
     match (&editor.thread_id, &editor.comment_id) {
         (Some(thread_id), Some(comment_id)) => {
-            state.update_comment(thread_id, comment_id, &body, comment_state);
+            state
+                .session
+                .update_comment(thread_id, comment_id, &body, comment_state);
             Some((thread_id.clone(), comment_id.clone()))
         }
         (Some(thread_id), None) => state
@@ -292,7 +304,7 @@ pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
     let reopen = match active_modal.as_ref() {
         Some(Modal {
             content: ModalContent::ThreadView(view),
-        }) if !state.threads.is_empty() => {
+        }) if !state.session.threads.is_empty() => {
             view.return_to_tab.map(|tab| (tab, view.thread_id.clone()))
         }
         _ => None,
@@ -375,7 +387,7 @@ impl App<'_> {
     }
 
     fn sidebar_visible_height(&self, term_height: u16) -> usize {
-        DiffPaneGeometry::sidebar_visible_height_for(term_height, self.state.stacked_mode)
+        DiffPaneGeometry::sidebar_visible_height_for(term_height, self.state.session.is_stacked())
     }
 
     pub(super) fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
@@ -390,8 +402,10 @@ impl App<'_> {
 
     pub(super) fn clamp_scroll(&mut self, target: usize, term_size: Rect) -> u16 {
         let total_rows = self.state.total_lines();
-        let viewport_height =
-            DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
+        let viewport_height = DiffPaneGeometry::viewport_height_for(
+            term_size.height,
+            self.state.session.is_stacked(),
+        );
         if target <= DiffViewport::base_max_scroll(total_rows, viewport_height) {
             return target.min(u16::MAX as usize) as u16;
         }
@@ -423,7 +437,7 @@ impl App<'_> {
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
                 self.dirty = true;
-                if self.state.search_state.is_active() {
+                if self.state.session.search_state.is_active() {
                     self.handle_search_key(key, term_size);
                     LoopAction::Continue
                 } else if self.annotation_editor.is_some()
@@ -451,14 +465,15 @@ impl App<'_> {
     fn handle_search_key(&mut self, key: KeyEvent, term_size: Rect) {
         match key.code {
             KeyCode::Esc => {
-                self.state.search_state.cancel();
+                self.state.session.search_state.cancel();
             }
             KeyCode::Enter => {
-                self.state.search_state.confirm();
-                if self.state.search_state.has_query() {
+                self.state.session.search_state.confirm();
+                if self.state.session.search_state.has_query() {
                     self.state.update_search_matches();
                     if let Some(line) = self
                         .state
+                        .session
                         .search_state
                         .jump_to_first_match(self.state.scroll as usize)
                     {
@@ -467,19 +482,25 @@ impl App<'_> {
                 }
             }
             KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.state.search_state.edit_query(erase_word_backward);
+                self.state
+                    .session
+                    .search_state
+                    .edit_query(erase_word_backward);
             }
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.state.search_state.edit_query(erase_word_backward);
+                self.state
+                    .session
+                    .search_state
+                    .edit_query(erase_word_backward);
             }
             KeyCode::Backspace => {
-                self.state.search_state.pop_char();
+                self.state.session.search_state.pop_char();
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
-                self.state.search_state.push_char(c);
+                self.state.session.search_state.push_char(c);
             }
             _ => {}
         }
@@ -541,16 +562,21 @@ impl App<'_> {
         let Some(session) = self.workspace_session.as_mut() else {
             return;
         };
-        match session.switch_to(selected_index, &mut self.options, &mut self.state) {
+        if selected_index == session.active() {
+            return;
+        }
+        match session.switch_to(selected_index, &mut self.state.session) {
             Ok(repository_backend) => {
                 self.backend = repository_backend;
+                self.state.sync_after_session_swap(self.backend);
                 self.pending_watch_event = None;
                 let watcher = self
                     .state
+                    .session
                     .watching
                     .then(|| setup_watcher(self.backend.watch_spec()))
                     .flatten();
-                self.state.watching = watcher.is_some();
+                self.state.session.watching = watcher.is_some();
                 (self.watch_handle, self.watch_rx) = watcher.unzip();
                 let sidebar_height = self.sidebar_visible_height(term_size.height);
                 ensure_sidebar_visible(&mut self.state, sidebar_height);
@@ -573,7 +599,7 @@ impl App<'_> {
         self.focus_file_in_sidebar(file_index, term_size.height);
         self.state.ensure_cache();
         let mut row = find_sbs_index_for_line(self.state.side_by_side_ref(), side, line_no);
-        if row.is_none() && self.state.settings.hunks_only {
+        if row.is_none() && self.state.session.diff_settings.hunks_only {
             self.state.set_hunks_only(false, 0);
             row = find_sbs_index_for_line(self.state.side_by_side_ref(), side, line_no);
             self.set_notice("full file: the match is outside the hunks");
@@ -592,7 +618,7 @@ impl App<'_> {
         return_to_tab: Option<ThreadsTab>,
     ) {
         let unread_queue = if return_to_tab == Some(ThreadsTab::Unread) {
-            ordered_threads_for_tab(&self.state.threads, ThreadsTab::Unread)
+            ordered_threads_for_tab(&self.state.session.threads, ThreadsTab::Unread)
                 .into_iter()
                 .map(|thread| thread.id.clone())
                 .collect()
@@ -608,13 +634,18 @@ impl App<'_> {
         return_to_tab: Option<ThreadsTab>,
         unread_queue: Vec<String>,
     ) {
-        if self.state.thread_by_id(&thread_id).is_none() {
+        if self.state.session.thread_by_id(&thread_id).is_none() {
             return;
         }
-        self.state.mark_thread_read(&thread_id);
+        self.state.session.mark_thread_read(&thread_id);
         self.active_modal = Some(
-            Modal::thread_view(thread_id, &self.state.settings, return_to_tab)
-                .with_unread_queue(unread_queue),
+            Modal::thread_view(
+                thread_id,
+                self.state.session.diff_settings.tab_width,
+                &self.state.ui_settings,
+                return_to_tab,
+            )
+            .with_unread_queue(unread_queue),
         );
     }
 
@@ -626,20 +657,21 @@ impl App<'_> {
             _ => (None, Vec::new()),
         };
         let (listed, next_queue) = if return_to_tab == Some(ThreadsTab::Unread) {
-            let ids: Vec<String> = ordered_threads_for_tab(&self.state.threads, ThreadsTab::Open)
-                .into_iter()
-                .filter(|thread| {
-                    thread.has_unread() || prior_queue.iter().any(|id| id == &thread.id)
-                })
-                .map(|thread| thread.id.clone())
-                .collect();
+            let ids: Vec<String> =
+                ordered_threads_for_tab(&self.state.session.threads, ThreadsTab::Open)
+                    .into_iter()
+                    .filter(|thread| {
+                        thread.has_unread() || prior_queue.iter().any(|id| id == &thread.id)
+                    })
+                    .map(|thread| thread.id.clone())
+                    .collect();
             (ids.clone(), ids)
         } else {
             let list_tab = match return_to_tab {
                 Some(ThreadsTab::Resolved) => ThreadsTab::Resolved,
                 _ => ThreadsTab::Open,
             };
-            let ids = ordered_threads_for_tab(&self.state.threads, list_tab)
+            let ids = ordered_threads_for_tab(&self.state.session.threads, list_tab)
                 .into_iter()
                 .map(|thread| thread.id.clone())
                 .collect();
@@ -661,7 +693,7 @@ impl App<'_> {
         let Some(result) = self
             .active_modal
             .as_mut()
-            .and_then(|modal| modal.handle_input(key, term_height, &self.state.threads))
+            .and_then(|modal| modal.handle_input(key, term_height, &self.state.session.threads))
         else {
             return LoopAction::Continue;
         };
@@ -682,7 +714,7 @@ impl App<'_> {
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
-                if self.state.threads.is_empty() {
+                if self.state.session.threads.is_empty() {
                     self.active_modal = None;
                 }
             }
@@ -690,10 +722,10 @@ impl App<'_> {
                 self.state.toggle_thread_resolved(&annotation_id);
             }
             ModalResult::AnnotationToggleRead { annotation_id } => {
-                self.state.toggle_thread_read(&annotation_id);
+                self.state.session.toggle_thread_read(&annotation_id);
             }
             ModalResult::ThreadReply { thread_id } => {
-                if let Some(thread) = self.state.thread_by_id(&thread_id) {
+                if let Some(thread) = self.state.session.thread_by_id(&thread_id) {
                     self.annotation_editor = Some(AnnotationEditor::for_thread(thread));
                 }
             }
@@ -734,27 +766,11 @@ impl App<'_> {
     }
 
     pub(super) fn navigate_stacked_commit(&mut self, new_index: usize) -> bool {
-        if new_index >= self.state.stacked_commits.len() {
+        if !self.state.session.set_stacked_index(new_index) {
             return false;
         }
-        self.backend.refresh();
-        self.state.save_stacked_viewed_files();
-        self.state.current_commit_index = new_index;
-        if let Some(entry) = self.state.stacked_commits.get(new_index).cloned() {
-            let (file_diffs, diff_source) = load_lazy_stacked_entry_diffs(
-                &entry,
-                self.options.query.file_filter.as_deref(),
-                self.backend,
-            );
-            self.state
-                .reload_lazy(file_diffs, diff_source, None, self.backend);
-            self.state.refresh_branch(self.backend);
-            self.state.load_stacked_viewed_files();
-            self.start_stats_job();
-            true
-        } else {
-            false
-        }
+        self.pending_watch_event = None;
+        self.reload_diff(None, false).is_ok()
     }
 
     fn finish_compare_modal_action(&mut self, result: Result<(), String>, term_size: Rect) {
@@ -774,23 +790,26 @@ impl App<'_> {
     }
 
     fn open_compare_modal(&mut self) {
-        if self.pr_info.is_some() {
+        if self.state.session.is_pr() {
             self.set_notice("compare is unavailable in PR mode");
             return;
         }
         self.backend.refresh();
         let branches = self.backend.list_branches().unwrap_or_default();
         let default_base = self.backend.default_base_branch();
-        let commits = resolve_stacked_entries(
-            self.options.query.reference.as_ref(),
-            self.options.query.file_filter.as_deref(),
-            self.backend,
-        )
-        .unwrap_or_default();
+        let (reference, file_filter) = self
+            .state
+            .session
+            .vcs_query()
+            .map(|query| (query.reference.as_ref(), query.file_filter.as_deref()))
+            .unwrap_or_default();
+        let commits =
+            resolve_stacked_entries(reference, file_filter, self.backend).unwrap_or_default();
+        let stacked = self.state.session.stacked();
         self.active_modal = Some(Modal::compare(CompareModalInput {
-            current_reference: self.options.query.reference.as_ref(),
-            stacked_mode: self.state.stacked_mode,
-            current_commit_index: self.state.current_commit_index,
+            current_reference: reference,
+            stacked_mode: stacked.is_some(),
+            current_commit_index: stacked.map_or(0, |s| s.index),
             working_copy_spec_label: self.backend.working_copy_spec_label(),
             branches,
             default_base,
@@ -855,11 +874,12 @@ impl App<'_> {
     }
 
     fn open_file_picker(&mut self) {
-        if self.state.file_diffs.is_empty() {
+        if self.state.session.file_diffs.is_empty() {
             return;
         }
         let items: Vec<FilePickerItem> = self
             .state
+            .session
             .file_diffs
             .iter()
             .enumerate()
@@ -867,14 +887,14 @@ impl App<'_> {
                 name: diff.filename.clone(),
                 file_index: i,
                 status: diff.status,
-                viewed: self.state.viewed_files.contains(&i),
+                viewed: self.state.session.viewed_files.contains(&i),
             })
             .collect();
         self.active_modal = Some(Modal::file_picker("Find File", items));
     }
 
     fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen) {
-        let Some(diff) = self.state.file_diffs.get(self.state.current_file) else {
+        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
         };
         let (has_side, hidden_side) = match target {
@@ -896,11 +916,11 @@ impl App<'_> {
     }
 
     fn toggle_watching(&mut self) {
-        if self.pr_info.is_some() {
+        if self.state.session.is_pr() {
             return;
         }
-        self.state.watching = !self.state.watching;
-        if !self.state.watching {
+        self.state.session.watching = !self.state.session.watching;
+        if !self.state.session.watching {
             self.watch_handle = None;
             self.watch_rx = None;
             return;
@@ -909,7 +929,7 @@ impl App<'_> {
             self.watch_handle = Some(handle);
             self.watch_rx = Some(rx);
         } else {
-            self.state.watching = false;
+            self.state.session.watching = false;
         }
     }
 
@@ -940,6 +960,7 @@ impl App<'_> {
         };
         if let Some(thread) = self
             .state
+            .session
             .thread_by_id(&thread_id)
             .filter(|thread| !thread.resolved && thread.is_draft_only())
         {
@@ -971,7 +992,7 @@ impl App<'_> {
 
     fn handle_discard_draft_key(&mut self) {
         let draft_target = thread_id_at_cursor(&mut self.state).and_then(|thread_id| {
-            let thread = self.state.thread_by_id(&thread_id)?;
+            let thread = self.state.session.thread_by_id(&thread_id)?;
             (!thread.resolved)
                 .then(|| thread.draft_comment().map(|c| (thread_id, c.id.clone())))
                 .flatten()
@@ -1015,7 +1036,7 @@ impl App<'_> {
     }
 
     fn handle_copy_key(&mut self) {
-        if self.state.file_diffs.is_empty() {
+        if self.state.session.file_diffs.is_empty() {
             return;
         }
         if self.state.selection.is_active() {
@@ -1029,14 +1050,15 @@ impl App<'_> {
             }
             self.state.clear_selection();
         } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard.set_text(&self.state.file_diffs[self.state.current_file].filename);
+            let _ = clipboard
+                .set_text(&self.state.session.file_diffs[self.state.current_file].filename);
         }
     }
 
     fn open_current_file_in_pr(&self) {
-        let (Some(ref pr), Some(diff)) = (
-            &self.pr_info,
-            self.state.file_diffs.get(self.state.current_file),
+        let (Some(pr), Some(diff)) = (
+            self.state.session.pr_info(),
+            self.state.session.file_diffs.get(self.state.current_file),
         ) else {
             return;
         };
@@ -1051,7 +1073,7 @@ impl App<'_> {
     }
 
     fn handle_horizontal_scroll_key(&mut self, forward: bool, term_width: u16) {
-        if self.state.focused_panel == FocusedPanel::DiffView && !self.state.settings.wrap {
+        if self.state.focused_panel == FocusedPanel::DiffView && !self.state.ui_settings.wrap {
             if forward {
                 self.state.h_scroll = self.state.h_scroll.saturating_add(4);
                 clamp_h_scroll(&mut self.state, term_width);
@@ -1097,16 +1119,19 @@ impl App<'_> {
             Action::NextFile => self.select_adjacent_file(true, term_size.height),
             Action::PrevFile => self.select_adjacent_file(false, term_size.height),
             Action::NextCommit => {
-                if self.state.stacked_mode
-                    && self.state.current_commit_index
-                        < self.state.stacked_commits.len().saturating_sub(1)
-                {
-                    self.navigate_stacked_commit(self.state.current_commit_index + 1);
+                if let Some(stacked) = self.state.session.stacked() {
+                    if stacked.index < stacked.len().saturating_sub(1) {
+                        let next = stacked.index + 1;
+                        self.navigate_stacked_commit(next);
+                    }
                 }
             }
             Action::PrevCommit => {
-                if self.state.stacked_mode && self.state.current_commit_index > 0 {
-                    self.navigate_stacked_commit(self.state.current_commit_index - 1);
+                if let Some(stacked) = self.state.session.stacked() {
+                    if stacked.index > 0 {
+                        let prev = stacked.index - 1;
+                        self.navigate_stacked_commit(prev);
+                    }
                 }
             }
             Action::HalfPageDown => {
@@ -1171,7 +1196,7 @@ impl App<'_> {
                 self.state.diff_fullscreen = DiffFullscreen::None;
             }
             Action::ToggleHunksOnly => {
-                let hunks_only = !self.state.settings.hunks_only;
+                let hunks_only = !self.state.session.diff_settings.hunks_only;
                 self.state.set_hunks_only(hunks_only, visible_height);
                 self.set_notice(if hunks_only {
                     "hunks only"
@@ -1193,22 +1218,25 @@ impl App<'_> {
             }
             Action::ToggleWatch => self.toggle_watching(),
             Action::Search => {
-                self.state.search_state.start_forward();
+                self.state.session.search_state.start_forward();
             }
             Action::GlobalSearch => {
                 self.state.ensure_all_loaded(self.backend);
-                let gs = GlobalSearchModalState::new(&self.state.file_diffs, &self.state.settings);
+                let gs = GlobalSearchModalState::new(
+                    &self.state.session.file_diffs,
+                    self.state.session.diff_settings.tab_width,
+                );
                 self.active_modal = Some(Modal::global_search("Search", gs));
             }
-            Action::NextMatch if self.state.search_state.has_query() => {
+            Action::NextMatch if self.state.session.search_state.has_query() => {
                 self.state.update_search_matches();
-                if let Some(line) = self.state.search_state.find_next() {
+                if let Some(line) = self.state.session.search_state.find_next() {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
-            Action::PrevMatch if self.state.search_state.has_query() => {
+            Action::PrevMatch if self.state.session.search_state.has_query() => {
                 self.state.update_search_matches();
-                if let Some(line) = self.state.search_state.find_prev() {
+                if let Some(line) = self.state.session.search_state.find_prev() {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
@@ -1228,8 +1256,8 @@ impl App<'_> {
         if self.state.selection.is_active() {
             self.state.clear_selection();
             true
-        } else if self.state.search_state.has_query() {
-            self.state.search_state.clear();
+        } else if self.state.session.search_state.has_query() {
+            self.state.session.search_state.clear();
             true
         } else {
             false
@@ -1237,8 +1265,10 @@ impl App<'_> {
     }
 
     fn handle_normal_key(&mut self, key: KeyEvent, term_size: Rect) -> LoopAction {
-        let visible_height =
-            DiffPaneGeometry::viewport_height_for(term_size.height, self.state.stacked_mode);
+        let visible_height = DiffPaneGeometry::viewport_height_for(
+            term_size.height,
+            self.state.session.is_stacked(),
+        );
         let in_line_select =
             self.state.line_select.is_some() && self.state.focused_panel == FocusedPanel::DiffView;
 
@@ -1295,17 +1325,17 @@ impl App<'_> {
                 Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
                 None => self.set_notice("no thread here"),
             },
-            Action::ThreadsInbox if !self.state.threads.is_empty() => {
+            Action::ThreadsInbox if !self.state.session.threads.is_empty() => {
                 self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
             }
-            Action::Refresh => self.state.needs_reload = true,
+            Action::Refresh => self.state.session.needs_reload = true,
             Action::Compare => self.open_compare_modal(),
             Action::SwitchRepo => {
                 if let Some(session) = &self.workspace_session {
                     self.active_modal = Some(Modal::select(
                         PickerKind::Repository,
                         "Repositories",
-                        session.picker_items(&self.state),
+                        session.picker_items(&self.state.session),
                         session.active(),
                     ));
                 }
@@ -1316,7 +1346,7 @@ impl App<'_> {
             }
             Action::SendComments => self.handle_send_key(),
             Action::Copy => self.handle_copy_key(),
-            Action::EditFile if !self.state.file_diffs.is_empty() => {
+            Action::EditFile if !self.state.session.file_diffs.is_empty() => {
                 return LoopAction::OpenExternalEditor;
             }
             Action::OpenInBrowser => self.open_current_file_in_pr(),
@@ -1354,7 +1384,7 @@ impl App<'_> {
     }
 
     fn select_adjacent_file(&mut self, forward: bool, term_height: u16) {
-        if self.state.file_diffs.is_empty() || self.state.sidebar_visible.is_empty() {
+        if self.state.session.file_diffs.is_empty() || self.state.sidebar_visible.is_empty() {
             return;
         }
         let anchor_item_idx = if self
@@ -1406,7 +1436,7 @@ impl App<'_> {
     }
 
     fn handle_toggle_viewed(&mut self, term_size: Rect) {
-        if self.state.file_diffs.is_empty() {
+        if self.state.session.file_diffs.is_empty() {
             return;
         }
         let sidebar_visible_height = self.sidebar_visible_height(term_size.height);
@@ -1418,8 +1448,8 @@ impl App<'_> {
             let selected = self.state.sidebar_items[prev_item_idx].clone();
             match selected {
                 SidebarItem::File { file_index, .. } => {
-                    let filename = self.state.file_diffs[file_index].filename.clone();
-                    let now_viewed = !self.state.viewed_files.contains(&file_index);
+                    let filename = self.state.session.file_diffs[file_index].filename.clone();
+                    let now_viewed = !self.state.session.viewed_files.contains(&file_index);
                     self.state
                         .set_files_viewed(&[file_index], now_viewed, Some(self.backend));
                     self.sync_pr_file_viewed(&filename, now_viewed);
@@ -1440,12 +1470,12 @@ impl App<'_> {
                         .collect();
                     let all_viewed = child_indices
                         .iter()
-                        .all(|i| self.state.viewed_files.contains(i));
+                        .all(|i| self.state.session.viewed_files.contains(i));
                     let now_viewed = !all_viewed;
                     self.state
                         .set_files_viewed(&child_indices, now_viewed, Some(self.backend));
                     for &idx in &child_indices {
-                        let filename = self.state.file_diffs[idx].filename.clone();
+                        let filename = self.state.session.file_diffs[idx].filename.clone();
                         self.sync_pr_file_viewed(&filename, now_viewed);
                     }
                 }
@@ -1461,8 +1491,8 @@ impl App<'_> {
             }
         } else {
             let current_file = self.state.current_file;
-            let filename = self.state.file_diffs[current_file].filename.clone();
-            let now_viewed = !self.state.viewed_files.contains(&current_file);
+            let filename = self.state.session.file_diffs[current_file].filename.clone();
+            let now_viewed = !self.state.session.viewed_files.contains(&current_file);
             let next_unviewed = if now_viewed {
                 self.next_unviewed_file(current_file)
             } else {
@@ -1500,7 +1530,7 @@ impl App<'_> {
                 match &self.state.sidebar_items[item_idx] {
                     SidebarItem::File { file_index, .. }
                         if *file_index != current_file
-                            && !self.state.viewed_files.contains(file_index) =>
+                            && !self.state.session.viewed_files.contains(file_index) =>
                     {
                         Some(*file_index)
                     }
@@ -1510,7 +1540,7 @@ impl App<'_> {
     }
 
     fn sync_pr_file_viewed(&self, filename: &str, viewed: bool) {
-        if let Some(ref pr) = self.pr_info {
+        if let Some(pr) = self.state.session.pr_info() {
             if viewed {
                 mark_file_as_viewed_async(pr, filename);
             } else {
@@ -1520,7 +1550,7 @@ impl App<'_> {
     }
 
     fn step_focus(&mut self, forward: bool, term_size: Rect) {
-        if self.state.file_diffs.is_empty() {
+        if self.state.session.file_diffs.is_empty() {
             return;
         }
         self.state.clear_selection();
@@ -1594,16 +1624,20 @@ impl App<'_> {
     }
 
     fn toggle_hunk_viewed(&mut self, term_size: Rect) {
-        if self.state.focused_panel != FocusedPanel::DiffView || self.state.file_diffs.is_empty() {
+        if self.state.focused_panel != FocusedPanel::DiffView
+            || self.state.session.file_diffs.is_empty()
+        {
             return;
         }
         let hunks = self.state.get_hunks().to_vec();
         let Some(hunk_idx) = self.state.focused_hunk().filter(|&i| i < hunks.len()) else {
             return;
         };
-        let now_viewed =
-            self.state
-                .toggle_hunk_viewed(self.state.current_file, hunk_idx, Some(self.backend));
+        let now_viewed = self.state.session.toggle_hunk_viewed(
+            self.state.current_file,
+            hunk_idx,
+            Some(self.backend),
+        );
         if now_viewed && hunk_idx + 1 < hunks.len() {
             let next = hunk_idx + 1;
             self.state.diff_focus = Some(DiffFocus::Hunk(next));
@@ -1758,7 +1792,7 @@ mod tests {
 
         let x = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE);
         let Some(ModalResult::AnnotationToggleResolved { annotation_id }) =
-            list.handle_input(x, 40, &state.threads)
+            list.handle_input(x, 40, &state.session.threads)
         else {
             panic!("x resolves selected thread");
         };
@@ -1766,10 +1800,10 @@ mod tests {
         state.toggle_thread_resolved(&annotation_id);
 
         // Open tab now lists only `first_id`, while Resolved tab lists `second_id`.
-        let open = ordered_threads_for_tab(&state.threads, ThreadsTab::Open);
+        let open = ordered_threads_for_tab(&state.session.threads, ThreadsTab::Open);
         assert_eq!(open.len(), 1);
         assert_eq!(open[0].id, first_id);
-        let resolved = ordered_threads_for_tab(&state.threads, ThreadsTab::Resolved);
+        let resolved = ordered_threads_for_tab(&state.session.threads, ThreadsTab::Resolved);
         assert_eq!(resolved.len(), 1);
         assert_eq!(resolved[0].id, second_id);
 
@@ -1777,7 +1811,7 @@ mod tests {
         let mut open_modal = Modal::annotations(ThreadsTab::Open, None);
         let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
         assert!(matches!(
-            open_modal.handle_input(enter, 40, &state.threads),
+            open_modal.handle_input(enter, 40, &state.session.threads),
             Some(ModalResult::AnnotationOpen {
                 ref annotation_id,
                 tab: ThreadsTab::Open,
@@ -1785,26 +1819,26 @@ mod tests {
         ));
         let g = KeyEvent::new(KeyCode::Char('g'), KeyModifiers::NONE);
         assert!(matches!(
-            open_modal.handle_input(g, 40, &state.threads),
+            open_modal.handle_input(g, 40, &state.session.threads),
             Some(ModalResult::AnnotationJump { ref annotation_id }) if annotation_id == &first_id
         ));
         let m = KeyEvent::new(KeyCode::Char('m'), KeyModifiers::NONE);
         assert!(matches!(
-            open_modal.handle_input(m, 40, &state.threads),
+            open_modal.handle_input(m, 40, &state.session.threads),
             Some(ModalResult::AnnotationToggleRead { ref annotation_id }) if annotation_id == &first_id
         ));
         assert!(open_modal
             .handle_input(
                 KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE),
                 40,
-                &state.threads
+                &state.session.threads
             )
             .is_none());
         assert!(open_modal
             .handle_input(
                 KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE),
                 40,
-                &state.threads
+                &state.session.threads
             )
             .is_none());
     }
@@ -1851,14 +1885,21 @@ mod tests {
             "second".to_string(),
         );
 
-        let settings = crate::diff::DiffViewSettings::default();
-        let mut from_diff = Some(Modal::thread_view(second_id.clone(), &settings, None));
+        let ui_settings = crate::ui::UiSettings::default();
+        let tab_width = crate::diff::DEFAULT_TAB_WIDTH;
+        let mut from_diff = Some(Modal::thread_view(
+            second_id.clone(),
+            tab_width,
+            &ui_settings,
+            None,
+        ));
         dismiss_modal(&state, &mut from_diff);
         assert!(from_diff.is_none());
 
         let mut from_list = Some(Modal::thread_view(
             second_id.clone(),
-            &settings,
+            tab_width,
+            &ui_settings,
             Some(ThreadsTab::Unread),
         ));
         dismiss_modal(&state, &mut from_list);
@@ -1872,11 +1913,12 @@ mod tests {
 
         let mut active_modal = Some(Modal::thread_view(
             second_id.clone(),
-            &settings,
+            tab_width,
+            &ui_settings,
             Some(ThreadsTab::Open),
         ));
         let mut editor = Some(AnnotationEditor::for_thread(
-            state.thread_by_id(&second_id).unwrap(),
+            state.session.thread_by_id(&second_id).unwrap(),
         ));
         state.remove_thread(&second_id);
         assert!(close_deleted_thread_modal(
@@ -1894,7 +1936,8 @@ mod tests {
 
         let mut last_modal = Some(Modal::thread_view(
             first_id.clone(),
-            &settings,
+            tab_width,
+            &ui_settings,
             Some(ThreadsTab::Open),
         ));
         state.remove_thread(&first_id);

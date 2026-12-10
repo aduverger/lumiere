@@ -265,6 +265,7 @@ impl<T> CmuxHost<T> {
 }
 
 impl<T: CmuxTransport> AgentHost for CmuxHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "cmux"
     }

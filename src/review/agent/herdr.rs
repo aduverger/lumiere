@@ -232,6 +232,7 @@ impl<T> HerdrHost<T> {
 }
 
 impl<T: HerdrTransport> AgentHost for HerdrHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "herdr"
     }

@@ -301,6 +301,7 @@ impl<T> KittyHost<T> {
 }
 
 impl<T: KittyTransport> AgentHost for KittyHost<T> {
+    #[cfg(test)]
     fn name(&self) -> &'static str {
         "kitty"
     }
