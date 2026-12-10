@@ -4,36 +4,35 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 /// Reusable `nucleo-matcher` wrapper with a shared UTF-32 scratch buffer.
-pub struct FuzzyMatcher {
+pub(super) struct FuzzyMatcher {
     matcher: Matcher,
     haystack_buf: Vec<char>,
 }
 
-impl Default for FuzzyMatcher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl FuzzyMatcher {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             matcher: Matcher::new(Config::DEFAULT),
             haystack_buf: Vec::new(),
         }
     }
 
-    pub fn parse_pattern(query: &str) -> Pattern {
+    pub(super) fn parse_pattern(query: &str) -> Pattern {
         Pattern::parse(query, CaseMatching::Smart, Normalization::Smart)
     }
 
-    pub fn score(&mut self, pattern: &Pattern, text: &str) -> Option<u32> {
+    pub(super) fn score(&mut self, pattern: &Pattern, text: &str) -> Option<u32> {
         self.haystack_buf.clear();
         let haystack = Utf32Str::new(text, &mut self.haystack_buf);
         pattern.score(haystack, &mut self.matcher)
     }
 
-    pub fn indices(&mut self, pattern: &Pattern, text: &str, out: &mut Vec<u32>) -> Option<u32> {
+    pub(super) fn indices(
+        &mut self,
+        pattern: &Pattern,
+        text: &str,
+        out: &mut Vec<u32>,
+    ) -> Option<u32> {
         self.haystack_buf.clear();
         let haystack = Utf32Str::new(text, &mut self.haystack_buf);
         out.clear();

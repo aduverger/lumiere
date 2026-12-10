@@ -1,7 +1,7 @@
 mod fuzzy;
 pub mod global;
 
-pub use fuzzy::{fuzzy_filter_indices, fuzzy_filter_multi, FuzzyMatcher};
+pub use fuzzy::{fuzzy_filter_indices, fuzzy_filter_multi};
 
 use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
 
@@ -185,10 +185,6 @@ impl SearchState {
         !self.query.is_empty()
     }
 
-    pub fn matches(&self) -> &[SearchMatch] {
-        &self.matches
-    }
-
     fn push_line_matches(
         &mut self,
         line_index: usize,
@@ -216,7 +212,7 @@ impl SearchState {
         self.update_matches(lines, fullscreen);
     }
 
-    pub fn update_matches(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen) {
+    fn update_matches(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen) {
         self.dirty = false;
         self.last_fullscreen = fullscreen;
 
@@ -346,7 +342,7 @@ mod tests {
         search.sync(&lines, DiffFullscreen::NewOnly);
         assert_eq!(search.match_count(), 4);
         let text = &lines[0].new_line.as_ref().unwrap().1;
-        for m in search.matches() {
+        for m in &search.matches {
             assert!(text.is_char_boundary(m.start_col));
             assert!(text.is_char_boundary(m.end_col));
             assert_eq!(text[m.start_col..m.end_col].to_lowercase(), "é");
@@ -355,7 +351,7 @@ mod tests {
         // 'İ' expands to 2 code points on .to_lowercase()
         search.set_query("istanbul");
         search.sync(&lines, DiffFullscreen::NewOnly);
-        for m in search.matches() {
+        for m in &search.matches {
             assert!(text.is_char_boundary(m.start_col));
             assert!(text.is_char_boundary(m.end_col));
         }

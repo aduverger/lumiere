@@ -2,7 +2,7 @@
 
 use std::fmt::Write;
 
-use super::FuzzyMatcher;
+use super::fuzzy::FuzzyMatcher;
 use crate::diff::{compute_side_by_side, ChangeType, DiffLine, DiffSide, FileDiff};
 
 const MAX_RESULTS: usize = 500;
@@ -84,10 +84,6 @@ impl GlobalSearchIndex {
 
     pub fn entry(&self, index: usize) -> Option<&GlobalSearchEntry> {
         self.entries.get(index)
-    }
-
-    pub fn entries(&self) -> &[GlobalSearchEntry] {
-        &self.entries
     }
 
     pub fn len(&self) -> usize {
