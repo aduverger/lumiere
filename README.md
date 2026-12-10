@@ -28,20 +28,7 @@
 
 Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewing code alongside a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub PR, or a folder of repositories. Comment directly on hunks or line selections, and read your agent's answers inside the same inline thread without leaving the review.
 
-<table>
-  <tr>
-    <td width="50%" align="center">
-      <img src="assets/screenshots/hunks-only.png" alt="Hunks-only side-by-side diff folding unchanged lines with file tree hidden" />
-      <br />
-      <sub>Hunks-only view by default. Press <code>Tab</code> to toggle the file tree and <code>z</code> to unfold the full file.</sub>
-    </td>
-    <td width="50%" align="center">
-      <img src="assets/screenshots/thread.png" alt="Inline review thread with live agent reply" />
-      <br />
-      <sub>Comment on a selection, hunk, or file. Your agent replies live in the same thread.</sub>
-    </td>
-  </tr>
-</table>
+https://github.com/user-attachments/assets/aa6c671b-f8ea-4315-ac4a-4b5ddade6477
 
 ## How it works
 
