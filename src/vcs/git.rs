@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::HashSet;
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -101,34 +101,25 @@ impl GitBackend {
             .diff_tree_to_workdir_with_index(from_tree, Some(&mut opts))
             .map_err(|e| VcsError::Other(format!("failed to diff working tree: {e}")))?;
 
-        let mut seen: HashMap<String, usize> = HashMap::new();
-        let mut candidates: Vec<(String, Delta)> = Vec::new();
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
         for delta in diff.deltas() {
-            let Some(path) = delta.new_file().path().and_then(|p| p.to_str()) else {
+            let Some(path) = delta
+                .new_file()
+                .path()
+                .or_else(|| delta.old_file().path())
+                .and_then(|p| p.to_str())
+            else {
                 continue;
             };
-            let path = path.to_string();
-            let count = seen.entry(path.clone()).or_insert(0);
-            *count += 1;
-            if *count == 1 {
-                candidates.push((path, delta.status()));
+            if !seen.insert(path.to_string()) {
+                continue;
             }
-        }
-
-        let mut files = Vec::with_capacity(candidates.len());
-        for (path, delta_status) in candidates {
-            let duplicate = seen.get(&path).copied().unwrap_or(0) > 1;
-            let status = if !duplicate && delta_status == Delta::Untracked {
-                if from_tree.is_some_and(|t| t.get_path(Path::new(&path)).is_ok()) {
-                    self.compare_tree_blob_with_workdir(from_tree, Path::new(&path))
-                } else {
-                    Some(FileStatus::Added)
-                }
-            } else {
-                self.compare_tree_blob_with_workdir(from_tree, Path::new(&path))
-            };
-            if let Some(status) = status {
-                files.push(ChangedFile { path, status });
+            if let Some(status) = self.compare_tree_blob_with_workdir(from_tree, Path::new(path)) {
+                files.push(ChangedFile {
+                    path: path.to_string(),
+                    status,
+                });
             }
         }
 
@@ -393,29 +384,23 @@ impl VcsBackend for GitBackend {
     }
 
     fn changed_files(&self, from: &TreeRef, to: &TreeRef) -> Result<Vec<ChangedFile>, VcsError> {
-        match (from, to) {
-            (TreeRef::Empty, TreeRef::Empty) => Ok(Vec::new()),
-            (TreeRef::Empty, TreeRef::Commit(to_rev)) => {
+        let from_tree = match from {
+            TreeRef::Empty => None,
+            TreeRef::Commit(from_rev) => Some(self.resolve_tree(from_rev)?),
+            TreeRef::WorkingTree => {
+                return Err(VcsError::InvalidRef(
+                    "working tree cannot be the base of a diff".to_string(),
+                ));
+            }
+        };
+        match to {
+            TreeRef::Empty if from_tree.is_none() => Ok(Vec::new()),
+            TreeRef::Empty => self.diff_tree_deltas(from_tree.as_ref(), None),
+            TreeRef::Commit(to_rev) => {
                 let to_tree = self.resolve_tree(to_rev)?;
-                self.diff_tree_deltas(None, Some(&to_tree))
+                self.diff_tree_deltas(from_tree.as_ref(), Some(&to_tree))
             }
-            (TreeRef::Commit(from_rev), TreeRef::Empty) => {
-                let from_tree = self.resolve_tree(from_rev)?;
-                self.diff_tree_deltas(Some(&from_tree), None)
-            }
-            (TreeRef::Commit(from_rev), TreeRef::Commit(to_rev)) => {
-                let from_tree = self.resolve_tree(from_rev)?;
-                let to_tree = self.resolve_tree(to_rev)?;
-                self.diff_tree_deltas(Some(&from_tree), Some(&to_tree))
-            }
-            (TreeRef::Empty, TreeRef::WorkingTree) => self.diff_tree_to_working_tree(None),
-            (TreeRef::Commit(from_rev), TreeRef::WorkingTree) => {
-                let from_tree = self.resolve_tree(from_rev)?;
-                self.diff_tree_to_working_tree(Some(&from_tree))
-            }
-            (TreeRef::WorkingTree, _) => Err(VcsError::InvalidRef(
-                "working tree cannot be the base of a diff".to_string(),
-            )),
+            TreeRef::WorkingTree => self.diff_tree_to_working_tree(from_tree.as_ref()),
         }
     }
 

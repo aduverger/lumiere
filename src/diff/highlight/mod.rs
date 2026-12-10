@@ -44,16 +44,19 @@ fn plain_line(line: &str) -> Vec<HighlightSpan> {
     }
 }
 
+fn plain_lines(code: &str) -> Vec<HighlightSpan> {
+    code.lines()
+        .map(|l| HighlightSpan {
+            text: l.to_string(),
+            kind: None,
+        })
+        .collect()
+}
+
 /// Highlights a single line or short fragment using `filename` to select the grammar.
 pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
     let Some(lang_config) = get_config_for_file(filename) else {
-        return code
-            .lines()
-            .map(|l| HighlightSpan {
-                text: l.to_string(),
-                kind: None,
-            })
-            .collect();
+        return plain_lines(code);
     };
 
     THREAD_HIGHLIGHTER.with(|cell| {
@@ -61,13 +64,7 @@ pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
         let Ok(highlights) =
             highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
         else {
-            return code
-                .lines()
-                .map(|l| HighlightSpan {
-                    text: l.to_string(),
-                    kind: None,
-                })
-                .collect();
+            return plain_lines(code);
         };
 
         let mut result = Vec::new();
