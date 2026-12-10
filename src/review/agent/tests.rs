@@ -147,7 +147,8 @@ fn test_label_lifecycle_and_send_safety() {
     assert!(sent[0].1.contains("--author codex --body"));
     assert!(sent[0]
         .1
-        .ends_with("## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?[201~"));
+        .contains("## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?[201~\n\n<!-- lumiere:v1 "));
+    assert!(sent[0].1.ends_with(" -->"));
     drop(sent);
 
     // Exited agent drops link without typing.
@@ -186,10 +187,19 @@ fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
     // Structured flag drives the `thread show` hint rather than sniffing prose.
     assert!(!message_for_agent(Path::new("/work"), follow_up, None, false).contains("thread show"));
 
-    // Single quotes in `--repo` and binary paths are shell-escaped.
+    // Single quotes in `--repo` and binary paths are shell-escaped, `Earlier comments` sits
+    // on its own header line, and the versioned metadata trailer carries the exact repo path.
     let quoted_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, None, true);
     assert!(quoted_msg.contains("--repo '/Users/bob'\\''s/repo'"));
+    assert!(quoted_msg.contains("\nEarlier comments of a thread: "));
     assert!(quoted_msg.contains("thread show <thread-id> --repo '/Users/bob'\\''s/repo'"));
+    let trailer_line = quoted_msg.lines().last().unwrap();
+    let trailer_json = trailer_line
+        .strip_prefix("<!-- lumiere:v1 ")
+        .and_then(|rest| rest.strip_suffix(" -->"))
+        .expect("versioned lumiere trailer");
+    let parsed: Value = serde_json::from_str(trailer_json).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "repo": "/Users/bob's/repo" }));
 
     let installed = tempfile::tempdir().unwrap();
     let elsewhere = tempfile::tempdir().unwrap();

@@ -693,7 +693,10 @@ mod tests {
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].0, "11111111-2222-3333-4444-555555555555");
         assert!(sent[0].1.starts_with("\x1b[200~"));
-        assert!(sent[0].1.ends_with("you: line 1\nline 2\x1b[201~"));
+        assert!(sent[0]
+            .1
+            .contains("you: line 1\nline 2\n\n<!-- lumiere:v1 "));
+        assert!(sent[0].1.ends_with(" -->\x1b[201~"));
         assert_eq!(
             sent[1],
             (

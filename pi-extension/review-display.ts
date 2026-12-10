@@ -31,14 +31,12 @@ export const LUMIERE_REVIEW_MESSAGE_TYPE = "lumiere-review";
 export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 
-const LIVE_PROMPT_PREFIX = "Lumiere review comments. Answer each thread below with:\n";
-const REPLY_LINE_PATTERN =
-	/^(?:'((?:[^'\\]|'\\''|\\.)+)'|(\S+))\s+thread\s+reply\s+<thread-id>\s+--repo\s+'((?:[^']|'\\'')*)'(?:\s+--author\s+(?:'((?:[^']|'\\'')*)'|(\S+)))?\s+--body\s+'<reply>'$/;
-const EARLIER_COMMENTS_PATTERN = /(Earlier comments of a thread:.*)$/;
+const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
+const REVIEW_TRAILER_SUFFIX = " -->";
+const OPENING_FENCE_PATTERN = /^(`{3,})$/;
 const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
 const REPO_HEADER_PATTERN = /^# Repository: (.+?) \((.+)\)$/;
 const LINE_REF_PATTERN = /^(.+?)\s+(lines?\s+\d+(?:-\d+)?)\s+\((LEFT|RIGHT)\)$/;
-const REPLY_STDOUT_PATTERN = /^Replied to thread (\S+) on (.+?)\.?$/;
 const ANSI_STYLE_PATTERN = /\x1b\[[0-9;]*m/g;
 const MAX_RAW_BODY_PREVIEW_LINES = 6;
 
@@ -52,15 +50,13 @@ interface LumiereReviewDetails {
 	rawContent: string;
 	naturalMarkdown: string;
 	repoPath?: string;
-	lumiereBin?: string;
 	threads: ParsedThreadMeta[];
 }
 
 export interface ParsedLumierePrompt {
-	lumiereBin: string;
 	repoPath: string;
-	author?: string | undefined;
-	earlierCommentsHint?: string | undefined;
+	extraHeaderLines: string[];
+	bodyWithoutTrailer: string;
 	commentsMarkdown: string;
 	naturalMarkdown: string;
 	threads: ParsedThreadMeta[];
@@ -70,7 +66,15 @@ interface LumiereReplyDetails {
 	threadId: string;
 	repo: string;
 	body: string;
-	location?: string | undefined;
+	location: string;
+}
+
+interface ThreadReplyJson {
+	id: string;
+	file: string;
+	side: "old" | "new" | null;
+	start_line: number | null;
+	end_line: number | null;
 }
 
 const LUMIERE_REPLY_PARAMETERS = Type.Object({
@@ -82,10 +86,6 @@ const LUMIERE_REPLY_PARAMETERS = Type.Object({
 		}),
 	),
 });
-
-function unescapeSingleQuoted(value: string): string {
-	return value.replace(/'\\''/g, "'");
-}
 
 function parseThreadHeader(rawHeader: string): {
 	id: string;
@@ -127,8 +127,8 @@ function parseThreadHeader(rawHeader: string): {
 	return { id, filename, location, naturalHeading };
 }
 
-function isClosingAnchorFence(lines: string[], index: number): boolean {
-	if (lines[index] !== "```") return false;
+function isClosingAnchorFence(lines: string[], index: number, fence: string): boolean {
+	if (lines[index] !== fence) return false;
 	const next = lines[index + 1];
 	return (
 		next === undefined ||
@@ -152,17 +152,17 @@ export function formatNaturalReviewMarkdown(
 
 	let currentFile: string | undefined;
 	let awaitingAnchorFence = false;
-	let inAnchorCode = false;
+	let anchorFence: string | undefined;
 	let afterBlankOrHeader = true;
 	let hasThreadInSection = false;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i] ?? "";
 
-		if (inAnchorCode) {
+		if (anchorFence !== undefined) {
 			out.push(line);
-			if (isClosingAnchorFence(lines, i)) {
-				inAnchorCode = false;
+			if (isClosingAnchorFence(lines, i, anchorFence)) {
+				anchorFence = undefined;
 			}
 			continue;
 		}
@@ -173,10 +173,11 @@ export function formatNaturalReviewMarkdown(
 				continue;
 			}
 			awaitingAnchorFence = false;
-			if (line === "```") {
+			const fenceMatch = OPENING_FENCE_PATTERN.exec(line);
+			if (fenceMatch?.[1]) {
 				const lang = currentFile ? languageForPath(currentFile) ?? "" : "";
-				out.push(`\`\`\`${lang}`);
-				inAnchorCode = true;
+				anchorFence = fenceMatch[1];
+				out.push(`${anchorFence}${lang}`);
 				afterBlankOrHeader = false;
 				continue;
 			}
@@ -231,56 +232,63 @@ export function formatNaturalReviewMarkdown(
 }
 
 /**
- * Parses a live Lumiere review prompt produced by `message_for_agent()` in Lumiere.
- * Returns `undefined` for any normal user message (O(1) prefix rejection).
+ * Parses a live Lumiere review prompt produced by `message_for_agent()` in Lumiere,
+ * identified by its versioned `<!-- lumiere:v1 {"repo":"..."} -->` trailer.
+ * Returns `undefined` for any normal user message (O(1) suffix rejection).
  */
 export function parseLumiereReviewPrompt(
 	text: string,
 	languageForPath: (filePath: string) => string | undefined = getLanguageFromPath,
 ): ParsedLumierePrompt | undefined {
-	if (!text.startsWith(LIVE_PROMPT_PREFIX)) {
+	const trimmedEnd = text.trimEnd();
+	if (!trimmedEnd.endsWith(REVIEW_TRAILER_SUFFIX)) {
 		return undefined;
 	}
 
-	const separatorIndex = text.indexOf("\n\n");
+	const normalized = trimmedEnd.replace(/\r\n/g, "\n");
+	const lastNewline = normalized.lastIndexOf("\n");
+	if (lastNewline === -1) {
+		return undefined;
+	}
+
+	const trailerLine = normalized.slice(lastNewline + 1);
+	if (!trailerLine.startsWith(REVIEW_TRAILER_PREFIX)) {
+		return undefined;
+	}
+
+	const trailerJson = trailerLine.slice(
+		REVIEW_TRAILER_PREFIX.length,
+		trailerLine.length - REVIEW_TRAILER_SUFFIX.length,
+	);
+	let repoPath: string;
+	try {
+		const parsed = JSON.parse(trailerJson) as { repo?: unknown };
+		if (typeof parsed?.repo !== "string" || parsed.repo.length === 0) {
+			return undefined;
+		}
+		repoPath = parsed.repo;
+	} catch {
+		return undefined;
+	}
+
+	const bodyWithoutTrailer = normalized.slice(0, lastNewline).trimEnd();
+	const separatorIndex = bodyWithoutTrailer.indexOf("\n\n");
 	if (separatorIndex === -1) {
 		return undefined;
 	}
 
-	const header = text.slice(0, separatorIndex);
-	const commentsMarkdown = text.slice(separatorIndex + 2);
-	const headerLines = header.split("\n");
-	if (headerLines.length < 2) {
-		return undefined;
-	}
-
-	const replyLine = headerLines[1];
-	if (!replyLine) {
-		return undefined;
-	}
-
-	const replyMatch = REPLY_LINE_PATTERN.exec(replyLine.trim());
-	if (!replyMatch) {
-		return undefined;
-	}
-
-	const lumiereBin = replyMatch[1] ? unescapeSingleQuoted(replyMatch[1]) : replyMatch[2];
-	const rawRepoPath = replyMatch[3];
-	if (!lumiereBin || rawRepoPath === undefined) {
-		return undefined;
-	}
-	const repoPath = unescapeSingleQuoted(rawRepoPath);
-	const author = replyMatch[4] ? unescapeSingleQuoted(replyMatch[4]) : replyMatch[5];
-	const guidanceLine = headerLines.slice(2).join(" ");
-	const earlierMatch = EARLIER_COMMENTS_PATTERN.exec(guidanceLine);
-	const earlierCommentsHint = earlierMatch?.[1] ? earlierMatch[1].trim() : undefined;
+	const header = bodyWithoutTrailer.slice(0, separatorIndex);
+	const commentsMarkdown = bodyWithoutTrailer.slice(separatorIndex + 2);
+	const extraHeaderLines = header
+		.split("\n")
+		.slice(3)
+		.filter((line) => line.length > 0);
 
 	const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
 	return {
-		lumiereBin,
 		repoPath,
-		author,
-		earlierCommentsHint,
+		extraHeaderLines,
+		bodyWithoutTrailer,
 		commentsMarkdown,
 		naturalMarkdown,
 		threads,
@@ -288,17 +296,19 @@ export function parseLumiereReviewPrompt(
 }
 
 /**
- * Rewrites the LLM-facing instruction block so the model calls the structured
- * `lumiere_reply` tool instead of `bash`, while keeping the thread payload verbatim.
+ * Rewrites the LLM-facing reply instruction lines so the model calls the structured
+ * `lumiere_reply` tool instead of `bash`, preserving any extra Rust-owned header lines
+ * (such as `Earlier comments of a thread: ...`) and the thread payload verbatim.
  */
 export function buildToolPromptContent(parsed: ParsedLumierePrompt): string {
-	const earlier = parsed.earlierCommentsHint ? ` ${parsed.earlierCommentsHint}` : "";
+	const extra =
+		parsed.extraHeaderLines.length > 0 ? `\n${parsed.extraHeaderLines.join("\n")}` : "";
 	return (
 		`Lumiere review comments. Answer each thread below by calling the \`${LUMIERE_REPLY_TOOL_NAME}\` tool ` +
 		`with \`thread_id\`, \`repo\` ('${parsed.repoPath}'), and \`body\` (your Markdown reply).\n` +
-		`Reply in the thread first, saying whether you agree and what you would change. ` +
-		`That tool call is your whole answer: write nothing after it. ` +
-		`Edit code only after I approve in that thread.${earlier}\n\n` +
+		`Reply ONLY via that tool (whether you agree and what you would change). ` +
+		`Do not answer or summarize in chat; at most write "Replied." ` +
+		`Edit code only after I approve in that thread.${extra}\n\n` +
 		parsed.commentsMarkdown
 	);
 }
@@ -348,9 +358,50 @@ function sanitizeCliError(raw: string): string {
 	return sanitizeCliOutput(raw).replace(/^error:\s*/i, "");
 }
 
-function parseLocationFromReplyStdout(stdout: string): string | undefined {
-	const match = REPLY_STDOUT_PATTERN.exec(stdout.trim());
-	return match?.[2];
+function formatThreadLocation(reply: ThreadReplyJson): string {
+	if (reply.start_line === null) {
+		return reply.file;
+	}
+	const lineDisplay =
+		reply.end_line === null || reply.end_line === reply.start_line
+			? `:${reply.start_line}`
+			: `:${reply.start_line}-${reply.end_line}`;
+	const sideSuffix = reply.side === "old" ? " (old)" : "";
+	return `${reply.file}${lineDisplay}${sideSuffix}`;
+}
+
+function parseReplyJson(stdout: string): ThreadReplyJson {
+	let parsed: unknown;
+	try {
+		parsed = JSON.parse(stdout);
+	} catch {
+		throw new Error("Invalid JSON response from `lumiere thread reply --json`.");
+	}
+	if (!parsed || typeof parsed !== "object") {
+		throw new Error("Unexpected JSON payload from `lumiere thread reply --json`.");
+	}
+	const record = parsed as Record<string, unknown>;
+	const id = record.id;
+	const file = record.file;
+	const side = record.side;
+	const startLine = record.start_line;
+	const endLine = record.end_line;
+	if (
+		typeof id !== "string" ||
+		typeof file !== "string" ||
+		(side !== null && side !== "old" && side !== "new") ||
+		(startLine !== null && typeof startLine !== "number") ||
+		(endLine !== null && typeof endLine !== "number")
+	) {
+		throw new Error("Unexpected JSON schema from `lumiere thread reply --json`.");
+	}
+	return {
+		id,
+		file,
+		side,
+		start_line: startLine,
+		end_line: endLine,
+	};
 }
 
 /**
@@ -661,17 +712,13 @@ export interface ReviewDisplayController {
  */
 export function registerLumiereReviewDisplay(
 	pi: ExtensionAPI,
-	defaultLumiereBin: string,
+	lumiereBin: string,
 ): ReviewDisplayController {
 	let displayMode: LumiereDisplayMode = DEFAULT_DISPLAY_MODE;
-	let lastLumiereBin = defaultLumiereBin;
 	const threadLocations = new Map<string, string>();
 	const toolInvalidators = new Map<string, () => void>();
 
-	const recordThreads = (threads: ParsedThreadMeta[] | undefined, lumiereBin?: string) => {
-		if (lumiereBin) {
-			lastLumiereBin = lumiereBin;
-		}
+	const recordThreads = (threads: ParsedThreadMeta[] | undefined) => {
 		if (!threads) return;
 		for (const thread of threads) {
 			threadLocations.set(thread.id, thread.location);
@@ -680,7 +727,6 @@ export function registerLumiereReviewDisplay(
 
 	const restoreSessionState = (ctx: ExtensionContext) => {
 		displayMode = DEFAULT_DISPLAY_MODE;
-		lastLumiereBin = defaultLumiereBin;
 		threadLocations.clear();
 		toolInvalidators.clear();
 
@@ -692,7 +738,7 @@ export function registerLumiereReviewDisplay(
 				}
 			} else if (entry.type === "custom_message" && entry.customType === LUMIERE_REVIEW_MESSAGE_TYPE) {
 				const details = entry.details as Partial<LumiereReviewDetails> | undefined;
-				recordThreads(details?.threads, details?.lumiereBin);
+				recordThreads(details?.threads);
 			} else if (entry.type === "message") {
 				const message = entry.message as
 					| { role?: string; toolName?: string; details?: Partial<LumiereReplyDetails> }
@@ -737,10 +783,10 @@ export function registerLumiereReviewDisplay(
 			return { action: "continue" };
 		}
 
-		recordThreads(parsed.threads, parsed.lumiereBin);
+		recordThreads(parsed.threads);
 
 		const useReplyTool = pi.getActiveTools().includes(LUMIERE_REPLY_TOOL_NAME);
-		const llmText = useReplyTool ? buildToolPromptContent(parsed) : event.text;
+		const llmText = useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
 		const content =
 			event.images && event.images.length > 0
 				? [{ type: "text" as const, text: llmText }, ...event.images]
@@ -750,7 +796,6 @@ export function registerLumiereReviewDisplay(
 			rawContent: llmText,
 			naturalMarkdown: parsed.naturalMarkdown,
 			repoPath: parsed.repoPath,
-			lumiereBin: parsed.lumiereBin,
 			threads: parsed.threads,
 		};
 
@@ -799,7 +844,6 @@ export function registerLumiereReviewDisplay(
 		renderShell: "self",
 		async execute(_toolCallId, params, signal, _onUpdate, ctx) {
 			const repo = params.repo?.trim() || ctx.cwd;
-			const bin = lastLumiereBin || defaultLumiereBin;
 			const args = [
 				"thread",
 				"reply",
@@ -808,21 +852,20 @@ export function registerLumiereReviewDisplay(
 				"--author",
 				"pi",
 				`--body=${params.body}`,
+				"--json",
 			];
-			const execResult = await pi.exec(bin, args, signal ? { cwd: ctx.cwd, signal } : { cwd: ctx.cwd });
+			const execResult = await pi.exec(lumiereBin, args, signal ? { cwd: ctx.cwd, signal } : { cwd: ctx.cwd });
 			const stdout = sanitizeCliOutput(execResult.stdout);
 			const stderr = sanitizeCliError(execResult.stderr);
 
 			if (execResult.code !== 0) {
-				const reason = stderr || sanitizeCliError(stdout) || `${bin} exited with status ${execResult.code}`;
+				const reason = stderr || sanitizeCliError(stdout) || `${lumiereBin} exited with status ${execResult.code}`;
 				throw new Error(reason);
 			}
 
-			const location =
-				threadLocations.get(params.thread_id) ?? parseLocationFromReplyStdout(stdout);
-			if (location) {
-				threadLocations.set(params.thread_id, location);
-			}
+			const reply = parseReplyJson(stdout);
+			const location = formatThreadLocation(reply);
+			threadLocations.set(reply.id, location);
 
 			const details: LumiereReplyDetails = {
 				threadId: params.thread_id,
@@ -831,7 +874,7 @@ export function registerLumiereReviewDisplay(
 				location,
 			};
 			return {
-				content: [{ type: "text", text: stdout || `Replied to thread ${params.thread_id}.` }],
+				content: [{ type: "text", text: `Replied to thread ${reply.id} on ${location}.` }],
 				details,
 			};
 		},

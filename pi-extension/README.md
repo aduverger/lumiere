@@ -33,7 +33,7 @@ pi -e ./pi-extension/dist/index.js
 ## Usage
 
 ```text
-/lumiere                            review origin/main...- with watch mode on
+/lumiere                            review working-tree changes with watch mode on
 /lumiere diff HEAD~3..-             pass any lumiere arguments
 /lumiere display [natural|raw|off]  switch how Lumiere comments & replies appear in the transcript
 ```

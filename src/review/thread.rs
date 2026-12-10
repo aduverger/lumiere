@@ -353,11 +353,9 @@ impl Thread {
         if let Some(anchor_text) = self.anchor_text.as_ref().filter(|_| earlier_comments == 0) {
             let code_lines: Vec<&str> = anchor_text.split('\n').collect();
             let shown_lines = code_lines.len().min(MAX_CODE_LINES);
-            let _ = write!(
-                text,
-                "\n\n```\n{}\n```",
-                code_lines[..shown_lines].join("\n")
-            );
+            let shown = code_lines[..shown_lines].join("\n");
+            let fence = code_fence_for(&shown);
+            let _ = write!(text, "\n\n{fence}\n{shown}\n{fence}");
             if shown_lines < code_lines.len() {
                 let _ = write!(text, "\n({} more lines)", code_lines.len() - shown_lines);
             }
@@ -546,6 +544,20 @@ fn now_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn code_fence_for(code: &str) -> String {
+    let mut max_run = 0usize;
+    let mut current_run = 0usize;
+    for ch in code.chars() {
+        if ch == '`' {
+            current_run += 1;
+            max_run = max_run.max(current_run);
+        } else {
+            current_run = 0;
+        }
+    }
+    "`".repeat(max_run.max(2) + 1)
 }
 
 fn new_id() -> String {
@@ -805,6 +817,17 @@ fn delta() -> Option<i32> {
         thread.resolved = true;
         assert!(!thread.has_unread());
         assert!(!thread.mark_latest_agent_unread());
+    }
+
+    #[test]
+    fn test_describe_for_prompt_uses_dynamic_backtick_fence() {
+        let plain = thread_on("fn main() {}\n", 1, 1);
+        let (plain_desc, _) = plain.describe_for_prompt(plain.comments.iter());
+        assert!(plain_desc.contains("\n\n```\nfn main() {}\n```\n\n"));
+
+        let with_fences = thread_on("/// ```rust\n/// let x = 1;\n/// ```\n", 1, 3);
+        let (fenced_desc, _) = with_fences.describe_for_prompt(with_fences.comments.iter());
+        assert!(fenced_desc.contains("\n\n````\n/// ```rust\n/// let x = 1;\n/// ```\n````\n\n"));
     }
 
     #[test]
