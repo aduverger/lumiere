@@ -1,12 +1,128 @@
 use ratatui::layout::Rect;
 
-use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{DiffLine, DiffSide};
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadHitRect {
     pub thread_id: String,
     pub area: Rect,
+}
+
+/// Column mapping for one rendered visual row of a possibly wrapped diff line on one side.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VisualColumnSpan {
+    /// Starting 0-based character column in the expanded line (`usize::MAX` for blank padding rows).
+    pub col_start: usize,
+    /// Leading visual indent spaces added on wrapped continuation rows (`0` on the first row).
+    pub continuation_indent: u16,
+    /// Rendered source character count on this visual row (`u16::MAX` when unwrapped).
+    pub char_len: u16,
+}
+
+impl Default for VisualColumnSpan {
+    fn default() -> Self {
+        Self {
+            col_start: 0,
+            continuation_indent: 0,
+            char_len: u16::MAX,
+        }
+    }
+}
+
+impl VisualColumnSpan {
+    pub const PADDING: Self = Self {
+        col_start: usize::MAX,
+        continuation_indent: 0,
+        char_len: 0,
+    };
+}
+
+/// Mapping from one rendered visual row inside the diff pane back to the diff model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VisualRow {
+    /// Sticky context header, folded separator, file-level overlay, or inline annotation/editor overlay.
+    NonDiff {
+        /// Nearest preceding rendered diff row (used to clamp mouse drags across overlays).
+        preceding_diff_row: Option<usize>,
+    },
+    /// Rendered visual row belonging to `side_by_side[line_idx]`.
+    Diff {
+        line_idx: usize,
+        old: VisualColumnSpan,
+        new: VisualColumnSpan,
+    },
+}
+
+impl VisualRow {
+    fn diff_hit(self, side: DiffSide) -> Option<DiffRowHit> {
+        match self {
+            Self::Diff { line_idx, old, new } => Some(DiffRowHit {
+                line_idx,
+                col_span: match side {
+                    DiffSide::Old => old,
+                    DiffSide::New => new,
+                },
+            }),
+            Self::NonDiff { .. } => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiffRowHit {
+    pub line_idx: usize,
+    pub col_span: VisualColumnSpan,
+}
+
+/// Per-frame hit-testing map emitted by `render_diff` and owned by `App`.
+#[derive(Clone, Debug, Default)]
+pub struct FrameHitMap {
+    pub diff_content_top_y: u16,
+    pub visual_rows: Vec<VisualRow>,
+    pub annotation_rects: Vec<ThreadHitRect>,
+    pub editor_rect: Option<Rect>,
+}
+
+impl FrameHitMap {
+    pub fn thread_at(&self, column: u16, row: u16) -> Option<&str> {
+        self.annotation_rects
+            .iter()
+            .find(|hit| rect_contains(hit.area, column, row))
+            .map(|hit| hit.thread_id.as_str())
+    }
+
+    pub fn is_in_editor(&self, column: u16, row: u16) -> bool {
+        self.editor_rect
+            .is_some_and(|rect| rect_contains(rect, column, row))
+    }
+
+    pub fn diff_row_at(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+        let visual_idx = screen_row.checked_sub(self.diff_content_top_y)? as usize;
+        self.visual_rows.get(visual_idx)?.diff_hit(side)
+    }
+
+    pub fn diff_row_clamped(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+        if self.visual_rows.is_empty() {
+            return None;
+        }
+        let visual_idx = screen_row.saturating_sub(self.diff_content_top_y) as usize;
+        if let Some(&row) = self.visual_rows.get(visual_idx) {
+            return match row {
+                VisualRow::Diff { .. } => row.diff_hit(side),
+                VisualRow::NonDiff {
+                    preceding_diff_row: Some(line_idx),
+                } => Some(DiffRowHit {
+                    line_idx,
+                    col_span: VisualColumnSpan::PADDING,
+                }),
+                VisualRow::NonDiff {
+                    preceding_diff_row: None,
+                } => self.visual_rows.iter().find_map(|r| r.diff_hit(side)),
+            };
+        }
+        self.visual_rows.iter().rev().find_map(|r| r.diff_hit(side))
+    }
 }
 
 pub fn rect_contains(rect: Rect, column: u16, row: u16) -> bool {
@@ -55,121 +171,6 @@ impl Selection {
 
     pub fn has_visible_selection(&self) -> bool {
         self.is_active() && (self.mode == SelectionMode::Line || self.anchor != self.head)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct PanelLayout {
-    pub old_panel_x: u16,
-    pub old_panel_width: u16,
-    pub new_panel_x: u16,
-    pub new_panel_width: u16,
-    pub focus_indicator_width: u16,
-    pub gutter_width: u16,
-    pub diff_fullscreen: DiffFullscreen,
-}
-
-impl PanelLayout {
-    pub fn calculate(
-        term_width: u16,
-        sidebar_width: u16,
-        show_sidebar: bool,
-        diff_fullscreen: DiffFullscreen,
-    ) -> Self {
-        let focus_indicator_width = 1u16;
-        let gutter_width = 5u16;
-        let border_width = 1u16;
-
-        let diff_area_start = if show_sidebar { sidebar_width } else { 0 };
-        let diff_area_width = term_width.saturating_sub(diff_area_start);
-
-        let (old_panel_x, old_panel_width, new_panel_x, new_panel_width) = match diff_fullscreen {
-            DiffFullscreen::OldOnly => {
-                let panel_x = diff_area_start + border_width;
-                let panel_width = diff_area_width.saturating_sub(border_width * 2);
-                (panel_x, panel_width, 0, 0)
-            }
-            DiffFullscreen::NewOnly => {
-                let panel_x = diff_area_start + border_width;
-                let panel_width = diff_area_width.saturating_sub(border_width * 2);
-                (0, 0, panel_x, panel_width)
-            }
-            DiffFullscreen::None => {
-                let half_width = diff_area_width / 2;
-                let old_x = diff_area_start + border_width;
-                let old_width = half_width.saturating_sub(border_width);
-                let new_x = diff_area_start + half_width;
-                let new_width = diff_area_width
-                    .saturating_sub(half_width)
-                    .saturating_sub(border_width);
-                (old_x, old_width, new_x, new_width)
-            }
-        };
-
-        Self {
-            old_panel_x,
-            old_panel_width,
-            new_panel_x,
-            new_panel_width,
-            focus_indicator_width,
-            gutter_width,
-            diff_fullscreen,
-        }
-    }
-
-    pub fn panel_at_x(&self, x: u16) -> Option<DiffSide> {
-        let in_old = self.old_panel_width > 0
-            && x >= self.old_panel_x
-            && x < self.old_panel_x + self.old_panel_width;
-        let in_new = self.new_panel_width > 0
-            && x >= self.new_panel_x
-            && x < self.new_panel_x + self.new_panel_width;
-
-        match self.diff_fullscreen {
-            DiffFullscreen::OldOnly => in_old.then_some(DiffSide::Old),
-            DiffFullscreen::NewOnly => in_new.then_some(DiffSide::New),
-            DiffFullscreen::None => {
-                if in_old {
-                    Some(DiffSide::Old)
-                } else if in_new {
-                    Some(DiffSide::New)
-                } else {
-                    None
-                }
-            }
-        }
-    }
-
-    pub fn is_in_gutter(&self, x: u16, side: DiffSide) -> bool {
-        let (panel_x, panel_width) = match side {
-            DiffSide::Old => (self.old_panel_x, self.old_panel_width),
-            DiffSide::New => (self.new_panel_x, self.new_panel_width),
-        };
-        if panel_width == 0 {
-            return false;
-        }
-        let rel_x = x.saturating_sub(panel_x);
-        rel_x < self.content_x_offset(side)
-    }
-
-    pub fn content_x_offset(&self, side: DiffSide) -> u16 {
-        match side {
-            DiffSide::Old => self.focus_indicator_width + self.gutter_width,
-            DiffSide::New => {
-                if self.diff_fullscreen == DiffFullscreen::NewOnly {
-                    self.focus_indicator_width + self.gutter_width
-                } else {
-                    self.gutter_width
-                }
-            }
-        }
-    }
-
-    pub fn panel_x(&self, side: DiffSide) -> u16 {
-        match side {
-            DiffSide::Old => self.old_panel_x,
-            DiffSide::New => self.new_panel_x,
-        }
     }
 }
 

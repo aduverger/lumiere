@@ -99,6 +99,25 @@ impl AppState {
         }
     }
 
+    pub fn highlighted_thread_id(&self, filename: &str) -> Option<&str> {
+        if let Some(id) = self.focused_thread_id() {
+            return self
+                .thread_by_id(id)
+                .filter(|t| t.filename == filename)
+                .map(|t| t.id.as_str());
+        }
+        if !self
+            .threads
+            .iter()
+            .any(|t| t.filename == filename && !t.resolved)
+        {
+            return None;
+        }
+        self.focused_hunk()
+            .and_then(|hunk_idx| self.linked_thread_for_hunk(hunk_idx))
+            .map(|t| t.id.as_str())
+    }
+
     pub fn get_hunks(&mut self) -> &[usize] {
         self.ensure_cache();
         self.hunks_ref()
@@ -547,42 +566,6 @@ impl AppState {
         self.cached_diff = None;
         self.cached_highlighters = None;
         self.search_state.invalidate();
-        self.content_row_offset = 0;
-        self.annotation_overlay_gaps.clear();
-        self.annotation_rects.clear();
-        self.editor_rect = None;
-    }
-
-    pub fn adjust_for_overlay_gaps(&self, content_y: usize) -> Option<usize> {
-        let mut cumulative = 0;
-        for &(after_line, gap_height) in &self.annotation_overlay_gaps {
-            let gap_screen_start = after_line + 1 + cumulative;
-            let gap_screen_end = gap_screen_start + gap_height;
-            if content_y < gap_screen_start {
-                break;
-            }
-            if content_y < gap_screen_end {
-                return None;
-            }
-            cumulative += gap_height;
-        }
-        Some(content_y - cumulative)
-    }
-
-    pub fn adjust_for_overlay_gaps_clamped(&self, content_y: usize) -> usize {
-        let mut cumulative = 0;
-        for &(after_line, gap_height) in &self.annotation_overlay_gaps {
-            let gap_screen_start = after_line + 1 + cumulative;
-            let gap_screen_end = gap_screen_start + gap_height;
-            if content_y < gap_screen_start {
-                break;
-            }
-            if content_y < gap_screen_end {
-                return after_line;
-            }
-            cumulative += gap_height;
-        }
-        content_y - cumulative
     }
 
     pub fn clear_selection(&mut self) {

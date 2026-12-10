@@ -14,7 +14,7 @@ use crate::diff::{
 };
 use crate::review::{ReviewStore, StoreStamp, Thread, ViewedScope};
 use crate::search::SearchState;
-use crate::ui::coordinates::{Selection, ThreadHitRect};
+use crate::ui::coordinates::Selection;
 use crate::ui::keybindings::KeyChord;
 use crate::vcs::{StackedCommitInfo, StackedEntry, VcsBackend};
 
@@ -84,10 +84,6 @@ pub struct AppState {
     cached_diff: Option<ComputedDiff>,
     cached_highlighters: Option<(usize, FileHighlighter, FileHighlighter)>,
     pub cached_trees: TreeCache,
-    pub content_row_offset: usize,
-    pub annotation_overlay_gaps: Vec<(usize, usize)>,
-    pub annotation_rects: Vec<ThreadHitRect>,
-    pub editor_rect: Option<ratatui::layout::Rect>,
     pub total_added: usize,
     pub total_removed: usize,
     pub stats_ready: bool,
@@ -210,10 +206,6 @@ impl AppState {
             cached_diff: None,
             cached_highlighters: None,
             cached_trees: TreeCache::default(),
-            content_row_offset: 0,
-            annotation_overlay_gaps: Vec::new(),
-            annotation_rects: Vec::new(),
-            editor_rect: None,
             total_added,
             total_removed,
             stats_ready,

@@ -191,6 +191,8 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         stats_rx,
         stats_generation: 0,
         agent,
+        hit_map: FrameHitMap::default(),
+        overlay_cache: OverlayCache::default(),
         notice: None,
         noticed_file: None,
         dirty: true,
@@ -339,7 +341,7 @@ fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_ent
         })
     };
 
-    let thread_rect = app.state.annotation_rects[0].area;
+    let thread_rect = app.hit_map.annotation_rects[0].area;
     app.handle_event(click(thread_rect.x + 2, thread_rect.y + 1), screen);
     assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
     assert!(app.annotation_editor.is_none());
@@ -363,7 +365,7 @@ fn test_clicking_inline_thread_opens_modal_and_reply_box_focuses_on_click_or_ent
     assert!(app.annotation_editor.is_some());
 
     app.draw(&mut terminal).unwrap();
-    let editor_rect = app.state.editor_rect.expect("editor rect");
+    let editor_rect = app.hit_map.editor_rect.expect("editor rect");
     app.handle_event(click(editor_rect.x + 2, editor_rect.y - 1), screen);
     assert!(app.annotation_editor.is_none());
     assert!(app.active_modal.as_ref().is_some_and(Modal::is_thread_view));
@@ -1003,7 +1005,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     let initial_height = app.annotation_editor.as_ref().unwrap().desired_height() as u16;
     assert!(app.state.scroll > 0);
     app.draw(&mut terminal).unwrap();
-    let rect = app.state.editor_rect.expect("editor must be visible");
+    let rect = app.hit_map.editor_rect.expect("editor must be visible");
     assert_eq!(rect.height, initial_height);
     assert!(
         diff_inner_bottom.saturating_sub(rect.y + rect.height) >= 4,
@@ -1027,7 +1029,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     assert_eq!(grown_height, initial_height + 2);
     assert_eq!(app.state.scroll, scroll_before_grow + 2);
     app.draw(&mut terminal).unwrap();
-    let grown_rect = app.state.editor_rect.expect("grown editor visible");
+    let grown_rect = app.hit_map.editor_rect.expect("grown editor visible");
     assert_eq!(grown_rect.height, grown_height);
     assert!(diff_inner_bottom.saturating_sub(grown_rect.y + grown_rect.height) >= 4);
 
@@ -1039,7 +1041,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     assert!(app.annotation_editor.is_some());
     app.draw(&mut terminal).unwrap();
     let edit_rect = app
-        .state
+        .hit_map
         .editor_rect
         .expect("reopened inline editor must be visible");
     assert_eq!(edit_rect.height, grown_height);
@@ -1064,7 +1066,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     let eof_rect = app
-        .state
+        .hit_map
         .editor_rect
         .expect("EOF editor must be visible even with no prior threads");
     assert_eq!(eof_rect.height, initial_height);
@@ -1085,7 +1087,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     assert!(app.state.scroll <= 7);
     app.draw(&mut terminal).unwrap();
     let up_rect = app
-        .state
+        .hit_map
         .editor_rect
         .expect("scrolled-up editor must be visible");
     assert_eq!(up_rect.height, initial_height);
@@ -1097,7 +1099,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
         Terminal::new(TestBackend::new(shorter.width, shorter.height)).unwrap();
     app.draw(&mut shorter_terminal).unwrap();
     let resized_rect = app
-        .state
+        .hit_map
         .editor_rect
         .expect("editor must remain visible after terminal shrink");
     assert_eq!(resized_rect.height, initial_height);
@@ -2637,4 +2639,121 @@ max_anchor_preview_lines = 2
     assert!(!hidden_text.contains("row 1"));
     assert!(!hidden_text.contains("more anchored"));
     assert!(hidden_text.contains("note"));
+}
+
+#[test]
+fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
+    use crate::diff::{DiffFullscreen, DiffSide};
+    use crate::ui::coordinates::{SelectionMode, VisualRow};
+    use crate::ui::views::DiffPaneGeometry;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    let old = "alpha beta superlongwordthatwrapsbeforeitfits\nshort_second\nthird_line\n";
+    let new = "alpha beta superlongwordthatwrapsbeforeitfits\nshort_second_new\nthird_line\n";
+    std::fs::write(p.join("wrap.rs"), old).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("wrap.rs"), new).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    app.state.show_sidebar = false;
+    app.state.settings.wrap = true;
+    app.state.settings.hunks_only = false;
+    app.state.invalidate_cache();
+    app.state.ensure_cache();
+    app.state.scroll = 0;
+    app.state.add_thread(
+        "wrap.rs".to_string(),
+        AnnotationTarget::LineRange {
+            side: DiffSide::New,
+            start_line: 1,
+            end_line: 1,
+        },
+        "inline **markdown** note".to_string(),
+    );
+
+    let screen = Rect::new(0, 0, 70, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    let geom = DiffPaneGeometry::calculate(screen, false, false, DiffFullscreen::None);
+    let new_inner = geom.panel_inner_rect(DiffSide::New).unwrap();
+    let new_code_x = new_inner.x + geom.panel_prefix_width(DiffSide::New) + 2;
+
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(app.overlay_cache.render_count(), 1);
+    app.draw(&mut terminal).unwrap();
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.overlay_cache.render_count(), 1);
+
+    let top_y = app.hit_map.diff_content_top_y;
+    let line0_rows: Vec<usize> = app
+        .hit_map
+        .visual_rows
+        .iter()
+        .enumerate()
+        .filter_map(|(v, r)| matches!(r, VisualRow::Diff { line_idx: 0, .. }).then_some(v))
+        .collect();
+    assert!(line0_rows.len() >= 2);
+    let line1_visual = app
+        .hit_map
+        .visual_rows
+        .iter()
+        .position(|r| matches!(r, VisualRow::Diff { line_idx: 1, .. }))
+        .unwrap();
+    assert!(line1_visual > line0_rows.len());
+
+    let send_mouse = |app: &mut App<'_>, kind, column, row| {
+        let ev = Event::Mouse(MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+        app.handle_event(ev, screen);
+    };
+
+    let down = MouseEventKind::Down(MouseButton::Left);
+    let drag = MouseEventKind::Drag(MouseButton::Left);
+    let up = MouseEventKind::Up(MouseButton::Left);
+
+    // Trailing blank cells on word-wrapped row 0 clamp to row 0's end ("alpha beta"), not row 1.
+    let row0_right_x = new_inner.x + new_inner.width - 1;
+    send_mouse(&mut app, down, new_code_x, top_y);
+    send_mouse(&mut app, drag, row0_right_x, top_y);
+    send_mouse(&mut app, up, row0_right_x, top_y);
+    assert_eq!(
+        coordinates::extract_selected_text(&app.state.selection, app.state.side_by_side_ref())
+            .as_deref(),
+        Some("pha beta")
+    );
+
+    send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
+    assert_eq!(app.state.selection.side, Some(DiffSide::New));
+    assert_eq!(app.state.selection.mode, SelectionMode::Character);
+    assert_eq!(app.state.selection.anchor.line, 0);
+    assert!(app.state.selection.anchor.column > 0);
+
+    let ann_y = app.hit_map.annotation_rects[0].area.y;
+    let line1_y = top_y + line1_visual as u16;
+    send_mouse(&mut app, drag, new_code_x, ann_y);
+    assert_eq!(app.state.selection.head.line, 0);
+    assert_eq!(app.state.selection.head.column, usize::MAX);
+    send_mouse(&mut app, drag, new_code_x, line1_y);
+    assert_eq!(app.state.selection.head.line, 1);
+    send_mouse(&mut app, up, new_code_x, line1_y);
+
+    send_mouse(&mut app, down, new_inner.x, line1_y);
+    assert_eq!(app.state.selection.mode, SelectionMode::Line);
+    assert_eq!(app.state.selection.anchor.line, 1);
+
+    let shared_border_x = geom.old_area.unwrap().x + geom.old_area.unwrap().width - 1;
+    send_mouse(&mut app, down, shared_border_x, top_y);
+    assert!(!app.state.selection.is_active());
 }

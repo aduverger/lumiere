@@ -14,9 +14,7 @@ use crate::diff::{
 };
 use crate::review::agent::{AgentLink, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
-use crate::ui::coordinates::{
-    extract_selected_text, rect_contains, CursorPosition, PanelLayout, SelectionMode,
-};
+use crate::ui::coordinates::{extract_selected_text, rect_contains, CursorPosition, SelectionMode};
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
 use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{
@@ -38,6 +36,14 @@ pub fn editor_words(editor: &str) -> Vec<String> {
     shlex::split(editor)
         .filter(|words| !words.is_empty())
         .unwrap_or_else(|| vec![editor.to_string()])
+}
+
+pub(crate) fn inline_editor_for<'a>(
+    active_modal: Option<&Modal>,
+    annotation_editor: Option<&'a AnnotationEditor<'static>>,
+) -> Option<&'a AnnotationEditor<'static>> {
+    let thread_modal_open = active_modal.is_some_and(Modal::is_thread_view);
+    (!thread_modal_open).then_some(annotation_editor).flatten()
 }
 
 fn lines_are_selected(state: &AppState) -> bool {
@@ -130,15 +136,10 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
         return 0;
     }
 
-    let sidebar_width = if state.show_sidebar {
-        (term_width / 4).clamp(20, 35)
-    } else {
-        0
-    };
     let effective_fullscreen = diff.effective_fullscreen(state.diff_fullscreen);
-    let layout = PanelLayout::calculate(
-        term_width,
-        sidebar_width,
+    let geometry = DiffPaneGeometry::calculate(
+        Rect::new(0, 0, term_width, 10),
+        state.stacked_mode,
         state.show_sidebar,
         effective_fullscreen,
     );
@@ -146,21 +147,18 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
     state.ensure_cache();
     let (max_old, max_new) = state.max_line_widths();
 
-    let gutter = layout.gutter_width as usize;
-    let old_overhead = layout.focus_indicator_width as usize + gutter;
-    let new_overhead = if layout.old_panel_width > 0 {
-        gutter
-    } else {
-        layout.focus_indicator_width as usize + gutter
-    };
+    let old_width = geometry.old_row_target_width();
+    let new_width = geometry.new_row_target_width();
+    let old_overhead = geometry.panel_prefix_width(DiffSide::Old) as usize;
+    let new_overhead = geometry.panel_prefix_width(DiffSide::New) as usize;
 
-    let old_overflow = if layout.old_panel_width > 0 {
-        (max_old + old_overhead).saturating_sub(layout.old_panel_width as usize)
+    let old_overflow = if old_width > 0 {
+        (max_old + old_overhead).saturating_sub(old_width)
     } else {
         0
     };
-    let new_overflow = if layout.new_panel_width > 0 {
-        (max_new + new_overhead).saturating_sub(layout.new_panel_width as usize)
+    let new_overflow = if new_width > 0 {
+        (max_new + new_overhead).saturating_sub(new_width)
     } else {
         0
     };
@@ -179,7 +177,7 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
     if !state.show_sidebar {
         return 0;
     }
-    let sidebar_width = (term_width / 4).clamp(20, 35) as usize;
+    let sidebar_width = DiffPaneGeometry::sidebar_width_for(term_width, true) as usize;
     let inner_width = sidebar_width.saturating_sub(1);
     let max_label = state
         .sidebar_visible
@@ -441,11 +439,7 @@ pub fn dismiss_modal(state: &AppState, active_modal: &mut Option<Modal>) {
 
 impl App<'_> {
     fn dismiss_editor_on_outside_click(&mut self, column: u16, row: u16, term_size: Rect) {
-        let inside = self
-            .state
-            .editor_rect
-            .is_some_and(|r| rect_contains(r, column, row));
-        if !inside {
+        if !self.hit_map.is_in_editor(column, row) {
             if let Some(result) = self
                 .annotation_editor
                 .as_ref()
@@ -509,19 +503,33 @@ impl App<'_> {
         }
     }
     fn inline_editor(&self) -> Option<&AnnotationEditor<'static>> {
-        let thread_modal_open = self
-            .active_modal
-            .as_ref()
-            .is_some_and(Modal::is_thread_view);
-        (!thread_modal_open)
-            .then_some(self.annotation_editor.as_ref())
-            .flatten()
+        inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref())
+    }
+
+    fn sidebar_visible_height(&self, term_height: u16) -> usize {
+        DiffPaneGeometry::sidebar_visible_height_for(term_height, self.state.stacked_mode)
+    }
+
+    fn geometry(&self, term_size: Rect) -> DiffPaneGeometry {
+        let effective_fullscreen = self
+            .state
+            .file_diffs
+            .get(self.state.current_file)
+            .map_or(self.state.diff_fullscreen, |d| {
+                d.effective_fullscreen(self.state.diff_fullscreen)
+            });
+        DiffPaneGeometry::calculate(
+            term_size,
+            self.state.stacked_mode,
+            self.state.show_sidebar,
+            effective_fullscreen,
+        )
     }
 
     fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
         self.state.ensure_cache();
-        let editor = self.inline_editor();
-        DiffViewport::new(&self.state, editor, term_size)
+        let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
+        DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache)
     }
 
     fn max_scroll(&mut self, term_size: Rect) -> usize {
@@ -688,10 +696,8 @@ impl App<'_> {
                     .flatten();
                 self.state.watching = watcher.is_some();
                 (self.watch_handle, self.watch_rx) = watcher.unzip();
-                ensure_sidebar_visible(
-                    &mut self.state,
-                    term_size.height.saturating_sub(5) as usize,
-                );
+                let sidebar_height = self.sidebar_visible_height(term_size.height);
+                ensure_sidebar_visible(&mut self.state, sidebar_height);
                 clamp_sidebar_h_scroll(&mut self.state, term_size.width);
                 self.start_stats_job();
             }
@@ -896,10 +902,8 @@ impl App<'_> {
         match result {
             Ok(()) => {
                 self.active_modal = None;
-                ensure_sidebar_visible(
-                    &mut self.state,
-                    term_size.height.saturating_sub(5) as usize,
-                );
+                let sidebar_height = self.sidebar_visible_height(term_size.height);
+                ensure_sidebar_visible(&mut self.state, sidebar_height);
                 clamp_sidebar_h_scroll(&mut self.state, term_size.width);
             }
             Err(error) => {
@@ -943,7 +947,7 @@ impl App<'_> {
             .sidebar_visible_index_for_file(self.state.current_file)
         {
             self.state.sidebar_selected = idx;
-            let visible_height = term_height.saturating_sub(5) as usize;
+            let visible_height = self.sidebar_visible_height(term_height);
             ensure_sidebar_visible(&mut self.state, visible_height);
         }
     }
@@ -969,10 +973,15 @@ impl App<'_> {
         }
     }
 
-    fn handle_sidebar_left_click(&mut self, row: u16, header_height: u16, term_height: u16) {
+    fn handle_sidebar_left_click(&mut self, row: u16, geometry: &DiffPaneGeometry) {
+        let Some(inner) = geometry.sidebar_inner_rect() else {
+            return;
+        };
+        if row < inner.y || row >= inner.y.saturating_add(inner.height) {
+            return;
+        }
         self.state.clear_selection();
-        let clicked_row =
-            (row.saturating_sub(header_height + 1)) as usize + self.state.sidebar_scroll;
+        let clicked_row = (row - inner.y) as usize + self.state.sidebar_scroll;
         let Some(item) = self.state.sidebar_item_at_visible(clicked_row).cloned() else {
             return;
         };
@@ -985,84 +994,68 @@ impl App<'_> {
             SidebarItem::Directory { path, .. } => {
                 self.state.focused_panel = FocusedPanel::Sidebar;
                 self.state.toggle_directory(&path);
-                ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+                ensure_sidebar_visible(&mut self.state, inner.height as usize);
             }
         }
     }
 
-    fn handle_diff_left_click(
-        &mut self,
-        mouse: MouseEvent,
-        term_size: Rect,
-        header_height: u16,
-        sidebar_width: u16,
-        effective_fullscreen: DiffFullscreen,
-    ) {
+    fn handle_diff_left_click(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
         self.state.focused_panel = FocusedPanel::DiffView;
         self.state.clear_selection();
-        let layout = PanelLayout::calculate(
-            term_size.width,
-            sidebar_width,
-            self.state.show_sidebar,
-            effective_fullscreen,
-        );
-        let content_start_y = header_height + 1;
-        let Some(panel) = layout.panel_at_x(mouse.column) else {
+        let Some(panel) = geometry.panel_at_x(mouse.column) else {
             return;
         };
-        if mouse.row < content_start_y {
-            return;
-        }
-        let rel_y = (mouse.row - content_start_y) as usize;
-        if rel_y < self.state.content_row_offset {
-            return;
-        }
-        let content_y = rel_y - self.state.content_row_offset;
-        let Some(adjusted_y) = self.state.adjust_for_overlay_gaps(content_y) else {
+        let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
             return;
         };
-        let line = self.state.scroll as usize + adjusted_y;
-        if line >= self.state.side_by_side_ref().len() {
+        if hit.line_idx >= self.state.side_by_side_ref().len() {
             return;
         }
-        let column = self.mouse_column_to_content(&layout, panel, mouse.column);
-        let mode = if layout.is_in_gutter(mouse.column, panel) {
+        let h_scroll = if self.state.settings.wrap {
+            0
+        } else {
+            self.state.h_scroll
+        };
+        let column = geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span);
+        let mode = if geometry.is_in_gutter(mouse.column, panel) {
             SelectionMode::Line
         } else {
             SelectionMode::Character
         };
-        self.state
-            .start_selection(panel, CursorPosition { line, column }, mode);
+        self.state.start_selection(
+            panel,
+            CursorPosition {
+                line: hit.line_idx,
+                column,
+            },
+            mode,
+        );
     }
 
     fn handle_left_click(
         &mut self,
         mouse: MouseEvent,
         term_size: Rect,
-        header_height: u16,
-        sidebar_width: u16,
-        effective_fullscreen: DiffFullscreen,
+        geometry: &DiffPaneGeometry,
     ) {
-        const FOOTER_HEIGHT: u16 = 1;
         if self.annotation_editor.is_some() {
             self.dismiss_editor_on_outside_click(mouse.column, mouse.row, term_size);
             return;
         }
 
-        if let Some(hit) = self
-            .state
-            .annotation_rects
-            .iter()
-            .find(|hit| rect_contains(hit.area, mouse.column, mouse.row))
+        if let Some(thread_id) = self
+            .hit_map
+            .thread_at(mouse.column, mouse.row)
+            .map(str::to_owned)
         {
-            let thread_id = hit.thread_id.clone();
             self.open_thread_view(thread_id, None);
             return;
         }
 
-        let in_body = mouse.row >= header_height
-            && mouse.row < term_size.height.saturating_sub(FOOTER_HEIGHT);
-        if self.state.stacked_mode && mouse.row < header_height {
+        if geometry
+            .header_area
+            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
+        {
             if mouse.column < 4 && self.state.current_commit_index > 0 {
                 self.navigate_stacked_commit(self.state.current_commit_index - 1);
             } else if mouse.column >= term_size.width.saturating_sub(4)
@@ -1071,55 +1064,53 @@ impl App<'_> {
             {
                 self.navigate_stacked_commit(self.state.current_commit_index + 1);
             }
-        } else if self.state.show_sidebar && mouse.column < sidebar_width && in_body {
-            self.handle_sidebar_left_click(mouse.row, header_height, term_size.height);
-        } else if mouse.column >= sidebar_width && in_body && !self.state.file_diffs.is_empty() {
-            self.handle_diff_left_click(
-                mouse,
-                term_size,
-                header_height,
-                sidebar_width,
-                effective_fullscreen,
-            );
-        } else if mouse.column >= sidebar_width {
+        } else if geometry
+            .sidebar_area
+            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
+        {
+            self.handle_sidebar_left_click(mouse.row, geometry);
+        } else if rect_contains(geometry.main_area, mouse.column, mouse.row)
+            && !self.state.file_diffs.is_empty()
+        {
+            self.handle_diff_left_click(mouse, geometry);
+        } else if mouse.column >= geometry.main_area.x {
             self.state.focused_panel = FocusedPanel::DiffView;
         }
     }
 
-    fn handle_left_drag(
-        &mut self,
-        mouse: MouseEvent,
-        term_size: Rect,
-        header_height: u16,
-        sidebar_width: u16,
-        effective_fullscreen: DiffFullscreen,
-    ) {
+    fn handle_left_drag(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
         if !self.state.is_dragging || self.state.file_diffs.is_empty() {
             return;
         }
         let Some(side) = self.state.selection.side else {
             return;
         };
-        let content_start_y = header_height + 1;
-        if mouse.row < content_start_y {
+        if mouse.row < self.hit_map.diff_content_top_y {
             return;
         }
-        let layout = PanelLayout::calculate(
-            term_size.width,
-            sidebar_width,
-            self.state.show_sidebar,
-            effective_fullscreen,
-        );
-        let rel_y = (mouse.row - content_start_y) as usize;
-        let content_y = rel_y.saturating_sub(self.state.content_row_offset);
-        let adjusted_y = self.state.adjust_for_overlay_gaps_clamped(content_y);
+        let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
+            return;
+        };
         let sbs_len = self.state.side_by_side_ref().len();
-        let line = (self.state.scroll as usize + adjusted_y).min(sbs_len.saturating_sub(1));
-        let column = self.mouse_column_to_content(&layout, side, mouse.column);
+        if sbs_len == 0 {
+            return;
+        }
+        let line = hit.line_idx.min(sbs_len - 1);
+        let h_scroll = if self.state.settings.wrap {
+            0
+        } else {
+            self.state.h_scroll
+        };
+        let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
         self.state.extend_selection(CursorPosition { line, column });
     }
 
-    fn handle_vertical_scroll(&mut self, mouse: MouseEvent, term_size: Rect, sidebar_width: u16) {
+    fn handle_vertical_scroll(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        geometry: &DiffPaneGeometry,
+    ) {
         let step = self.state.settings.scroll_lines.max(1) as i32;
         let mut scroll_delta: i32 = match mouse.kind {
             MouseEventKind::ScrollDown => step,
@@ -1139,10 +1130,13 @@ impl App<'_> {
                 _ => break,
             }
         }
-        if mouse.row >= term_size.height.saturating_sub(1) {
+        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
             return;
         }
-        if self.state.show_sidebar && mouse.column < sidebar_width {
+        if geometry
+            .sidebar_area
+            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
+        {
             let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
             if scroll_delta > 0 {
                 self.state.sidebar_scroll =
@@ -1153,7 +1147,7 @@ impl App<'_> {
                     .sidebar_scroll
                     .saturating_sub((-scroll_delta) as usize);
             }
-        } else if mouse.column >= sidebar_width {
+        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
             if scroll_delta > 0 {
                 let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
                 self.state.scroll = self.clamp_scroll(target, term_size);
@@ -1163,7 +1157,12 @@ impl App<'_> {
         }
     }
 
-    fn handle_horizontal_scroll(&mut self, mouse: MouseEvent, term_size: Rect, sidebar_width: u16) {
+    fn handle_horizontal_scroll(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        geometry: &DiffPaneGeometry,
+    ) {
         let mut h_delta: i32 = match mouse.kind {
             MouseEventKind::ScrollRight => 4,
             MouseEventKind::ScrollLeft => -4,
@@ -1182,10 +1181,13 @@ impl App<'_> {
                 _ => break,
             }
         }
-        if mouse.row >= term_size.height.saturating_sub(1) {
+        if rect_contains(geometry.footer_area, mouse.column, mouse.row) {
             return;
         }
-        if self.state.show_sidebar && mouse.column < sidebar_width {
+        if geometry
+            .sidebar_area
+            .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
+        {
             if h_delta > 0 {
                 self.state.sidebar_h_scroll =
                     self.state.sidebar_h_scroll.saturating_add(h_delta as u16);
@@ -1196,7 +1198,7 @@ impl App<'_> {
                     .sidebar_h_scroll
                     .saturating_sub((-h_delta) as u16);
             }
-        } else if mouse.column >= sidebar_width {
+        } else if rect_contains(geometry.main_area, mouse.column, mouse.row) {
             if self.state.settings.wrap {
                 self.state.h_scroll = 0;
             } else if h_delta > 0 {
@@ -1214,59 +1216,25 @@ impl App<'_> {
             return;
         }
 
-        let header_height = u16::from(self.state.stacked_mode);
-        let sidebar_width = if self.state.show_sidebar {
-            (term_size.width / 4).clamp(20, 35)
-        } else {
-            0
-        };
-        let effective_fullscreen = self
-            .state
-            .file_diffs
-            .get(self.state.current_file)
-            .map_or(self.state.diff_fullscreen, |d| {
-                d.effective_fullscreen(self.state.diff_fullscreen)
-            });
+        let geometry = self.geometry(term_size);
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
-                self.handle_left_click(
-                    mouse,
-                    term_size,
-                    header_height,
-                    sidebar_width,
-                    effective_fullscreen,
-                );
+                self.handle_left_click(mouse, term_size, &geometry);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                self.handle_left_drag(
-                    mouse,
-                    term_size,
-                    header_height,
-                    sidebar_width,
-                    effective_fullscreen,
-                );
+                self.handle_left_drag(mouse, &geometry);
             }
             MouseEventKind::Up(MouseButton::Left) => {
                 self.state.end_drag();
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
-                self.handle_vertical_scroll(mouse, term_size, sidebar_width);
+                self.handle_vertical_scroll(mouse, term_size, &geometry);
             }
             MouseEventKind::ScrollLeft | MouseEventKind::ScrollRight => {
-                self.handle_horizontal_scroll(mouse, term_size, sidebar_width);
+                self.handle_horizontal_scroll(mouse, term_size, &geometry);
             }
             _ => {}
-        }
-    }
-
-    fn mouse_column_to_content(&self, layout: &PanelLayout, side: DiffSide, column: u16) -> usize {
-        let rel_x = column.saturating_sub(layout.panel_x(side));
-        let content_offset = layout.content_x_offset(side);
-        if rel_x >= content_offset {
-            (rel_x - content_offset + self.state.h_scroll) as usize
-        } else {
-            0
         }
     }
 
@@ -1388,10 +1356,8 @@ impl App<'_> {
                 }
                 SidebarItem::Directory { path, .. } => {
                     self.state.toggle_directory(&path);
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
+                    let sidebar_height = self.sidebar_visible_height(term_size.height);
+                    ensure_sidebar_visible(&mut self.state, sidebar_height);
                 }
             }
             return;
@@ -1534,7 +1500,8 @@ impl App<'_> {
             } else {
                 self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
             }
-            ensure_sidebar_visible(&mut self.state, term_size.height.saturating_sub(5) as usize);
+            let sidebar_height = self.sidebar_visible_height(term_size.height);
+            ensure_sidebar_visible(&mut self.state, sidebar_height);
         } else if down {
             let target = (self.state.scroll as usize).saturating_add(1);
             self.state.scroll = self.clamp_scroll(target, term_size);
@@ -1592,10 +1559,8 @@ impl App<'_> {
                 if self.state.focused_panel == FocusedPanel::Sidebar {
                     self.state.sidebar_selected =
                         self.state.sidebar_visible_len().saturating_sub(1);
-                    ensure_sidebar_visible(
-                        &mut self.state,
-                        term_size.height.saturating_sub(5) as usize,
-                    );
+                    let sidebar_height = self.sidebar_visible_height(term_size.height);
+                    ensure_sidebar_visible(&mut self.state, sidebar_height);
                 } else {
                     self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
                 }
@@ -1640,10 +1605,8 @@ impl App<'_> {
             Action::ToggleUnviewedOnly => {
                 let unviewed_only = !self.state.unviewed_only;
                 self.state.set_unviewed_only(unviewed_only);
-                ensure_sidebar_visible(
-                    &mut self.state,
-                    term_size.height.saturating_sub(5) as usize,
-                );
+                let sidebar_height = self.sidebar_visible_height(term_size.height);
+                ensure_sidebar_visible(&mut self.state, sidebar_height);
                 clamp_sidebar_h_scroll(&mut self.state, term_size.width);
                 self.set_notice(if unviewed_only {
                     "unviewed files only"
@@ -1826,7 +1789,8 @@ impl App<'_> {
         }
 
         let scroll = self.state.scroll as usize;
-        let viewport = DiffViewport::new(&self.state, self.inline_editor(), term_size);
+        let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
+        let viewport = DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache);
 
         let preferred = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => self
@@ -1941,7 +1905,8 @@ impl App<'_> {
     fn jump_to_top(&mut self, term_height: u16) {
         if self.state.focused_panel == FocusedPanel::Sidebar {
             self.state.sidebar_selected = 0;
-            ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+            let sidebar_height = self.sidebar_visible_height(term_height);
+            ensure_sidebar_visible(&mut self.state, sidebar_height);
         } else {
             self.state.scroll = 0;
         }
@@ -2106,7 +2071,8 @@ impl App<'_> {
         if let Some((visible_idx, file_index)) = found {
             self.state.sidebar_selected = visible_idx;
             self.state.select_file_loaded(file_index, self.backend);
-            ensure_sidebar_visible(&mut self.state, term_height.saturating_sub(5) as usize);
+            let sidebar_height = self.sidebar_visible_height(term_height);
+            ensure_sidebar_visible(&mut self.state, sidebar_height);
         }
     }
 
@@ -2114,7 +2080,7 @@ impl App<'_> {
         if self.state.file_diffs.is_empty() {
             return;
         }
-        let sidebar_visible_height = term_size.height.saturating_sub(5) as usize;
+        let sidebar_visible_height = self.sidebar_visible_height(term_size.height);
         if self.state.focused_panel == FocusedPanel::Sidebar {
             let prev_selected = self.state.sidebar_selected;
             let Some(&prev_item_idx) = self.state.sidebar_visible.get(prev_selected) else {

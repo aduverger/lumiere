@@ -9,7 +9,7 @@ use lumiere::diff::{
 };
 use lumiere::ui::state::AppState;
 use lumiere::ui::theme;
-use lumiere::ui::views::{render_diff, DiffRenderInput, ReviewStatus};
+use lumiere::ui::views::{render_diff, DiffRenderInput, OverlayCache, ReviewStatus};
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
 
@@ -92,6 +92,7 @@ struct RenderFixture {
     state: AppState,
     old_highlighter: FileHighlighter,
     new_highlighter: FileHighlighter,
+    overlay_cache: OverlayCache,
     terminal: Terminal<TestBackend>,
 }
 
@@ -139,6 +140,7 @@ fn setup_render_fixture(large: bool) -> RenderFixture {
         state,
         old_highlighter,
         new_highlighter,
+        overlay_cache: OverlayCache::default(),
         terminal,
     }
 }
@@ -217,8 +219,8 @@ fn bench_render_diff_frame(mut fixture: RenderFixture) -> usize {
     fixture
         .terminal
         .draw(|frame| {
-            let output = render_diff(frame, &input);
-            rendered_rows = output.content_row_offset;
+            let hit_map = render_diff(frame, &input, &mut fixture.overlay_cache);
+            rendered_rows = hit_map.visual_rows.len();
         })
         .expect("draw frame");
     black_box(rendered_rows)
