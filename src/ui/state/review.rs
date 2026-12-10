@@ -489,24 +489,28 @@ impl AppState {
         self.threads.iter().map(Thread::queued_count).sum()
     }
 
-    pub fn queued_text_for_agent(&self, only: Option<(&str, &str)>) -> String {
-        self.threads
-            .iter()
-            .filter_map(|thread| {
-                let comments: Vec<&Comment> = thread
-                    .comments
-                    .iter()
-                    .filter(|comment| {
-                        comment.is_queued()
-                            && only.is_none_or(|(thread_id, comment_id)| {
-                                thread.id == thread_id && comment.id == comment_id
-                            })
-                    })
-                    .collect();
-                (!comments.is_empty()).then(|| thread.describe(comments.into_iter()))
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n")
+    pub fn queued_text_for_agent(&self, only: Option<(&str, &str)>) -> (String, bool) {
+        let mut sections = Vec::new();
+        let mut has_earlier_comments = false;
+        for thread in &self.threads {
+            let comments: Vec<&Comment> = thread
+                .comments
+                .iter()
+                .filter(|comment| {
+                    comment.is_queued()
+                        && only.is_none_or(|(thread_id, comment_id)| {
+                            thread.id == thread_id && comment.id == comment_id
+                        })
+                })
+                .collect();
+            if comments.is_empty() {
+                continue;
+            }
+            let (text, has_earlier) = thread.describe_for_prompt(comments.into_iter());
+            has_earlier_comments |= has_earlier;
+            sections.push(text);
+        }
+        (sections.join("\n\n"), has_earlier_comments)
     }
 
     pub fn mark_sent(&mut self, only: Option<(&str, &str)>) -> usize {

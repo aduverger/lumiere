@@ -1,15 +1,14 @@
 //! Herdr Core (`hc`) implementation of `AgentHost` using `hc` CLI and OSC 7501 status records.
 
-use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::process::Command;
 
 use serde_json::Value;
 
-use super::process::is_interactive_shell;
+use super::process::{agent_from_argv, is_interactive_shell};
 use super::{
-    is_known_agent, json_str, run_cli_json, run_cli_text, AgentHost, AgentState, AgentStatus,
-    AgentTarget, EnvOverride, ReviewScope,
+    json_str, match_osc_record, rank_targets, run_cli_json, run_cli_text, AgentHost, AgentStatus,
+    AgentTarget, EnvOverride, KnownAgent, OscOwnership, ReviewScope,
 };
 
 #[derive(Clone, Debug)]
@@ -27,6 +26,7 @@ struct HcTerminal {
     state: String,
     cwd: PathBuf,
     foreground_name: Option<String>,
+    foreground_argv: Vec<String>,
     status_app: String,
     status_state: String,
     status_ms: u64,
@@ -39,7 +39,7 @@ trait HcTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct HcCli;
+pub(super) struct HcCli;
 
 impl HcCli {
     fn json(args: &[&str]) -> Option<Value> {
@@ -91,6 +91,12 @@ fn terminal_from(value: &Value) -> Option<HcTerminal> {
     let foreground_name = foreground
         .map(|fg| json_str(fg, "name"))
         .filter(|name| !name.is_empty());
+    let foreground_argv = foreground
+        .and_then(|fg| fg["argv"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|arg| arg.as_str().map(str::to_string))
+        .collect();
     let cwd = foreground
         .map(|fg| json_str(fg, "cwd"))
         .filter(|path| !path.is_empty())
@@ -104,6 +110,7 @@ fn terminal_from(value: &Value) -> Option<HcTerminal> {
         state: json_str(value, "state"),
         cwd: PathBuf::from(cwd),
         foreground_name,
+        foreground_argv,
         status_app,
         status_state,
         status_ms: value["status_ms"].as_u64().unwrap_or(0),
@@ -113,17 +120,24 @@ fn terminal_from(value: &Value) -> Option<HcTerminal> {
 /// `hc` keeps the last OSC 7501 status after an agent exits back to an interactive shell,
 /// so require both a live terminal and a non-shell foreground process.
 fn running_agent(terminal: &HcTerminal) -> Option<AgentStatus> {
-    if terminal.state != "live" || !is_known_agent(&terminal.status_app) {
+    if terminal.state != "live" {
         return None;
     }
-    let foreground = terminal.foreground_name.as_deref()?;
-    if is_interactive_shell(foreground) {
-        return None;
-    }
-    Some(AgentStatus::new(
-        terminal.status_app.clone(),
-        AgentState::parse(&terminal.status_state),
-    ))
+    let fg_argv: Vec<&str> = terminal
+        .foreground_argv
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let ownership = if let Some(fg_agent) = agent_from_argv(&fg_argv) {
+        OscOwnership::ForegroundAgent(fg_agent)
+    } else {
+        let foreground = terminal.foreground_name.as_deref()?;
+        if foreground.trim().is_empty() || is_interactive_shell(foreground) {
+            return None;
+        }
+        OscOwnership::NonShellForeground
+    };
+    match_osc_record(&terminal.status_app, &terminal.status_state, ownership)
 }
 
 fn to_target(terminal: HcTerminal) -> Option<AgentTarget> {
@@ -141,13 +155,13 @@ fn to_target(terminal: HcTerminal) -> Option<AgentTarget> {
     })
 }
 
-pub struct HerdrCoreHost<T = HcCli> {
+pub(super) struct HerdrCoreHost<T = HcCli> {
     transport: T,
     current_terminal_id: EnvOverride,
 }
 
 impl HerdrCoreHost<HcCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: HcCli,
             current_terminal_id: EnvOverride::Env("HC_TERMINAL_ID"),
@@ -182,7 +196,7 @@ impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
         for summary in self.transport.list_terminals() {
             if summary.state != "live"
                 || summary.status.is_empty()
-                || !is_known_agent(&summary.agent)
+                || KnownAgent::parse_alias(&summary.agent).is_none()
                 || self_id.as_deref() == Some(summary.address.as_str())
             {
                 continue;
@@ -198,8 +212,7 @@ impl<T: HcTransport> AgentHost for HerdrCoreHost<T> {
                 ranked.push(((scope_match, status_ms), target));
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -223,7 +236,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::{json_error_message, AgentLink};
+    use crate::review::agent::{json_error_message, AgentLink, AgentState};
 
     struct FakeTransport {
         terminals: Mutex<Vec<HcTerminal>>,
@@ -289,6 +302,7 @@ mod tests {
             state: "live".to_string(),
             cwd: PathBuf::from(cwd),
             foreground_name: Some("node".to_string()),
+            foreground_argv: Vec::new(),
             status_app: app.to_string(),
             status_state: state.to_string(),
             status_ms,
@@ -354,20 +368,20 @@ mod tests {
         );
         assert_eq!(link.attached_id(), Some("t2"));
         assert_eq!(
-            link.send_comments("you: check?").unwrap_err(),
+            link.send_comments("you: check?", false).unwrap_err(),
             "pi is waiting for you"
         );
         assert!(host.transport.sent.lock().unwrap().is_empty());
 
         host.transport.terminals.lock().unwrap()[0].status_state = "idle".to_string();
-        assert_eq!(link.send_comments("you: check?"), Ok(()));
+        assert_eq!(link.send_comments("you: check?", false), Ok(()));
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
         assert_eq!(host.transport.sent.lock().unwrap()[0].0, "t2");
 
         // Agent exits back to bash while stale OSC 7501 status remains -> must detach.
         host.transport.terminals.lock().unwrap()[0].foreground_name = Some("bash".to_string());
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());
@@ -432,5 +446,15 @@ mod tests {
             json_error_message(err_stderr, "hc send failed"),
             "t1 is blocked (permission)"
         );
+
+        // Unified OSC-7501 guards: lingering `done` under non-agent process is rejected,
+        // and cross-agent record when argv identifies codex is rejected.
+        let mut vim_stale_done = make_terminal("t8", "vim", "pi", "done", "/work", 100);
+        vim_stale_done.foreground_name = Some("vim".to_string());
+        assert_eq!(running_agent(&vim_stale_done), None);
+
+        let mut codex_cross_agent = make_terminal("t9", "codex", "pi", "blocked", "/work", 100);
+        codex_cross_agent.foreground_argv = vec!["/usr/local/bin/codex".to_string()];
+        assert_eq!(running_agent(&codex_cross_agent), None);
     }
 }

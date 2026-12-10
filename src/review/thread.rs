@@ -126,7 +126,7 @@ pub struct Thread {
     pub comments: Vec<Comment>,
 }
 
-pub const EARLIER_COMMENTS_LABEL: &str = "earlier comments:";
+const EARLIER_COMMENTS_LABEL: &str = "earlier comments:";
 const ANCHOR_CONTEXT_LINES: usize = 2;
 
 impl Thread {
@@ -317,6 +317,15 @@ impl Thread {
     /// Formats the thread for the coding agent. Omits anchored code when earlier
     /// comments were already sent so follow-up prompts stay short.
     pub fn describe<'a>(&self, comments: impl Iterator<Item = &'a Comment>) -> String {
+        self.describe_for_prompt(comments).0
+    }
+
+    /// Formats the thread for the coding agent and reports whether earlier sent
+    /// comments were omitted.
+    pub fn describe_for_prompt<'a>(
+        &self,
+        comments: impl Iterator<Item = &'a Comment>,
+    ) -> (String, bool) {
         const MAX_CODE_LINES: usize = 40;
 
         let comments: Vec<&Comment> = comments.collect();
@@ -356,7 +365,7 @@ impl Thread {
         for comment in comments {
             let _ = write!(text, "\n\n{}: {}", comment.author_name, comment.body);
         }
-        text
+        (text, earlier_comments > 0)
     }
 
     pub fn overlaps(&self, filename: &str, target: &AnnotationTarget) -> bool {

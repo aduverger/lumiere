@@ -345,6 +345,11 @@ impl ReviewStore {
         self.reviews_dir.join(format!("{}.lock", self.target_hash))
     }
 
+    #[cfg(test)]
+    pub(crate) fn has_lock_file(&self) -> bool {
+        self.lock_path().exists()
+    }
+
     pub fn stamp(&self) -> Option<StoreStamp> {
         let metadata = fs::metadata(self.file_path()).ok()?;
         Some(StoreStamp(metadata.modified().ok()?, metadata.len()))

@@ -2,7 +2,6 @@
 //! POSIX foreground-process inspection on session TTYs, and bracketed-paste delivery via
 //! `session.write({ text, newline: false })`.
 
-use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::process::Command;
@@ -11,8 +10,8 @@ use serde_json::Value;
 
 use super::process::{capture_process_cwds, ProcessSnapshot};
 use super::{
-    bracketed_paste, join_location, json_str, run_cli_json, run_cli_text, AgentHost, AgentStatus,
-    AgentTarget, EnvOverride, ReviewScope,
+    bracketed_paste, join_location, json_str, rank_targets, run_cli_json, run_cli_text, AgentHost,
+    AgentStatus, AgentTarget, EnvOverride, ReviewScope,
 };
 
 const ITERM2_APP_HELPER_JXA: &str = r#"
@@ -187,7 +186,7 @@ trait Iterm2Transport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct Iterm2Cli;
+pub(super) struct Iterm2Cli;
 
 impl Iterm2Cli {
     fn jxa_command(body: &str, args: &[&str]) -> Command {
@@ -277,20 +276,20 @@ fn running_agent(
     }
     let tty = session.tty.as_deref()?;
     let (app, pid) = snapshot.foreground_agent_with_pid(None, Some(tty))?;
-    Some((AgentStatus::unknown(app), pid))
+    Some((AgentStatus::unknown_known(app), pid))
 }
 
 fn location_for(session: &Iterm2Session) -> String {
     join_location(&[&session.tab_title, &session.name], &session.id)
 }
 
-pub struct Iterm2Host<T = Iterm2Cli> {
+pub(super) struct Iterm2Host<T = Iterm2Cli> {
     transport: T,
     current_session_id: EnvOverride,
 }
 
 impl Iterm2Host<Iterm2Cli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: Iterm2Cli,
             current_session_id: EnvOverride::Env("ITERM_SESSION_ID"),
@@ -390,8 +389,7 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
             ));
         }
 
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -689,7 +687,7 @@ mod tests {
 
         // Delivery wraps multiline text in bracketed paste followed by separate Enter (`\r`),
         // and inspect_agent skips both iTerm2 path queries and lsof.
-        assert_eq!(link.send_comments("you: line 1\nline 2"), Ok(()));
+        assert_eq!(link.send_comments("you: line 1\nline 2", false), Ok(()));
         let sent = host.transport.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         assert_eq!(sent[0].0, "11111111-2222-3333-4444-555555555555");
@@ -707,7 +705,7 @@ mod tests {
         // Shell Integration `at_prompt = true` detaches even if ps output hasn't refreshed yet.
         host.transport.sessions.lock().unwrap()[0].at_prompt = true;
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());
@@ -723,7 +721,7 @@ mod tests {
         assert!(link2.is_attached());
         *host.transport.ps_output.lock().unwrap() = "  200     1 ttys002  Ss+  /bin/zsh\n".into();
         assert_eq!(
-            link2.send_comments("you: still there?").unwrap_err(),
+            link2.send_comments("you: still there?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link2.is_attached());
@@ -814,7 +812,7 @@ mod tests {
         *host.transport.send_error.lock().unwrap() =
             Some("Not authorized to send Apple events to iTerm2".to_string());
         assert_eq!(
-            link.send_comments("you: hi").unwrap_err(),
+            link.send_comments("you: hi", false).unwrap_err(),
             "Not authorized to send Apple events to iTerm2"
         );
         assert!(link.is_attached());

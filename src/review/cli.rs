@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+use super::agent::{detect_calling_agent, KnownAgent};
 use super::store::{current_review_target, Review, ReviewStore, ReviewTarget};
 use super::thread::{AnnotationTarget, Comment, Thread};
 use super::workspace::Workspace;
@@ -117,15 +118,19 @@ fn visible_threads(
         .collect())
 }
 
-fn thread_json(repository: &ReviewRepository, target: &ReviewTarget, thread: &Thread) -> Value {
-    let (side, start_line, end_line) = match &thread.target {
+fn target_json_fields(target: &AnnotationTarget) -> (Value, Value, Value) {
+    match target {
         AnnotationTarget::File => (Value::Null, Value::Null, Value::Null),
         AnnotationTarget::LineRange {
             side,
             start_line,
             end_line,
         } => (json!(side), json!(start_line), json!(end_line)),
-    };
+    }
+}
+
+fn thread_json(repository: &ReviewRepository, target: &ReviewTarget, thread: &Thread) -> Value {
+    let (side, start_line, end_line) = target_json_fields(&thread.target);
     json!({
         "id": thread.id,
         "repository": repository.name,
@@ -149,6 +154,69 @@ fn thread_json(repository: &ReviewRepository, target: &ReviewTarget, thread: &Th
             }))
             .collect::<Vec<_>>(),
     })
+}
+
+fn reply_json(
+    repository: &ReviewRepository,
+    target: &ReviewTarget,
+    thread: &Thread,
+    comment: &Comment,
+) -> Value {
+    let (side, start_line, end_line) = target_json_fields(&thread.target);
+    json!({
+        "id": thread.id,
+        "repository": repository.name,
+        "repository_path": repository.root,
+        "review_target": target.key(),
+        "file": thread.filename,
+        "side": side,
+        "start_line": start_line,
+        "end_line": end_line,
+        "comment": {
+            "id": comment.id,
+            "author": comment.author,
+            "author_name": comment.author_name,
+            "body": comment.body,
+            "created_at": comment.created_at,
+        },
+    })
+}
+
+struct LocatedThread<'a> {
+    repository: &'a ReviewRepository,
+    target: ReviewTarget,
+    thread: Thread,
+}
+
+fn locate_sent_thread<'a>(
+    repositories: &'a [ReviewRepository],
+    thread_id: &str,
+) -> Result<Option<LocatedThread<'a>>, String> {
+    for repository in repositories {
+        let active =
+            ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
+                .load()?;
+        if let Some(thread) = find_sent_thread(&active, thread_id).cloned() {
+            return Ok(Some(LocatedThread {
+                repository,
+                target: active.target,
+                thread,
+            }));
+        }
+        for review in ReviewStore::list_for_repository(&repository.common_dir)? {
+            if review.target == repository.active_target {
+                continue;
+            }
+            if let Some(thread) = find_sent_thread(&review, thread_id).cloned() {
+                return Ok(Some(LocatedThread {
+                    repository,
+                    target: review.target,
+                    thread,
+                }));
+            }
+        }
+    }
+    Ok(None)
 }
 
 fn repository_heading(repository: &ReviewRepository) -> String {
@@ -185,23 +253,10 @@ pub fn show(
     thread_id: &str,
     json: bool,
 ) -> Result<String, String> {
-    for repository in repositories {
-        let active =
-            ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
-                .load()?;
-        if let Some(thread) = find_sent_thread(&active, thread_id) {
-            return format_shown_thread(repository, &active.target, thread, json);
-        }
-        for review in ReviewStore::list_for_repository(&repository.common_dir)? {
-            if review.target == repository.active_target {
-                continue;
-            }
-            if let Some(thread) = find_sent_thread(&review, thread_id) {
-                return format_shown_thread(repository, &review.target, thread, json);
-            }
-        }
-    }
-    Err(no_such_thread(thread_id))
+    let Some(located) = locate_sent_thread(repositories, thread_id)? else {
+        return Err(no_such_thread(thread_id));
+    };
+    format_shown_thread(located.repository, &located.target, &located.thread, json)
 }
 
 pub fn list(
@@ -245,14 +300,33 @@ pub fn list(
     Ok(sections.join("\n\n"))
 }
 
+fn resolve_reply_author(author: Option<&str>) -> String {
+    author
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map_or_else(
+            || {
+                detect_calling_agent()
+                    .map_or("agent", KnownAgent::as_str)
+                    .to_string()
+            },
+            |name| {
+                KnownAgent::from_name(name)
+                    .map_or(name, |agent| agent.as_str())
+                    .to_string()
+            },
+        )
+}
+
 fn reply_in_target(
     repository: &ReviewRepository,
-    target: ReviewTarget,
+    target: &ReviewTarget,
     thread_id: &str,
     body: &str,
-    author_name: &str,
+    author_name: String,
+    json: bool,
 ) -> Result<Option<Result<String, String>>, String> {
-    let store = ReviewStore::for_repository(&repository.common_dir, target)?;
+    let store = ReviewStore::for_repository(&repository.common_dir, target.clone())?;
     let (_, outcome) = store.update(None, |review| {
         let thread = review
             .threads
@@ -261,11 +335,16 @@ fn reply_in_target(
         if thread.resolved {
             return Some(Err(format!("thread {thread_id} is resolved")));
         }
-        thread.add_agent_reply(Comment::agent(body.to_string(), author_name.to_string()));
-        Some(Ok(format!(
-            "Replied to thread {thread_id} on {}.",
-            thread.filename
-        )))
+        let comment = Comment::agent(body.to_string(), author_name);
+        let reply_payload = json.then(|| reply_json(repository, target, thread, &comment));
+        thread.add_agent_reply(comment);
+        Some(match reply_payload {
+            Some(payload) => serde_json::to_string_pretty(&payload).map_err(|e| e.to_string()),
+            None => Ok(format!(
+                "Replied to thread {thread_id} on {}.",
+                thread.filename
+            )),
+        })
     })?;
     Ok(outcome)
 }
@@ -274,38 +353,27 @@ pub fn reply(
     repositories: &[ReviewRepository],
     thread_id: &str,
     body: &str,
-    author_name: &str,
+    author: Option<&str>,
+    json: bool,
 ) -> Result<String, String> {
     let body = body.trim();
     if body.is_empty() {
         return Err("the reply is empty".to_string());
     }
 
-    for repository in repositories {
-        if let Some(outcome) = reply_in_target(
-            repository,
-            repository.active_target.clone(),
-            thread_id,
-            body,
-            author_name,
-        )? {
-            return outcome;
-        }
-        for review in ReviewStore::list_for_repository(&repository.common_dir)? {
-            if review.target == repository.active_target {
-                continue;
-            }
-            if find_sent_thread(&review, thread_id).is_none() {
-                continue;
-            }
-            if let Some(outcome) =
-                reply_in_target(repository, review.target, thread_id, body, author_name)?
-            {
-                return outcome;
-            }
-        }
-    }
-    Err(no_such_thread(thread_id))
+    let Some(located) = locate_sent_thread(repositories, thread_id)? else {
+        return Err(no_such_thread(thread_id));
+    };
+    let author_name = resolve_reply_author(author);
+    reply_in_target(
+        located.repository,
+        &located.target,
+        thread_id,
+        body,
+        author_name,
+        json,
+    )?
+    .unwrap_or_else(|| Err(no_such_thread(thread_id)))
 }
 
 fn review_json(repository: &ReviewRepository, review: &Review) -> Value {
@@ -532,7 +600,8 @@ mod tests {
             &repositories,
             &thread_id,
             "  It blocks nothing here.\n",
-            "pi",
+            Some("pi"),
+            false,
         )
         .unwrap();
         assert_eq!(
@@ -540,14 +609,38 @@ mod tests {
             format!("Replied to thread {thread_id} on src/api.rs.")
         );
 
+        let json_reply: Value = serde_json::from_str(
+            &reply(
+                &repositories,
+                &thread_id,
+                "Second note",
+                Some(" claude-code "),
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(json_reply["id"], thread_id.as_str());
+        assert_eq!(json_reply["repository"], "web");
+        assert_eq!(json_reply["file"], "src/api.rs");
+        assert_eq!(json_reply["side"], "new");
+        assert_eq!(json_reply["start_line"], 2);
+        assert_eq!(json_reply["end_line"], 2);
+        assert_eq!(json_reply["comment"]["author"], "agent");
+        assert_eq!(json_reply["comment"]["author_name"], "claude");
+        assert_eq!(json_reply["comment"]["body"], "Second note");
+        assert!(json_reply["comment"]["id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+
         let text = show(&repositories, &thread_id, false).unwrap();
         let json: Value =
             serde_json::from_str(&show(&repositories, &thread_id, true).unwrap()).unwrap();
         assert!(text.contains("you: why not async?\n\npi: It blocks nothing here."));
         assert_eq!(json["repository"], "web");
-        assert_eq!(json["comments"].as_array().map(Vec::len), Some(2));
+        assert_eq!(json["comments"].as_array().map(Vec::len), Some(3));
         assert_eq!(stored_threads(&api)[0].comments.len(), 1);
-        assert_eq!(stored_threads(&web)[0].comments.len(), 2);
+        assert_eq!(stored_threads(&web)[0].comments.len(), 3);
 
         assert!(show(&repositories, "nope", false)
             .unwrap_err()
@@ -561,6 +654,25 @@ mod tests {
     }
 
     #[test]
+    fn test_reply_does_not_create_lockfiles_on_unrelated_workspace_repositories() {
+        let parent = TempDir::new().unwrap();
+        let untouched = create_repository(parent.path(), "a-untouched");
+        let web = create_repository(parent.path(), "z-web");
+        let thread_id = store_thread(&web, "fix this?", CommentState::Sent);
+        let repositories = repositories_at(parent.path(), None).unwrap();
+        let untouched_store = store_for(&untouched);
+        assert!(!untouched_store.has_lock_file());
+
+        reply(&repositories, &thread_id, "will do", Some("pi"), false).unwrap();
+        assert!(
+            !untouched_store.has_lock_file(),
+            "replying to a thread in z-web must not create a lockfile for a-untouched"
+        );
+        assert!(reply(&repositories, "missing", "hi", Some("pi"), false).is_err());
+        assert!(!untouched_store.has_lock_file());
+    }
+
+    #[test]
     fn test_reply_refused_for_unknown_unsent_resolved_and_empty() {
         let parent = TempDir::new().unwrap();
         let root = create_repository(parent.path(), "api");
@@ -571,14 +683,14 @@ mod tests {
             .unwrap();
         let repositories = repositories_at(&root, None).unwrap();
 
-        assert!(reply(&repositories, "nope", "text", "pi").is_err());
-        assert!(reply(&repositories, &unsent_id, "text", "pi").is_err());
+        assert!(reply(&repositories, "nope", "text", Some("pi"), false).is_err());
+        assert!(reply(&repositories, &unsent_id, "text", Some("pi"), false).is_err());
         assert_eq!(
-            reply(&repositories, &resolved_id, "text", "pi").unwrap_err(),
+            reply(&repositories, &resolved_id, "text", Some("pi"), false).unwrap_err(),
             format!("thread {resolved_id} is resolved")
         );
         assert_eq!(
-            reply(&repositories, &resolved_id, " \n", "pi").unwrap_err(),
+            reply(&repositories, &resolved_id, " \n", Some("pi"), false).unwrap_err(),
             "the reply is empty"
         );
         assert!(stored_threads(&root).iter().all(|t| t.comments.len() == 1));

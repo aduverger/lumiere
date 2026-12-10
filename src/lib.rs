@@ -136,6 +136,7 @@ fn run_thread_action(
             body,
             repo,
             author,
+            json,
             ..
         } => {
             let repositories = repositories_at(cwd, repo.as_deref(), vcs_override)?;
@@ -147,23 +148,7 @@ fn run_thread_action(
                     buffer
                 }
             };
-            let author = author
-                .as_deref()
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .map_or_else(
-                    || {
-                        review::agent::detect_calling_agent()
-                            .unwrap_or("agent")
-                            .to_string()
-                    },
-                    |name| {
-                        review::agent::canonical_agent_name(name)
-                            .unwrap_or(name)
-                            .to_string()
-                    },
-                );
-            thread_cli::reply(&repositories, &thread_id, &body, &author)
+            thread_cli::reply(&repositories, &thread_id, &body, author.as_deref(), json)
         }
     };
     output.map_err(LumiereError::CommandError)
@@ -228,6 +213,7 @@ mod tests {
                 stdin: false,
                 repo: Some(root.to_path_buf()),
                 author: Some(raw_author.to_string()),
+                json: false,
             };
             run_thread_action(reply, root, Some(VcsKind::Git)).unwrap();
         }

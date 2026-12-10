@@ -1,7 +1,6 @@
 //! Zellij multiplexer implementation of `AgentHost` using `zellij action` CLI,
 //! OSC 7501 `program_status` records (Zellij 0.46+), and foreground `pane_command` inspection.
 
-use std::cmp::Reverse;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -9,8 +8,9 @@ use serde_json::Value;
 
 use super::process::{agent_from_cmdline, is_interactive_shell};
 use super::{
-    any_env_set, is_known_agent, join_location, json_str, run_cli_json, run_cli_text, AgentHost,
-    AgentState, AgentStatus, AgentTarget, EnvOverride, ReviewScope, SessionScope, TARGET_ID_SEP,
+    any_env_set, join_location, json_str, match_osc_record, rank_targets, run_cli_json,
+    run_cli_text, AgentHost, AgentStatus, AgentTarget, EnvOverride, OscOwnership, ReviewScope,
+    SessionScope, TARGET_ID_SEP,
 };
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -47,7 +47,7 @@ trait ZellijTransport: Send + Sync {
 }
 
 #[derive(Clone, Copy, Default)]
-pub struct ZellijCli;
+pub(super) struct ZellijCli;
 
 impl ZellijCli {
     fn command(session: &SessionScope, args: &[&str]) -> Command {
@@ -180,27 +180,27 @@ fn running_agent(pane: &ZellijPane) -> Option<(u64, AgentStatus)> {
     }
 
     let cmdline_agent = agent_from_cmdline(&pane.command);
-    if !is_interactive_shell(&pane.command) {
+    let has_non_shell_cmd = !pane.command.trim().is_empty() && !is_interactive_shell(&pane.command);
+    if cmdline_agent.is_some() || has_non_shell_cmd {
+        let ownership = cmdline_agent.map_or(
+            OscOwnership::NonShellForeground,
+            OscOwnership::ForegroundAgent,
+        );
         let best_status = pane
             .program_status
             .iter()
             .filter_map(|entry| {
-                let app = if !entry.app.is_empty() {
-                    is_known_agent(&entry.app).then(|| entry.app.clone())?
-                } else {
-                    cmdline_agent?.to_string()
-                };
-                let state = AgentState::parse(&entry.state.to_ascii_lowercase());
-                Some((entry.updated_ms, AgentStatus::new(app, state)))
+                let status = match_osc_record(&entry.app, &entry.state, ownership)?;
+                Some((entry.updated_ms, status))
             })
-            .max_by_key(|(updated_ms, _)| *updated_ms);
+            .max_by_key(|(updated_ms, status)| (*updated_ms, status.state.urgency()));
         if best_status.is_some() {
             return best_status;
         }
     }
 
-    let app = cmdline_agent?;
-    Some((0, AgentStatus::unknown(app)))
+    let agent = cmdline_agent?;
+    Some((0, AgentStatus::unknown_known(agent)))
 }
 
 fn location_for(session: &SessionScope, pane: &ZellijPane) -> String {
@@ -231,13 +231,13 @@ fn to_target(session: &SessionScope, pane: ZellijPane) -> Option<(u64, bool, Age
     ))
 }
 
-pub struct ZellijHost<T = ZellijCli> {
+pub(super) struct ZellijHost<T = ZellijCli> {
     transport: T,
     current_pane_id: EnvOverride,
 }
 
 impl ZellijHost<ZellijCli> {
-    pub fn new() -> Self {
+    pub(super) fn new() -> Self {
         Self {
             transport: ZellijCli,
             current_pane_id: EnvOverride::Env("ZELLIJ_PANE_ID"),
@@ -301,8 +301,7 @@ impl<T: ZellijTransport> AgentHost for ZellijHost<T> {
                 }
             }
         }
-        ranked.sort_by_key(|item| Reverse(item.0));
-        ranked.into_iter().map(|(_, target)| target).collect()
+        rank_targets(ranked)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -344,7 +343,7 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use super::*;
-    use crate::review::agent::AgentLink;
+    use crate::review::agent::{AgentLink, AgentState};
 
     struct FakeTransport {
         sessions: Vec<SessionScope>,
@@ -499,7 +498,7 @@ mod tests {
         assert_eq!(link.attached_id(), Some("terminal_2"));
         assert_eq!(link.label(), "pi blocked");
         assert_eq!(
-            link.send_comments("you: check?").unwrap_err(),
+            link.send_comments("you: check?", false).unwrap_err(),
             "pi is waiting for you"
         );
         assert!(host.transport.sent.lock().unwrap().is_empty());
@@ -507,14 +506,14 @@ mod tests {
         // Transition to Idle -> delivers via terminal_2.
         host.transport.panes.lock().unwrap().get_mut("").unwrap()[0].program_status[0].state =
             "Idle".to_string();
-        assert_eq!(link.send_comments("you: check?"), Ok(()));
+        assert_eq!(link.send_comments("you: check?", false), Ok(()));
         assert_eq!(host.transport.sent.lock().unwrap().len(), 1);
         assert_eq!(host.transport.sent.lock().unwrap()[0].1, "terminal_2");
 
         // Agent exits back to zsh while stale program_status remains -> detaches without sending.
         host.transport.panes.lock().unwrap().get_mut("").unwrap()[0].command = "zsh".to_string();
         assert_eq!(
-            link.send_comments("you: more?").unwrap_err(),
+            link.send_comments("you: more?", false).unwrap_err(),
             "the pane no longer runs pi"
         );
         assert!(!link.is_attached());
@@ -549,7 +548,7 @@ mod tests {
             named_link.known_candidates()[0].picker_label(),
             "claude · work / backend · /work"
         );
-        assert_eq!(named_link.send_comments("you: hi"), Ok(()));
+        assert_eq!(named_link.send_comments("you: hi", false), Ok(()));
         let sent = named_host.transport.sent.lock().unwrap();
         assert_eq!(sent.len(), 1);
         assert_eq!(
@@ -634,5 +633,30 @@ my work [Created 12m ago] (current)
             ("pi", AgentState::Blocked)
         );
         assert_eq!(panes[1].cwd, PathBuf::from("/work/lumiere"));
+
+        // Unified OSC-7501 guards: cross-agent stale record does not contaminate codex,
+        // and lingering `done` does not hijack a non-agent foreground process (`vim`).
+        let mut codex_with_stale_pi = make_pane(9, "dev", "/work", "codex");
+        codex_with_stale_pi
+            .program_status
+            .push(ZellijProgramStatus {
+                app: "pi".to_string(),
+                state: "Blocked".to_string(),
+                updated_ms: 999,
+            });
+        assert_eq!(
+            running_agent(&codex_with_stale_pi),
+            Some((0, AgentStatus::new("codex", AgentState::Unknown)))
+        );
+
+        let mut vim_with_stale_done = make_pane(10, "dev", "/work", "vim src/main.rs");
+        vim_with_stale_done
+            .program_status
+            .push(ZellijProgramStatus {
+                app: "pi".to_string(),
+                state: "Done".to_string(),
+                updated_ms: 999,
+            });
+        assert_eq!(running_agent(&vim_with_stale_done), None);
     }
 }
