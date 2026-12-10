@@ -2956,3 +2956,78 @@ next_file = ["}", "alt+down"]
         );
     }
 }
+
+#[test]
+fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
+    let root = TempDir::new().unwrap();
+    for name in ["api", "web"] {
+        let dir = root.path().join(name);
+        std::fs::create_dir_all(&dir).unwrap();
+        git(&dir, &["init"]);
+        git(&dir, &["config", "user.email", "test@example.com"]);
+        git(&dir, &["config", "user.name", "Test User"]);
+        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
+        git(&dir, &["add", "."]);
+        git(&dir, &["commit", "-m", "init"]);
+        std::fs::write(dir.join(format!("{name}.txt")), format!("{name} change\n")).unwrap();
+    }
+
+    let workspace = Workspace::discover(root.path(), None).expect("workspace");
+    let options = UiLaunchOptions::default();
+    let backend = workspace.backend(0).expect("api backend");
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
+    let session = WorkspaceSession::new(&workspace, 0, options.query.clone());
+    let source = ReviewSource::vcs(options.query.clone(), None);
+    let mut app = App::new(
+        options,
+        source,
+        file_diffs,
+        diff_source,
+        backend,
+        Some(session),
+    );
+    let screen = Rect::new(0, 0, 120, 30);
+
+    app.state.add_thread(
+        "api.txt".to_string(),
+        AnnotationTarget::File,
+        "api note".to_string(),
+    );
+    app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    assert!(app.state.unviewed_only);
+    assert!(!app.state.session.diff_settings.hunks_only);
+
+    // Open repository picker (`R`) and switch from `api` to `web`.
+    app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Repository,
+                ..
+            }
+        })
+    ));
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+
+    assert!(app.active_modal.is_none());
+    assert_eq!(current_name(&app), "web.txt");
+    assert!(app.state.session.file_diffs[0].loaded);
+    assert_eq!(app.state.sidebar_items.len(), 1);
+    assert_eq!(app.state.sidebar_items[0].path(), "web.txt");
+    assert!(app.state.unviewed_only);
+    assert!(!app.state.session.diff_settings.hunks_only);
+    assert!(app.state.session.threads.is_empty());
+    assert_eq!(app.queued_total(), 1);
+
+    // Switch back to `api` and verify sidebar and parked thread restore cleanly.
+    app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Up, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "api.txt");
+    assert_eq!(app.state.sidebar_items[0].path(), "api.txt");
+    assert_eq!(app.state.session.threads.len(), 1);
+    assert_eq!(app.state.session.threads[0].comments[0].body, "api note");
+}
