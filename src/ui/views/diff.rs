@@ -487,13 +487,13 @@ fn push_single_panel_row(
             Style::default().fg(ctx.gutter_fg).bg(gutter_bg),
         ),
     ];
-    let matches = state.search_state.get_matches_for_line(line_idx, ctx.side);
+    let search_matches = state.search_state.get_matches_for_line(line_idx, ctx.side);
     let content_spans = highlight_diff_line(&LineHighlightParams {
         text,
         filename,
         line_bg: Some(bg),
         word_emphasis: None,
-        search_ranges: &matches,
+        search_matches,
         highlighter: Some(ctx.highlighter),
         line_number: Some(*num),
         tab_width: state.settings.tab_width,
@@ -796,7 +796,7 @@ fn render_panel_row(
             .bg(gutter_bg),
     ));
 
-    let matches = state
+    let search_matches = state
         .search_state
         .get_matches_for_line(params.line_idx, params.side);
     let emphasis_storage = (matches!(params.change_type, ChangeType::Modified)
@@ -813,7 +813,7 @@ fn render_panel_row(
         filename,
         line_bg: params.line_bg,
         word_emphasis,
-        search_ranges: &matches,
+        search_matches,
         highlighter: Some(params.highlighter),
         line_number: Some(*num),
         tab_width: state.settings.tab_width,
@@ -1494,8 +1494,7 @@ mod tests {
             },
             "check unicode café handling".into(),
         );
-        state.search_state.query = "café".to_string();
-        state.mark_search_dirty();
+        state.search_state.set_query("café");
 
         let (screen, output) = render_state(&mut state, 120, 30);
         assert!(screen.contains("[1] Files"));

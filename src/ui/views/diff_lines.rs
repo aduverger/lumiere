@@ -3,8 +3,9 @@ use ratatui::prelude::*;
 use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line, FileHighlighter};
 use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffSide, InlineSegment};
+use crate::search::LineSearchMatches;
 use crate::ui::coordinates::{Selection, SelectionMode};
-use crate::ui::markdown::expand_tabs_in_spans;
+use crate::ui::text::expand_tabs_in_spans;
 use crate::ui::theme;
 
 const SELECTION_ALPHA: f32 = 0.32;
@@ -182,7 +183,7 @@ pub struct LineHighlightParams<'a> {
     pub filename: &'a str,
     pub line_bg: Option<Color>,
     pub word_emphasis: Option<(Color, &'a [(usize, usize)])>,
-    pub search_ranges: &'a [(usize, usize, bool)],
+    pub search_matches: LineSearchMatches<'a>,
     pub highlighter: Option<&'a FileHighlighter>,
     pub line_number: Option<usize>,
     pub tab_width: usize,
@@ -209,7 +210,7 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
     let emphasis = params
         .word_emphasis
         .filter(|(_, ranges)| !ranges.is_empty());
-    if emphasis.is_none() && params.search_ranges.is_empty() {
+    if emphasis.is_none() && params.search_matches.is_empty() {
         return base_spans;
     }
 
@@ -226,11 +227,7 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
         }
 
         let style_at = |global_pos: usize| -> Style {
-            if let Some(&(_, _, is_current)) = params
-                .search_ranges
-                .iter()
-                .find(|&&(s, e, _)| global_pos >= s && global_pos < e)
-            {
+            if let Some(is_current) = params.search_matches.match_at(global_pos) {
                 let (fg, bg) = if is_current {
                     (t.ui.search_current_fg, t.ui.search_current_bg)
                 } else {

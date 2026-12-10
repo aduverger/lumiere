@@ -12,15 +12,16 @@ use ratatui::{
     },
 };
 
-use crate::diff::{DiffSide, DiffViewSettings, FileStatus};
+use crate::diff::{DiffSide, DiffViewSettings, FileDiff, FileStatus};
 use crate::review::Thread;
-use crate::search::erase_word_backward;
-use crate::search::global::GlobalSearchState;
+use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
+use crate::ui::text::erase_word_backward;
 use crate::ui::theme;
 
 pub use compare::{CompareModalInput, CompareModalState, CompareTab};
+pub use global_search::GlobalSearchModalState;
 pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
 
@@ -64,7 +65,7 @@ pub enum ModalContent {
     Compare(CompareModalState),
     GlobalSearch {
         title: String,
-        state: Box<GlobalSearchState>,
+        state: Box<GlobalSearchModalState>,
     },
 }
 
@@ -229,7 +230,7 @@ impl Modal {
         }
     }
 
-    pub fn global_search(title: impl Into<String>, state: GlobalSearchState) -> Self {
+    pub fn global_search(title: impl Into<String>, state: GlobalSearchModalState) -> Self {
         Self {
             content: ModalContent::GlobalSearch {
                 title: title.into(),
@@ -362,12 +363,18 @@ impl Modal {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, threads: &[Thread], editor: Option<&AnnotationEditor>) {
+    pub fn render(
+        &self,
+        frame: &mut Frame,
+        file_diffs: &[FileDiff],
+        threads: &[Thread],
+        editor: Option<&AnnotationEditor>,
+    ) {
         let area = frame.area();
 
         if let ModalContent::GlobalSearch { title, state } = &self.content {
             frame.render_widget(Clear, area);
-            global_search::render_global_search(frame, area, title, state);
+            state.render(frame, area, title, file_diffs);
             return;
         }
 
@@ -471,12 +478,9 @@ impl Modal {
             ModalContent::Annotations(list) => list.handle_mouse(mouse),
             ModalContent::ThreadView(view) => view.handle_mouse(mouse),
             ModalContent::Compare(state) => state.handle_mouse(mouse),
-            ModalContent::GlobalSearch { state, .. } => global_search::handle_global_search_mouse(
-                state,
-                mouse,
-                terminal_width,
-                terminal_height,
-            ),
+            ModalContent::GlobalSearch { state, .. } => {
+                state.handle_mouse(mouse, terminal_width, terminal_height)
+            }
             _ => false,
         }
     }
@@ -525,9 +529,7 @@ impl Modal {
             ModalContent::Annotations(list) => list.handle_input(key, threads),
             ModalContent::ThreadView(view) => view.handle_input(key),
             ModalContent::Compare(state) => state.handle_input(key),
-            ModalContent::GlobalSearch { state, .. } => {
-                global_search::handle_global_search_input(state, key, terminal_height)
-            }
+            ModalContent::GlobalSearch { state, .. } => state.handle_input(key, terminal_height),
         }
     }
 }
@@ -953,32 +955,10 @@ fn update_filtered_indices(
     filtered_indices: &mut Vec<usize>,
     selected: &mut usize,
 ) {
-    let query_lower = query.to_lowercase();
-    *filtered_indices = items
-        .iter()
-        .enumerate()
-        .filter(|(_, item)| fuzzy_match(&item.name.to_lowercase(), &query_lower))
-        .map(|(i, _)| i)
-        .collect();
+    *filtered_indices = fuzzy_filter_indices(items, query, |item| item.name.as_str());
     if *selected >= filtered_indices.len() {
         *selected = filtered_indices.len().saturating_sub(1);
     }
-}
-
-pub(super) fn fuzzy_match(text: &str, pattern: &str) -> bool {
-    if pattern.is_empty() {
-        return true;
-    }
-    let mut pattern_chars = pattern.chars().peekable();
-    for c in text.chars() {
-        if pattern_chars.peek() == Some(&c) {
-            pattern_chars.next();
-        }
-        if pattern_chars.peek().is_none() {
-            return true;
-        }
-    }
-    pattern_chars.peek().is_none()
 }
 
 fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {
@@ -1012,7 +992,7 @@ mod tests {
     ) -> String {
         let mut terminal = Terminal::new(TestBackend::new(columns, rows)).expect("terminal");
         terminal
-            .draw(|frame| modal.render(frame, threads, editor))
+            .draw(|frame| modal.render(frame, &[], threads, editor))
             .expect("draw");
         terminal
             .backend()
@@ -1163,8 +1143,8 @@ mod tests {
             use std::fmt::Write;
             let _ = writeln!(gs_lines, "item {n}");
         }
-        let gs = GlobalSearchState::build(
-            &[crate::diff::FileDiff::from_contents(
+        let gs = GlobalSearchModalState::new(
+            &[FileDiff::from_contents(
                 "a.rs".into(),
                 String::new(),
                 gs_lines,
@@ -1411,7 +1391,7 @@ mod tests {
                         .style(Style::default().fg(t.ui.added).bg(t.diff.added_bg).bold()),
                     area,
                 );
-                modal.render(frame, std::slice::from_ref(&thread), None);
+                modal.render(frame, &[], std::slice::from_ref(&thread), None);
             })
             .expect("draw");
 
@@ -1453,7 +1433,7 @@ mod tests {
         let modal = Modal::thread_view(thread.id.clone(), &DiffViewSettings::default(), None);
         let mut terminal = Terminal::new(TestBackend::new(90, 20)).expect("terminal");
         terminal
-            .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
+            .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
             .expect("draw");
         let buf = terminal.backend().buffer();
 
@@ -1497,7 +1477,7 @@ mod tests {
 
         let mut narrow = Terminal::new(TestBackend::new(20, 12)).expect("narrow terminal");
         narrow
-            .draw(|frame| modal.render(frame, std::slice::from_ref(&thread), None))
+            .draw(|frame| modal.render(frame, &[], std::slice::from_ref(&thread), None))
             .expect("narrow draw");
     }
 
@@ -1552,7 +1532,7 @@ mod tests {
         let modal = Modal::annotations(ThreadsTab::Open, None);
         let mut terminal = Terminal::new(TestBackend::new(100, 20)).expect("terminal");
         terminal
-            .draw(|frame| modal.render(frame, &threads, None))
+            .draw(|frame| modal.render(frame, &[], &threads, None))
             .expect("draw");
         let buf = terminal.backend().buffer();
         let screen: String = buf.content.iter().map(buffer::Cell::symbol).collect();
@@ -1729,7 +1709,7 @@ mod tests {
         let modal = Modal::annotations(ThreadsTab::Open, None);
         let mut terminal = Terminal::new(TestBackend::new(120, 20)).expect("terminal");
         terminal
-            .draw(|frame| modal.render(frame, &threads, None))
+            .draw(|frame| modal.render(frame, &[], &threads, None))
             .expect("draw");
         let buf = terminal.backend().buffer();
         let rows: Vec<String> = (0..20u16)
@@ -1779,7 +1759,7 @@ mod tests {
 
         let mut narrow = Terminal::new(TestBackend::new(44, 16)).expect("narrow terminal");
         narrow
-            .draw(|frame| modal.render(frame, &threads, None))
+            .draw(|frame| modal.render(frame, &[], &threads, None))
             .expect("narrow draw");
     }
 }

@@ -6,6 +6,7 @@ pub mod markdown;
 mod program_status;
 pub mod spinner;
 pub mod state;
+pub mod text;
 pub mod theme;
 pub mod views;
 pub mod workspace;
@@ -484,6 +485,13 @@ impl<'a> App<'a> {
             self.state.refresh_branch(self.backend);
             self.start_stats_job();
         }
+        if let Some(Modal {
+            content: ModalContent::GlobalSearch { state, .. },
+        }) = self.active_modal.as_mut()
+        {
+            self.state.ensure_all_loaded(self.backend);
+            state.rebuild(&self.state.file_diffs, self.state.settings.tab_width);
+        }
         self.dirty = true;
     }
 
@@ -698,7 +706,12 @@ impl<'a> App<'a> {
                     compare_key.as_deref(),
                 );
                 if let Some(ref modal) = self.active_modal {
-                    modal.render(frame, &self.state.threads, self.annotation_editor.as_ref());
+                    modal.render(
+                        frame,
+                        &self.state.file_diffs,
+                        &self.state.threads,
+                        self.annotation_editor.as_ref(),
+                    );
                 }
             })?;
             self.state.editor_rect = self.active_modal.as_ref().and_then(Modal::editor_rect);
@@ -757,7 +770,12 @@ impl<'a> App<'a> {
             );
 
             if let Some(ref modal) = self.active_modal {
-                modal.render(frame, &self.state.threads, self.annotation_editor.as_ref());
+                modal.render(
+                    frame,
+                    &self.state.file_diffs,
+                    &self.state.threads,
+                    self.annotation_editor.as_ref(),
+                );
                 modal_editor_rect = modal.editor_rect();
             }
         })?;

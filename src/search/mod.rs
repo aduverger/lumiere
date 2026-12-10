@@ -1,50 +1,9 @@
+mod fuzzy;
 pub mod global;
 
+pub use fuzzy::{fuzzy_filter_indices, fuzzy_filter_multi, FuzzyMatcher};
+
 use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
-
-#[derive(PartialEq, Eq, Clone, Copy)]
-enum CharKind {
-    Space,
-    Punct,
-    Other,
-}
-
-impl CharKind {
-    fn classify(c: char) -> Self {
-        if c.is_whitespace() {
-            Self::Space
-        } else if c.is_ascii_punctuation() {
-            Self::Punct
-        } else {
-            Self::Other
-        }
-    }
-}
-
-/// Erases the trailing word using `tui-textarea` / macOS `Opt+Backspace` word boundaries.
-pub fn erase_word_backward(s: &mut String) {
-    let mut iter = s.char_indices().rev();
-    let Some((_, last)) = iter.next() else {
-        return;
-    };
-    let mut cur = CharKind::classify(last);
-    for (byte_idx, c) in iter {
-        let next = CharKind::classify(c);
-        if cur != CharKind::Space && next != cur {
-            s.truncate(byte_idx + c.len_utf8());
-            return;
-        }
-        cur = next;
-    }
-    s.clear();
-}
-
-#[derive(Default, Clone, Copy, PartialEq, Eq)]
-pub enum SearchMode {
-    #[default]
-    Inactive,
-    InputForward,
-}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -54,12 +13,43 @@ pub struct SearchMatch {
     pub side: DiffSide,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineSearchMatches<'a> {
+    matches: &'a [SearchMatch],
+    current_offset: Option<usize>,
+}
+
+impl<'a> LineSearchMatches<'a> {
+    pub const EMPTY: Self = Self {
+        matches: &[],
+        current_offset: None,
+    };
+
+    pub const fn is_empty(&self) -> bool {
+        self.matches.is_empty()
+    }
+
+    pub const fn as_slice(&self) -> &'a [SearchMatch] {
+        self.matches
+    }
+
+    pub fn match_at(&self, byte_pos: usize) -> Option<bool> {
+        self.matches
+            .iter()
+            .enumerate()
+            .find(|(_, m)| byte_pos >= m.start_col && byte_pos < m.end_col)
+            .map(|(idx, _)| self.current_offset == Some(idx))
+    }
+}
+
 #[derive(Default, Clone)]
 pub struct SearchState {
-    pub mode: SearchMode,
-    pub query: String,
-    pub matches: Vec<SearchMatch>,
-    pub current_match: Option<usize>,
+    active: bool,
+    query: String,
+    matches: Vec<SearchMatch>,
+    current_match: Option<usize>,
+    dirty: bool,
+    last_fullscreen: DiffFullscreen,
 }
 
 /// Finds all case-insensitive occurrences of `query_lower` in `text`, returning valid
@@ -126,14 +116,12 @@ fn find_case_insensitive_byte_ranges(text: &str, query_lower: &str) -> Vec<(usiz
 
 impl SearchState {
     pub fn start_forward(&mut self) {
-        self.mode = SearchMode::InputForward;
-        self.query.clear();
-        self.matches.clear();
-        self.current_match = None;
+        self.active = true;
+        self.clear();
     }
 
     pub fn cancel(&mut self) {
-        self.mode = SearchMode::Inactive;
+        self.active = false;
         self.clear();
     }
 
@@ -141,30 +129,64 @@ impl SearchState {
         self.query.clear();
         self.matches.clear();
         self.current_match = None;
+        self.dirty = false;
     }
 
     pub fn confirm(&mut self) {
-        self.mode = SearchMode::Inactive;
+        self.active = false;
     }
 
     pub fn push_char(&mut self, c: char) {
         self.query.push(c);
+        self.dirty = true;
     }
 
     pub fn pop_char(&mut self) {
-        self.query.pop();
+        if self.query.pop().is_some() {
+            self.mark_query_changed();
+        }
     }
 
-    pub fn erase_word(&mut self) {
-        erase_word_backward(&mut self.query);
+    pub fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
+        edit(&mut self.query);
+        self.mark_query_changed();
     }
 
-    pub fn is_active(&self) -> bool {
-        self.mode != SearchMode::Inactive
+    pub fn set_query(&mut self, query: impl Into<String>) {
+        self.query = query.into();
+        self.mark_query_changed();
+    }
+
+    fn mark_query_changed(&mut self) {
+        if self.query.is_empty() {
+            self.matches.clear();
+            self.current_match = None;
+            self.dirty = false;
+        } else {
+            self.dirty = true;
+        }
+    }
+
+    pub fn invalidate(&mut self) {
+        if !self.query.is_empty() {
+            self.dirty = true;
+        }
+    }
+
+    pub const fn is_active(&self) -> bool {
+        self.active
+    }
+
+    pub fn query(&self) -> &str {
+        &self.query
     }
 
     pub fn has_query(&self) -> bool {
         !self.query.is_empty()
+    }
+
+    pub fn matches(&self) -> &[SearchMatch] {
+        &self.matches
     }
 
     fn push_line_matches(
@@ -187,7 +209,17 @@ impl SearchState {
         }
     }
 
+    pub fn sync(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen) {
+        if !self.dirty && self.last_fullscreen == fullscreen {
+            return;
+        }
+        self.update_matches(lines, fullscreen);
+    }
+
     pub fn update_matches(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen) {
+        self.dirty = false;
+        self.last_fullscreen = fullscreen;
+
         if self.query.is_empty() {
             self.matches.clear();
             self.current_match = None;
@@ -273,17 +305,31 @@ impl SearchState {
         self.current_match
     }
 
-    pub fn get_matches_for_line(
-        &self,
-        line_index: usize,
-        side: DiffSide,
-    ) -> Vec<(usize, usize, bool)> {
-        self.matches
-            .iter()
-            .enumerate()
-            .filter(|(_, m)| m.line_index == line_index && m.side == side)
-            .map(|(idx, m)| (m.start_col, m.end_col, self.current_match == Some(idx)))
-            .collect()
+    pub fn get_matches_for_line(&self, line_index: usize, side: DiffSide) -> LineSearchMatches<'_> {
+        if self.matches.is_empty() {
+            return LineSearchMatches::EMPTY;
+        }
+        let target = (line_index, side);
+        let start = self
+            .matches
+            .partition_point(|m| (m.line_index, m.side) < target);
+        if start == self.matches.len() {
+            return LineSearchMatches::EMPTY;
+        }
+        let tail = &self.matches[start..];
+        let count = tail.partition_point(|m| (m.line_index, m.side) == target);
+        if count == 0 {
+            return LineSearchMatches::EMPTY;
+        }
+        let end = start + count;
+        let current_offset = self
+            .current_match
+            .filter(|&idx| idx >= start && idx < end)
+            .map(|idx| idx - start);
+        LineSearchMatches {
+            matches: &self.matches[start..end],
+            current_offset,
+        }
     }
 }
 
@@ -293,43 +339,95 @@ mod tests {
     use crate::diff::compute_side_by_side;
 
     #[test]
-    fn test_erase_word_backward() {
-        let erase = |s: &str| {
-            let mut buf = s.to_string();
-            erase_word_backward(&mut buf);
-            buf
-        };
-        assert_eq!(erase("something/another"), "something/");
-        assert_eq!(erase("something/"), "something");
-        assert_eq!(erase("abc.."), "abc");
-        assert_eq!(erase("foo bar"), "foo ");
-        assert_eq!(erase("foo   "), "");
-        assert_eq!(erase("naïve/résumé"), "naïve/");
-        assert_eq!(erase(""), "");
-    }
-
-    #[test]
     fn test_search_handles_multibyte_utf8_and_expanding_case_folds_without_panicking() {
         let lines = compute_side_by_side("", "café CAFÉ İstanbul ⚠️ éé\n", 4);
-        let mut search = SearchState {
-            query: "é".to_string(),
-            ..SearchState::default()
-        };
-        search.update_matches(&lines, DiffFullscreen::NewOnly);
+        let mut search = SearchState::default();
+        search.set_query("é");
+        search.sync(&lines, DiffFullscreen::NewOnly);
         assert_eq!(search.match_count(), 4);
         let text = &lines[0].new_line.as_ref().unwrap().1;
-        for m in &search.matches {
+        for m in search.matches() {
             assert!(text.is_char_boundary(m.start_col));
             assert!(text.is_char_boundary(m.end_col));
             assert_eq!(text[m.start_col..m.end_col].to_lowercase(), "é");
         }
 
         // 'İ' expands to 2 code points on .to_lowercase()
-        search.query = "istanbul".to_string();
-        search.update_matches(&lines, DiffFullscreen::NewOnly);
-        for m in &search.matches {
+        search.set_query("istanbul");
+        search.sync(&lines, DiffFullscreen::NewOnly);
+        for m in search.matches() {
             assert!(text.is_char_boundary(m.start_col));
             assert!(text.is_char_boundary(m.end_col));
         }
+    }
+
+    #[test]
+    fn test_binary_search_line_matches_and_sync_fullscreen_tracking() {
+        let lines = compute_side_by_side("alpha beta\nfoo foo\n", "alpha gamma\nfoo bar foo\n", 4);
+        let mut search = SearchState::default();
+        search.set_query("foo");
+        search.sync(&lines, DiffFullscreen::None);
+        assert_eq!(search.match_count(), 4);
+
+        // No matches on line 0; line 1 has two on Old and two on New.
+        assert!(search.get_matches_for_line(0, DiffSide::Old).is_empty());
+        assert!(search.get_matches_for_line(0, DiffSide::New).is_empty());
+        assert_eq!(
+            search
+                .get_matches_for_line(1, DiffSide::Old)
+                .as_slice()
+                .len(),
+            2
+        );
+        assert_eq!(
+            search
+                .get_matches_for_line(1, DiffSide::New)
+                .as_slice()
+                .len(),
+            2
+        );
+
+        // Advance current match onto the second Old match (index 1), then first New match (index 2).
+        search.jump_to_first_match(0);
+        assert_eq!(
+            search.get_matches_for_line(1, DiffSide::Old).match_at(0),
+            Some(true)
+        );
+        assert_eq!(
+            search.get_matches_for_line(1, DiffSide::Old).match_at(4),
+            Some(false)
+        );
+        assert_eq!(
+            search.get_matches_for_line(1, DiffSide::Old).match_at(3),
+            None
+        );
+
+        search.find_next();
+        search.find_next();
+        assert_eq!(
+            search.get_matches_for_line(1, DiffSide::Old).match_at(0),
+            Some(false)
+        );
+        assert_eq!(
+            search.get_matches_for_line(1, DiffSide::New).match_at(0),
+            Some(true)
+        );
+
+        // Switching fullscreen recomputes automatically in `sync` without manual invalidation.
+        search.sync(&lines, DiffFullscreen::NewOnly);
+        assert_eq!(search.match_count(), 2);
+        assert!(search.get_matches_for_line(1, DiffSide::Old).is_empty());
+        assert_eq!(
+            search
+                .get_matches_for_line(1, DiffSide::New)
+                .as_slice()
+                .len(),
+            2
+        );
+
+        // Clearing query empties matches immediately.
+        search.edit_query(String::clear);
+        assert_eq!(search.match_count(), 0);
+        assert!(search.get_matches_for_line(1, DiffSide::New).is_empty());
     }
 }

@@ -1,6 +1,6 @@
 use ratatui::{prelude::*, widgets::Paragraph};
 
-use crate::ui::markdown::truncate_with_ellipsis;
+use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
 use crate::vcs::StackedEntry;
 

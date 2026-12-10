@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use ratatui::{prelude::*, widgets::Paragraph};
 
 use crate::diff::PrInfo;
-use crate::search::{SearchMode, SearchState};
-use crate::ui::markdown::truncate_with_ellipsis;
+use crate::search::SearchState;
+use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
 
 pub struct ReviewStatus<'a> {
@@ -174,14 +174,11 @@ fn render_search_input_footer(
     t: &theme::Theme,
 ) {
     let bg = t.ui.bg;
-    let prefix = match search_state.mode {
-        SearchMode::InputForward => "/",
-        SearchMode::Inactive => "",
-    };
+    let prefix = if search_state.is_active() { "/" } else { "" };
     let mut spans = vec![
         Span::styled(prefix, Style::default().fg(t.ui.accent).bg(bg)),
         Span::styled(
-            &search_state.query,
+            search_state.query(),
             Style::default().fg(t.ui.text_primary).bg(bg),
         ),
         Span::styled("_", Style::default().fg(t.ui.text_muted).bg(bg)),
@@ -252,10 +249,10 @@ fn footer_right_spans<'a>(
         let search_info = if match_count > 0 {
             format!(
                 "[{current_idx}/{match_count}] /{} ",
-                data.search_state.query
+                data.search_state.query()
             )
         } else {
-            format!("[0/0] /{} ", data.search_state.query)
+            format!("[0/0] /{} ", data.search_state.query())
         };
         vec![
             Span::styled(search_info, Style::default().fg(t.ui.accent).bg(bg)),
@@ -476,7 +473,7 @@ mod tests {
     fn test_active_search_footer_does_not_underflow_on_long_query() {
         let mut search = SearchState::default();
         search.start_forward();
-        search.query = "a_very_long_search_query_exceeding_terminal_width_日本語".to_string();
+        search.set_query("a_very_long_search_query_exceeding_terminal_width_日本語");
 
         let viewed = HashSet::new();
         let review = ReviewStatus {
@@ -521,10 +518,8 @@ mod tests {
         reason = "renders and asserts multiple footer selection layouts"
     )]
     fn test_footer_shows_selection_actions_while_selection_is_active() {
-        let active_search = SearchState {
-            query: "needle".to_string(),
-            ..Default::default()
-        };
+        let mut active_search = SearchState::default();
+        active_search.set_query("needle");
         let empty_search = SearchState::default();
         let viewed = HashSet::new();
         let review = ReviewStatus {

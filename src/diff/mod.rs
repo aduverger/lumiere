@@ -191,7 +191,9 @@ pub struct InlineSegment {
 
 /// Which side of a side-by-side diff (`old` = left/base, `new` = right/target).
 /// Serialized as `"old"` / `"new"` in stored review JSON files.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
+)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffSide {
     Old,

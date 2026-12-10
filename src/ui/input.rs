@@ -14,7 +14,6 @@ use crate::diff::{
 };
 use crate::review::agent::{AgentLink, AgentTarget};
 use crate::review::{AnnotationTarget, CommentState, Thread};
-use crate::search::global::GlobalSearchState;
 use crate::ui::coordinates::{
     extract_selected_text, rect_contains, CursorPosition, PanelLayout, SelectionMode,
 };
@@ -24,9 +23,10 @@ use crate::ui::state::{
     is_child_path, thread_row_span, AppState, DiffFocus, FocusedPanel, HunkThreads, LineSelectMode,
     SidebarItem,
 };
+use crate::ui::text::erase_word_backward;
 use crate::ui::views::{
     ordered_threads_for_tab, CompareModalInput, DiffPaneGeometry, DiffViewport, FilePickerItem,
-    Modal, ModalContent, ModalResult, ThreadsTab,
+    GlobalSearchModalState, Modal, ModalContent, ModalResult, ThreadsTab,
 };
 use crate::ui::{App, LoopAction, Picker};
 
@@ -592,7 +592,6 @@ impl App<'_> {
         match key.code {
             KeyCode::Esc => {
                 self.state.search_state.cancel();
-                self.state.mark_search_dirty();
             }
             KeyCode::Enter => {
                 self.state.search_state.confirm();
@@ -608,23 +607,19 @@ impl App<'_> {
                 }
             }
             KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
-                self.state.search_state.erase_word();
-                self.state.mark_search_dirty();
+                self.state.search_state.edit_query(erase_word_backward);
             }
             KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.state.search_state.erase_word();
-                self.state.mark_search_dirty();
+                self.state.search_state.edit_query(erase_word_backward);
             }
             KeyCode::Backspace => {
                 self.state.search_state.pop_char();
-                self.state.mark_search_dirty();
             }
             KeyCode::Char(c)
                 if !key.modifiers.contains(KeyModifiers::ALT)
                     && !key.modifiers.contains(KeyModifiers::CONTROL) =>
             {
                 self.state.search_state.push_char(c);
-                self.state.mark_search_dirty();
             }
             _ => {}
         }
@@ -1357,7 +1352,6 @@ impl App<'_> {
         if self.state.diff_fullscreen == target && self.state.selection.side == Some(hidden_side) {
             self.state.clear_selection();
         }
-        self.state.mark_search_dirty();
     }
 
     fn toggle_watching(&mut self) {
@@ -1633,7 +1627,6 @@ impl App<'_> {
             Action::OldOnly => self.toggle_diff_fullscreen(DiffFullscreen::OldOnly),
             Action::SideBySide => {
                 self.state.diff_fullscreen = DiffFullscreen::None;
-                self.state.mark_search_dirty();
             }
             Action::ToggleHunksOnly => {
                 let hunks_only = !self.state.settings.hunks_only;
@@ -1661,19 +1654,20 @@ impl App<'_> {
             Action::ToggleWatch => self.toggle_watching(),
             Action::Search => {
                 self.state.search_state.start_forward();
-                self.state.mark_search_dirty();
             }
             Action::GlobalSearch => {
                 self.state.ensure_all_loaded(self.backend);
-                let gs = GlobalSearchState::build(&self.state.file_diffs, &self.state.settings);
+                let gs = GlobalSearchModalState::new(&self.state.file_diffs, &self.state.settings);
                 self.active_modal = Some(Modal::global_search("Search", gs));
             }
             Action::NextMatch if self.state.search_state.has_query() => {
+                self.state.update_search_matches();
                 if let Some(line) = self.state.search_state.find_next() {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
             Action::PrevMatch if self.state.search_state.has_query() => {
+                self.state.update_search_matches();
                 if let Some(line) = self.state.search_state.find_prev() {
                     self.scroll_to_search_row(line, term_size);
                 }
@@ -1696,7 +1690,6 @@ impl App<'_> {
             true
         } else if self.state.search_state.has_query() {
             self.state.search_state.clear();
-            self.state.mark_search_dirty();
             true
         } else {
             false
