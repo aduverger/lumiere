@@ -5,7 +5,7 @@
 ## Requirements
 
 - [Pi](https://pi.dev) 0.84 or newer
-- [Lumiere](https://github.com/aduverger/lumiere) installed on `PATH` (or pointed to via `LUMIERE_BIN`)
+- Matching [Lumiere](https://github.com/aduverger/lumiere) binary on `PATH` (or pointed to via `LUMIERE_BIN`) supporting the v1 prompt contract and `lumiere thread reply --json` — keep Lumiere and `@aduverger/pi-lumiere` updated together
 
 ## Install
 
@@ -33,7 +33,7 @@ pi -e ./pi-extension/dist/index.js
 ## Usage
 
 ```text
-/lumiere                            review origin/main...- with watch mode on
+/lumiere                            review working-tree changes with watch mode on
 /lumiere diff HEAD~3..-             pass any lumiere arguments
 /lumiere display [natural|raw|off]  switch how Lumiere comments & replies appear in the transcript
 ```

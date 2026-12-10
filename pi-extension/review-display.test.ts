@@ -35,19 +35,20 @@ function createFakeTheme(): Theme {
 	} as unknown as PiTheme;
 }
 
-const SAMPLE_LIVE_PROMPT = [
+const SAMPLE_LIVE_PROMPT_BODY = [
 	"Lumiere review comments. Answer each thread below with:",
-	"'/tmp/my bin/lumiere' thread reply <thread-id> --repo '/home/ubuntu/code/lumiere' --author pi --body '<reply>'",
-	"Reply in the thread first, saying whether you agree and what you would change. That command is your whole answer: write nothing after it. Edit code only after I approve in that thread. Earlier comments of a thread: '/tmp/my bin/lumiere' thread show <thread-id> --repo '/home/ubuntu/code/lumiere'",
+	"lumiere thread reply <thread-id> --repo '/home/ubuntu/code/lumiere' --author pi --body '<reply>'",
+	'Reply ONLY via that command (whether you agree and what you would change). Do not answer or summarize in chat; at most write "Replied." Edit code only after I approve in that thread.',
+	"Earlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'",
 	"",
 	"## Thread cd21bcf3 · src/ui/mod.rs lines 342-345 (RIGHT) · awaiting your reply",
 	"",
-	"```",
-	"    fn program_status(&self) -> ProgramStatus {",
-	"        // you: keep literal inside code",
-	"        ProgramStatus::from_unread_count(self.state.unread_thread_count())",
-	"    }",
-	"```",
+	"````",
+	"/// ```rust",
+	"/// // you: keep literal inside code",
+	"/// ProgramStatus::from_unread_count(self.state.unread_thread_count())",
+	"/// ```",
+	"````",
 	"",
 	"you: Can we simplify this?",
 	"",
@@ -56,28 +57,52 @@ const SAMPLE_LIVE_PROMPT = [
 	"you: Why was this removed?",
 ].join("\n");
 
-test("parseLumiereReviewPrompt rejects normal user input and parses live prompts", () => {
+const SAMPLE_LIVE_PROMPT = `${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->`;
+
+test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded backtick fences, and passes through extra header lines", () => {
 	assert.equal(parseLumiereReviewPrompt("Fix the bug in src/main.rs"), undefined);
-	assert.equal(parseLumiereReviewPrompt("Lumiere review comments. Answer each thread below with:\nnot a command"), undefined);
+	assert.equal(
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v2 {"repo":"/tmp"} -->`),
+		undefined,
+	);
+	assert.equal(
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 not-json -->`),
+		undefined,
+	);
+	assert.equal(
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 {"repo":""} -->`),
+		undefined,
+	);
+	assert.equal(
+		parseLumiereReviewPrompt(`Wait, also check auth ${SAMPLE_LIVE_PROMPT}`),
+		undefined,
+	);
 
 	const parsed = parseLumiereReviewPrompt(SAMPLE_LIVE_PROMPT);
 	assert.ok(parsed);
-	assert.equal(parsed.lumiereBin, "/tmp/my bin/lumiere");
+	assert.deepEqual(
+		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT.replace(/\n/g, "\r\n")}\r\n`),
+		parsed,
+	);
 	assert.equal(parsed.repoPath, "/home/ubuntu/code/lumiere");
-	assert.equal(parsed.author, "pi");
-	assert.match(parsed.earlierCommentsHint ?? "", /^Earlier comments of a thread:/);
+	assert.deepEqual(parsed.extraHeaderLines, [
+		"Earlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'",
+	]);
+	assert.equal(parsed.bodyWithoutTrailer, SAMPLE_LIVE_PROMPT_BODY);
 	assert.deepEqual(parsed.threads, [
 		{ id: "cd21bcf3", filename: "src/ui/mod.rs", location: "src/ui/mod.rs:342-345" },
 		{ id: "deadbeef", filename: "src/old.ts", location: "src/old.ts:12 (old)" },
 	]);
 
-	// Natural markdown strips Lumiere boilerplate, tags code fence with language, keeps code verbatim, and strips human `you: `.
+	// Natural markdown strips boilerplate, earlier-comments line, and trailer; preserves dynamic 4-backtick fences with embedded ```.
 	assert.ok(!parsed.naturalMarkdown.includes("Answer each thread below"));
+	assert.ok(!parsed.naturalMarkdown.includes("Earlier comments of a thread"));
+	assert.ok(!parsed.naturalMarkdown.includes("lumiere:v1"));
 	assert.ok(!parsed.naturalMarkdown.includes("cd21bcf3"));
 	assert.ok(!parsed.naturalMarkdown.includes("awaiting your reply"));
 	assert.ok(parsed.naturalMarkdown.includes("**src/ui/mod.rs:342-345**"));
-	assert.ok(parsed.naturalMarkdown.includes("```rust\n"));
-	assert.ok(parsed.naturalMarkdown.includes("// you: keep literal inside code"));
+	assert.ok(parsed.naturalMarkdown.includes("````rust\n/// ```rust\n"));
+	assert.ok(parsed.naturalMarkdown.includes("/// // you: keep literal inside code"));
 	assert.ok(parsed.naturalMarkdown.includes("\nCan we simplify this?\n"));
 	assert.ok(parsed.naturalMarkdown.includes("**src/old.ts:12 (old)** *(outdated)*"));
 	assert.ok(parsed.naturalMarkdown.endsWith("Why was this removed?"));
@@ -85,7 +110,9 @@ test("parseLumiereReviewPrompt rejects normal user input and parses live prompts
 	const toolPrompt = buildToolPromptContent(parsed);
 	assert.ok(toolPrompt.includes("`lumiere_reply`"));
 	assert.ok(toolPrompt.includes("'/home/ubuntu/code/lumiere'"));
-	assert.ok(toolPrompt.includes("Earlier comments of a thread:"));
+	assert.ok(toolPrompt.includes('Reply ONLY via that tool (whether you agree and what you would change). Do not answer or summarize in chat; at most write "Replied."'));
+	assert.ok(toolPrompt.includes("\nEarlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'\n\n"));
+	assert.ok(!toolPrompt.includes("lumiere:v1"));
 	assert.ok(toolPrompt.includes("## Thread cd21bcf3"));
 });
 
@@ -115,7 +142,7 @@ test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level t
 	);
 });
 
-test("extension intercepts input, executes lumiere_reply, caches renders, and switches display modes", async () => {
+test("extension intercepts input, executes lumiere_reply --json, caches renders, and switches display modes", async () => {
 	const handlers = new Map<string, Array<(...args: any[]) => any>>();
 	let registeredTool: ToolDefinition | undefined;
 	let messageRenderer: MessageRenderer<any> | undefined;
@@ -123,7 +150,22 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	const appendedEntries: Array<{ customType: string; data: any }> = [];
 	const execCalls: Array<{ bin: string; args: string[]; options: any }> = [];
 	let activeTools = [LUMIERE_REPLY_TOOL_NAME, "bash"];
-	let nextExecResult = { code: 0, stdout: "Replied to thread cd21bcf3 on src/ui/mod.rs.\n", stderr: "", killed: false };
+	let nextExecResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			id: "cd21bcf3",
+			repository: "lumiere",
+			repository_path: "/home/ubuntu/code/lumiere",
+			review_target: "branch:main",
+			file: "src/ui/mod.rs",
+			side: "new",
+			start_line: 342,
+			end_line: 345,
+			comment: { id: "c1", author: "agent", author_name: "pi", body: "ok", created_at: 1 },
+		}),
+		stderr: "",
+		killed: false,
+	};
 
 	const fakePi = {
 		on(event: string, handler: (...args: any[]) => any) {
@@ -170,7 +212,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 		},
 	} as unknown as ExtensionContext;
 
-	const controller = registerLumiereReviewDisplay(fakePi, "lumiere");
+	const controller = registerLumiereReviewDisplay(fakePi, "/custom/lumiere");
 	assert.equal(controller.getMode(), "natural");
 	assert.ok(registeredTool);
 	assert.ok(messageRenderer);
@@ -195,16 +237,17 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	assert.equal(firstSent.options.triggerTurn, true);
 	assert.equal(firstSent.options.deliverAs, "followUp");
 	assert.ok(firstSent.message.content.includes("`lumiere_reply`"));
+	assert.ok(!firstSent.message.content.includes("lumiere:v1"));
 
-	// When lumiere_reply is inactive, original bash prompt is preserved.
+	// When lumiere_reply is inactive, original bash prompt is preserved without the HTML trailer.
 	activeTools = ["bash"];
 	assert.deepEqual(inputHandler({ type: "input", text: SAMPLE_LIVE_PROMPT, source: "interactive" }, fakeCtx), {
 		action: "handled",
 	});
-	assert.equal(sentMessages[1]!.message.content, SAMPLE_LIVE_PROMPT);
+	assert.equal(sentMessages[1]!.message.content, SAMPLE_LIVE_PROMPT_BODY);
 	activeTools = [LUMIERE_REPLY_TOOL_NAME, "bash"];
 
-	// Execute lumiere_reply with a Markdown body starting with `-` (must use `--body=...`).
+	// Execute lumiere_reply with a Markdown body starting with `-` (must use `--body=...` and `--json`).
 	const replyBody = "- Agreed, I can simplify that.\n- Will wait for your go-ahead.";
 	const toolResult = await registeredTool!.execute(
 		"call-1",
@@ -215,7 +258,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	);
 	assert.equal(execCalls.length, 1);
 	const firstExec = execCalls[0]!;
-	assert.equal(firstExec.bin, "/tmp/my bin/lumiere");
+	assert.equal(firstExec.bin, "/custom/lumiere");
 	assert.deepEqual(firstExec.args, [
 		"thread",
 		"reply",
@@ -224,8 +267,83 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 		"--author",
 		"pi",
 		`--body=${replyBody}`,
+		"--json",
 	]);
 	assert.equal((toolResult.details as any).location, "src/ui/mod.rs:342-345");
+	assert.equal((toolResult.content[0] as any).text, "Replied to thread cd21bcf3 on src/ui/mod.rs:342-345.");
+
+	// Verify old-side single-line and file-level JSON locations.
+	nextExecResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			id: "deadbeef",
+			file: "src/old.ts",
+			side: "old",
+			start_line: 12,
+			end_line: 12,
+		}),
+		stderr: "",
+		killed: false,
+	};
+	const oldResult = await registeredTool!.execute(
+		"call-old",
+		{ thread_id: "deadbeef", body: "Removed in cleanup." },
+		undefined,
+		undefined,
+		fakeCtx as any,
+	);
+	assert.equal((oldResult.details as any).location, "src/old.ts:12 (old)");
+
+	nextExecResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			id: "file1234",
+			file: "Cargo.toml",
+			side: null,
+			start_line: null,
+			end_line: null,
+		}),
+		stderr: "",
+		killed: false,
+	};
+	const fileResult = await registeredTool!.execute(
+		"call-file",
+		{ thread_id: "file1234", body: "Bumped." },
+		undefined,
+		undefined,
+		fakeCtx as any,
+	);
+	assert.equal((fileResult.details as any).location, "Cargo.toml");
+
+	// Escaped ANSI/control characters in JSON file paths are stripped before caching and display.
+	nextExecResult = {
+		code: 0,
+		stdout: JSON.stringify({
+			id: "ctrl1234",
+			file: "src/\x1b[31mevil\r\n.rs",
+			side: "new",
+			start_line: 7,
+			end_line: 7,
+		}),
+		stderr: "",
+		killed: false,
+	};
+	const ctrlResult = await registeredTool!.execute(
+		"call-ctrl",
+		{ thread_id: "ctrl1234", body: "Checked." },
+		undefined,
+		undefined,
+		fakeCtx as any,
+	);
+	assert.equal((ctrlResult.details as any).location, "src/evil.rs:7");
+	assert.equal((ctrlResult.content[0] as any).text, "Replied to thread ctrl1234 on src/evil.rs:7.");
+
+	// Non-JSON stdout on exit 0 throws an explicit schema/parse error.
+	nextExecResult = { code: 0, stdout: "Replied to thread x on a.rs.\n", stderr: "", killed: false };
+	await assert.rejects(
+		() => registeredTool!.execute("call-bad-json", { thread_id: "x", body: "hi" }, undefined, undefined, fakeCtx as any),
+		/Invalid JSON response/,
+	);
 
 	// Non-zero exit strips Lumiere's ANSI SGR escapes, `\r`, and `error:` prefix before throwing.
 	nextExecResult = {
@@ -256,6 +374,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	assert.equal(naturalLines1, naturalLines2, "repeated renders at same width/mode must return cached array identity");
 	assert.ok(naturalLines1.join("\n").includes("Can we simplify this?"));
 	assert.ok(!naturalLines1.join("\n").includes("Answer each thread below"));
+	assert.ok(!naturalLines1.join("\n").includes("Earlier comments of a thread"));
 
 	const resizedLines = reviewComponent.render(60);
 	assert.notEqual(resizedLines, naturalLines1);
@@ -325,7 +444,7 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 	assert.ok(reviewComponent.render(80).join("\n").includes("[lumiere]"));
 	assert.ok(reviewComponent.render(80).join("\n").includes("lumiere_reply"));
 	assert.ok(callComponent.render(80).join("\n").includes("lumiere_reply cd21bcf3"));
-	assert.ok(resultComponent.render(80).join("\n").includes("Replied to thread cd21bcf3"));
+	assert.ok(resultComponent.render(80).join("\n").includes("Replied to thread cd21bcf3 on src/ui/mod.rs:342-345."));
 
 	// Session restore loads persisted mode and thread locations from review and toolResult entries.
 	branchEntries.push(
@@ -339,7 +458,6 @@ test("extension intercepts input, executes lumiere_reply, caches renders, and sw
 			customType: LUMIERE_REVIEW_MESSAGE_TYPE,
 			details: {
 				threads: [{ id: "restored1", filename: "src/lib.rs", location: "src/lib.rs:9" }],
-				lumiereBin: "/custom/lumiere",
 			},
 		},
 		{

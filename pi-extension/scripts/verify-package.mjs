@@ -79,7 +79,7 @@ const packResult = JSON.parse(
 )[0];
 
 const packed = new Set(packResult.files.map((file) => file.path));
-const modules = ["index", "review-display"];
+const modules = ["index", "mux", "review-display"];
 const allowed = new Set([
   "LICENSE",
   "README.md",

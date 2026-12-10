@@ -678,12 +678,19 @@ fn message_for_agent(
     has_earlier_comments: bool,
 ) -> String {
     let lumiere = lumiere_command();
-    let quoted_path = shell_single_quote(&review_path.display().to_string());
+    let review_path_str = review_path.display().to_string();
+    let quoted_path = shell_single_quote(&review_path_str);
     let author_arg = author_flag(author);
     let earlier_comments = if has_earlier_comments {
         format!(
-            " Earlier comments of a thread: {lumiere} thread show <thread-id> --repo {quoted_path}"
+            "\nEarlier comments of a thread: {lumiere} thread show <thread-id> --repo {quoted_path}"
         )
+    } else {
+        String::new()
+    };
+    let trailer = if author.map(str::trim).and_then(KnownAgent::from_name) == Some(KnownAgent::Pi) {
+        let payload = serde_json::json!({ "repo": review_path_str });
+        format!("\n\n<!-- lumiere:v1 {payload} -->")
     } else {
         String::new()
     };
@@ -694,7 +701,7 @@ fn message_for_agent(
          Do not answer or summarize in chat; at most write \"Replied.\" \
          Edit code only after I approve in that thread.\
          {earlier_comments}\n\n\
-         {comments}"
+         {comments}{trailer}"
     );
     // Strip control characters so none can terminate a bracketed paste sequence early.
     message
