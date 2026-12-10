@@ -11,7 +11,8 @@
 </p>
 
 <p align="center">
-  <a href="https://lumiere.computer">Website & Docs</a> ·
+  <a href="https://lumiere.computer"><strong>lumiere.computer</strong></a> ·
+  <a href="https://lumiere.computer/docs/">Docs</a> ·
   <a href="#install">Install</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#comparison">Comparison</a> ·
@@ -23,12 +24,16 @@
   <a href="https://github.com/aduverger/lumiere/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/aduverger/lumiere/ci.yml?branch=main&style=flat-square&label=CI" alt="CI" /></a>
   <a href="https://github.com/aduverger/lumiere/releases"><img src="https://img.shields.io/github/v/release/aduverger/lumiere?style=flat-square" alt="Release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License" /></a>
-  <a href="https://crates.io/crates/lumiere-cli"><img src="https://img.shields.io/badge/rust-1.97.1%2B-orange?style=flat-square" alt="Rust 1.97.1+" />
+  <a href="https://crates.io/crates/lumiere-cli"><img src="https://img.shields.io/badge/rust-1.97.1%2B-orange?style=flat-square" alt="Rust 1.97.1+" /></a>
 </p>
 
-Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewing code alongside a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub PR, or a folder of repositories. Comment directly on hunks or line selections, and read your agent's answers inside the same inline thread without leaving the review.
-
 https://github.com/user-attachments/assets/aa6c671b-f8ea-4315-ac4a-4b5ddade6477
+
+```bash
+curl -fsSL https://lumiere.computer/install.sh | sh
+```
+
+Lumiere is a fast, side-by-side terminal diff viewer written in Rust for reviewing code alongside a coding agent. Open uncommitted work, a feature branch, a commit range, a GitHub PR, or a folder of repositories. Comment directly on hunks or line selections, and read your agent's answers inside the same inline thread without leaving the review. Other install methods are listed under [Install](#install).
 
 ## How it works
 
