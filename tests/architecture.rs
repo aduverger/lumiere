@@ -1060,7 +1060,8 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
             let _ = git2::Repository::open(".");
         }
 
-        fn prod_fn() {
+        #[cfg(not(test))]
+        fn prod_only_fn() {
             let _ = ::ratatui::layout::Rect::default();
             let _ = crate::session::RepoSession::default();
         }
@@ -1070,6 +1071,15 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
             use crate::vcs::GitBackend;
             use jj_lib::repo::Repo;
         }
+
+        pub mod leaked;
+        pub(crate) mod internal;
+        #[doc(hidden)]
+        pub mod bench_support {
+            pub mod inner_ignored {}
+        }
+        #[cfg(test)]
+        pub mod test_utils;
     "##;
 
     let all_tokens = tokenize(sample);
@@ -1118,4 +1128,17 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
         &["super".into(), "review".into(), "Thread".into()],
     );
     assert_eq!(resolved, Some(vec!["review".into(), "Thread".into()]));
+
+    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&all_tokens)
+        .into_iter()
+        .map(|d| (d.name, d.doc_hidden, d.cfg_test))
+        .collect();
+    assert_eq!(
+        pub_mods,
+        vec![
+            ("leaked".into(), false, false),
+            ("bench_support".into(), true, false),
+            ("test_utils".into(), false, true),
+        ]
+    );
 }
