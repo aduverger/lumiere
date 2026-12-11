@@ -1,6 +1,6 @@
 {
   "name": "@aduverger/pi-lumiere",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Pi extension for Lumiere: /lumiere opens a diff review and formats review threads in the transcript.",
   "repository": {
     "type": "git",
