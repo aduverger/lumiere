@@ -88,6 +88,8 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	assert.equal(enveloped.leadingText, '<hc from="t19">');
 	assert.equal(enveloped.trailingText, "</hc>");
 	assert.deepEqual(enveloped.threads, parsed.threads);
+	// A message that goes on after the prompt is quoting it, not delivering it.
+	assert.equal(parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT}\n\nWhy did this prompt fail?`), undefined);
 	assert.deepEqual(
 		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT.replace(/\n/g, "\r\n")}\r\n`),
 		parsed,
