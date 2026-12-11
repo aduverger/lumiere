@@ -357,6 +357,46 @@ fn test_reload_marks_removed_file_threads_outdated() {
     assert!(state.session.threads[0].outdated);
 }
 
+#[test]
+fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
+    let selected_path = |state: &AppState| {
+        state
+            .sidebar_item_at_visible(state.sidebar_selected)
+            .map(|item| item.path().to_string())
+    };
+    let mut state = AppState::new(
+        vec![
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        None,
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
+    state.sidebar_selected = 2;
+    state.sidebar_scroll = 1;
+
+    // A file added above shifts every row: the cursor follows its item, not its index.
+    state.reload(
+        vec![
+            make_file_diff("a.rs"),
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        Some(&HashSet::from(["a.rs".to_string()])),
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("d.rs"));
+    assert_eq!(state.sidebar_scroll, 1);
+    assert_eq!(
+        state.session.file_diffs[state.current_file].filename,
+        "b.rs"
+    );
+
+    state.reload(vec![make_file_diff("a.rs"), make_file_diff("b.rs")], None);
+    assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
+}
+
 fn python_file_diff(filename: &str, old_content: &str) -> FileDiff {
     FileDiff::from_contents(
         filename.to_string(),

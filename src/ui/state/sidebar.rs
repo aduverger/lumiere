@@ -349,13 +349,11 @@ impl AppState {
         self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_selected);
     }
 
-    fn select_sidebar_item(&mut self, item: &SidebarItem) {
-        let restored = match item {
-            SidebarItem::Directory { path, .. } => self.sidebar_visible_index_for_dir(path),
-            SidebarItem::File { file_index, .. } => {
-                self.sidebar_visible_index_for_file(*file_index)
-            }
-        };
+    pub(super) fn select_sidebar_item(&mut self, item: &SidebarItem) {
+        let restored = self
+            .sidebar_visible
+            .iter()
+            .position(|idx| self.sidebar_items[*idx].path() == item.path());
         if let Some(idx) = restored {
             self.sidebar_selected = idx;
         }
