@@ -343,9 +343,18 @@ impl AppState {
     }
 
     fn finish_reload(&mut self, next_file: usize, old_scroll: u16, old_h_scroll: u16) {
+        let selected_item = self.sidebar_item_at_visible(self.sidebar_selected).cloned();
+        let old_sidebar_selected = self.sidebar_selected;
+        let old_sidebar_scroll = self.sidebar_scroll;
         self.current_file = next_file;
         self.sidebar_items = build_file_tree(&self.session.file_diffs);
         self.rebuild_sidebar_visible();
+        if selected_item.is_some_and(|item| self.select_sidebar_item(&item)) {
+            // Scroll by as many rows as the cursor moved, so the same rows stay on screen.
+            self.sidebar_scroll = (old_sidebar_scroll + self.sidebar_selected)
+                .saturating_sub(old_sidebar_selected)
+                .min(self.sidebar_visible_len().saturating_sub(1));
+        }
         if self.line_select.is_some() {
             self.clear_selection();
         }

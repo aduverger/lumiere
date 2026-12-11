@@ -349,16 +349,16 @@ impl AppState {
         self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_selected);
     }
 
-    fn select_sidebar_item(&mut self, item: &SidebarItem) {
-        let restored = match item {
-            SidebarItem::Directory { path, .. } => self.sidebar_visible_index_for_dir(path),
-            SidebarItem::File { file_index, .. } => {
-                self.sidebar_visible_index_for_file(*file_index)
-            }
-        };
+    pub(super) fn select_sidebar_item(&mut self, item: &SidebarItem) -> bool {
+        let restored = self.sidebar_visible.iter().position(|idx| {
+            let candidate = &self.sidebar_items[*idx];
+            candidate.path() == item.path()
+                && std::mem::discriminant(candidate) == std::mem::discriminant(item)
+        });
         if let Some(idx) = restored {
             self.sidebar_selected = idx;
         }
+        restored.is_some()
     }
 
     pub fn set_unviewed_only(&mut self, unviewed_only: bool) {

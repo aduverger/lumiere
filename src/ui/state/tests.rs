@@ -357,6 +357,76 @@ fn test_reload_marks_removed_file_threads_outdated() {
     assert!(state.session.threads[0].outdated);
 }
 
+#[test]
+fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
+    let selected_path = |state: &AppState| {
+        state
+            .sidebar_item_at_visible(state.sidebar_selected)
+            .map(|item| item.path().to_string())
+    };
+    let mut state = AppState::new(
+        vec![
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        None,
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
+    state.sidebar_selected = 2;
+    state.sidebar_scroll = 1;
+
+    // A file added above shifts every row: the cursor follows its item and stays on the
+    // same screen row.
+    state.reload(
+        vec![
+            make_file_diff("a.rs"),
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        Some(&HashSet::from(["a.rs".to_string()])),
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("d.rs"));
+    assert_eq!(state.sidebar_scroll, 2);
+    assert_eq!(
+        state.session.file_diffs[state.current_file].filename,
+        "b.rs"
+    );
+
+    // Wheel-scrolled past the cursor: a reload that moves no row leaves the scroll alone.
+    state.sidebar_selected = 0;
+    state.sidebar_scroll = 3;
+    state.reload(
+        vec![
+            make_file_diff("a.rs"),
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        None,
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("a.rs"));
+    assert_eq!(state.sidebar_scroll, 3);
+
+    state.sidebar_selected = 3;
+    state.reload(vec![make_file_diff("a.rs"), make_file_diff("b.rs")], None);
+    assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
+
+    // A file replaced by a directory of the same name yields two rows with one path.
+    let file_and_same_named_dir = || {
+        vec![
+            make_file_diff("config"),
+            make_file_diff("config/settings.toml"),
+        ]
+    };
+    state.reload(file_and_same_named_dir(), None);
+    let directory_row = state.sidebar_visible_index_for_dir("config").unwrap();
+    state.sidebar_selected = directory_row;
+    state.reload(file_and_same_named_dir(), None);
+    assert_eq!(state.sidebar_selected, directory_row);
+}
+
 fn python_file_diff(filename: &str, old_content: &str) -> FileDiff {
     FileDiff::from_contents(
         filename.to_string(),
