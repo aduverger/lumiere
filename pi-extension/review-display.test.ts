@@ -77,13 +77,11 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	const parsed = parseLumiereReviewPrompt(SAMPLE_LIVE_PROMPT);
 	assert.ok(parsed);
 
-	// A typed draft or a host envelope around the prompt is kept, not a reason to skip it.
 	const drafted = parseLumiereReviewPrompt(`Wait, also check auth ${SAMPLE_LIVE_PROMPT}`);
 	assert.ok(drafted);
 	assert.equal(drafted.leadingText, "Wait, also check auth ");
 	assert.equal(drafted.bodyWithoutTrailer, SAMPLE_LIVE_PROMPT_BODY);
 	assert.ok(drafted.naturalMarkdown.startsWith("Wait, also check auth\n\n**src/ui/mod.rs:342-345**"));
-	// An older prompt quoted in the draft stays draft text; only the delivered prompt is parsed.
 	const quotedOld = `Old one:\n${SAMPLE_LIVE_PROMPT.replaceAll("cd21bcf3", "0ldthread")}\n\n`;
 	const afterQuote = parseLumiereReviewPrompt(`${quotedOld}${SAMPLE_LIVE_PROMPT}`);
 	assert.ok(afterQuote);
@@ -94,7 +92,6 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	assert.equal(enveloped.leadingText, '<hc from="t19">');
 	assert.equal(enveloped.trailingText, "</hc>");
 	assert.deepEqual(enveloped.threads, parsed.threads);
-	// A fenced copy of a prompt is a quote, not a delivery.
 	assert.equal(
 		parseLumiereReviewPrompt(`Why was this raw?\n\n\`\`\`\`\`\n${SAMPLE_LIVE_PROMPT}\n\`\`\`\`\``),
 		undefined,
@@ -452,7 +449,6 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 	assert.deepEqual(reviewComponent.render(80), []);
 	assert.deepEqual(callComponent.render(80), []);
 	assert.deepEqual(resultComponent.render(80), []);
-	// A typed draft stays visible in `off`; the review it preceded does not.
 	const draftedLines = messageRenderer!(
 		draftedSent.message,
 		{ expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" },

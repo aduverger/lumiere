@@ -54,7 +54,6 @@ interface ParsedThreadMeta {
 interface LumiereReviewDetails {
 	rawContent: string;
 	naturalMarkdown: string;
-	/** Text the user typed ahead of the review; stays visible when reviews are hidden. */
 	draft?: string;
 	repoPath?: string;
 	threads: ParsedThreadMeta[];
@@ -62,7 +61,6 @@ interface LumiereReviewDetails {
 
 export interface ParsedLumierePrompt {
 	repoPath: string;
-	/** Text surrounding the prompt in the same message (a typed draft, a terminal-host envelope). */
 	leadingText: string;
 	trailingText: string;
 	extraHeaderLines: string[];
