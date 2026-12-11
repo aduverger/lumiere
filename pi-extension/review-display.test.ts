@@ -73,13 +73,21 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT_BODY}\n\n<!-- lumiere:v1 {"repo":""} -->`),
 		undefined,
 	);
-	assert.equal(
-		parseLumiereReviewPrompt(`Wait, also check auth ${SAMPLE_LIVE_PROMPT}`),
-		undefined,
-	);
 
 	const parsed = parseLumiereReviewPrompt(SAMPLE_LIVE_PROMPT);
 	assert.ok(parsed);
+
+	// A typed draft or a host envelope around the prompt is kept, not a reason to skip it.
+	const drafted = parseLumiereReviewPrompt(`Wait, also check auth ${SAMPLE_LIVE_PROMPT}`);
+	assert.ok(drafted);
+	assert.equal(drafted.leadingText, "Wait, also check auth ");
+	assert.equal(drafted.bodyWithoutTrailer, SAMPLE_LIVE_PROMPT_BODY);
+	assert.ok(drafted.naturalMarkdown.startsWith("Wait, also check auth\n\n**src/ui/mod.rs:342-345**"));
+	const enveloped = parseLumiereReviewPrompt(`<hc from="t19">${SAMPLE_LIVE_PROMPT}</hc>\n`);
+	assert.ok(enveloped);
+	assert.equal(enveloped.leadingText, '<hc from="t19">');
+	assert.equal(enveloped.trailingText, "</hc>");
+	assert.deepEqual(enveloped.threads, parsed.threads);
 	assert.deepEqual(
 		parseLumiereReviewPrompt(`${SAMPLE_LIVE_PROMPT.replace(/\n/g, "\r\n")}\r\n`),
 		parsed,
@@ -245,6 +253,9 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 		action: "handled",
 	});
 	assert.equal(sentMessages[1]!.message.content, SAMPLE_LIVE_PROMPT_BODY);
+	inputHandler({ type: "input", text: `my draft <hc from="t19">${SAMPLE_LIVE_PROMPT}</hc>`, source: "interactive" }, fakeCtx);
+	assert.equal(sentMessages[2]!.message.content, `my draft <hc from="t19">${SAMPLE_LIVE_PROMPT_BODY}</hc>`);
+	sentMessages.pop();
 	activeTools = [LUMIERE_REPLY_TOOL_NAME, "bash"];
 
 	// Execute lumiere_reply with a Markdown body starting with `-` (must use `--body=...` and `--json`).

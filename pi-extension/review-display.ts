@@ -31,7 +31,7 @@ export const LUMIERE_REVIEW_MESSAGE_TYPE = "lumiere-review";
 export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 
-const REVIEW_PROMPT_START = "Lumiere review comments.";
+const REVIEW_PROMPT_START = "Lumiere review comments. Answer each thread below with:\n";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
 const OPENING_FENCE_PATTERN = /^(`{3,})$/;
@@ -58,6 +58,9 @@ interface LumiereReviewDetails {
 
 export interface ParsedLumierePrompt {
 	repoPath: string;
+	/** Text surrounding the prompt in the same message (a typed draft, a terminal-host envelope). */
+	leadingText: string;
+	trailingText: string;
 	extraHeaderLines: string[];
 	bodyWithoutTrailer: string;
 	commentsMarkdown: string;
@@ -235,40 +238,35 @@ export function formatNaturalReviewMarkdown(
 }
 
 /**
- * Parses a live Lumiere review prompt produced by `message_for_agent()` in Lumiere,
- * identified by its versioned `<!-- lumiere:v1 {"repo":"..."} -->` trailer.
- * Returns `undefined` for any normal user message (O(1) suffix rejection).
+ * Finds a live Lumiere review prompt produced by `message_for_agent()` in Lumiere: the span
+ * from its opening line to its versioned `<!-- lumiere:v1 {"repo":"..."} -->` trailer.
+ * Text around that span is preserved, so a typed draft or a host envelope such as
+ * `<hc from="t1">...</hc>` neither hides the prompt nor gets dropped.
+ * Returns `undefined` for any normal user message.
  */
 export function parseLumiereReviewPrompt(
 	text: string,
 	languageForPath: (filePath: string) => string | undefined = getLanguageFromPath,
 ): ParsedLumierePrompt | undefined {
-	const trimmedEnd = text.trimEnd();
-	if (!trimmedEnd.endsWith(REVIEW_TRAILER_SUFFIX)) {
+	const normalized = text.replace(/\r\n/g, "\n");
+	const trailerStart = normalized.lastIndexOf(`\n${REVIEW_TRAILER_PREFIX}`);
+	if (trailerStart === -1) {
+		return undefined;
+	}
+	const trailerJsonStart = trailerStart + 1 + REVIEW_TRAILER_PREFIX.length;
+	const trailerJsonEnd = normalized.indexOf(REVIEW_TRAILER_SUFFIX, trailerJsonStart);
+	const promptStart = normalized.indexOf(REVIEW_PROMPT_START);
+	if (trailerJsonEnd === -1 || promptStart === -1 || promptStart > trailerStart) {
+		return undefined;
+	}
+	const trailingText = normalized.slice(trailerJsonEnd + REVIEW_TRAILER_SUFFIX.length);
+	if (trailingText.includes("\n\n")) {
 		return undefined;
 	}
 
-	const normalized = trimmedEnd.replace(/\r\n/g, "\n");
-	if (!normalized.startsWith(REVIEW_PROMPT_START)) {
-		return undefined;
-	}
-	const lastNewline = normalized.lastIndexOf("\n");
-	if (lastNewline === -1) {
-		return undefined;
-	}
-
-	const trailerLine = normalized.slice(lastNewline + 1);
-	if (!trailerLine.startsWith(REVIEW_TRAILER_PREFIX)) {
-		return undefined;
-	}
-
-	const trailerJson = trailerLine.slice(
-		REVIEW_TRAILER_PREFIX.length,
-		trailerLine.length - REVIEW_TRAILER_SUFFIX.length,
-	);
 	let repoPath: string;
 	try {
-		const parsed = JSON.parse(trailerJson) as { repo?: unknown };
+		const parsed = JSON.parse(normalized.slice(trailerJsonStart, trailerJsonEnd)) as { repo?: unknown };
 		if (typeof parsed?.repo !== "string" || parsed.repo.length === 0) {
 			return undefined;
 		}
@@ -277,7 +275,8 @@ export function parseLumiereReviewPrompt(
 		return undefined;
 	}
 
-	const bodyWithoutTrailer = normalized.slice(0, lastNewline).trimEnd();
+	const leadingText = normalized.slice(0, promptStart);
+	const bodyWithoutTrailer = normalized.slice(promptStart, trailerStart).trimEnd();
 	const separatorIndex = bodyWithoutTrailer.indexOf("\n\n");
 	if (separatorIndex === -1) {
 		return undefined;
@@ -290,14 +289,17 @@ export function parseLumiereReviewPrompt(
 		.slice(3)
 		.filter((line) => line.length > 0);
 
-	const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
+	const formatted = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
+	const draft = leadingText.trim();
 	return {
 		repoPath,
+		leadingText,
+		trailingText: trailingText.trimEnd(),
 		extraHeaderLines,
 		bodyWithoutTrailer,
 		commentsMarkdown,
-		naturalMarkdown,
-		threads,
+		naturalMarkdown: draft ? `${draft}\n\n${formatted.naturalMarkdown}` : formatted.naturalMarkdown,
+		threads: formatted.threads,
 	};
 }
 
@@ -797,7 +799,8 @@ export function registerLumiereReviewDisplay(
 		recordThreads(parsed.threads);
 
 		const useReplyTool = pi.getActiveTools().includes(LUMIERE_REPLY_TOOL_NAME);
-		const llmText = useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
+		const prompt = useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
+		const llmText = `${parsed.leadingText}${prompt}${parsed.trailingText}`;
 		const content =
 			event.images && event.images.length > 0
 				? [{ type: "text" as const, text: llmText }, ...event.images]
