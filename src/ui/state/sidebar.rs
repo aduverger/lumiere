@@ -349,7 +349,7 @@ impl AppState {
         self.sidebar_scroll = self.sidebar_scroll.min(self.sidebar_selected);
     }
 
-    pub(super) fn select_sidebar_item(&mut self, item: &SidebarItem) {
+    pub(super) fn select_sidebar_item(&mut self, item: &SidebarItem) -> bool {
         let restored = self.sidebar_visible.iter().position(|idx| {
             let candidate = &self.sidebar_items[*idx];
             candidate.path() == item.path()
@@ -358,6 +358,7 @@ impl AppState {
         if let Some(idx) = restored {
             self.sidebar_selected = idx;
         }
+        restored.is_some()
     }
 
     pub fn set_unviewed_only(&mut self, unviewed_only: bool) {

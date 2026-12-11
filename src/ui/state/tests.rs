@@ -394,6 +394,22 @@ fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
         "b.rs"
     );
 
+    // Wheel-scrolled past the cursor: a reload that moves no row leaves the scroll alone.
+    state.sidebar_selected = 0;
+    state.sidebar_scroll = 3;
+    state.reload(
+        vec![
+            make_file_diff("a.rs"),
+            make_file_diff("b.rs"),
+            make_file_diff("c.rs"),
+            make_file_diff("d.rs"),
+        ],
+        None,
+    );
+    assert_eq!(selected_path(&state).as_deref(), Some("a.rs"));
+    assert_eq!(state.sidebar_scroll, 3);
+
+    state.sidebar_selected = 3;
     state.reload(vec![make_file_diff("a.rs"), make_file_diff("b.rs")], None);
     assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
 
