@@ -7,6 +7,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0](https://github.com/aduverger/lumiere/compare/v0.2.7...v0.3.0) - 2026-12-11
+
+### Added
+
+- *(config)* switch to config.toml with diff, annotation, and keybinding settings ([#151](https://github.com/aduverger/lumiere/pull/151))
+- *(ui)* add live Compare and Commits modal (C) with stacked navigation ([#150](https://github.com/aduverger/lumiere/pull/150))
+- *(review)* shorten claude/grok author names, tighten reply prompt, and drop code block labels ([#147](https://github.com/aduverger/lumiere/pull/147))
+
+### Fixed
+
+- *(agent,pi-extension)* recognise review prompts sent through Herdr Core ([#161](https://github.com/aduverger/lumiere/pull/161))
+
+### Other
+
+- Change asset link in README
+- *(readme)* [**breaking**] put demo video, install one-liner, and lumiere.computer above the fold ([#160](https://github.com/aduverger/lumiere/pull/160))
+- Update README to remove screenshots table
+- enforce module DAG, crate containment, and visibility boundaries ([#159](https://github.com/aduverger/lumiere/pull/159))
+- *(pi-extension,review)* versioned prompt contract, JSON reply, and CLI arg parsing ([#158](https://github.com/aduverger/lumiere/pull/158))
+- *(session,config,ui)* extract headless session, split config, and narrow visibility ([#157](https://github.com/aduverger/lumiere/pull/157))
+- *(ui)* type modals, drop render interior mutability, and split input handling ([#156](https://github.com/aduverger/lumiere/pull/156))
+- *(ui)* unify layout geometry, FrameHitMap, OverlayCache, and diff renderer ([#155](https://github.com/aduverger/lumiere/pull/155))
+- *(search,ui)* deepen SearchState, split GlobalSearchIndex, and extract ui::text ([#154](https://github.com/aduverger/lumiere/pull/154))
+- *(review,agent)* deepen AgentLink facade, unify OSC guards, and add thread reply --json ([#153](https://github.com/aduverger/lumiere/pull/153))
+- *(vcs,diff)* deepen VcsBackend and break diff module cycles ([#152](https://github.com/aduverger/lumiere/pull/152))
+- *(docs)* remove in-repo mdBook docs moved to lumiere-site ([#149](https://github.com/aduverger/lumiere/pull/149))
+
 ## [0.2.7](https://github.com/aduverger/lumiere/compare/v0.2.6...v0.2.7) - 2026-12-09
 
 ### Added
