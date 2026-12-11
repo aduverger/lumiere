@@ -374,7 +374,7 @@ fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
     );
     assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
     state.sidebar_selected = 2;
-    state.sidebar_scroll = 1;
+    state.sidebar_scroll = 2;
 
     // A file added above shifts every row: the cursor follows its item, not its index.
     state.reload(
@@ -387,7 +387,7 @@ fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
         Some(&HashSet::from(["a.rs".to_string()])),
     );
     assert_eq!(selected_path(&state).as_deref(), Some("d.rs"));
-    assert_eq!(state.sidebar_scroll, 1);
+    assert_eq!(state.sidebar_scroll, 2);
     assert_eq!(
         state.session.file_diffs[state.current_file].filename,
         "b.rs"
