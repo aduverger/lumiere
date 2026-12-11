@@ -259,8 +259,9 @@ export function parseLumiereReviewPrompt(
 	}
 	const trailerJsonStart = trailerStart + 1 + REVIEW_TRAILER_PREFIX.length;
 	const trailerJsonEnd = normalized.indexOf(REVIEW_TRAILER_SUFFIX, trailerJsonStart);
-	const promptStart = normalized.indexOf(REVIEW_PROMPT_START);
-	if (trailerJsonEnd === -1 || promptStart === -1 || promptStart > trailerStart) {
+	// Lumiere appends to the input, so the delivered prompt is the one nearest the trailer.
+	const promptStart = normalized.lastIndexOf(REVIEW_PROMPT_START, trailerStart);
+	if (trailerJsonEnd === -1 || promptStart === -1) {
 		return undefined;
 	}
 	const trailingText = normalized.slice(trailerJsonEnd + REVIEW_TRAILER_SUFFIX.length);
