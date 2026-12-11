@@ -34,7 +34,6 @@ export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 const REVIEW_PROMPT_START = "Lumiere review comments. Answer each thread below with:\n";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
-/** After the trailer, only a host envelope closer such as `</hc>` may follow. */
 const REVIEW_TRAILING_TEXT_PATTERN = /^(?:<\/[\w-]+>)?\s*$/;
 const OPENING_FENCE_PATTERN = /^(`{3,})$/;
 const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
@@ -244,7 +243,8 @@ export function formatNaturalReviewMarkdown(
  * from its opening line to its versioned `<!-- lumiere:v1 {"repo":"..."} -->` trailer.
  * Text around that span is preserved, so a typed draft or a host envelope such as
  * `<hc from="t1">...</hc>` neither hides the prompt nor gets dropped.
- * Returns `undefined` for any normal user message.
+ * Returns `undefined` for any normal user message, including one where more than a host
+ * envelope closer such as `</hc>` follows the trailer.
  */
 export function parseLumiereReviewPrompt(
 	text: string,
