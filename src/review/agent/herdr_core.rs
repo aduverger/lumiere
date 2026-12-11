@@ -64,6 +64,9 @@ impl HcTransport for HcCli {
     fn send_text(&self, target: &str, message: &str) -> Result<(), String> {
         let mut command = Command::new("hc");
         command.args(["send", "--json", "--", target, message]);
+        // With a sender terminal id, `hc` wraps the text in `<hc from="tN">...</hc>`, which
+        // corrupts the review prompt contract parsed by the Pi extension.
+        command.env_remove("HC_TERMINAL_ID");
         run_cli_text(&mut command, "hc", None, "hc send failed").map(|_| ())
     }
 }
