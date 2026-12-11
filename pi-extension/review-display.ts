@@ -34,6 +34,8 @@ export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 const REVIEW_PROMPT_START = "Lumiere review comments. Answer each thread below with:\n";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
+/** After the trailer, only a host envelope closer such as `</hc>` may follow. */
+const REVIEW_TRAILING_TEXT_PATTERN = /^(?:<\/[\w-]+>)?\s*$/;
 const OPENING_FENCE_PATTERN = /^(`{3,})$/;
 const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
 const REPO_HEADER_PATTERN = /^# Repository: (.+?) \((.+)\)$/;
@@ -52,6 +54,8 @@ interface ParsedThreadMeta {
 interface LumiereReviewDetails {
 	rawContent: string;
 	naturalMarkdown: string;
+	/** Text the user typed ahead of the review; stays visible when reviews are hidden. */
+	draft?: string;
 	repoPath?: string;
 	threads: ParsedThreadMeta[];
 }
@@ -260,7 +264,7 @@ export function parseLumiereReviewPrompt(
 		return undefined;
 	}
 	const trailingText = normalized.slice(trailerJsonEnd + REVIEW_TRAILER_SUFFIX.length);
-	if (trailingText.includes("\n\n")) {
+	if (!REVIEW_TRAILING_TEXT_PATTERN.test(trailingText)) {
 		return undefined;
 	}
 
@@ -466,21 +470,25 @@ abstract class CachedModeComponent implements Component {
 
 class LumiereReviewMessageComponent extends CachedModeComponent {
 	private readonly naturalMarkdown: string;
+	private readonly draft: string;
 	private readonly rawContent: string;
 	private readonly outputPad: number;
 	private readonly theme: Theme;
 	private naturalMarkdownComponent: Markdown | undefined;
+	private draftComponent: Markdown | undefined;
 	private rawBoxComponent: Box | undefined;
 
 	constructor(
 		getMode: () => LumiereDisplayMode,
 		naturalMarkdown: string,
+		draft: string,
 		rawContent: string,
 		outputPad: number,
 		theme: Theme,
 	) {
 		super(getMode);
 		this.naturalMarkdown = naturalMarkdown;
+		this.draft = draft;
 		this.rawContent = rawContent;
 		this.outputPad = outputPad;
 		this.theme = theme;
@@ -489,28 +497,37 @@ class LumiereReviewMessageComponent extends CachedModeComponent {
 	invalidate(): void {
 		super.invalidate();
 		this.naturalMarkdownComponent = undefined;
+		this.draftComponent = undefined;
 		this.rawBoxComponent = undefined;
+	}
+
+	private userMarkdown(markdown: string): Markdown {
+		return new Markdown(
+			markdown,
+			this.outputPad,
+			1,
+			getMarkdownTheme(),
+			{
+				color: (content) => this.theme.fg("userMessageText", content),
+				bgColor: (content) => this.theme.bg("userMessageBg", content),
+			},
+			{
+				preserveOrderedListMarkers: true,
+				preserveBackslashEscapes: true,
+			},
+		);
 	}
 
 	protected renderUncached(width: number, mode: LumiereDisplayMode): readonly string[] {
 		if (mode === "off") {
-			return [];
+			if (!this.draft) {
+				return [];
+			}
+			this.draftComponent ??= this.userMarkdown(this.draft);
+			return this.draftComponent.render(width);
 		}
 		if (mode === "natural") {
-			this.naturalMarkdownComponent ??= new Markdown(
-				this.naturalMarkdown,
-				this.outputPad,
-				1,
-				getMarkdownTheme(),
-				{
-					color: (content) => this.theme.fg("userMessageText", content),
-					bgColor: (content) => this.theme.bg("userMessageBg", content),
-				},
-				{
-					preserveOrderedListMarkers: true,
-					preserveBackslashEscapes: true,
-				},
-			);
+			this.naturalMarkdownComponent ??= this.userMarkdown(this.naturalMarkdown);
 			return this.naturalMarkdownComponent.render(width);
 		}
 		if (!this.rawBoxComponent) {
@@ -809,6 +826,7 @@ export function registerLumiereReviewDisplay(
 		const details: LumiereReviewDetails = {
 			rawContent: llmText,
 			naturalMarkdown: parsed.naturalMarkdown,
+			draft: parsed.leadingText.trim(),
 			repoPath: parsed.repoPath,
 			threads: parsed.threads,
 		};
@@ -836,6 +854,7 @@ export function registerLumiereReviewDisplay(
 			return new LumiereReviewMessageComponent(
 				() => displayMode,
 				naturalMarkdown,
+				message.details?.draft ?? "",
 				rawContent,
 				options.outputPad,
 				theme,
