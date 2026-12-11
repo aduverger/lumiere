@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate Ghostty-style light and dark SVG benchmark charts from bench/results/*.json."""
+"""Generate Ghostty-style light and dark SVG benchmark charts from benches/tui/results/*.json."""
 
 import argparse
 import html
@@ -8,7 +8,7 @@ import statistics
 from pathlib import Path
 
 RESULTS = Path(__file__).resolve().parent / "results"
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path(__file__).resolve().parents[2]
 ASSET_DIRS = [ROOT / "assets"]
 
 SERIES = [
@@ -237,7 +237,7 @@ def render_svg(data, theme_name):
 
     parts.append(
         f'  <text x="28" y="{footer_y}" class="footer" fill="{c["axis"]}">'
-        f'140×40 PTY · median of 5 runs · Linux aarch64 (2 vCPU) · Data from bench/bench.py</text>'
+        f'140×40 PTY · median of 5 runs · Linux aarch64 (2 vCPU) · Data from benches/tui/bench.py</text>'
     )
     parts.append("</svg>\n")
     return "\n".join(parts)

@@ -3,10 +3,10 @@
 Measures how fast Lumiere starts and responds, so you can compare performance before and after a change.
 
 ```bash
-python3 bench/bench.py run before                      # the lumiere on PATH
-python3 bench/bench.py run after --bin target/release/lumiere
-python3 bench/bench.py compare before after
-python3 bench/bench.py ab --base-bin /path/to/base --pr-bin target/release/lumiere --fail-on-regression
+python3 benches/tui/bench.py run before                      # the lumiere on PATH
+python3 benches/tui/bench.py run after --bin target/release/lumiere
+python3 benches/tui/bench.py compare before after
+python3 benches/tui/bench.py ab --base-bin /path/to/base --pr-bin target/release/lumiere --fail-on-regression
 ```
 
 For deterministic instruction-count microbenchmarks (diffing, highlighting, and Ratatui frame rendering via Valgrind/Callgrind), see `benches/core.rs` (`cargo bench --bench core` with `valgrind` and `gungraun-runner` installed). Both suites run on pull requests in `.github/workflows/bench.yml`.
@@ -48,24 +48,24 @@ Lumiere gathers file changes for 500 ms before reloading, so `file change to scr
 
 - Files are in the disk cache. A cold run right after a reboot is not measured.
 - When run inside a supported terminal or multiplexer, startup includes background agent discovery.
-- Results are saved in `bench/results/` (gitignored). Compare runs on the same machine, not across different hardware.
+- Results are saved in `benches/tui/results/` (gitignored). Compare runs on the same machine, not across different hardware.
 
 ## Benchmarking other tools
 
 Built-in `--tool` presets exist for `lumiere`, `plannotator-tui`, `hunk`, and `lumen`, and `compare` accepts two or more saved labels:
 
 ```bash
-python3 bench/bench.py run lumiere --tool lumiere --bin target/release/lumiere
-python3 bench/bench.py run plannotator --tool plannotator-tui
-python3 bench/bench.py run hunk --tool hunk
-python3 bench/bench.py run lumen --tool lumen
-python3 bench/bench.py compare lumiere plannotator hunk lumen
+python3 benches/tui/bench.py run lumiere --tool lumiere --bin target/release/lumiere
+python3 benches/tui/bench.py run plannotator --tool plannotator-tui
+python3 benches/tui/bench.py run hunk --tool hunk
+python3 benches/tui/bench.py run lumen --tool lumen
+python3 benches/tui/bench.py compare lumiere plannotator hunk lumen
 ```
 
 To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts from saved results:
 
 ```bash
-python3 bench/chart.py --lumiere lumiere --hunk hunk --plannotator-tui plannotator --lumen lumen
+python3 benches/tui/chart.py --lumiere lumiere --hunk hunk --plannotator-tui plannotator --lumen lumen
 ```
 
 ## Measured results
