@@ -12,7 +12,7 @@ keywords = ["cli", "terminal", "git", "diff", "review"]
 categories = ["command-line-interface", "command-line-utilities"]
 exclude = [
   "assets/",
-  "bench/",
+  "benches/tui/",
   "pi-extension/",
   "plan-*.md",
   "flake.nix",

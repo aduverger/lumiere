@@ -139,5 +139,5 @@
   <text x="776.6" y="849.5" class="val" fill="#cdc9bd">212 MB<tspan dx="5" fill="#90969f" font-weight="400">(17.5×)</tspan></text>
   <rect x="205" y="856" width="109.7" height="12" rx="2.5" fill="#686e78" fill-opacity="0.85"/>
   <text x="321.7" y="865.5" class="val" fill="#cdc9bd">41.1 MB<tspan dx="5" fill="#90969f" font-weight="400">(3.4×)</tspan></text>
-  <text x="28" y="918" class="footer" fill="#90969f">140×40 PTY · median of 5 runs · Linux aarch64 (2 vCPU) · Data from bench/bench.py</text>
+  <text x="28" y="918" class="footer" fill="#90969f">140×40 PTY · median of 5 runs · Linux aarch64 (2 vCPU) · Data from benches/tui/bench.py</text>
 </svg>

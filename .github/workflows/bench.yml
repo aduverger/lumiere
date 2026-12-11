@@ -221,7 +221,7 @@ jobs:
               exit "$BASE_BUILD"
             fi
 
-            python3 bench/bench.py ab \
+            python3 benches/tui/bench.py ab \
               --base-bin /tmp/lumiere-base \
               --pr-bin /tmp/lumiere-pr \
               --base-label base \
@@ -238,7 +238,7 @@ jobs:
             } > /tmp/tui-bench.md
           else
             cargo build --locked --release --bin lumiere || exit $?
-            python3 bench/bench.py run main --bin target/release/lumiere --runs 5 | tee /tmp/tui-main.txt
+            python3 benches/tui/bench.py run main --bin target/release/lumiere --runs 5 | tee /tmp/tui-main.txt
             STATUS=${PIPESTATUS[0]}
             {
               echo "### TUI End-to-End Benchmarks (\`main\`, median of 5)"
@@ -257,7 +257,7 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: tui-bench-results
-          path: bench/results/*.json
+          path: benches/tui/results/*.json
           if-no-files-found: ignore
 
       - name: Comment on PR
