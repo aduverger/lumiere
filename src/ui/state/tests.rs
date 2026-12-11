@@ -374,9 +374,10 @@ fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
     );
     assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
     state.sidebar_selected = 2;
-    state.sidebar_scroll = 2;
+    state.sidebar_scroll = 1;
 
-    // A file added above shifts every row: the cursor follows its item, not its index.
+    // A file added above shifts every row: the cursor follows its item and stays on the
+    // same screen row.
     state.reload(
         vec![
             make_file_diff("a.rs"),
@@ -395,6 +396,19 @@ fn test_reload_keeps_sidebar_cursor_on_its_item_until_the_item_is_gone() {
 
     state.reload(vec![make_file_diff("a.rs"), make_file_diff("b.rs")], None);
     assert_eq!(selected_path(&state).as_deref(), Some("b.rs"));
+
+    // A file replaced by a directory of the same name yields two rows with one path.
+    let file_and_same_named_dir = || {
+        vec![
+            make_file_diff("config"),
+            make_file_diff("config/settings.toml"),
+        ]
+    };
+    state.reload(file_and_same_named_dir(), None);
+    let directory_row = state.sidebar_visible_index_for_dir("config").unwrap();
+    state.sidebar_selected = directory_row;
+    state.reload(file_and_same_named_dir(), None);
+    assert_eq!(state.sidebar_selected, directory_row);
 }
 
 fn python_file_diff(filename: &str, old_content: &str) -> FileDiff {

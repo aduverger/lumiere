@@ -344,14 +344,14 @@ impl AppState {
 
     fn finish_reload(&mut self, next_file: usize, old_scroll: u16, old_h_scroll: u16) {
         let selected_item = self.sidebar_item_at_visible(self.sidebar_selected).cloned();
-        let old_sidebar_scroll = self.sidebar_scroll;
+        let cursor_screen_row = self.sidebar_selected.saturating_sub(self.sidebar_scroll);
         self.current_file = next_file;
         self.sidebar_items = build_file_tree(&self.session.file_diffs);
         self.rebuild_sidebar_visible();
         if let Some(item) = &selected_item {
             self.select_sidebar_item(item);
         }
-        self.sidebar_scroll = old_sidebar_scroll.min(self.sidebar_selected);
+        self.sidebar_scroll = self.sidebar_selected.saturating_sub(cursor_screen_row);
         if self.line_select.is_some() {
             self.clear_selection();
         }

@@ -350,10 +350,11 @@ impl AppState {
     }
 
     pub(super) fn select_sidebar_item(&mut self, item: &SidebarItem) {
-        let restored = self
-            .sidebar_visible
-            .iter()
-            .position(|idx| self.sidebar_items[*idx].path() == item.path());
+        let restored = self.sidebar_visible.iter().position(|idx| {
+            let candidate = &self.sidebar_items[*idx];
+            candidate.path() == item.path()
+                && std::mem::discriminant(candidate) == std::mem::discriminant(item)
+        });
         if let Some(idx) = restored {
             self.sidebar_selected = idx;
         }
