@@ -65,10 +65,10 @@ python3 benches/tui/bench.py run lumen --tool lumen
 python3 benches/tui/bench.py compare lumiere codiff revdiff plannotator diffnav hunk lumen
 ```
 
-To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `stdin_command` / `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts from saved results:
+To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `stdin_command` / `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts (plotting the 5 primary code-review TUIs) from saved results:
 
 ```bash
-python3 benches/tui/chart.py --lumiere lumiere --codiff codiff --revdiff revdiff --plannotator-tui plannotator --diffnav diffnav --hunk hunk --lumen lumen
+python3 benches/tui/chart.py --lumiere lumiere --codiff codiff --revdiff revdiff --plannotator-tui plannotator --hunk hunk
 ```
 
 ## Measured results

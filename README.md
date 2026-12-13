@@ -87,38 +87,38 @@ Inside the viewer: press `[` / `]` to jump between hunks, `i` to comment, `Enter
 
 ## Comparison
 
-How Lumiere compares to other interactive terminal code-review tools on features and measured performance. See [lumiere.computer](https://lumiere.computer) and [benches/tui/README.md](benches/tui/README.md) for `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics.
+How Lumiere compares to other interactive terminal code-review tools on features and measured performance. See [lumiere.computer](https://lumiere.computer) and [benches/tui/README.md](benches/tui/README.md) for `diffnav`, `lumen`, `difftastic`, `delta`, `diff-so-fancy`, GNU `diff`, methodology, and complete metrics.
 
 ### Features
 
-| Capability | **Lumiere** | [codiff](https://github.com/nkzw-tech/codiff) | [revdiff](https://github.com/umputun/revdiff) | [plannotator-tui](https://github.com/plannotator/plannotator-tui) | [diffnav](https://github.com/dlvhdr/diffnav) | [hunk](https://github.com/modem-dev/hunk) | [lumen](https://github.com/jnsahaj/lumen) |
-| --- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Live two-way agent threads in TUI | ✅ | Ask¹ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Multi-repo workspace review | ✅ | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
-| Inline review comments / notes | ✅ | ✅ | ✅ | ✅ | ❌ | ✅ | ✅ |
-| GitHub PR review | ✅ | ✅ | Via stdin | ✅ | ✅ | ✅ | ✅ |
-| Watch mode (live auto-reload) | ✅ | ❌² | ❌ | ❌ | ✅ | ✅ | ✅ |
-| Git & Jujutsu (`jj`) support | ✅ | Git only | ✅³ | Git only | Via stdin⁴ | ✅³ | ✅ |
-| Hunks-only & full-file toggle | ✅ | ❌ | ✅ | ✅ | ❌ | ✅ | ❌ |
-| Split & unified / auto layouts | Side-by-side⁵ | ✅ | Unified | ✅ | ✅ | ✅ | Side-by-side |
-| Git pager / stdin patch mode | ❌ | ❌ | ✅ | ❌ | ✅ | ✅ | ❌ |
-| Markdown / plan review & gate | ❌ | App only | ✅ | ✅ | ❌ | ❌ | ❌ |
+| Capability | **Lumiere** | [codiff](https://github.com/nkzw-tech/codiff) | [revdiff](https://github.com/umputun/revdiff) | [plannotator-tui](https://github.com/plannotator/plannotator-tui) | [hunk](https://github.com/modem-dev/hunk) |
+| --- | :---: | :---: | :---: | :---: | :---: |
+| Live two-way agent threads in TUI | ✅ | Ask¹ | ❌ | ❌ | ❌ |
+| Multi-repo workspace review | ✅ | ❌ | ❌ | ❌ | ❌ |
+| Inline review comments / notes | ✅ | ✅ | ✅ | ✅ | ✅ |
+| GitHub PR review | ✅ | ✅ | Via stdin | ✅ | ✅ |
+| Watch mode (live auto-reload) | ✅ | ❌² | ❌ | ❌ | ✅ |
+| Git & Jujutsu (`jj`) support | ✅ | Git only | ✅³ | Git only | ✅³ |
+| Hunks-only & full-file toggle | ✅ | ❌ | ✅ | ✅ | ✅ |
+| Split & unified / auto layouts | Side-by-side⁴ | ✅ | Unified | ✅ | ✅ |
+| Git pager / stdin patch mode | ❌ | ❌ | ✅ | ❌ | ✅ |
+| Markdown / plan review & gate | ❌ | App only | ✅ | ✅ | ❌ |
 
-<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`). ⁴ `diffnav` reads any unified diff on stdin (and runs `git diff` in `--watch` mode). ⁵ Lumiere renders side-by-side and lets you focus one panel (`0` old, `-` new, `=` both).</sup>
+<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`). ⁴ Lumiere renders side-by-side and lets you focus one panel (`0` old, `-` new, `=` both).</sup>
 
 ### Performance
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`benches/tui/bench.py`](benches/tui/bench.py) (`lumiere 0.3.1`, `codiff 1.23.1` TUI, `revdiff 1.15.0`, `plannotator-tui 0.23.0`, `diffnav 0.14.0` with `delta 0.23.0`, `hunk 0.25.0`, `lumen 2.32.0`):
+Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`benches/tui/bench.py`](benches/tui/bench.py) (`lumiere 0.3.1`, `codiff 1.23.1` TUI, `revdiff 1.15.0`, `plannotator-tui 0.23.0`, `hunk 0.25.0`):
 
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/benchmarks-dark.svg" />
     <source media="(prefers-color-scheme: light)" srcset="assets/benchmarks-light.svg" />
-    <img src="assets/benchmarks-light.svg" width="840" alt="Lumiere benchmark comparison chart against codiff, revdiff, plannotator-tui, diffnav, hunk, and lumen" />
+    <img src="assets/benchmarks-light.svg" width="840" alt="Lumiere benchmark comparison chart against codiff, revdiff, plannotator-tui, and hunk" />
   </picture>
 </p>
 
-<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>135.5 ms</strong> (40.7× faster than lumen, 193.9× faster than revdiff, skipped by hunk), and toggles full-file view in <strong>93.3 ms</strong> (patch-hunks only in codiff, diffnav, and plannotator-tui). See the full 21-metric breakdown and reproduction steps in <a href="benches/tui/README.md#measured-results">benches/tui/README.md</a>.</sub>
+<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>135.5 ms</strong> (193.9× faster than revdiff, skipped by hunk), and toggles full-file view in <strong>93.3 ms</strong> (patch-hunks only in codiff and plannotator-tui). See the full 21-metric breakdown (including <code>diffnav</code> and <code>lumen</code>) and reproduction steps in <a href="benches/tui/README.md#measured-results">benches/tui/README.md</a>.</sub>
 
 ---
 

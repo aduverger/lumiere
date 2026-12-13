@@ -16,9 +16,7 @@ SERIES = [
     ("codiff", "codiff (1.23.1)"),
     ("revdiff", "revdiff (1.15.0)"),
     ("plannotator-tui", "plannotator-tui (0.23.0)"),
-    ("diffnav", "diffnav (0.14.0)"),
     ("hunk", "hunk (0.25.0)"),
-    ("lumen", "lumen (2.32.0)"),
 ]
 
 THEMES = {
@@ -38,9 +36,7 @@ THEMES = {
             "codiff": ("#0f7b8a", "0.78"),
             "revdiff": ("#c05621", "0.78"),
             "plannotator-tui": ("#7546c7", "0.75"),
-            "diffnav": ("#2b6cb0", "0.78"),
             "hunk": ("#2e7239", "0.75"),
-            "lumen": ("#707375", "0.72"),
         },
     },
     "dark": {
@@ -59,9 +55,7 @@ THEMES = {
             "codiff": ("#5cc8d7", "0.80"),
             "revdiff": ("#ed8956", "0.80"),
             "plannotator-tui": ("#cfa8fa", "0.78"),
-            "diffnav": ("#63a4e8", "0.80"),
             "hunk": ("#82b886", "0.78"),
-            "lumen": ("#686e78", "0.85"),
         },
     },
 }
@@ -130,17 +124,17 @@ def render_svg(data, theme_name):
     right = 135
     plot_w = width - left - right
 
-    bar_h = 10
-    bar_gap = 3
+    bar_h = 11
+    bar_gap = 4
     group_h = len(SERIES) * bar_h + (len(SERIES) - 1) * bar_gap
     row_pitch = group_h + 18
 
-    # Compute legend layout with wrapping across rows
+    # Compute legend layout with wrapping across rows if needed
     legend_items = []
     lx = 28
     ly = 62
     for tool_id, display in SERIES:
-        item_w = 24 + int(len(display) * 7.6) + 20
+        item_w = 24 + int(len(display) * 7.4) + 16
         if lx > 28 and lx + item_w > width - 28:
             lx = 28
             ly += 20
@@ -249,7 +243,7 @@ def render_svg(data, theme_name):
                     if mult >= 1.2:
                         ratio_suffix = f'<tspan dx="5" fill="{c["muted"]}" font-weight="400">({mult:.1f}×)</tspan>'
                 parts.append(
-                    f'  <text x="{left + bw + 7:.1f}" y="{by + 8.5:.1f}" class="{vcls}" '
+                    f'  <text x="{left + bw + 7:.1f}" y="{by + 9.0:.1f}" class="{vcls}" '
                     f'fill="{vcol}">{fmt_raw(v, unit)}{ratio_suffix}</text>'
                 )
 
@@ -267,9 +261,7 @@ def main():
     parser.add_argument("--codiff", default="cmp-all-codiff")
     parser.add_argument("--revdiff", default="cmp-all-revdiff")
     parser.add_argument("--plannotator-tui", dest="plannotator_tui", default="cmp-all-plannotator-tui")
-    parser.add_argument("--diffnav", default="cmp-all-diffnav")
     parser.add_argument("--hunk", default="cmp-all-hunk")
-    parser.add_argument("--lumen", default="cmp-all-lumen")
     args = parser.parse_args()
 
     data = load_medians(
@@ -278,9 +270,7 @@ def main():
             "codiff": args.codiff,
             "revdiff": args.revdiff,
             "plannotator-tui": args.plannotator_tui,
-            "diffnav": args.diffnav,
             "hunk": args.hunk,
-            "lumen": args.lumen,
         }
     )
     for theme in ("light", "dark"):
