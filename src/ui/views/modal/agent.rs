@@ -336,15 +336,10 @@ impl AgentPickerState {
             }
             KeyCode::Char('f') if ctrl => {
                 let target = self.selected_session_target().cloned()?;
-                if target.session_info().is_some_and(|info| info.is_new) {
-                    return Some(ModalResult::AgentSelect {
-                        target: Some(target),
-                        force_new_fork: false,
-                    });
-                }
+                let force_new_fork = !target.session_info().is_some_and(|info| info.is_new);
                 Some(ModalResult::AgentSelect {
                     target: Some(target),
-                    force_new_fork: true,
+                    force_new_fork,
                 })
             }
             KeyCode::Char('y') if ctrl => {

@@ -844,7 +844,8 @@ pub struct AgentLink {
     review_path: PathBuf,
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
-    pending_attach_id: Option<String>,
+    attach_generation: u64,
+    pending_attach_generation: Option<u64>,
     searched: bool,
     user_selected: bool,
     refreshed_at: Instant,
@@ -879,7 +880,8 @@ impl AgentLink {
             review_path,
             headless_permissions,
             explicit_target_hint,
-            pending_attach_id: None,
+            attach_generation: 0,
+            pending_attach_generation: None,
             searched: false,
             user_selected: false,
             refreshed_at: Instant::now(),
@@ -1034,9 +1036,11 @@ impl AgentLink {
         {
             return;
         }
-        if let Some(prev) = &self.target {
-            if prev.is_session() {
-                self.request_detach(prev.id.clone());
+        if self.pending_attach_generation.is_none() {
+            if let Some(prev) = &self.target {
+                if prev.is_session() {
+                    self.request_detach(prev.id.clone());
+                }
             }
         }
         match target {
@@ -1044,7 +1048,7 @@ impl AgentLink {
                 self.begin_session_attach(next, force_new_fork);
             }
             other => {
-                self.pending_attach_id = None;
+                self.pending_attach_generation = None;
                 self.target = other;
             }
         }
@@ -1057,11 +1061,14 @@ impl AgentLink {
 
     fn begin_session_attach(&mut self, mut target: AgentTarget, force_new_fork: bool) {
         let id = target.id.clone();
+        self.attach_generation = self.attach_generation.wrapping_add(1);
+        let generation = self.attach_generation;
         target.status.state = AgentState::Starting;
-        self.pending_attach_id = Some(id.clone());
+        self.pending_attach_generation = Some(generation);
         self.target = Some(target);
         if let Some(worker) = &self.worker {
             worker.request(AgentRequest::AttachSession {
+                generation,
                 id,
                 scope: self.scope.clone(),
                 force_new_fork,
@@ -1069,7 +1076,7 @@ impl AgentLink {
         } else {
             let result = self.host.attach_agent(&id, &self.scope, force_new_fork);
             let mut unused = AgentPollUpdate::default();
-            self.apply_session_attached(&id, result, &mut unused);
+            self.apply_session_attached(generation, result, &mut unused);
         }
     }
 
@@ -1083,17 +1090,17 @@ impl AgentLink {
 
     fn apply_session_attached(
         &mut self,
-        requested_id: &str,
+        generation: u64,
         result: Result<Option<AgentTarget>, String>,
         update: &mut AgentPollUpdate,
     ) {
-        if self.pending_attach_id.as_deref() != Some(requested_id) {
+        if self.pending_attach_generation != Some(generation) {
             if let Ok(Some(stale)) = result {
                 self.request_detach(stale.id);
             }
             return;
         }
-        self.pending_attach_id = None;
+        self.pending_attach_generation = None;
         self.refreshed_at = Instant::now();
         update.status_changed = true;
         match result {
@@ -1150,7 +1157,7 @@ impl AgentLink {
                 }
                 AgentResponse::Refreshed { id, status } => {
                     self.refreshes_in_flight = self.refreshes_in_flight.saturating_sub(1);
-                    if self.pending_attach_id.is_none() && self.apply_refresh(&id, status) {
+                    if self.pending_attach_generation.is_none() && self.apply_refresh(&id, status) {
                         update.status_changed = true;
                     }
                 }
@@ -1158,17 +1165,14 @@ impl AgentLink {
                     self.apply_candidates(candidates);
                     update.candidates_changed = true;
                 }
-                AgentResponse::SessionAttached {
-                    requested_id,
-                    result,
-                } => {
-                    self.apply_session_attached(&requested_id, result, &mut update);
+                AgentResponse::SessionAttached { generation, result } => {
+                    self.apply_session_attached(generation, result, &mut update);
                 }
             }
         }
 
         if self.searched
-            && self.pending_attach_id.is_none()
+            && self.pending_attach_generation.is_none()
             && self.refreshes_in_flight == 0
             && self.refreshed_at.elapsed() > REFRESH_INTERVAL
         {
@@ -1178,7 +1182,7 @@ impl AgentLink {
     }
 
     fn schedule_refresh(&mut self) {
-        if self.pending_attach_id.is_some() {
+        if self.pending_attach_generation.is_some() {
             return;
         }
         if let Some(id) = self.attached_id().map(str::to_string) {
@@ -1191,7 +1195,7 @@ impl AgentLink {
     }
 
     fn refresh(&mut self) {
-        if self.pending_attach_id.is_some() {
+        if self.pending_attach_generation.is_some() {
             return;
         }
         let Some(id) = self.target.as_ref().map(|target| target.id.clone()) else {
@@ -1236,7 +1240,7 @@ impl AgentLink {
         else {
             return Err("no agent attached".to_string());
         };
-        if self.pending_attach_id.is_some() {
+        if self.pending_attach_generation.is_some() {
             return Err(format!("{agent} is still starting"));
         }
         self.refresh();
@@ -1280,6 +1284,7 @@ enum AgentRequest {
         scope: ReviewScope,
     },
     AttachSession {
+        generation: u64,
         id: String,
         scope: ReviewScope,
         force_new_fork: bool,
@@ -1297,7 +1302,7 @@ enum AgentResponse {
     },
     Candidates(Vec<AgentTarget>),
     SessionAttached {
-        requested_id: String,
+        generation: u64,
         result: Result<Option<AgentTarget>, String>,
     },
 }
@@ -1353,15 +1358,13 @@ fn handle_worker_request(host: &dyn AgentHost, request: AgentRequest) -> Option<
             Some(AgentResponse::Candidates(host.list_agents(&scope)))
         }
         AgentRequest::AttachSession {
+            generation,
             id,
             scope,
             force_new_fork,
         } => {
             let result = host.attach_agent(&id, &scope, force_new_fork);
-            Some(AgentResponse::SessionAttached {
-                requested_id: id,
-                result,
-            })
+            Some(AgentResponse::SessionAttached { generation, result })
         }
         AgentRequest::DetachSession { id } => {
             host.detach_agent(&id);
