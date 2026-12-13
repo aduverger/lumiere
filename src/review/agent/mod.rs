@@ -1043,20 +1043,23 @@ impl AgentLink {
         {
             return;
         }
-        if self.pending_attach_generation.is_none() {
-            if let Some(prev) = &self.target {
-                if prev.is_session() {
-                    self.request_detach(prev.id.clone());
-                }
-            }
-        }
+        let had_session = self.target.as_ref().is_some_and(AgentTarget::is_session)
+            || self.pending_attach_generation.is_some();
         match target {
             Some(next) if next.is_session() => {
+                if self.worker.is_none() && had_session {
+                    if let Some(prev) = &self.target {
+                        self.host.detach_agent(&prev.id);
+                    }
+                }
                 self.begin_session_attach(next, force_new_fork);
             }
             other => {
                 self.selection_generation.fetch_add(1, Ordering::SeqCst);
                 self.pending_attach_generation = None;
+                if had_session {
+                    self.request_detach_active();
+                }
                 self.target = other;
             }
         }
@@ -1087,11 +1090,13 @@ impl AgentLink {
         }
     }
 
-    fn request_detach(&self, id: String) {
+    fn request_detach_active(&self) {
         if let Some(worker) = &self.worker {
-            worker.request(AgentRequest::DetachSession { id });
-        } else {
-            self.host.detach_agent(&id);
+            worker.request(AgentRequest::DetachActive);
+        } else if let Some(prev) = &self.target {
+            if prev.is_session() {
+                self.host.detach_agent(&prev.id);
+            }
         }
     }
 
@@ -1293,9 +1298,7 @@ enum AgentRequest {
         scope: ReviewScope,
         force_new_fork: bool,
     },
-    DetachSession {
-        id: String,
-    },
+    DetachActive,
 }
 
 enum AgentResponse {
@@ -1324,10 +1327,14 @@ impl AgentWorker {
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
         thread::spawn(move || {
+            let mut active_session: Option<String> = None;
             while let Ok(request) = req_rx.recv() {
-                let Some(response) =
-                    handle_worker_request(host.as_ref(), &selection_generation, request)
-                else {
+                let Some(response) = handle_worker_request(
+                    host.as_ref(),
+                    &selection_generation,
+                    &mut active_session,
+                    request,
+                ) else {
                     continue;
                 };
                 if res_tx.send(response).is_err() {
@@ -1354,6 +1361,7 @@ impl AgentWorker {
 fn handle_worker_request(
     host: &dyn AgentHost,
     selection_generation: &AtomicU64,
+    active_session: &mut Option<String>,
     request: AgentRequest,
 ) -> Option<AgentResponse> {
     match request {
@@ -1376,6 +1384,9 @@ fn handle_worker_request(
             if selection_generation.load(Ordering::SeqCst) != generation {
                 return None;
             }
+            if let Some(prev_id) = active_session.take() {
+                host.detach_agent(&prev_id);
+            }
             let result = host.attach_agent(&id, &scope, force_new_fork);
             if selection_generation.load(Ordering::SeqCst) != generation {
                 if let Ok(Some(stale)) = result {
@@ -1383,10 +1394,15 @@ fn handle_worker_request(
                 }
                 return None;
             }
+            if let Ok(Some(active)) = &result {
+                *active_session = Some(active.id.clone());
+            }
             Some(AgentResponse::SessionAttached { generation, result })
         }
-        AgentRequest::DetachSession { id } => {
-            host.detach_agent(&id);
+        AgentRequest::DetachActive => {
+            if let Some(prev_id) = active_session.take() {
+                host.detach_agent(&prev_id);
+            }
             None
         }
     }

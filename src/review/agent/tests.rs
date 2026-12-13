@@ -1112,31 +1112,79 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         HeadlessPermissions::Auto,
     );
     poll_link_until(&mut explicit, |l, _| l.attached_id() == Some("pi:s1-fork"));
+}
+
+#[test]
+fn test_agent_link_detaches_superseded_and_pre_poll_headless_attaches() {
+    let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
+    let pi = FakeHeadlessHost::new(
+        "pi",
+        vec![make_session_target(
+            "s1",
+            "pi",
+            "Refactor auth",
+            "/work",
+            ForkStatus::ResumableFork,
+            None,
+        )],
+    );
+    let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
+        "pi",
+        Box::new(SharedHost(pi.clone())),
+    )]));
+    let mut link = AgentLink::connect(
+        host,
+        scope,
+        PathBuf::from("/work"),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
+    let session = link.known_candidates()[0].clone();
 
     // Gen-1 attach superseded mid-spawn by None + gen-2 of the same fork detaches gen 1
     // synchronously on the worker before gen 2 attaches (never killing gen 2 afterwards).
-    explicit.select_target(None, false);
-    explicit.request_candidates();
-    poll_link_until(&mut explicit, |_, u| u.candidates_changed);
-    pi.events.lock().unwrap().clear();
-
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *pi.attach_gate.lock().unwrap() = Some((entered_tx, release_rx));
-    explicit.select_target(Some(session.clone()), false);
+    link.select_target(Some(session.clone()), false);
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    explicit.select_target(None, false);
-    explicit.select_target(Some(session), false);
+    link.select_target(None, false);
+    link.select_target(Some(session.clone()), false);
     let _ = release_tx.send(());
 
-    poll_link_until(&mut explicit, |l, u| {
+    poll_link_until(&mut link, |l, u| {
         u.notice.is_some() && l.attached_id() == Some("pi:s1-fork")
     });
-    explicit.request_candidates();
-    poll_link_until(&mut explicit, |_, u| u.candidates_changed);
+    link.request_candidates();
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
     assert_eq!(
         pi.events.lock().unwrap().as_slice(),
         &["attach:s1-fork", "detach:s1-fork", "attach:s1-fork"]
     );
-    assert_eq!(explicit.attached_id(), Some("pi:s1-fork"));
+    assert_eq!(link.attached_id(), Some("pi:s1-fork"));
+
+    // Post-spawn/pre-poll detach: if attach_agent completes and queues SessionAttached
+    // before the UI selects None prior to poll(), DetachActive still detaches the spawned fork.
+    link.select_target(None, false);
+    link.request_candidates();
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
+    pi.events.lock().unwrap().clear();
+
+    link.select_target(Some(session), false);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if pi.events.lock().unwrap().as_slice() == ["attach:s1-fork"] {
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    link.select_target(None, false);
+    link.request_candidates();
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
+    assert!(!link.is_attached());
+    assert_eq!(
+        pi.events.lock().unwrap().as_slice(),
+        &["attach:s1-fork", "detach:s1-fork"]
+    );
 }
