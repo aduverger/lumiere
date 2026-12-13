@@ -8,6 +8,7 @@ use crate::ui::state::AppState;
 use crate::ui::text::count_of;
 use crate::ui::views::{
     CompareModalInput, ConfirmAction, FilePickerItem, Modal, ModalContent, ModalResult, PickerKind,
+    QuitPickerMode,
 };
 use crate::ui::{App, LoopAction};
 
@@ -37,19 +38,21 @@ impl App<'_> {
             PickerKind::Repository => {
                 self.switch_workspace_repository(selected_index, term_size);
             }
-            PickerKind::Quit => match selected_index {
-                0 if self.agent.is_attached_session() => return LoopAction::Quit,
-                0 if self.agent.is_attached() => match self.send_queued(None) {
+            PickerKind::Quit(mode) => match (mode, selected_index) {
+                (QuitPickerMode::KeepOnly, 0) => return LoopAction::Quit,
+                (QuitPickerMode::SendToAgent, 0) => match self.send_queued(None) {
                     Ok(_) => return LoopAction::Quit,
                     Err(error) => {
                         self.active_modal = Some(Modal::info("Not sent", error));
                     }
                 },
-                0 => {
+                (QuitPickerMode::ExportStdout, 0) => {
                     self.send_annotations_on_exit = true;
                     return LoopAction::Quit;
                 }
-                1 if !self.agent.is_attached_session() => return LoopAction::Quit,
+                (QuitPickerMode::SendToAgent | QuitPickerMode::ExportStdout, 1) => {
+                    return LoopAction::Quit;
+                }
                 _ => {}
             },
         }
@@ -279,24 +282,39 @@ impl App<'_> {
             return LoopAction::Quit;
         }
         let queued_comments = count_of(queued, "queued comment");
-        let items = if self.agent.is_attached_session() {
-            vec![
-                format!("Exit and keep {queued_comments}"),
-                "Cancel".to_string(),
-            ]
+        let (mode, items) = if self.agent.is_attached_session() {
+            (
+                QuitPickerMode::KeepOnly,
+                vec![
+                    format!("Exit and keep {queued_comments}"),
+                    "Cancel".to_string(),
+                ],
+            )
+        } else if self.agent.is_attached() {
+            (
+                QuitPickerMode::SendToAgent,
+                vec![
+                    format!("Send {queued_comments} to the agent and exit"),
+                    "Exit and keep them queued".to_string(),
+                    "Cancel".to_string(),
+                ],
+            )
         } else {
-            let send_and_exit = if self.agent.is_attached() {
-                format!("Send {queued_comments} to the agent and exit")
-            } else {
-                format!("Write {queued_comments} to stdout and exit")
-            };
-            vec![
-                send_and_exit,
-                "Exit and keep them queued".to_string(),
-                "Cancel".to_string(),
-            ]
+            (
+                QuitPickerMode::ExportStdout,
+                vec![
+                    format!("Write {queued_comments} to stdout and exit"),
+                    "Exit and keep them queued".to_string(),
+                    "Cancel".to_string(),
+                ],
+            )
         };
-        self.active_modal = Some(Modal::select(PickerKind::Quit, "Queued comments", items, 0));
+        self.active_modal = Some(Modal::select(
+            PickerKind::Quit(mode),
+            "Queued comments",
+            items,
+            0,
+        ));
         LoopAction::Continue
     }
 

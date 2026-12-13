@@ -15,6 +15,7 @@ mod zellij;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -844,7 +845,7 @@ pub struct AgentLink {
     review_path: PathBuf,
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
-    attach_generation: u64,
+    selection_generation: Arc<AtomicU64>,
     pending_attach_generation: Option<u64>,
     searched: bool,
     user_selected: bool,
@@ -868,6 +869,7 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
         worker: Option<AgentWorker>,
+        selection_generation: Arc<AtomicU64>,
         headless_permissions: HeadlessPermissions,
         explicit_target_hint: bool,
     ) -> Self {
@@ -880,7 +882,7 @@ impl AgentLink {
             review_path,
             headless_permissions,
             explicit_target_hint,
-            attach_generation: 0,
+            selection_generation,
             pending_attach_generation: None,
             searched: false,
             user_selected: false,
@@ -897,7 +899,8 @@ impl AgentLink {
         headless_permissions: HeadlessPermissions,
     ) -> Self {
         let explicit_target_hint = target_hint.is_some();
-        let worker = AgentWorker::spawn(Arc::clone(&host));
+        let selection_generation = Arc::new(AtomicU64::new(0));
+        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
         worker.request(AgentRequest::Attach {
             target: target_hint,
             scope: scope.clone(),
@@ -907,6 +910,7 @@ impl AgentLink {
             scope,
             review_path,
             Some(worker),
+            selection_generation,
             headless_permissions,
             explicit_target_hint,
         )
@@ -918,12 +922,14 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
     ) -> Self {
-        let worker = AgentWorker::spawn(Arc::clone(&host));
+        let selection_generation = Arc::new(AtomicU64::new(0));
+        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
         Self::from_parts(
             host,
             scope,
             review_path,
             Some(worker),
+            selection_generation,
             HeadlessPermissions::Auto,
             false,
         )
@@ -936,6 +942,7 @@ impl AgentLink {
             ReviewScope::default(),
             review_path,
             None,
+            Arc::new(AtomicU64::new(0)),
             HeadlessPermissions::Auto,
             false,
         )
@@ -1048,6 +1055,7 @@ impl AgentLink {
                 self.begin_session_attach(next, force_new_fork);
             }
             other => {
+                self.selection_generation.fetch_add(1, Ordering::SeqCst);
                 self.pending_attach_generation = None;
                 self.target = other;
             }
@@ -1061,8 +1069,7 @@ impl AgentLink {
 
     fn begin_session_attach(&mut self, mut target: AgentTarget, force_new_fork: bool) {
         let id = target.id.clone();
-        self.attach_generation = self.attach_generation.wrapping_add(1);
-        let generation = self.attach_generation;
+        let generation = self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1;
         target.status.state = AgentState::Starting;
         self.pending_attach_generation = Some(generation);
         self.target = Some(target);
@@ -1095,9 +1102,6 @@ impl AgentLink {
         update: &mut AgentPollUpdate,
     ) {
         if self.pending_attach_generation != Some(generation) {
-            if let Ok(Some(stale)) = result {
-                self.request_detach(stale.id);
-            }
             return;
         }
         self.pending_attach_generation = None;
@@ -1254,7 +1258,7 @@ impl AgentLink {
         if target.status.state == AgentState::Starting {
             return Err(format!("{agent} is still starting"));
         }
-        if target.status.state == AgentState::Error {
+        if target.is_session() && target.status.state == AgentState::Error {
             return Err(format!("{agent} stopped with an error"));
         }
         if target.status.state.is_blocked() {
@@ -1315,13 +1319,15 @@ struct AgentWorker {
 }
 
 impl AgentWorker {
-    fn spawn(host: Arc<dyn AgentHost>) -> Self {
+    fn spawn(host: Arc<dyn AgentHost>, selection_generation: Arc<AtomicU64>) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<AgentRequest>();
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
         thread::spawn(move || {
             while let Ok(request) = req_rx.recv() {
-                let Some(response) = handle_worker_request(host.as_ref(), request) else {
+                let Some(response) =
+                    handle_worker_request(host.as_ref(), &selection_generation, request)
+                else {
                     continue;
                 };
                 if res_tx.send(response).is_err() {
@@ -1345,7 +1351,11 @@ impl AgentWorker {
     }
 }
 
-fn handle_worker_request(host: &dyn AgentHost, request: AgentRequest) -> Option<AgentResponse> {
+fn handle_worker_request(
+    host: &dyn AgentHost,
+    selection_generation: &AtomicU64,
+    request: AgentRequest,
+) -> Option<AgentResponse> {
     match request {
         AgentRequest::Attach { target, scope } => Some(AgentResponse::Attached(
             discover_initial_candidates(host, target.as_deref(), &scope),
@@ -1363,7 +1373,16 @@ fn handle_worker_request(host: &dyn AgentHost, request: AgentRequest) -> Option<
             scope,
             force_new_fork,
         } => {
+            if selection_generation.load(Ordering::SeqCst) != generation {
+                return None;
+            }
             let result = host.attach_agent(&id, &scope, force_new_fork);
+            if selection_generation.load(Ordering::SeqCst) != generation {
+                if let Ok(Some(stale)) = result {
+                    host.detach_agent(&stale.id);
+                }
+                return None;
+            }
             Some(AgentResponse::SessionAttached { generation, result })
         }
         AgentRequest::DetachSession { id } => {

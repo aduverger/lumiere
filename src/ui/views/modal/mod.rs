@@ -34,9 +34,16 @@ pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitPickerMode {
+    SendToAgent,
+    ExportStdout,
+    KeepOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
     Repository,
-    Quit,
+    Quit(QuitPickerMode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

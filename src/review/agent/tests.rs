@@ -174,6 +174,11 @@ fn test_label_lifecycle_and_send_safety() {
     assert!(!sent[0].1.contains("<!-- lumiere:v1 "));
     drop(sent);
 
+    // Live agent in Error state (e.g. OSC 7501 after a failed turn) still accepts comments.
+    host.targets.lock().unwrap()[0].status.state = AgentState::Error;
+    assert_eq!(link.send_comments("you: retry?", false), Ok(()));
+    assert_eq!(host.sent.lock().unwrap().len(), 2);
+
     // Exited agent drops link without typing.
     host.targets.lock().unwrap().clear();
     assert_eq!(
@@ -796,6 +801,8 @@ struct FakeHeadlessHost {
     sent: Mutex<Vec<(String, String)>>,
     fail_attach: Mutex<Option<String>>,
     active_state: Mutex<AgentState>,
+    events: Mutex<Vec<String>>,
+    attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl FakeHeadlessHost {
@@ -808,6 +815,8 @@ impl FakeHeadlessHost {
             sent: Mutex::new(Vec::new()),
             fail_attach: Mutex::new(None),
             active_state: Mutex::new(AgentState::Idle),
+            events: Mutex::new(Vec::new()),
+            attach_gate: Mutex::new(None),
         })
     }
 }
@@ -866,6 +875,11 @@ impl AgentHost for SharedHost {
         _scope: &ReviewScope,
         force_new_fork: bool,
     ) -> Result<Option<AgentTarget>, String> {
+        let gate = self.0.attach_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }
         if let Some(error) = self.0.fail_attach.lock().unwrap().clone() {
             return Err(error);
         }
@@ -875,6 +889,11 @@ impl AgentHost for SharedHost {
             .unwrap()
             .push((id.to_string(), force_new_fork));
         let fork_id = format!("{id}-fork");
+        self.0
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("attach:{fork_id}"));
         let resume = format!("{} --session {fork_id}", self.0.name);
         Ok(Some(make_session_target(
             &fork_id,
@@ -888,6 +907,7 @@ impl AgentHost for SharedHost {
 
     fn detach_agent(&self, id: &str) {
         self.0.detached.lock().unwrap().push(id.to_string());
+        self.0.events.lock().unwrap().push(format!("detach:{id}"));
     }
 }
 
@@ -1067,9 +1087,17 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         &[("s1".to_string(), true)]
     );
 
+    // Headless session in Error state refuses sends.
+    *pi.active_state.lock().unwrap() = AgentState::Error;
+    assert_eq!(
+        link.send_comments("you: hi", false).unwrap_err(),
+        "pi stopped with an error"
+    );
+    *pi.active_state.lock().unwrap() = AgentState::Idle;
+
     // Failed attach clears target and surfaces error.
     *pi.fail_attach.lock().unwrap() = Some("pi binary not found".to_string());
-    link.select_target(Some(session), true);
+    link.select_target(Some(session.clone()), true);
     let err_update = poll_link_until(&mut link, |_, u| u.error.is_some());
     assert_eq!(err_update.error.as_deref(), Some("pi binary not found"));
     assert!(!link.is_attached());
@@ -1085,36 +1113,30 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
     );
     poll_link_until(&mut explicit, |l, _| l.attached_id() == Some("pi:s1-fork"));
 
-    // A stale attach completion after detach is ignored and detached on the worker.
+    // Gen-1 attach superseded mid-spawn by None + gen-2 of the same fork detaches gen 1
+    // synchronously on the worker before gen 2 attaches (never killing gen 2 afterwards).
     explicit.select_target(None, false);
-    let mut stale_update = AgentPollUpdate::default();
-    let stale_target = make_session_target(
-        "pi:stale-fork",
-        "pi",
-        "Stale",
-        "/work",
-        ForkStatus::None,
-        None,
+    explicit.request_candidates();
+    poll_link_until(&mut explicit, |_, u| u.candidates_changed);
+    pi.events.lock().unwrap().clear();
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *pi.attach_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    explicit.select_target(Some(session.clone()), false);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    explicit.select_target(None, false);
+    explicit.select_target(Some(session), false);
+    let _ = release_tx.send(());
+
+    poll_link_until(&mut explicit, |l, u| {
+        u.notice.is_some() && l.attached_id() == Some("pi:s1-fork")
+    });
+    explicit.request_candidates();
+    poll_link_until(&mut explicit, |_, u| u.candidates_changed);
+    assert_eq!(
+        pi.events.lock().unwrap().as_slice(),
+        &["attach:s1-fork", "detach:s1-fork", "attach:s1-fork"]
     );
-    explicit.apply_session_attached(999, Ok(Some(stale_target)), &mut stale_update);
-    assert!(!explicit.is_attached());
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if pi
-            .detached
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|id| id == "stale-fork")
-        {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
-    assert!(pi
-        .detached
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|id| id == "stale-fork"));
+    assert_eq!(explicit.attached_id(), Some("pi:s1-fork"));
 }

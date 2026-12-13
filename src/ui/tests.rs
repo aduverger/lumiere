@@ -10,7 +10,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope};
 use crate::review::AnnotationTarget;
-use crate::ui::views::{ConfirmAction, PickerKind};
+use crate::ui::views::{ConfirmAction, PickerKind, QuitPickerMode};
 use crate::vcs::test_utils::git;
 use crate::vcs::GitBackend;
 
@@ -226,7 +226,7 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
         app.active_modal,
         Some(Modal {
             content: ModalContent::Select {
-                kind: PickerKind::Quit,
+                kind: PickerKind::Quit(_),
                 ..
             }
         })
@@ -3121,23 +3121,14 @@ impl AgentHost for HeadlessStubHost {
     }
 }
 
-#[test]
-fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments() {
+fn attach_stub_headless_session(app: &mut App<'_>, root: &Path) {
     use crate::review::agent::{AgentTargetKind, SessionTargetInfo};
-
-    let (dir, backend) = init_repo_with_diff();
-    let host = Arc::new(HeadlessStubHost {
-        root: dir.path().to_path_buf(),
-        state: std::sync::Mutex::new(AgentState::Working),
-    });
-    let mut app = test_app(&backend, host.clone(), dir.path());
-    let screen = Rect::new(0, 0, 120, 30);
 
     app.agent.select_target(
         Some(AgentTarget {
             id: "pi:s1".to_string(),
             location: "Review".to_string(),
-            cwd: dir.path().to_path_buf(),
+            cwd: root.to_path_buf(),
             status: AgentStatus::new("pi", AgentState::Idle),
             kind: AgentTargetKind::Session(SessionTargetInfo::default()),
         }),
@@ -3147,10 +3138,24 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
     while Instant::now() < deadline {
         app.poll_background_updates();
         if app.agent.attached_id() == Some("pi:s1-fork") {
-            break;
+            return;
         }
         std::thread::sleep(Duration::from_millis(5));
     }
+    panic!("timed out attaching stub headless session");
+}
+
+#[test]
+fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments() {
+    let (dir, backend) = init_repo_with_diff();
+    let host = Arc::new(HeadlessStubHost {
+        root: dir.path().to_path_buf(),
+        state: std::sync::Mutex::new(AgentState::Working),
+    });
+    let mut app = test_app(&backend, host.clone(), dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    attach_stub_headless_session(&mut app, dir.path());
     assert!(app.agent.is_working_headless());
 
     // Pressing `q` while a headless agent is working prompts before exiting.
@@ -3191,7 +3196,7 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
         app.active_modal,
         Some(Modal {
             content: ModalContent::Select {
-                kind: PickerKind::Quit,
+                kind: PickerKind::Quit(QuitPickerMode::KeepOnly),
                 ref items,
                 ..
             }
@@ -3200,19 +3205,24 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
             && items[0].contains("1 queued comment")
             && items[1] == "Cancel"
     ));
-    // Selecting Cancel closes the modal and keeps queued comments intact.
+    // Even if the headless session disconnects while the modal is open, Cancel still cancels
+    // and row 0 still exits without exporting to stdout.
+    app.agent.set_target(None);
     app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     assert!(matches!(
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
         LoopAction::Continue
     ));
     assert_eq!(app.queued_total(), 1);
+    assert!(!app.send_annotations_on_exit);
 
-    // Selecting row 0 exits without sending.
+    attach_stub_headless_session(&mut app, dir.path());
     app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen);
+    app.agent.set_target(None);
     assert!(matches!(
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
         LoopAction::Quit
     ));
+    assert!(!app.send_annotations_on_exit);
     assert_eq!(app.queued_total(), 1);
 }
