@@ -3174,7 +3174,8 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
     ));
     assert!(app.active_modal.is_none());
 
-    // With queued comments on a headless session, option 0 sends and keeps Lumiere open.
+    // With queued comments on a headless session, the quit modal omits "Send and exit"
+    // and only offers keeping comments queued or cancelling.
     *host.state.lock().unwrap() = AgentState::Idle;
     app.state.add_thread_with_state(
         "a.rs".to_string(),
@@ -3194,11 +3195,23 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
                 ref items,
                 ..
             }
-        }) if items[0].contains("keep Lumiere open")
+        }) if items.len() == 2
+            && items[0] == "Exit and keep 1 queued comment"
+            && items[1] == "Cancel"
     ));
+    // Selecting Cancel closes the modal and keeps queued comments intact.
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     assert!(matches!(
         app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
         LoopAction::Continue
     ));
-    assert_eq!(app.queued_total(), 0);
+    assert_eq!(app.queued_total(), 1);
+
+    // Selecting row 0 exits without sending.
+    app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
+        LoopAction::Quit
+    ));
+    assert_eq!(app.queued_total(), 1);
 }
