@@ -90,6 +90,44 @@ TOOLS = {
         "large_file_rendered": False,
         "folded_text": "Context not included in patch",
     },
+    "revdiff": {
+        "command": ["revdiff"],
+        "watch": None,
+        "keys": {
+            "next_file": b"n",
+            "page_down": b"\x04",
+            "toggle_sidebar": b"t",
+            "quit": b"q",
+        },
+        "sidebar_open_at_start": True,
+    },
+    "codiff": {
+        "command": ["codiff", "--tui", "--here"],
+        "watch": None,
+        "keys": {
+            "next_file": b"n",
+            "page_down": b"\x04",
+            "toggle_sidebar": b"b",
+            "quit": b"q",
+        },
+        "sidebar_open_at_start": True,
+        # Continuous patch-hunk stream already shows z_large.py's first hunk at start.
+        "large_file_rendered": False,
+    },
+    "diffnav": {
+        "command": ["diffnav"],
+        "stdin_command": ["git", "diff"],
+        "watch": ["--watch"],
+        "keys": {
+            # Starts with root "/" selected in the tree, so first jump to file 2 needs two presses.
+            "first_next_file": b"nn",
+            "next_file": b"n",
+            "page_down": b"\x04",
+            "toggle_sidebar": b"e",
+            "quit": b"q",
+        },
+        "sidebar_open_at_start": True,
+    },
 }
 
 
@@ -245,18 +283,32 @@ class Screen:
 class Session:
     """One run of a tool inside a terminal of ROWS x COLUMNS."""
 
-    def __init__(self, command, folder, state_folder):
+    def __init__(self, command, folder, state_folder, stdin_command=None):
         self.screen = Screen()
         self.bytes_read = 0
+        self.producer = None
         # Keeps the bytes of a character cut in two for the next read.
         self.decoder = codecs.getincrementaldecoder("utf-8")(errors="ignore")
         environment = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         environment["XDG_STATE_HOME"] = str(state_folder)
         self.started = time.monotonic()
+        if stdin_command:
+            self.producer = subprocess.Popen(
+                stdin_command,
+                cwd=folder,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=environment,
+            )
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:
+            if self.producer is not None:
+                os.dup2(self.producer.stdout.fileno(), 0)
+                self.producer.stdout.close()
             os.chdir(folder)
             os.execvpe(command[0], command, environment)
+        if self.producer is not None:
+            self.producer.stdout.close()
         fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
 
     def read(self, timeout):
@@ -326,6 +378,10 @@ class Session:
         else:
             os.kill(self.pid, signal.SIGKILL)
             os.waitpid(self.pid, 0)
+        if self.producer is not None:
+            if self.producer.poll() is None:
+                self.producer.kill()
+            self.producer.wait()
         os.close(self.terminal)
 
 
@@ -345,7 +401,8 @@ def measure_once(tool, repositories, state_folder):
     for name, marker in first_file.items():
         for watch in watch_modes:
             command = tool["command"] + (tool["watch"] if watch else [])
-            run = Session(command, repositories / name, state_folder)
+            stdin_command = None if watch else tool.get("stdin_command")
+            run = Session(command, repositories / name, state_folder, stdin_command=stdin_command)
             try:
                 label = f"start, {name} repository" + (", watch" if watch else "")
                 values[label] = run.seconds_until(shows(marker)) * 1000
@@ -354,7 +411,7 @@ def measure_once(tool, repositories, state_folder):
                     values["peak memory, small repository"] = run.peak_memory_mb()
                 if name == "many" and not watch:
                     # Pressed at once: includes what the tool still does after its first screen.
-                    pressed = run.press(keys["next_file"])
+                    pressed = run.press(keys.get("first_next_file", keys["next_file"]))
                     values["first key answered"] = run.seconds_until(shows("after_file001"), pressed) * 1000
                     run.idle(SETTLING_TIME)
                     pressed = run.press(keys["next_file"])
@@ -376,7 +433,7 @@ def measure_once(tool, repositories, state_folder):
                 if name == "large" and not watch:
                     run.idle(SETTLING_TIME)
                     if tool.get("large_file_rendered", True):
-                        pressed = run.press(keys["next_file"])
+                        pressed = run.press(keys.get("first_next_file", keys["next_file"]))
                         values["open the large file"] = run.seconds_until(shows("after_z_large"), pressed) * 1000
                         if "toggle_view" in keys:
                             pressed = run.press(keys["toggle_view"])
@@ -405,7 +462,12 @@ def measure_once(tool, repositories, state_folder):
                 run.close(keys["quit"])
 
     if "page_down" in keys:
-        run = Session(tool["command"], repositories / "scroll", state_folder)
+        run = Session(
+            tool["command"],
+            repositories / "scroll",
+            state_folder,
+            stdin_command=tool.get("stdin_command"),
+        )
         try:
             run.seconds_until(shows("after_scroll"))
             run.idle(SETTLING_TIME)

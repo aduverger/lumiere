@@ -12,10 +12,11 @@ ROOT = Path(__file__).resolve().parents[2]
 ASSET_DIRS = [ROOT / "assets"]
 
 SERIES = [
-    ("lumiere", "Lumiere (0.2.0)"),
-    ("plannotator-tui", "plannotator-tui (0.15.1)"),
+    ("lumiere", "Lumiere (0.3.1)"),
+    ("codiff", "codiff (1.23.1)"),
+    ("revdiff", "revdiff (1.15.0)"),
+    ("plannotator-tui", "plannotator-tui (0.23.0)"),
     ("hunk", "hunk (0.25.0)"),
-    ("lumen", "lumen (2.32.0)"),
 ]
 
 THEMES = {
@@ -32,9 +33,10 @@ THEMES = {
         "divider": "#d6d0c3",
         "bars": {
             "lumiere": ("#b67b15", "1"),
+            "codiff": ("#0f7b8a", "0.78"),
+            "revdiff": ("#c05621", "0.78"),
             "plannotator-tui": ("#7546c7", "0.75"),
             "hunk": ("#2e7239", "0.75"),
-            "lumen": ("#707375", "0.72"),
         },
     },
     "dark": {
@@ -50,9 +52,10 @@ THEMES = {
         "divider": "#2a3038",
         "bars": {
             "lumiere": ("#f0b849", "1"),
+            "codiff": ("#5cc8d7", "0.80"),
+            "revdiff": ("#ed8956", "0.80"),
             "plannotator-tui": ("#cfa8fa", "0.78"),
             "hunk": ("#82b886", "0.78"),
-            "lumen": ("#686e78", "0.85"),
         },
     },
 }
@@ -62,8 +65,8 @@ SECTIONS = [
         "title": "Startup Time",
         "subtitle": "launch to first diff on screen (lower is better)",
         "unit": "ms",
-        "max_val": 900.0,
-        "ticks": [0, 150, 300, 450, 600, 750, 900],
+        "max_val": 800.0,
+        "ticks": [0, 200, 400, 600, 800],
         "rows": [
             ("start, small repository", "Start (small, 3 files)"),
             ("start, many repository", "Start (many, 300 files)"),
@@ -87,8 +90,8 @@ SECTIONS = [
         "title": "Baseline Memory",
         "subtitle": "peak RSS on small repo (lower is better)",
         "unit": "MB",
-        "max_val": 220.0,
-        "ticks": [0, 50, 100, 150, 200],
+        "max_val": 250.0,
+        "ticks": [0, 50, 100, 150, 200, 250],
         "rows": [
             ("peak memory, small repository", "Peak memory (small)"),
         ],
@@ -118,16 +121,28 @@ def render_svg(data, theme_name):
     c = THEMES[theme_name]
     width = 920
     left = 205
-    right = 128
+    right = 135
     plot_w = width - left - right
 
-    bar_h = 12
+    bar_h = 11
     bar_gap = 4
     group_h = len(SERIES) * bar_h + (len(SERIES) - 1) * bar_gap
     row_pitch = group_h + 18
 
+    # Compute legend layout with wrapping across rows if needed
+    legend_items = []
+    lx = 28
+    ly = 62
+    for tool_id, display in SERIES:
+        item_w = 24 + int(len(display) * 7.4) + 16
+        if lx > 28 and lx + item_w > width - 28:
+            lx = 28
+            ly += 20
+        legend_items.append((tool_id, display, lx, ly))
+        lx += item_w
+
     # Compute section vertical layout dynamically
-    y = 96
+    y = ly + 34
     section_layouts = []
     for idx, sec in enumerate(SECTIONS):
         if idx > 0:
@@ -154,8 +169,8 @@ def render_svg(data, theme_name):
         "    .section { font-size: 13px; font-weight: 600; }",
         "    .legend { font-size: 12px; }",
         "    .label { font-size: 12.5px; }",
-        "    .val { font-size: 11px; font-variant-numeric: tabular-nums; }",
-        "    .val-strong { font-size: 11px; font-weight: 700; font-variant-numeric: tabular-nums; }",
+        "    .val { font-size: 10.5px; font-variant-numeric: tabular-nums; }",
+        "    .val-strong { font-size: 10.5px; font-weight: 700; font-variant-numeric: tabular-nums; }",
         "    .axis { font-size: 10.5px; font-variant-numeric: tabular-nums; }",
         "    .footer { font-size: 10.5px; }",
         "  </style>",
@@ -164,17 +179,14 @@ def render_svg(data, theme_name):
     ]
 
     # Legend
-    lx = 28
-    ly = 62
-    for tool_id, display in SERIES:
+    for tool_id, display, ix, iy in legend_items:
         fill, opacity = c["bars"][tool_id]
         parts.append(
-            f'  <rect x="{lx}" y="{ly - 10}" width="11" height="11" rx="2" fill="{fill}" fill-opacity="{opacity}"/>'
+            f'  <rect x="{ix}" y="{iy - 10}" width="11" height="11" rx="2" fill="{fill}" fill-opacity="{opacity}"/>'
         )
         parts.append(
-            f'  <text x="{lx + 17}" y="{ly}" class="legend" fill="{c["subtitle"]}">{html.escape(display)}</text>'
+            f'  <text x="{ix + 17}" y="{iy}" class="legend" fill="{c["subtitle"]}">{html.escape(display)}</text>'
         )
-        lx += 24 + int(len(display) * 7.6) + 24
 
     for sec, divider_y, title_y, start_y, axis_y in section_layouts:
         if divider_y is not None:
@@ -231,7 +243,7 @@ def render_svg(data, theme_name):
                     if mult >= 1.2:
                         ratio_suffix = f'<tspan dx="5" fill="{c["muted"]}" font-weight="400">({mult:.1f}×)</tspan>'
                 parts.append(
-                    f'  <text x="{left + bw + 7:.1f}" y="{by + 9.5:.1f}" class="{vcls}" '
+                    f'  <text x="{left + bw + 7:.1f}" y="{by + 9.0:.1f}" class="{vcls}" '
                     f'fill="{vcol}">{fmt_raw(v, unit)}{ratio_suffix}</text>'
                 )
 
@@ -245,18 +257,20 @@ def render_svg(data, theme_name):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--lumiere", default="ui-lumiere")
-    parser.add_argument("--plannotator-tui", dest="plannotator_tui", default="ui-plannotator-tui")
-    parser.add_argument("--hunk", default="ui-hunk")
-    parser.add_argument("--lumen", default="ui-lumen")
+    parser.add_argument("--lumiere", default="cmp-all-lumiere")
+    parser.add_argument("--codiff", default="cmp-all-codiff")
+    parser.add_argument("--revdiff", default="cmp-all-revdiff")
+    parser.add_argument("--plannotator-tui", dest="plannotator_tui", default="cmp-all-plannotator-tui")
+    parser.add_argument("--hunk", default="cmp-all-hunk")
     args = parser.parse_args()
 
     data = load_medians(
         {
             "lumiere": args.lumiere,
+            "codiff": args.codiff,
+            "revdiff": args.revdiff,
             "plannotator-tui": args.plannotator_tui,
             "hunk": args.hunk,
-            "lumen": args.lumen,
         }
     )
     for theme in ("light", "dark"):
