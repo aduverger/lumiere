@@ -292,26 +292,23 @@ class Session:
         environment = {**os.environ, "TERM": "xterm-256color", "COLORTERM": "truecolor"}
         environment["XDG_STATE_HOME"] = str(state_folder)
         self.started = time.monotonic()
-        read_fd = None
         if stdin_command:
-            read_fd, write_fd = os.pipe()
             self.producer = subprocess.Popen(
                 stdin_command,
                 cwd=folder,
-                stdout=write_fd,
+                stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
                 env=environment,
             )
-            os.close(write_fd)
         self.pid, self.terminal = pty.fork()
         if self.pid == 0:
-            if read_fd is not None:
-                os.dup2(read_fd, 0)
-                os.close(read_fd)
+            if self.producer is not None:
+                os.dup2(self.producer.stdout.fileno(), 0)
+                self.producer.stdout.close()
             os.chdir(folder)
             os.execvpe(command[0], command, environment)
-        if read_fd is not None:
-            os.close(read_fd)
+        if self.producer is not None:
+            self.producer.stdout.close()
         fcntl.ioctl(self.terminal, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLUMNS, 0, 0))
 
     def read(self, timeout):
