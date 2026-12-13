@@ -2,7 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{BufReader, Write};
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -15,8 +15,9 @@ use serde_json::{json, Value};
 
 use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 use super::headless::{
-    collapse_whitespace, find_binary_on_path, read_lf_line, scan_jsonl_head_and_tail,
-    shutdown_child, StderrBuffer, StderrCollector, SHUTDOWN_GRACE,
+    collapse_whitespace, exit_error_message, find_binary_on_path, read_lf_line,
+    scan_jsonl_head_and_tail, shutdown_child, write_json_line, StderrBuffer, StderrCollector,
+    SHUTDOWN_GRACE,
 };
 use super::{
     rank_targets, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
@@ -746,7 +747,7 @@ impl AgentHost for PiRpcHost {
         let seq_before = {
             let guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             if guard.exited {
-                return Err(exit_error_message(&stderr));
+                return Err(exit_error_message(HARNESS, &stderr));
             }
             guard.settled_seq
         };
@@ -891,12 +892,12 @@ fn send_rpc_command(
     {
         let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.exited {
-            return Err(exit_error_message(stderr));
+            return Err(exit_error_message(HARNESS, stderr));
         }
         guard.pending_responses.insert(req_id.clone(), tx);
     }
 
-    let write_result = write_json_line(stdin, &line);
+    let write_result = write_json_line(stdin, &line, HARNESS, stderr);
     if let Err(err) = write_result {
         shared
             .lock()
@@ -916,19 +917,8 @@ fn send_rpc_command(
                 .remove(&req_id);
             Err("pi did not respond in time".to_string())
         }
-        Err(mpsc::RecvTimeoutError::Disconnected) => Err(exit_error_message(stderr)),
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(exit_error_message(HARNESS, stderr)),
     }
-}
-
-fn write_json_line(stdin: &Arc<Mutex<Option<ChildStdin>>>, line: &str) -> Result<(), String> {
-    let mut guard = stdin.lock().unwrap_or_else(PoisonError::into_inner);
-    let Some(pipe) = guard.as_mut() else {
-        return Err("pi stdin is closed".to_string());
-    };
-    pipe.write_all(line.as_bytes())
-        .and_then(|()| pipe.write_all(b"\n"))
-        .and_then(|()| pipe.flush())
-        .map_err(|err| format!("cannot write to pi: {err}"))
 }
 
 fn spawn_stdout_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinHandle<()> {
@@ -944,7 +934,7 @@ fn spawn_stdout_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinH
             }
         }
 
-        let error_msg = exit_error_message(&ctx.stderr);
+        let error_msg = exit_error_message(HARNESS, &ctx.stderr);
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.exited = true;
         if !guard.detaching {
@@ -962,7 +952,7 @@ fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
     };
     match record_type {
         "response" => handle_rpc_response(ctx, record),
-        "extension_ui_request" => handle_extension_ui_request(&ctx.stdin, record),
+        "extension_ui_request" => handle_extension_ui_request(&ctx.stdin, &ctx.stderr, record),
         "agent_start" => {
             let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.exited {
@@ -1013,7 +1003,11 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
     }
 }
 
-fn handle_extension_ui_request(stdin: &Arc<Mutex<Option<ChildStdin>>>, record: &Value) {
+fn handle_extension_ui_request(
+    stdin: &Arc<Mutex<Option<ChildStdin>>>,
+    stderr: &StderrBuffer,
+    record: &Value,
+) {
     let Some(method) = record.get("method").and_then(Value::as_str) else {
         return;
     };
@@ -1031,7 +1025,7 @@ fn handle_extension_ui_request(stdin: &Arc<Mutex<Option<ChildStdin>>>, record: &
         "cancelled": true,
     });
     if let Ok(line) = serde_json::to_string(&cancel) {
-        let _ = write_json_line(stdin, &line);
+        let _ = write_json_line(stdin, &line, HARNESS, stderr);
     }
 }
 
@@ -1050,15 +1044,6 @@ fn refresh_fork_snapshot(ctx: &ReaderContext) {
     };
     if let Some(snapshot) = SessionSnapshot::from_path(&fork_path) {
         let _ = ctx.ledger.update_fork_snapshot(HARNESS, &fork_id, snapshot);
-    }
-}
-
-fn exit_error_message(stderr: &StderrBuffer) -> String {
-    let tail = stderr.tail_after_eof(Duration::from_millis(100));
-    if tail.is_empty() {
-        "pi process exited unexpectedly".to_string()
-    } else {
-        format!("pi exited: {tail}")
     }
 }
 

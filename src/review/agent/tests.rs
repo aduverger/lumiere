@@ -1870,3 +1870,588 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
         .unwrap_err();
     assert!(startup_err.contains("missing API key for anthropic"));
 }
+
+#[test]
+fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
+    use headless::{is_allowed_lumiere_thread_command, parse_rfc3339_millis};
+
+    assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00Z"), Some(0));
+    assert_eq!(
+        parse_rfc3339_millis("2026-12-13T23:31:53.25Z"),
+        Some(1_797_204_713_250)
+    );
+    assert_eq!(
+        parse_rfc3339_millis("2026-12-14T01:31:53+02:00"),
+        parse_rfc3339_millis("2026-12-13T23:31:53Z")
+    );
+    assert_eq!(
+        parse_rfc3339_millis("2024-02-29T12:00:00Z"),
+        Some(1_709_208_000_000)
+    );
+    assert_eq!(parse_rfc3339_millis("2025-02-29T12:00:00Z"), None);
+    assert_eq!(parse_rfc3339_millis("2026-12-13T23:31:53"), None);
+
+    let custom_exe = Path::new("/opt/lumiere/bin/lumiere-dev");
+    assert!(is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 --repo '/repo' --author agy --body 'Use `a | b` && `Vec<T>` -> ok; done'",
+        Some(custom_exe),
+    ));
+    assert!(is_allowed_lumiere_thread_command(
+        "lumiere thread show t1 --repo '/repo'",
+        None,
+    ));
+    assert!(is_allowed_lumiere_thread_command(
+        "'/opt/lumiere/bin/lumiere-dev' thread reply t1 --body 'ok'",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 --body 'ok'; rm -rf /",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 --body \"$(whoami)\"",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 --body 'ok' > /tmp/out",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread resolve t1",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere diff",
+        Some(custom_exe)
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "rm -rf /",
+        Some(custom_exe)
+    ));
+
+    #[cfg(unix)]
+    {
+        let mut child = Command::new("sh")
+            .args(["-c", "echo 'boom before write' >&2; exit 1"])
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let stdin = Arc::new(Mutex::new(child.stdin.take()));
+        let mut stderr = headless::StderrCollector::spawn(child.stderr.take().unwrap());
+        let _ = child.wait();
+        let err =
+            headless::write_json_line(&stdin, "{\"ping\":1}", "pi", &stderr.buffer()).unwrap_err();
+        stderr.join();
+        assert!(
+            err.contains("boom before write"),
+            "expected stderr on BrokenPipe, got: {err}"
+        );
+    }
+}
+
+#[test]
+fn test_fork_ledger_timestamp_only_sessions_and_composite_ordering() {
+    use fork_ledger::{AttachPlan, ForkLedger, ForkRecord, SessionSnapshot};
+    use std::collections::HashMap;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = ForkLedger::in_state_dir(tmp.path().join("state"));
+    let p_snap = SessionSnapshot::from_millis(1_000_000);
+    let f_snap = SessionSnapshot::from_millis(2_000_000);
+
+    ledger
+        .upsert_record(ForkRecord {
+            harness: "agy".to_string(),
+            parent_id: Some("p1".to_string()),
+            parent_snapshot: Some(p_snap),
+            fork_id: "f1".to_string(),
+            fork_path: None,
+            fork_snapshot: Some(f_snap),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    let mut live_snaps = HashMap::from([("f1", f_snap)]);
+    let snap = ledger.snapshot();
+    let (status, rec) = snap.classify_parent_with("agy", "p1", Some(p_snap), |r| {
+        live_snaps.get(r.fork_id.as_str()).copied()
+    });
+    assert_eq!(status, ForkStatus::ResumableFork);
+    assert_eq!(rec.unwrap().fork_id, "f1");
+
+    let lock = match ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+        live_snaps.get(r.fork_id.as_str()).copied()
+    }) {
+        AttachPlan::ResumeFork { record, lock } => {
+            assert_eq!(record.fork_id, "f1");
+            lock
+        }
+        AttachPlan::ForkParent => panic!("expected ResumeFork for unchanged agy fork"),
+    };
+    drop(lock);
+
+    // Fork updated externally -> stops claiming ResumableFork and plans a fresh fork.
+    live_snaps.insert("f1", SessionSnapshot::from_millis(3_000_000));
+    let (status_after, _) =
+        ledger
+            .snapshot()
+            .classify_parent_with("agy", "p1", Some(p_snap), |r| {
+                live_snaps.get(r.fork_id.as_str()).copied()
+            });
+    assert_eq!(status_after, ForkStatus::None);
+    assert!(matches!(
+        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+            live_snaps.get(r.fork_id.as_str()).copied()
+        }),
+        AttachPlan::ForkParent
+    ));
+
+    // CompositeHost groups `+ New` rows first, then Direct > ParentWorkspace by updated_at desc.
+    let scope = ReviewScope::for_single_repo(PathBuf::from("/ws/repo"), None, None);
+    let mk = |id: &str, app: &str, cwd: &str, is_new: bool, updated_at: Option<u64>| AgentTarget {
+        id: id.to_string(),
+        location: id.to_string(),
+        cwd: PathBuf::from(cwd),
+        status: AgentStatus::new(app, AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: id.to_string(),
+            updated_at,
+            is_new,
+            ..SessionTargetInfo::default()
+        }),
+    };
+    let pi = FakeHeadlessHost::new(
+        "pi",
+        vec![
+            mk("new", "pi", "/ws/repo", true, None),
+            mk("old-direct", "pi", "/ws/repo", false, Some(100)),
+            mk("ws-newer", "pi", "/ws", false, Some(500)),
+        ],
+    );
+    let agy = FakeHeadlessHost::new(
+        "agy",
+        vec![
+            mk("new", "agy", "/ws/repo", true, None),
+            mk("new-direct", "agy", "/ws/repo", false, Some(300)),
+        ],
+    );
+    let composite = composite::CompositeHost::headless_only(vec![
+        ("pi", Box::new(SharedHost(pi))),
+        ("agy", Box::new(SharedHost(agy))),
+    ]);
+    let ids: Vec<String> = composite
+        .list_agents(&scope)
+        .into_iter()
+        .map(|t| t.id)
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "pi:new",
+            "agy:new",
+            "agy:new-direct",
+            "pi:old-direct",
+            "pi:ws-newer",
+        ]
+    );
+}
+
+#[cfg(unix)]
+const MOCK_AGY_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading, time
+
+state_file = os.environ["MOCK_AGY_STATE"]
+log_file = os.environ["MOCK_AGY_LOG"]
+args = sys.argv[1:]
+with open(log_file, "a") as f:
+    f.write(json.dumps({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
+
+def load_state():
+    with open(state_file, "r") as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(state_file, "w") as f:
+        json.dump(st, f)
+
+out_lock = threading.Lock()
+def emit(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def log_event(obj):
+    with open(log_file, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+pending_perm = {}
+held_prompt = {"id": None, "event": None}
+req_counter = [100]
+
+def next_server_id():
+    req_counter[0] += 1
+    return req_counter[0]
+
+def ask_permission(tool_call):
+    pid = next_server_id()
+    ev = threading.Event()
+    holder = {}
+    pending_perm[pid] = (ev, holder)
+    emit({
+        "jsonrpc": "2.0",
+        "id": pid,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "active",
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow-1", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "reject-1", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    })
+    ev.wait(timeout=5)
+    return holder.get("response")
+
+def run_prompt_async(req_id, session_id, text):
+    log_event({"prompt": {"sessionId": session_id, "text": text}})
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk"}},
+    })
+    if "hold-turn" in text:
+        ev = threading.Event()
+        held_prompt["id"] = req_id
+        held_prompt["event"] = ev
+        ev.wait(timeout=5)
+        st = load_state()
+        for s in st["sessions"]:
+            if s["sessionId"] == session_id:
+                s["updatedAt"] = "2026-12-13T12:05:00Z"
+        save_state(st)
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+        return
+    if "perm-check" in text:
+        r_read = ask_permission({"toolCallId": "c1", "kind": "read", "title": "Read file"})
+        r_edit = ask_permission({"toolCallId": "c2", "kind": "edit", "title": "Edit file"})
+        r_lum = ask_permission({
+            "toolCallId": "c3",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "lumiere thread reply t1 --repo '/repo' --author agy --body 'ok | fine'"},
+        })
+        r_bad = ask_permission({
+            "toolCallId": "c4",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "rm -rf /"},
+        })
+        unk_id = next_server_id()
+        ev = threading.Event()
+        holder = {}
+        pending_perm[unk_id] = (ev, holder)
+        emit({"jsonrpc": "2.0", "id": unk_id, "method": "fs/read_text_file", "params": {}})
+        ev.wait(timeout=5)
+        log_event({
+            "perm_results": {
+                "read": r_read,
+                "edit": r_edit,
+                "lumiere": r_lum,
+                "bad": r_bad,
+                "unknown": holder.get("response"),
+            }
+        })
+    st = load_state()
+    for s in st["sessions"]:
+        if s["sessionId"] == session_id:
+            s["updatedAt"] = "2026-12-13T12:10:00Z"
+    save_state(st)
+    emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        entry = pending_perm.pop(msg["id"], None)
+        if entry:
+            ev, holder = entry
+            holder["response"] = msg
+            ev.set()
+        continue
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {"protocolVersion": 1, "agentInfo": {"name": "Mock AGY", "version": "1.0"}},
+        })
+    elif method == "session/list":
+        st = load_state()
+        sessions = st["sessions"]
+        cursor = params.get("cursor")
+        if cursor is None and len(sessions) > 2:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": sessions[:2], "nextCursor": "p2"}})
+        elif cursor == "p2":
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": sessions[2:]}})
+        else:
+            emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": sessions}})
+    elif method == "session/fork":
+        st = load_state()
+        st["fork_seq"] = st.get("fork_seq", 0) + 1
+        fid = f"agy-fork-{st['fork_seq']}"
+        st["sessions"].append({
+            "sessionId": fid,
+            "cwd": params["cwd"],
+            "title": "Forked AGY",
+            "updatedAt": f"2026-12-13T12:0{st['fork_seq']}:00Z",
+        })
+        save_state(st)
+        log_event({"method": "session/fork", "parent": params["sessionId"], "fork_id": fid})
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": fid,
+                "modes": {
+                    "currentModeId": st.get("initial_mode", "default"),
+                    "availableModes": [{"id": "default"}, {"id": "auto"}, {"id": "plan"}],
+                },
+            },
+        })
+    elif method == "session/resume":
+        st = load_state()
+        log_event({"method": "session/resume", "sessionId": params["sessionId"]})
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": params["sessionId"],
+                "modes": {
+                    "currentModeId": st.get("initial_mode", "default"),
+                    "availableModes": [{"id": "default"}, {"id": "auto"}],
+                },
+            },
+        })
+    elif method == "session/new":
+        st = load_state()
+        nid = "agy-new-1"
+        st["sessions"].append({
+            "sessionId": nid,
+            "cwd": params["cwd"],
+            "title": "",
+            "updatedAt": "2026-12-13T12:00:00Z",
+        })
+        save_state(st)
+        log_event({"method": "session/new", "sessionId": nid})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": nid}})
+    elif method == "session/set_mode":
+        log_event({"method": "session/set_mode", "modeId": params.get("modeId")})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        threading.Thread(target=run_prompt_async, args=(req_id, params["sessionId"], text), daemon=True).start()
+    elif method == "session/cancel":
+        log_event({"method": "session/cancel", "sessionId": params.get("sessionId")})
+        if held_prompt["event"]:
+            held_prompt["event"].set()
+"#;
+
+#[cfg(unix)]
+fn write_mock_agy_wrapper(dir: &Path, state_file: &Path, log_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let py_script = dir.join("mock-agy.py");
+    std::fs::write(&py_script, MOCK_AGY_SCRIPT).unwrap();
+    let wrapper = dir.join("mock-agy");
+    let body = format!(
+        "#!/bin/sh\nexport MOCK_AGY_STATE='{}'\nexport MOCK_AGY_LOG='{}'\nexec python3 '{}' \"$@\"\n",
+        state_file.display(),
+        log_file.display(),
+        py_script.display(),
+    );
+    std::fs::write(&wrapper, body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[cfg(unix)]
+fn wait_for_agy_state(host: &agy_acp::AgyAcpHost, id: &str, expected: AgentState) {
+    let want = Some(AgentStatus::known(KnownAgent::Agy, expected));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if host.inspect_agent(id) == want {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.inspect_agent(id), want);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let repo = ws.join("repo");
+    let other = ws.join("other");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let state_file = tmp.path().join("agy-state.json");
+    let log_file = tmp.path().join("agy-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "initial_mode": "auto",
+        "sessions": [
+            {"sessionId": "parent-1", "cwd": repo.display().to_string(), "title": "Fix diff\n  cursor", "updatedAt": "2026-12-13T11:00:00Z"},
+            {"sessionId": "ws-1", "cwd": ws.display().to_string(), "title": "Workspace chat", "updatedAt": "2026-12-13T11:30:00Z"},
+            {"sessionId": "other-1", "cwd": other.display().to_string(), "title": "Other repo", "updatedAt": "2026-12-13T11:45:00Z"},
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
+    let state_dir = tmp.path().join("state");
+    let host = agy_acp::AgyAcpHost::with_test_paths(mock_agy, HeadlessPermissions::Auto, state_dir);
+    let scope = ReviewScope::for_single_repo(repo, None, None);
+
+    // 1. Paginated discovery filters by scope and ranks Direct ahead of ParentWorkspace.
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["new", "parent-1", "ws-1"]);
+    assert_eq!(listed[1].session_info().unwrap().summary, "Fix diff cursor");
+    assert_eq!(listed[1].resume_command(), Some("agy --resume parent-1"));
+
+    // 2. First attach forks parent-1 -> agy-fork-1 and folds child fork on subsequent listings.
+    let first = host
+        .attach_agent("parent-1", &scope, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.id, "agy-fork-1");
+    assert_eq!(
+        first.session_info().unwrap().parent_id.as_deref(),
+        Some("parent-1")
+    );
+    assert_eq!(first.resume_command(), Some("agy --resume agy-fork-1"));
+
+    let listed_while_attached = host.list_agents(&scope);
+    assert!(!listed_while_attached.iter().any(|t| t.id == "agy-fork-1"));
+    let parent_row = listed_while_attached
+        .iter()
+        .find(|t| t.id == "parent-1")
+        .unwrap();
+    assert_eq!(
+        parent_row.session_info().unwrap().fork_status,
+        ForkStatus::ResumableFork
+    );
+    assert_eq!(parent_row.resume_command(), Some("agy --resume agy-fork-1"));
+
+    // 3. Message 1 holds Working; message 2 queues client-side; detach sends session/cancel.
+    host.send_message("agy-fork-1", "hold-turn").unwrap();
+    wait_for_agy_state(&host, "agy-fork-1", AgentState::Working);
+    host.send_message("agy-fork-1", "queued-followup").unwrap();
+    host.detach_agent("agy-fork-1");
+    assert_eq!(host.inspect_agent("agy-fork-1"), None);
+
+    // 4. Re-attaching parent-1 reuses agy-fork-1 via session/resume (no duplicate fork).
+    let resumed = host
+        .attach_agent("parent-1", &scope, false)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.id, "agy-fork-1");
+
+    // 5. Force fresh fork creates agy-fork-2, and "+ New" uses session/new.
+    let fresh = host
+        .attach_agent("parent-1", &scope, true)
+        .unwrap()
+        .unwrap();
+    assert_eq!(fresh.id, "agy-fork-2");
+    let created = host.attach_agent("new", &scope, false).unwrap().unwrap();
+    assert_eq!(created.id, "agy-new-1");
+    host.detach_agent("agy-new-1");
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(log_text.contains("\"method\": \"session/fork\""));
+    assert!(log_text.contains("\"method\": \"session/resume\""));
+    assert!(log_text.contains("\"method\": \"session/cancel\""));
+    assert!(log_text.contains("\"method\": \"session/new\""));
+    assert!(log_text.contains("--dangerously-skip-permissions"));
+    assert!(log_text.contains("\"lumiere_bin\": \""));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state_file = tmp.path().join("agy-state.json");
+    let log_file = tmp.path().join("agy-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "initial_mode": "auto",
+        "sessions": [
+            {"sessionId": "parent-ro", "cwd": repo.display().to_string(), "title": "RO check", "updatedAt": "2026-12-13T11:00:00Z"},
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
+    let state_dir = tmp.path().join("state");
+    let scope = ReviewScope::direct(vec![repo]);
+    let host = agy_acp::AgyAcpHost::with_test_paths(
+        mock_agy,
+        HeadlessPermissions::ReadOnly,
+        state_dir.clone(),
+    );
+
+    let attached = host
+        .attach_agent("parent-ro", &scope, false)
+        .unwrap()
+        .unwrap();
+    host.send_message(&attached.id, "perm-check").unwrap();
+    host.send_message(&attached.id, "queued-after-perm")
+        .unwrap();
+    wait_for_agy_state(&host, &attached.id, AgentState::Idle);
+    host.detach_agent(&attached.id);
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(log_text.contains("--sandbox"));
+    assert!(!log_text.contains("--dangerously-skip-permissions"));
+    assert!(log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"default\""));
+    assert!(log_text.contains("queued-after-perm"));
+
+    let perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"perm_results\""))
+        .expect("perm_results logged");
+    let parsed: Value = serde_json::from_str(perm_line).unwrap();
+    let perms = &parsed["perm_results"];
+    assert_eq!(perms["read"]["result"]["outcome"]["optionId"], "allow-1");
+    assert_eq!(perms["lumiere"]["result"]["outcome"]["optionId"], "allow-1");
+    assert_eq!(perms["edit"]["result"]["outcome"]["optionId"], "reject-1");
+    assert_eq!(perms["bad"]["result"]["outcome"]["optionId"], "reject-1");
+    assert_eq!(perms["unknown"]["error"]["code"], -32601);
+
+    // Immediate startup crash surfaces stderr tail deterministically.
+    let crash_bin = tmp.path().join("crash-agy");
+    std::fs::write(
+        &crash_bin,
+        "#!/bin/sh\necho 'agy auth token expired' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &crash_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let crash_host =
+        agy_acp::AgyAcpHost::with_test_paths(crash_bin, HeadlessPermissions::Auto, state_dir);
+    let err = crash_host.attach_agent("new", &scope, false).unwrap_err();
+    assert!(err.contains("agy auth token expired"));
+}

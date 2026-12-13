@@ -28,6 +28,13 @@ pub(super) struct SessionSnapshot {
 }
 
 impl SessionSnapshot {
+    pub const fn from_millis(modified_ms: u64) -> Self {
+        Self {
+            modified_ms,
+            byte_len: None,
+        }
+    }
+
     pub fn from_path(path: &Path) -> Option<Self> {
         let metadata = fs::metadata(path).ok()?;
         let modified = metadata.modified().ok()?;
@@ -126,9 +133,23 @@ impl LedgerSnapshot {
         parent_id: &str,
         current_parent: Option<SessionSnapshot>,
     ) -> (ForkStatus, Option<&ForkRecord>) {
-        let Some(record) =
-            latest_exclusive_fork_for_parent(&self.forks, &self.ledger, harness, parent_id)
-        else {
+        self.classify_parent_with(harness, parent_id, current_parent, file_fork_snapshot)
+    }
+
+    pub fn classify_parent_with(
+        &self,
+        harness: &str,
+        parent_id: &str,
+        current_parent: Option<SessionSnapshot>,
+        current_fork: impl Fn(&ForkRecord) -> Option<SessionSnapshot>,
+    ) -> (ForkStatus, Option<&ForkRecord>) {
+        let Some(record) = latest_exclusive_fork_for_parent(
+            &self.forks,
+            &self.ledger,
+            harness,
+            parent_id,
+            &current_fork,
+        ) else {
             return (ForkStatus::None, None);
         };
         let parent_unchanged =
@@ -234,16 +255,27 @@ impl ForkLedger {
         session_id: &str,
         current_snapshot: Option<SessionSnapshot>,
     ) -> AttachPlan {
+        self.plan_attach_session_with(harness, session_id, current_snapshot, file_fork_snapshot)
+    }
+
+    pub fn plan_attach_session_with(
+        &self,
+        harness: &str,
+        session_id: &str,
+        current_snapshot: Option<SessionSnapshot>,
+        current_fork: impl Fn(&ForkRecord) -> Option<SessionSnapshot>,
+    ) -> AttachPlan {
         let Ok(file) = self.load_file() else {
             return AttachPlan::ForkParent;
         };
 
         if let Some(record) =
-            latest_exclusive_fork_for_parent(&file.forks, self, harness, session_id).cloned()
+            latest_exclusive_fork_for_parent(&file.forks, self, harness, session_id, &current_fork)
+                .cloned()
         {
             let parent_unchanged =
                 record.parent_snapshot.is_some() && record.parent_snapshot == current_snapshot;
-            if !parent_unchanged || !fork_file_unchanged(&record) {
+            if !parent_unchanged || !fork_unchanged(&record, &current_fork) {
                 return AttachPlan::ForkParent;
             }
             return match self.try_lock_fork(harness, &record.fork_id) {
@@ -344,11 +376,19 @@ impl ForkLedger {
     }
 }
 
+fn file_fork_snapshot(record: &ForkRecord) -> Option<SessionSnapshot> {
+    record
+        .fork_path
+        .as_deref()
+        .and_then(SessionSnapshot::from_path)
+}
+
 fn latest_exclusive_fork_for_parent<'a>(
     forks: &'a [ForkRecord],
     ledger: &ForkLedger,
     harness: &str,
     parent_id: &str,
+    current_fork: &impl Fn(&ForkRecord) -> Option<SessionSnapshot>,
 ) -> Option<&'a ForkRecord> {
     forks
         .iter()
@@ -356,17 +396,18 @@ fn latest_exclusive_fork_for_parent<'a>(
             if record.harness != harness || record.parent_id.as_deref() != Some(parent_id) {
                 return false;
             }
-            fork_file_unchanged(record) || ledger.is_fork_locked(&record.harness, &record.fork_id)
+            fork_unchanged(record, current_fork)
+                || ledger.is_fork_locked(&record.harness, &record.fork_id)
         })
         .max_by_key(|record| record.updated_at)
 }
 
-fn fork_file_unchanged(record: &ForkRecord) -> bool {
+fn fork_unchanged(
+    record: &ForkRecord,
+    current_fork: &impl Fn(&ForkRecord) -> Option<SessionSnapshot>,
+) -> bool {
     let Some(expected) = record.fork_snapshot else {
         return false;
     };
-    let Some(path) = &record.fork_path else {
-        return false;
-    };
-    SessionSnapshot::from_path(path) == Some(expected)
+    current_fork(record) == Some(expected)
 }

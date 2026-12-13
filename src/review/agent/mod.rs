@@ -1,6 +1,7 @@
 //! Host-agnostic coding agent integration: `AgentHost` abstraction, background
 //! discovery/polling, and safe message delivery behind the `AgentLink` facade.
 
+mod agy_acp;
 mod cmux;
 mod composite;
 mod fork_ledger;
@@ -515,6 +516,9 @@ fn build_headless_hosts(
     let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
     if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
         hosts.push(("pi", Box::new(pi)));
+    }
+    if let Some(agy) = agy_acp::AgyAcpHost::detect(permissions) {
+        hosts.push(("agy", Box::new(agy)));
     }
     hosts
 }
