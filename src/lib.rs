@@ -68,6 +68,7 @@ pub fn run() -> Result<(), LumiereError> {
             view,
             agent_host,
             agent_target,
+            headless_permissions,
         } => {
             let tui_config = TuiConfig::from_core(&config, wrap)?;
             let options = UiLaunchOptions {
@@ -87,6 +88,8 @@ pub fn run() -> Result<(), LumiereError> {
                 ui_settings: tui_config.ui_settings,
                 agent_host: agent_host.or(config.agent_host),
                 agent_target,
+                headless_permissions: headless_permissions
+                    .unwrap_or(config.agent.headless_permissions),
             };
             match Workspace::discover(&cwd, vcs_override) {
                 Some(workspace) => {

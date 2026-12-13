@@ -45,7 +45,9 @@ use crate::diff::{
     validate_reference, ContextConfig, DiffQuery, DiffSettings, DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
-use crate::review::agent::{resolve_host, AgentHostKind, AgentLink, AgentTarget, ReviewScope};
+use crate::review::agent::{
+    resolve_host, AgentHostKind, AgentLink, HeadlessPermissions, ReviewScope,
+};
 use crate::review::{resolve_review_target, AnnotationTarget, Workspace};
 use crate::session::{ReloadOutcome, RepoSession, ReviewSource, StackedState, WorkspaceSession};
 use crate::ui::coordinates::FrameHitMap;
@@ -58,16 +60,11 @@ use crate::ui::text::count_of;
 use crate::ui::theme::ThemePreset;
 use crate::ui::views::{
     render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, OverlayCache,
-    PickerKind, ReviewStatus,
+    ReviewStatus,
 };
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
 const LARGE_FILE_NOTICE: &str = "large file: colours are approximate";
-
-enum HighlightedAgent {
-    Auto,
-    Target(String),
-}
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
@@ -260,6 +257,7 @@ pub struct UiLaunchOptions {
     pub ui_settings: UiSettings,
     pub agent_host: Option<AgentHostKind>,
     pub agent_target: Option<String>,
+    pub headless_permissions: HeadlessPermissions,
 }
 
 impl Default for UiLaunchOptions {
@@ -278,6 +276,7 @@ impl Default for UiLaunchOptions {
             ui_settings: UiSettings::default(),
             agent_host: None,
             agent_target: None,
+            headless_permissions: HeadlessPermissions::default(),
         }
     }
 }
@@ -303,28 +302,11 @@ pub(crate) fn inline_editor_for<'a>(
 }
 
 pub(crate) fn agent_picker(agent: &AgentLink) -> Modal {
-    agent_picker_with_selection(agent, None)
-}
-
-fn agent_picker_with_selection(agent: &AgentLink, highlighted: Option<&HighlightedAgent>) -> Modal {
-    let targets = agent.known_candidates();
-    let attached_selected = || {
-        targets
-            .iter()
-            .position(|target| Some(target.id.as_str()) == agent.attached_id())
-            .map_or(0, |index| index + 1)
-    };
-    let selected = match highlighted {
-        Some(HighlightedAgent::Auto) => 0,
-        Some(HighlightedAgent::Target(id)) => targets
-            .iter()
-            .position(|target| target.id == *id)
-            .map_or_else(attached_selected, |index| index + 1),
-        None => attached_selected(),
-    };
-    let mut items = vec!["none".to_string()];
-    items.extend(targets.iter().map(AgentTarget::picker_label));
-    Modal::select(PickerKind::Agent, "Agents", items, selected)
+    Modal::agent_picker(
+        agent.known_candidates(),
+        agent.attached_target(),
+        agent.headless_permissions(),
+    )
 }
 
 pub(crate) fn close_deleted_thread_modal(
@@ -434,8 +416,14 @@ impl<'a> App<'a> {
 
         let (review_scope, review_path) = resolve_review_scope(workspace_session.as_ref(), backend);
 
-        let host = resolve_host(options.agent_host);
-        let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
+        let host = resolve_host(options.agent_host, options.headless_permissions);
+        let agent = AgentLink::connect(
+            host,
+            review_scope,
+            review_path,
+            options.agent_target,
+            options.headless_permissions,
+        );
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
@@ -528,51 +516,29 @@ impl<'a> App<'a> {
         Ok(format!("sent {} to the agent", count_of(sent, "comment")))
     }
 
-    fn highlighted_agent_picker_target(&self) -> Option<HighlightedAgent> {
-        let Some(Modal {
-            content:
-                ModalContent::Select {
-                    kind: PickerKind::Agent,
-                    selected,
-                    ..
-                },
-        }) = &self.active_modal
-        else {
-            return None;
-        };
-        let candidates = self.agent.known_candidates();
-        if candidates.is_empty() {
-            return None;
+    fn poll_agent_worker(&mut self) {
+        let update = self.agent.poll();
+        if update.candidates_changed || update.status_changed {
+            if let Some(modal) = self.active_modal.as_mut() {
+                if modal.update_agent_picker(
+                    self.agent.known_candidates(),
+                    self.agent.attached_target(),
+                ) {
+                    self.dirty = true;
+                }
+            }
         }
-        if *selected == 0 {
-            Some(HighlightedAgent::Auto)
-        } else {
-            candidates
-                .get(selected - 1)
-                .map(|target| HighlightedAgent::Target(target.id.clone()))
-        }
-    }
-
-    fn refresh_open_agent_picker(&mut self, highlighted: Option<&HighlightedAgent>) {
-        if matches!(
-            &self.active_modal,
-            Some(Modal {
-                content: ModalContent::Select {
-                    kind: PickerKind::Agent,
-                    ..
-                },
-            })
-        ) {
-            self.active_modal = Some(agent_picker_with_selection(&self.agent, highlighted));
+        if let Some(notice) = update.notice {
+            self.set_notice(notice);
             self.dirty = true;
         }
-    }
-
-    fn poll_agent_worker(&mut self) {
-        let highlighted = self.highlighted_agent_picker_target();
-        let update = self.agent.poll();
-        if update.candidates_changed {
-            self.refresh_open_agent_picker(highlighted.as_ref());
+        if let Some(error) = update.error {
+            if self.active_modal.is_none() {
+                self.active_modal = Some(Modal::info("Cannot attach agent", error));
+            } else {
+                self.set_notice(error);
+            }
+            self.dirty = true;
         }
         if update.status_changed {
             self.dirty = true;

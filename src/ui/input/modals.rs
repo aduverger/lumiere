@@ -37,13 +37,13 @@ impl App<'_> {
             PickerKind::Repository => {
                 self.switch_workspace_repository(selected_index, term_size);
             }
-            PickerKind::Agent => {
-                let target = selected_index
-                    .checked_sub(1)
-                    .and_then(|idx| self.agent.known_candidates().get(idx).cloned());
-                self.agent.set_target(target);
-            }
             PickerKind::Quit => match selected_index {
+                0 if self.agent.is_attached_session() => match self.send_queued(None) {
+                    Ok(notice) => self.set_notice(notice),
+                    Err(error) => {
+                        self.active_modal = Some(Modal::info("Not sent", error));
+                    }
+                },
                 0 if self.agent.is_attached() => match self.send_queued(None) {
                     Ok(_) => return LoopAction::Quit,
                     Err(error) => {
@@ -180,6 +180,9 @@ impl App<'_> {
                 self.send_annotations_on_exit = true;
                 return LoopAction::Quit;
             }
+            ModalResult::Confirmed(ConfirmAction::QuitWhileHeadlessWorking) => {
+                return LoopAction::Quit;
+            }
             ModalResult::JumpToLine {
                 file_index,
                 line_no,
@@ -198,6 +201,22 @@ impl App<'_> {
             ModalResult::CompareCommit { index } => {
                 let result = self.apply_commit_selection(index);
                 self.finish_compare_modal_action(result, term_size);
+            }
+            ModalResult::AgentSelect {
+                target,
+                force_new_fork,
+            } => {
+                self.active_modal = None;
+                self.agent.select_target(target, force_new_fork);
+            }
+            ModalResult::CopyResumeCommand { command } => {
+                self.active_modal = None;
+                let notice =
+                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&command)) {
+                        Ok(()) => format!("copied: {command}"),
+                        Err(_) => format!("resume: {command}"),
+                    };
+                self.set_notice(notice);
             }
             ModalResult::Dismissed => {
                 dismiss_modal(&self.state, &mut self.active_modal);
@@ -253,10 +272,21 @@ impl App<'_> {
     pub(super) fn handle_quit_key(&mut self) -> LoopAction {
         let queued = self.queued_total();
         if queued == 0 {
+            if self.agent.is_working_headless() {
+                let agent = self.agent.attached_app().unwrap_or("agent");
+                self.active_modal = Some(Modal::confirm(
+                    ConfirmAction::QuitWhileHeadlessWorking,
+                    "Agent still working",
+                    format!("Headless {agent} is still replying. Exit and stop it?"),
+                ));
+                return LoopAction::Continue;
+            }
             return LoopAction::Quit;
         }
         let queued_comments = count_of(queued, "queued comment");
-        let send_and_exit = if self.agent.is_attached() {
+        let send_option = if self.agent.is_attached_session() {
+            format!("Send {queued_comments} and keep Lumiere open")
+        } else if self.agent.is_attached() {
             format!("Send {queued_comments} to the agent and exit")
         } else {
             format!("Write {queued_comments} to stdout and exit")
@@ -265,7 +295,7 @@ impl App<'_> {
             PickerKind::Quit,
             "Queued comments",
             vec![
-                send_and_exit,
+                send_option,
                 "Exit and keep them queued".to_string(),
                 "Cancel".to_string(),
             ],

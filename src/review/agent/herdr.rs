@@ -193,12 +193,7 @@ fn to_target(
     let id = session.encode(&agent.pane_id);
     let location = location_for(session, workspace_label, &agent.name);
     let status = to_status(&agent);
-    AgentTarget {
-        id,
-        location,
-        cwd: agent.cwd,
-        status,
-    }
+    AgentTarget::live(id, location, agent.cwd, status)
 }
 
 pub(super) struct HerdrHost<T = HerdrCli> {

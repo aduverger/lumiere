@@ -7,7 +7,7 @@ use serde::Deserialize;
 use crate::cli::{Cli, ViewMode};
 use crate::diff::{DiffSettings, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS};
 use crate::error::LumiereError;
-use crate::review::agent::AgentHostKind;
+use crate::review::agent::{AgentHostKind, HeadlessPermissions};
 
 pub const DEFAULT_SCROLL_LINES: usize = 3;
 pub const DEFAULT_MAX_INLINE_THREAD_ROWS: usize = 10;
@@ -55,6 +55,12 @@ impl Default for AnnotationsConfig {
     }
 }
 
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AgentConfig {
+    pub headless_permissions: HeadlessPermissions,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -64,6 +70,7 @@ struct RawConfig {
     sidebar: bool,
     diff: DiffConfig,
     annotations: AnnotationsConfig,
+    agent: AgentConfig,
     keys: toml::Table,
 }
 
@@ -76,6 +83,7 @@ impl Default for RawConfig {
             sidebar: true,
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
+            agent: AgentConfig::default(),
             keys: toml::Table::new(),
         }
     }
@@ -91,6 +99,7 @@ pub struct CoreConfig {
     pub sidebar: bool,
     pub diff: DiffConfig,
     pub annotations: AnnotationsConfig,
+    pub agent: AgentConfig,
     pub raw_keys: toml::Table,
 }
 
@@ -103,6 +112,7 @@ impl Default for CoreConfig {
             sidebar: true,
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
+            agent: AgentConfig::default(),
             raw_keys: toml::Table::new(),
         }
     }
@@ -156,6 +166,7 @@ impl CoreConfig {
             sidebar: raw.sidebar,
             diff: raw.diff,
             annotations: raw.annotations,
+            agent: raw.agent,
             raw_keys: raw.keys,
         })
     }
@@ -209,6 +220,9 @@ scroll_lines = 6
 max_inline_rows = 16
 max_anchor_preview_lines = 4
 
+[agent]
+headless_permissions = "read-only"
+
 [keys]
 compare = "B"
 next_file = ["}", "alt+down"]
@@ -227,6 +241,10 @@ next_file = ["}", "alt+down"]
         assert_eq!(config.diff.scroll_lines, 6);
         assert_eq!(config.annotations.max_inline_rows, 16);
         assert_eq!(config.annotations.max_anchor_preview_lines, 4);
+        assert_eq!(
+            config.agent.headless_permissions,
+            HeadlessPermissions::ReadOnly
+        );
         assert_eq!(config.raw_keys.len(), 2);
 
         let diff = config.diff_settings(None);
@@ -243,6 +261,7 @@ next_file = ["}", "alt+down"]
         assert_eq!(empty.agent_host, None);
         assert!(!empty.watch);
         assert!(empty.sidebar);
+        assert_eq!(empty.agent.headless_permissions, HeadlessPermissions::Auto);
         assert_eq!(empty.diff_settings(None), DiffSettings::default());
     }
 
@@ -257,6 +276,7 @@ next_file = ["}", "alt+down"]
             ("kitty", AgentHostKind::Kitty),
             ("iterm2", AgentHostKind::Iterm2),
             ("rex", AgentHostKind::Rex),
+            ("headless", AgentHostKind::Headless),
             ("none", AgentHostKind::None),
         ] {
             let parsed = CoreConfig::parse_toml(&format!("agent_host = \"{raw}\"")).expect(raw);
@@ -270,6 +290,8 @@ next_file = ["}", "alt+down"]
             "wraap = true",
             "[diff]\nunknown_option = 1",
             "[annotations]\nunknown_option = 1",
+            "[agent]\nunknown_option = 1",
+            "[agent]\nheadless_permissions = \"yolo\"",
             "agent_host = \"invalid\"",
             "[diff]\nview = \"unified\"",
             "[diff]\ntab_width = 0",

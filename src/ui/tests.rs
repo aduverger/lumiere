@@ -10,6 +10,7 @@ use tempfile::TempDir;
 use super::*;
 use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope};
 use crate::review::AnnotationTarget;
+use crate::ui::views::{ConfirmAction, PickerKind};
 use crate::vcs::test_utils::git;
 use crate::vcs::GitBackend;
 
@@ -102,12 +103,12 @@ struct StubHost {
 
 impl StubHost {
     fn target(&self, id: &str) -> AgentTarget {
-        AgentTarget {
-            id: id.to_string(),
-            location: "work".to_string(),
-            cwd: self.root.clone(),
-            status: AgentStatus::new("pi", AgentState::Idle),
-        }
+        AgentTarget::live(
+            id.to_string(),
+            "work".to_string(),
+            self.root.clone(),
+            AgentStatus::new("pi", AgentState::Idle),
+        )
     }
 }
 
@@ -256,7 +257,7 @@ fn test_app_comment_queue_quit_prompt_and_global_search_jump_to_hidden_line() {
         app.active_modal,
         Some(Modal {
             content: ModalContent::Confirm {
-                action: views::ConfirmAction::ExportQueuedOnExit,
+                action: ConfirmAction::ExportQueuedOnExit,
                 ..
             }
         })
@@ -282,10 +283,7 @@ fn test_app_agent_picker_refreshes_asynchronously_and_scroll_coalesces() {
     assert!(matches!(
         app.active_modal,
         Some(Modal {
-            content: ModalContent::Select {
-                kind: PickerKind::Agent,
-                ..
-            }
+            content: ModalContent::AgentPicker(_)
         })
     ));
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -334,20 +332,17 @@ fn test_late_attach_respects_user_choice_and_picker_preserves_highlight() {
     assert!(!app.agent.is_attached());
 
     // Highlighting b2 in the open agent picker survives a reordered candidate list.
-    app.active_modal = Some(agent_picker_with_selection(
-        &app.agent,
-        Some(&HighlightedAgent::Target("b2".to_string())),
-    ));
-    let highlighted = app.highlighted_agent_picker_target();
+    app.active_modal = Some(agent_picker(&app.agent));
+    let screen = Rect::new(0, 0, 120, 30);
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     app.agent
         .apply_candidates(vec![host.target("b2"), host.target("b1")]);
-    app.refresh_open_agent_picker(highlighted.as_ref());
-    match &app.active_modal {
-        Some(Modal {
-            content: ModalContent::Select { selected, .. },
-        }) => assert_eq!(*selected, 1),
-        _ => panic!("expected agent picker select modal"),
+    if let Some(modal) = app.active_modal.as_mut() {
+        modal.update_agent_picker(app.agent.known_candidates(), app.agent.attached_target());
     }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(app.agent.attached_id(), Some("b2"));
 }
 
 #[test]
@@ -1398,12 +1393,12 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
         root: dir.path().to_path_buf(),
     });
     let mut app = test_app(&backend, host, dir.path());
-    app.agent.set_target(Some(AgentTarget {
-        id: "b1".to_string(),
-        location: "work".to_string(),
-        cwd: dir.path().to_path_buf(),
-        status: AgentStatus::new("pi", AgentState::Idle),
-    }));
+    app.agent.set_target(Some(AgentTarget::live(
+        "b1".to_string(),
+        "work".to_string(),
+        dir.path().to_path_buf(),
+        AgentStatus::new("pi", AgentState::Idle),
+    )));
     let store = ReviewStore::in_state_dir(
         state_dir.path(),
         backend.repository_common_dir(),
@@ -3074,4 +3069,136 @@ fn test_workspace_switch_to_stale_parked_repo_reloads_before_sync_and_stats() {
     assert_eq!(current_name(&app), "fresh.txt");
     assert!(app.state.session.file_diffs[0].loaded);
     assert_eq!(app.stats_generation, stats_gen_before + 1);
+}
+
+struct HeadlessStubHost {
+    root: PathBuf,
+    state: std::sync::Mutex<AgentState>,
+}
+
+impl AgentHost for HeadlessStubHost {
+    fn name(&self) -> &'static str {
+        "headless-stub"
+    }
+
+    fn list_agents(&self, _scope: &ReviewScope) -> Vec<AgentTarget> {
+        Vec::new()
+    }
+
+    fn find_agent(&self, _target_hint: &str) -> Option<AgentTarget> {
+        None
+    }
+
+    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
+        (id == "pi:s1-fork").then(|| AgentStatus::new("pi", self.state.lock().unwrap().clone()))
+    }
+
+    fn send_message(&self, _id: &str, _message: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn attach_agent(
+        &self,
+        _id: &str,
+        _scope: &ReviewScope,
+        _force_new_fork: bool,
+    ) -> Result<Option<AgentTarget>, String> {
+        use crate::review::agent::{AgentTargetKind, ForkStatus, SessionTargetInfo};
+
+        Ok(Some(AgentTarget {
+            id: "pi:s1-fork".to_string(),
+            location: "Forked".to_string(),
+            cwd: self.root.clone(),
+            status: AgentStatus::new("pi", self.state.lock().unwrap().clone()),
+            kind: AgentTargetKind::Session(SessionTargetInfo {
+                summary: "Forked".to_string(),
+                updated_at: None,
+                is_new: false,
+                resume_command: Some("pi --session s1-fork".to_string()),
+                fork_status: ForkStatus::ResumableFork,
+            }),
+        }))
+    }
+}
+
+#[test]
+fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments() {
+    use crate::review::agent::{AgentTargetKind, SessionTargetInfo};
+
+    let (dir, backend) = init_repo_with_diff();
+    let host = Arc::new(HeadlessStubHost {
+        root: dir.path().to_path_buf(),
+        state: std::sync::Mutex::new(AgentState::Working),
+    });
+    let mut app = test_app(&backend, host.clone(), dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    app.agent.select_target(
+        Some(AgentTarget {
+            id: "pi:s1".to_string(),
+            location: "Review".to_string(),
+            cwd: dir.path().to_path_buf(),
+            status: AgentStatus::new("pi", AgentState::Idle),
+            kind: AgentTargetKind::Session(SessionTargetInfo::default()),
+        }),
+        false,
+    );
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        app.poll_background_updates();
+        if app.agent.attached_id() == Some("pi:s1-fork") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(app.agent.is_working_headless());
+
+    // Pressing `q` while a headless agent is working prompts before exiting.
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Confirm {
+                action: ConfirmAction::QuitWhileHeadlessWorking,
+                ..
+            }
+        })
+    ));
+    // Esc cancels quit.
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(app.active_modal.is_none());
+
+    // With queued comments on a headless session, option 0 sends and keeps Lumiere open.
+    *host.state.lock().unwrap() = AgentState::Idle;
+    app.state.add_thread_with_state(
+        "a.rs".to_string(),
+        AnnotationTarget::File,
+        "please check".to_string(),
+        crate::review::CommentState::Queued,
+    );
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('q'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Quit,
+                ref items,
+                ..
+            }
+        }) if items[0].contains("keep Lumiere open")
+    ));
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
+    assert_eq!(app.queued_total(), 0);
 }

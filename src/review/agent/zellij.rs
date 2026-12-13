@@ -222,12 +222,7 @@ fn to_target(session: &SessionScope, pane: ZellijPane) -> Option<(u64, bool, Age
     Some((
         updated_ms,
         is_focused,
-        AgentTarget {
-            id,
-            location,
-            cwd: pane.cwd,
-            status,
-        },
+        AgentTarget::live(id, location, pane.cwd, status),
     ))
 }
 
