@@ -788,38 +788,70 @@ fn author_flag(author: Option<&str>) -> String {
     }
 }
 
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum PromptMode {
+    ShellCli,
+    PiTools,
+}
+
 fn message_for_agent(
     review_path: &Path,
     comments: &str,
     author: Option<&str>,
     has_earlier_comments: bool,
+    prompt_mode: PromptMode,
 ) -> String {
-    let lumiere = lumiere_command();
     let review_path_str = review_path.display().to_string();
-    let quoted_path = shell_single_quote(&review_path_str);
-    let author_arg = author_flag(author);
-    let earlier_comments = if has_earlier_comments {
-        format!(
-            "\nEarlier comments of a thread: {lumiere} thread show <thread-id> --repo {quoted_path}"
-        )
-    } else {
-        String::new()
+    let message = match prompt_mode {
+        PromptMode::PiTools => {
+            let repo_arg = serde_json::to_string(&review_path_str)
+                .unwrap_or_else(|_| format!("\"{review_path_str}\""));
+            let earlier_comments = if has_earlier_comments {
+                format!(
+                    "\nEarlier comments of a thread: call `lumiere_thread_show` with `thread_id` and `repo` ({repo_arg})."
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                "Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool \
+                 with `thread_id`, `repo` ({repo_arg}), and `body` (your Markdown reply).\n\
+                 Reply ONLY via that tool (whether you agree and what you would change). \
+                 Do not answer or summarize in chat; at most write \"Replied.\" \
+                 Edit code only after I approve in that thread.\
+                 {earlier_comments}\n\n\
+                 {comments}"
+            )
+        }
+        PromptMode::ShellCli => {
+            let lumiere = lumiere_command();
+            let quoted_path = shell_single_quote(&review_path_str);
+            let author_arg = author_flag(author);
+            let earlier_comments = if has_earlier_comments {
+                format!(
+                    "\nEarlier comments of a thread: {lumiere} thread show <thread-id> --repo {quoted_path}"
+                )
+            } else {
+                String::new()
+            };
+            let trailer =
+                if author.map(str::trim).and_then(KnownAgent::from_name) == Some(KnownAgent::Pi) {
+                    let payload = serde_json::json!({ "repo": review_path_str });
+                    format!("\n\n<!-- lumiere:v1 {payload} -->")
+                } else {
+                    String::new()
+                };
+            format!(
+                "Lumiere review comments. Answer each thread below with:\n\
+                 {lumiere} thread reply <thread-id> --repo {quoted_path}{author_arg} --body '<reply>'\n\
+                 Reply ONLY via that command (whether you agree and what you would change). \
+                 Do not answer or summarize in chat; at most write \"Replied.\" \
+                 Edit code only after I approve in that thread.\
+                 {earlier_comments}\n\n\
+                 {comments}{trailer}"
+            )
+        }
     };
-    let trailer = if author.map(str::trim).and_then(KnownAgent::from_name) == Some(KnownAgent::Pi) {
-        let payload = serde_json::json!({ "repo": review_path_str });
-        format!("\n\n<!-- lumiere:v1 {payload} -->")
-    } else {
-        String::new()
-    };
-    let message = format!(
-        "Lumiere review comments. Answer each thread below with:\n\
-         {lumiere} thread reply <thread-id> --repo {quoted_path}{author_arg} --body '<reply>'\n\
-         Reply ONLY via that command (whether you agree and what you would change). \
-         Do not answer or summarize in chat; at most write \"Replied.\" \
-         Edit code only after I approve in that thread.\
-         {earlier_comments}\n\n\
-         {comments}{trailer}"
-    );
     // Strip control characters so none can terminate a bracketed paste sequence early.
     message
         .chars()
@@ -1293,11 +1325,20 @@ impl AgentLink {
         if target.status.state.is_blocked() {
             return Err(format!("{agent} is waiting for you"));
         }
+        let prompt_mode = if target.is_session()
+            && self.headless_permissions == HeadlessPermissions::ReadOnly
+            && KnownAgent::from_name(&target.status.app) == Some(KnownAgent::Pi)
+        {
+            PromptMode::PiTools
+        } else {
+            PromptMode::ShellCli
+        };
         let message = message_for_agent(
             &self.review_path,
             comments,
             Some(target.status.app.as_str()),
             has_earlier_comments,
+            prompt_mode,
         );
         self.host.send_message(&target.id, &message)?;
         self.schedule_refresh();

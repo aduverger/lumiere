@@ -145,6 +145,10 @@ impl ForkLedger {
         Self { state_dir }
     }
 
+    pub fn state_dir(&self) -> &Path {
+        &self.state_dir
+    }
+
     fn ledger_path(&self) -> PathBuf {
         self.state_dir.join(LEDGER_FILE_NAME)
     }

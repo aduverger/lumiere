@@ -190,43 +190,34 @@ fn test_label_lifecycle_and_send_safety() {
 
 #[test]
 fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
+    let shell_msg = |path: &str, body: &str, author: Option<&str>, earlier: bool| {
+        message_for_agent(Path::new(path), body, author, earlier, PromptMode::ShellCli)
+    };
     let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
     let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
+    assert!(!shell_msg("/work", first, Some("pi"), false).contains("thread show"));
+    assert!(shell_msg("/work", first, Some("antigravity"), false).contains("--author agy --body"));
     assert!(
-        !message_for_agent(Path::new("/work"), first, Some("pi"), false).contains("thread show")
+        shell_msg("/work", first, Some("claude-code"), false).contains("--author claude --body")
     );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("antigravity"), false)
-            .contains("--author agy --body")
-    );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("claude-code"), false)
-            .contains("--author claude --body")
-    );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("grok-build"), false)
-            .contains("--author grok --body")
-    );
-    assert!(!message_for_agent(Path::new("/work"), first, None, false).contains("--author"));
-    assert!(message_for_agent(Path::new("/work"), follow_up, None, true)
+    assert!(shell_msg("/work", first, Some("grok-build"), false).contains("--author grok --body"));
+    assert!(!shell_msg("/work", first, None, false).contains("--author"));
+    assert!(shell_msg("/work", follow_up, None, true)
         .contains("thread show <thread-id> --repo '/work'"));
 
     // Structured flag drives the `thread show` hint rather than sniffing prose.
-    assert!(!message_for_agent(Path::new("/work"), follow_up, None, false).contains("thread show"));
+    assert!(!shell_msg("/work", follow_up, None, false).contains("thread show"));
 
     // Single quotes in `--repo` and binary paths are shell-escaped, `Earlier comments` sits
     // on its own header line, and the versioned metadata trailer is emitted only for Pi.
-    let non_pi_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, None, true);
+    let non_pi_msg = shell_msg("/Users/bob's/repo", follow_up, None, true);
     assert!(non_pi_msg.contains("--repo '/Users/bob'\\''s/repo'"));
     assert!(non_pi_msg.contains("\nEarlier comments of a thread: "));
     assert!(non_pi_msg.contains("thread show <thread-id> --repo '/Users/bob'\\''s/repo'"));
     assert!(!non_pi_msg.contains("<!-- lumiere:v1 "));
-    assert!(
-        !message_for_agent(Path::new("/work"), first, Some("claude-code"), false)
-            .contains("<!-- lumiere:v1 ")
-    );
+    assert!(!shell_msg("/work", first, Some("claude-code"), false).contains("<!-- lumiere:v1 "));
 
-    let pi_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, Some("pi"), true);
+    let pi_msg = shell_msg("/Users/bob's/repo", follow_up, Some("pi"), true);
     let trailer_line = pi_msg.lines().last().unwrap();
     let trailer_json = trailer_line
         .strip_prefix("<!-- lumiere:v1 ")
@@ -256,6 +247,35 @@ fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
         command_for(Path::new("/opt/bob's/lumiere"), None),
         "'/opt/bob'\\''s/lumiere'"
     );
+}
+
+#[test]
+fn test_message_for_agent_pi_tools_prompt_mode() {
+    let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
+    let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
+
+    let with_earlier = message_for_agent(
+        Path::new("/Users/bob's/repo"),
+        follow_up,
+        Some("pi"),
+        true,
+        PromptMode::PiTools,
+    );
+    assert!(with_earlier.contains("`lumiere_reply` tool"));
+    assert!(with_earlier.contains("`repo` (\"/Users/bob's/repo\")"));
+    assert!(with_earlier.contains("`lumiere_thread_show`"));
+    assert!(!with_earlier.contains("<!-- lumiere:v1 "));
+    assert!(!with_earlier.contains("thread reply"));
+
+    let without_earlier = message_for_agent(
+        Path::new("/work"),
+        first,
+        Some("pi"),
+        false,
+        PromptMode::PiTools,
+    );
+    assert!(without_earlier.contains("`lumiere_reply` tool"));
+    assert!(!without_earlier.contains("lumiere_thread_show"));
 }
 
 #[test]
@@ -1549,7 +1569,7 @@ while i < len(args):
 
 log_path = os.path.join(session_dir, "invocations.jsonl")
 with open(log_path, "a") as f:
-    f.write(json.dumps({"args": args}) + "\n")
+    f.write(json.dumps({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
 
 if session_arg:
     fork_path = session_arg
@@ -1586,17 +1606,6 @@ for raw in sys.stdin:
             "command": "get_state",
             "success": True,
             "data": {"sessionId": session_id, "sessionFile": fork_path, "isStreaming": False},
-        })
-    elif ctype == "get_commands":
-        cmds = []
-        if os.path.exists(os.path.join(session_dir, "has-lumiere-ext")):
-            cmds.append({"name": "lumiere", "source": "extension"})
-        emit({
-            "id": cmd["id"],
-            "type": "response",
-            "command": "get_commands",
-            "success": True,
-            "data": {"commands": cmds},
         })
     elif ctype == "prompt":
         with open(log_path, "a") as f:
@@ -1736,31 +1745,44 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
 
 #[cfg(unix)]
 #[test]
-fn test_pi_rpc_host_readonly_extension_guard() {
+fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
     let ro_host = pi_rpc::PiRpcHost::with_test_paths(
         mock_pi,
         HeadlessPermissions::ReadOnly,
-        state_dir,
+        state_dir.clone(),
         Some(session_dir.clone()),
         None,
     );
 
-    let err = ro_host.attach_agent("parent-1", &scope, true).unwrap_err();
-    assert!(err.contains("@aduverger/pi-lumiere"));
-    assert_eq!(ro_host.inspect_agent("fork-1"), None);
-
-    std::fs::write(session_dir.join("has-lumiere-ext"), "").unwrap();
-    let ro_attached = ro_host
-        .attach_agent("parent-1", &scope, true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        ro_host.inspect_agent(&ro_attached.id),
-        Some(AgentStatus::known(KnownAgent::Pi, AgentState::Idle))
+    // Works out of the box without @aduverger/pi-lumiere installed, injecting Lumiere's
+    // zero-dependency read-only tool shim via `-e` and disabling bash/write/MCP tools.
+    let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
+        "pi",
+        Box::new(ro_host),
+    )]));
+    let repo_dir = scope.roots[0].clone();
+    let mut link = AgentLink::connect(
+        composite,
+        scope,
+        repo_dir,
+        Some("pi:parent-1".to_string()),
+        HeadlessPermissions::ReadOnly,
     );
-    ro_host.detach_agent(&ro_attached.id);
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:fork-1"));
+    link.send_comments("you: check this", true).unwrap();
+    drop(link);
+
+    let shim_path = state_dir.join("pi-readonly-tools.js");
+    let shim_js = std::fs::read_to_string(&shim_path).unwrap();
+    assert!(shim_js.contains("lumiere_reply"));
+    assert!(shim_js.contains("lumiere_thread_show"));
+
     let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
-    assert!(ro_log.contains("read,grep,find,ls,lumiere_reply"));
+    assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
     assert!(ro_log.contains("--no-mcp"));
+    assert!(ro_log.contains(&shim_path.display().to_string()));
+    assert!(ro_log.contains("\"lumiere_bin\":"));
+    assert!(ro_log.contains("`lumiere_reply` tool"));
+    assert!(ro_log.contains("`lumiere_thread_show`"));
 }
