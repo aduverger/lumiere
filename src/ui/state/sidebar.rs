@@ -293,10 +293,6 @@ impl AppState {
             .and_then(|idx| self.sidebar_items.get(*idx))
     }
 
-    pub fn unviewed_file_count(&self) -> usize {
-        self.session.unviewed_file_count()
-    }
-
     pub fn sidebar_item_index_for_file(&self, file_index: usize) -> Option<usize> {
         self.sidebar_items.iter().position(
             |item| matches!(item, SidebarItem::File { file_index: fi, .. } if *fi == file_index),

@@ -157,11 +157,7 @@ impl<'a> WorkspaceSession<'a> {
                 (backend, parked)
             }
             None => {
-                let initial_query = DiffQuery {
-                    reference: self.default_query.reference.clone(),
-                    file_filter: self.default_query.file_filter.clone(),
-                    stacked: false,
-                };
+                let initial_query = self.default_query.clone();
                 let backend = self.workspace.reviewable_backend(index, &initial_query)?;
                 let (file_diffs, diff_source) = load_lazy_file_diffs(&initial_query, backend);
                 let review_target = resolve_review_target(Some(&initial_query), None, backend);
@@ -363,7 +359,9 @@ mod tests {
         };
         let mut api_session =
             RepoSession::new(vec![file_diff("src/api.rs")], DiffSettings::default());
-        api_session.set_diff_reference(Some("origin/main...-".to_string()));
+        api_session.set_compare_reference(Some(CommitReference::MergeBaseToWorkingTree {
+            from: Some("origin/main".to_string()),
+        }));
         annotate(&mut api_session, "src/api.rs", "rename this");
         let untouched_session =
             RepoSession::new(vec![file_diff("notes.md")], DiffSettings::default());
@@ -485,13 +483,13 @@ mod tests {
 
         ws.switch_to(1, &mut session).expect("switch to web");
         assert_eq!(session.vcs_query().and_then(|q| q.reference.as_ref()), None);
-        assert_eq!(session.diff_reference, None);
+        assert_eq!(session.diff_reference(), None);
 
         ws.switch_to(0, &mut session).expect("switch back to api");
         assert_eq!(
             session.vcs_query().and_then(|q| q.reference.as_ref()),
             api_ref.as_ref()
         );
-        assert_eq!(session.diff_reference.as_deref(), Some("HEAD~1..-"));
+        assert_eq!(session.diff_reference().as_deref(), Some("HEAD~1..-"));
     }
 }

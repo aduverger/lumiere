@@ -181,7 +181,7 @@ pub fn render_sidebar(frame: &mut Frame, area: Rect, state: &AppState) {
         title_spans.push(Span::styled(
             format!(
                 "· {}/{} ",
-                state.unviewed_file_count(),
+                state.session.unviewed_file_count(),
                 state.session.file_diffs.len()
             ),
             Style::default().fg(t.ui.accent),

@@ -248,6 +248,7 @@ impl TuiConfig {
 /// Startup options for launching the interactive diff TUI.
 pub struct UiLaunchOptions {
     pub query: DiffQuery,
+    pub stacked: bool,
     pub pr: Option<String>,
     pub detect_pr: bool,
     pub watch: bool,
@@ -265,6 +266,7 @@ impl Default for UiLaunchOptions {
     fn default() -> Self {
         Self {
             query: DiffQuery::default(),
+            stacked: false,
             pr: None,
             detect_pr: false,
             watch: false,
@@ -758,7 +760,11 @@ impl<'a> App<'a> {
         if let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) {
             if self.noticed_file.as_deref() != Some(diff.filename.as_str()) {
                 self.noticed_file = Some(diff.filename.clone());
-                if self.state.current_file_is_too_large_to_parse() {
+                if self
+                    .state
+                    .session
+                    .file_is_too_large_to_parse(self.state.current_file)
+                {
                     self.set_notice(LARGE_FILE_NOTICE);
                     self.dirty = true;
                 }
@@ -775,12 +781,13 @@ impl<'a> App<'a> {
             let compare_key = (!self.state.session.is_pr())
                 .then(|| self.keymap.primary_key(Action::Compare))
                 .flatten();
+            let diff_reference = self.state.session.diff_reference();
             terminal.draw(|frame| {
                 render_empty_state(
                     frame,
                     self.state.session.watching,
                     repo_name,
-                    self.state.session.diff_reference.as_deref(),
+                    diff_reference.as_deref(),
                     compare_key.as_deref(),
                 );
                 if let Some(ref mut modal) = self.active_modal {
@@ -801,14 +808,12 @@ impl<'a> App<'a> {
 
         self.state.update_search_matches();
         self.state.get_highlighters();
-        let Some((old_hl, new_hl)) = self.state.highlighters_ref() else {
+        let Some((old_hl, new_hl)) = self.state.session.highlighters_ref() else {
             return Ok(());
         };
 
-        let base_ref = self
-            .state
-            .session
-            .diff_reference
+        let diff_reference = self.state.session.diff_reference();
+        let base_ref = diff_reference
             .as_deref()
             .unwrap_or(&self.state.session.current_branch);
         let workspace_commit_ref = self
@@ -877,9 +882,10 @@ impl<'a> App<'a> {
                 let hunk_idx = *hunk_idx;
                 self.state.ensure_cache();
                 self.state
+                    .session
                     .hunks_ref()
                     .get(hunk_idx)
-                    .and_then(|&hunk_start| self.state.side_by_side_ref().get(hunk_start))
+                    .and_then(|&hunk_start| self.state.session.side_by_side_ref().get(hunk_start))
                     .and_then(|dl| {
                         dl.new_line
                             .as_ref()
@@ -1080,7 +1086,7 @@ pub fn run_workspace_diff_ui(
     keymap: KeyMap,
     workspace: &Workspace,
 ) -> Result<(), LumiereError> {
-    if options.pr.is_some() || options.detect_pr || options.query.stacked {
+    if options.pr.is_some() || options.detect_pr || options.stacked {
         return Err(LumiereError::CommandError(
             "--pr, --detect-pr and --stacked need a single repository; this folder holds several"
                 .to_string(),
@@ -1160,7 +1166,7 @@ pub fn run_diff_ui(
             .map_err(LumiereError::CommandError)?;
     }
 
-    if options.query.stacked {
+    if options.stacked {
         let Some(ref reference) = options.query.reference else {
             return Err(LumiereError::CommandError(
                 "--stacked requires a range (e.g., main..feature or origin/main...-)".to_string(),

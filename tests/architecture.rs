@@ -70,6 +70,21 @@ struct PubModDecl {
     cfg_test: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PubItemKind {
+    Mod(String),
+    Use(Vec<String>),
+    Other { kind: String, name: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PubItemDecl {
+    item: PubItemKind,
+    line: usize,
+    doc_hidden: bool,
+    cfg_test: bool,
+}
+
 struct Lexer<'a> {
     bytes: &'a [u8],
     src: &'a str,
@@ -633,6 +648,99 @@ fn read_inline_path(tokens: &[Token], start: usize) -> (Vec<String>, usize) {
 }
 
 fn extract_top_level_pub_mods(tokens: &[Token]) -> Vec<PubModDecl> {
+    extract_top_level_pub_items(tokens)
+        .into_iter()
+        .filter_map(|decl| match decl.item {
+            PubItemKind::Mod(name) => Some(PubModDecl {
+                name,
+                line: decl.line,
+                doc_hidden: decl.doc_hidden,
+                cfg_test: decl.cfg_test,
+            }),
+            PubItemKind::Use(_) | PubItemKind::Other { .. } => None,
+        })
+        .collect()
+}
+
+fn parse_top_level_pub_item(
+    tokens: &[Token],
+    pub_idx: usize,
+    doc_hidden: bool,
+    cfg_test: bool,
+    out: &mut Vec<PubItemDecl>,
+) -> usize {
+    let line = tokens[pub_idx].line;
+    let mut idx = pub_idx + 1;
+    // Skip restricted visibility such as `pub(crate)` or `pub(super)`.
+    if tokens.get(idx).map(|t| &t.kind) == Some(&TokenKind::LParen) {
+        return find_matching_close(tokens, idx);
+    }
+    while let Some(TokenKind::Ident(word)) = tokens.get(idx).map(|t| &t.kind) {
+        if matches!(word.as_str(), "async" | "unsafe" | "default") {
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    if matches!(
+        (
+            tokens.get(idx).map(|t| &t.kind),
+            tokens.get(idx + 1).map(|t| &t.kind),
+        ),
+        (Some(TokenKind::Ident(k)), Some(TokenKind::Ident(next)))
+            if k == "const" && next == "fn"
+    ) {
+        idx += 1;
+    }
+    let Some(TokenKind::Ident(kind)) = tokens.get(idx).map(|t| &t.kind) else {
+        return idx;
+    };
+    match kind.as_str() {
+        "use" => {
+            let mut refs = Vec::new();
+            let next_i = parse_use_tree(tokens, idx + 1, &[], &mut refs);
+            for reference in refs {
+                out.push(PubItemDecl {
+                    item: PubItemKind::Use(reference.segments),
+                    line: reference.line,
+                    doc_hidden,
+                    cfg_test,
+                });
+            }
+            next_i
+        }
+        "mod" => {
+            if let Some(TokenKind::Ident(name)) = tokens.get(idx + 1).map(|t| &t.kind) {
+                out.push(PubItemDecl {
+                    item: PubItemKind::Mod(name.clone()),
+                    line,
+                    doc_hidden,
+                    cfg_test,
+                });
+                return idx + 2;
+            }
+            idx + 1
+        }
+        "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" => {
+            if let Some(TokenKind::Ident(name)) = tokens.get(idx + 1).map(|t| &t.kind) {
+                out.push(PubItemDecl {
+                    item: PubItemKind::Other {
+                        kind: kind.clone(),
+                        name: name.clone(),
+                    },
+                    line,
+                    doc_hidden,
+                    cfg_test,
+                });
+                return idx + 2;
+            }
+            idx + 1
+        }
+        _ => idx + 1,
+    }
+}
+
+fn extract_top_level_pub_items(tokens: &[Token]) -> Vec<PubItemDecl> {
     let mut decls = Vec::new();
     let mut i = 0;
     let mut depth = 0usize;
@@ -657,42 +765,14 @@ fn extract_top_level_pub_mods(tokens: &[Token]) -> Vec<PubModDecl> {
                 if depth == 0
                     && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::LBracket) =>
             {
-                if attr_is_doc_hidden(tokens, i) {
-                    doc_hidden = true;
-                }
-                if attr_is_cfg_test(tokens, i) {
-                    cfg_test = true;
-                }
+                doc_hidden |= attr_is_doc_hidden(tokens, i);
+                cfg_test |= attr_is_cfg_test(tokens, i);
                 i = find_matching_close(tokens, i + 1);
             }
             TokenKind::Ident(s) if depth == 0 && s == "pub" => {
-                if let (
-                    Some(Token {
-                        kind: TokenKind::Ident(m),
-                        ..
-                    }),
-                    Some(Token {
-                        kind: TokenKind::Ident(name),
-                        ..
-                    }),
-                ) = (tokens.get(i + 1), tokens.get(i + 2))
-                {
-                    if m == "mod" {
-                        decls.push(PubModDecl {
-                            name: name.clone(),
-                            line: tokens[i].line,
-                            doc_hidden,
-                            cfg_test,
-                        });
-                        doc_hidden = false;
-                        cfg_test = false;
-                        i += 3;
-                        continue;
-                    }
-                }
+                i = parse_top_level_pub_item(tokens, i, doc_hidden, cfg_test, &mut decls);
                 doc_hidden = false;
                 cfg_test = false;
-                i += 1;
             }
             _ => {
                 if depth == 0 {
@@ -913,10 +993,34 @@ fn module_dag_is_acyclic_and_enforced_in_production_code() {
     );
 }
 
+fn check_forbidden_prefixes_for_file(
+    src_root: &Path,
+    file: &Path,
+    forbidden_prefixes: &[&[&str]],
+    violations: &mut Vec<String>,
+) {
+    let content = fs::read_to_string(file).expect("read ui file");
+    let prod_tokens = strip_cfg_test_items(&tokenize(&content));
+    let file_module = module_path_for_file(src_root, file);
+
+    for reference in extract_references(&prod_tokens) {
+        if let Some(prefix) =
+            matching_forbidden_prefix(&file_module, &reference.segments, forbidden_prefixes)
+        {
+            violations.push(format!(
+                "{}:{}: forbidden dependency on `crate::{}`",
+                rel_display(src_root, file),
+                reference.line,
+                prefix.join("::")
+            ));
+        }
+    }
+}
+
 #[test]
 fn intra_ui_leaf_and_cycle_boundaries_hold() {
     let src_root = src_dir();
-    let rules: &[(&str, &[&[&str]])] = &[
+    let file_rules: &[(&str, &[&[&str]])] = &[
         (
             "ui/mod.rs",
             &[&["ui", "input"], &["ui", "mouse"], &["ui", "line_select"]],
@@ -927,24 +1031,43 @@ fn intra_ui_leaf_and_cycle_boundaries_hold() {
             &[&["review"], &["diff"], &["session"], &["vcs"]],
         ),
     ];
+    let dir_rules: &[(&str, &[&[&str]])] = &[
+        (
+            "ui/state",
+            &[
+                &["ui", "views"],
+                &["ui", "input"],
+                &["ui", "mouse"],
+                &["ui", "line_select"],
+                &["ui", "editor"],
+            ],
+        ),
+        (
+            "ui/views",
+            &[&["ui", "input"], &["ui", "mouse"], &["ui", "line_select"]],
+        ),
+    ];
 
     let mut violations = Vec::new();
-    for &(rel_path, forbidden_prefixes) in rules {
-        let file = src_root.join(rel_path);
-        let content = fs::read_to_string(&file).expect("read ui file");
-        let prod_tokens = strip_cfg_test_items(&tokenize(&content));
-        let file_module = module_path_for_file(&src_root, &file);
-
-        for reference in extract_references(&prod_tokens) {
-            if let Some(prefix) =
-                matching_forbidden_prefix(&file_module, &reference.segments, forbidden_prefixes)
-            {
-                violations.push(format!(
-                    "src/{rel_path}:{}: forbidden dependency on `crate::{}`",
-                    reference.line,
-                    prefix.join("::")
-                ));
+    for &(rel_path, forbidden_prefixes) in file_rules {
+        check_forbidden_prefixes_for_file(
+            &src_root,
+            &src_root.join(rel_path),
+            forbidden_prefixes,
+            &mut violations,
+        );
+    }
+    for &(rel_dir, forbidden_prefixes) in dir_rules {
+        for file in collect_rs_files(&src_root.join(rel_dir)) {
+            if is_test_only_file(&file) {
+                continue;
             }
+            check_forbidden_prefixes_for_file(
+                &src_root,
+                &file,
+                forbidden_prefixes,
+                &mut violations,
+            );
         }
     }
 
@@ -1041,20 +1164,42 @@ fn visibility_hygiene_prevents_accidental_pub_mod_leaks() {
     let src_root = src_dir();
     let mut violations = Vec::new();
 
-    // 1. `src/lib.rs`: only `#[doc(hidden)] pub mod bench_support` may be `pub mod`.
+    // 1. `src/lib.rs`: crate root public surface is strictly limited to
+    //    `pub fn run`, `pub use crate::error::LumiereError`, and `#[doc(hidden)] pub mod bench_support`.
     let lib_src = fs::read_to_string(src_root.join("lib.rs")).expect("read src/lib.rs");
-    for decl in extract_top_level_pub_mods(&tokenize(&lib_src)) {
-        let allowed = decl.name == "bench_support" && decl.doc_hidden;
+    for decl in extract_top_level_pub_items(&tokenize(&lib_src)) {
+        if decl.cfg_test {
+            continue;
+        }
+        let allowed = match &decl.item {
+            PubItemKind::Mod(name) => name == "bench_support" && decl.doc_hidden,
+            PubItemKind::Use(path) => {
+                path.iter()
+                    .map(String::as_str)
+                    .eq(["crate", "error", "LumiereError"])
+            }
+            PubItemKind::Other { kind, name } => kind == "fn" && name == "run",
+        };
         if !allowed {
+            let desc = match &decl.item {
+                PubItemKind::Mod(name) => format!("pub mod {name}"),
+                PubItemKind::Use(path) => format!("pub use {}", path.join("::")),
+                PubItemKind::Other { kind, name } => format!("pub {kind} {name}"),
+            };
             violations.push(format!(
-                "src/lib.rs:{}: unexpected `pub mod {}` (only `#[doc(hidden)] pub mod bench_support` is allowed)",
-                decl.line, decl.name
+                "src/lib.rs:{}: unexpected crate-root public item `{desc}`",
+                decl.line
             ));
         }
     }
 
     // 2. Internal module roots that must never expose bare `pub mod`.
-    for rel_path in ["review/agent/mod.rs", "session/mod.rs", "ui/mod.rs"] {
+    for rel_path in [
+        "review/agent/mod.rs",
+        "session/mod.rs",
+        "ui/mod.rs",
+        "ui/input/mod.rs",
+    ] {
         let content = fs::read_to_string(src_root.join(rel_path)).expect("read module root");
         for decl in extract_top_level_pub_mods(&tokenize(&content)) {
             violations.push(format!(
@@ -1191,18 +1336,31 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
 }
 
 #[test]
-fn pub_mod_scanner_classifies_visibility_attributes() {
+fn pub_item_and_mod_scanners_classify_top_level_visibility() {
     let sample = r"
         pub mod leaked;
         pub(crate) mod internal;
+        pub use crate::error::LumiereError;
+        pub use crate::session::{RepoSession, WorkspaceSession};
+        pub(crate) use crate::ui::App;
+        pub(super) fn internal_fn() {}
+        pub struct LeakedStruct;
+        pub async fn run_async() {}
+        pub const fn const_api() -> usize { 1 }
         #[doc(hidden)]
         pub mod bench_support {
             pub mod inner_ignored {}
+            pub use crate::diff::FileDiff;
+            pub fn inner_fn_ignored() {}
         }
         #[cfg(test)]
         pub mod test_utils;
+        #[cfg(test)]
+        pub use crate::vcs::test_utils as test_reexport;
     ";
-    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&tokenize(sample))
+    let tokens = tokenize(sample);
+
+    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&tokens)
         .into_iter()
         .map(|d| (d.name, d.doc_hidden, d.cfg_test))
         .collect();
@@ -1212,6 +1370,67 @@ fn pub_mod_scanner_classifies_visibility_attributes() {
             ("leaked".into(), false, false),
             ("bench_support".into(), true, false),
             ("test_utils".into(), false, true),
+        ]
+    );
+
+    let items: Vec<(PubItemKind, bool, bool)> = extract_top_level_pub_items(&tokens)
+        .into_iter()
+        .map(|d| (d.item, d.doc_hidden, d.cfg_test))
+        .collect();
+    assert_eq!(
+        items,
+        vec![
+            (PubItemKind::Mod("leaked".into()), false, false),
+            (
+                PubItemKind::Use(vec!["crate".into(), "error".into(), "LumiereError".into()]),
+                false,
+                false,
+            ),
+            (
+                PubItemKind::Use(vec!["crate".into(), "session".into(), "RepoSession".into()]),
+                false,
+                false,
+            ),
+            (
+                PubItemKind::Use(vec![
+                    "crate".into(),
+                    "session".into(),
+                    "WorkspaceSession".into(),
+                ]),
+                false,
+                false,
+            ),
+            (
+                PubItemKind::Other {
+                    kind: "struct".into(),
+                    name: "LeakedStruct".into(),
+                },
+                false,
+                false,
+            ),
+            (
+                PubItemKind::Other {
+                    kind: "fn".into(),
+                    name: "run_async".into(),
+                },
+                false,
+                false,
+            ),
+            (
+                PubItemKind::Other {
+                    kind: "fn".into(),
+                    name: "const_api".into(),
+                },
+                false,
+                false,
+            ),
+            (PubItemKind::Mod("bench_support".into()), true, false),
+            (PubItemKind::Mod("test_utils".into()), false, true),
+            (
+                PubItemKind::Use(vec!["crate".into(), "vcs".into(), "test_utils".into()]),
+                false,
+                true,
+            ),
         ]
     );
 }

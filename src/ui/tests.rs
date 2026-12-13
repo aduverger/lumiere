@@ -47,10 +47,7 @@ fn open_stacked(backend: &GitBackend) -> App<'_> {
         .collect();
     assert_eq!(entries.len(), 2);
     let options = UiLaunchOptions {
-        query: DiffQuery {
-            stacked: true,
-            ..DiffQuery::default()
-        },
+        stacked: true,
         ..UiLaunchOptions::default()
     };
     let (file_diffs, diff_source) =
@@ -1098,7 +1095,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
     // 4. Switch to full file, select the very last line (line 60) with no saved threads, press `i`.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.state.scroll = 0;
-    let last_idx = app.state.side_by_side_ref().len() - 1;
+    let last_idx = app.state.session.side_by_side_ref().len() - 1;
     app.state.start_selection(
         crate::diff::DiffSide::New,
         coordinates::CursorPosition {
@@ -1810,7 +1807,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
     let selected_row = app.state.selection.head.line;
     assert_eq!(app.state.selection.anchor.line, selected_row);
-    let selected_new_line = app.state.side_by_side_ref()[selected_row]
+    let selected_new_line = app.state.session.side_by_side_ref()[selected_row]
         .line_number(DiffSide::New)
         .unwrap();
     assert_eq!(selected_new_line, 18);
@@ -1869,8 +1866,8 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     let mut visited_rows = Vec::new();
     for _ in 0..25 {
         let row = app.state.selection.head.line;
-        assert_eq!(app.state.side_by_side_ref()[row].hidden_lines, 0);
-        assert!(app.state.side_by_side_ref()[row]
+        assert_eq!(app.state.session.side_by_side_ref()[row].hidden_lines, 0);
+        assert!(app.state.session.side_by_side_ref()[row]
             .line_number(DiffSide::New)
             .is_some());
         visited_rows.push(row);
@@ -1895,7 +1892,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
         app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
     }
     let cursor_row = app.state.selection.head.line;
-    let cursor_text = app.state.side_by_side_ref()[cursor_row]
+    let cursor_text = app.state.session.side_by_side_ref()[cursor_row]
         .new_line
         .as_ref()
         .unwrap()
@@ -2376,7 +2373,7 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
     assert_eq!(
-        app.state.session.diff_reference.as_deref(),
+        app.state.session.diff_reference().as_deref(),
         Some("main...-")
     );
     assert_eq!(sorted_filenames(&app), vec!["c1.rs", "c2.rs"]);
@@ -2387,7 +2384,7 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_some());
     assert_eq!(
-        app.state.session.diff_reference.as_deref(),
+        app.state.session.diff_reference().as_deref(),
         Some("main...-")
     );
     app.draw(&mut terminal).unwrap();
@@ -2400,7 +2397,7 @@ fn test_compare_modal_switches_branches_and_handles_custom_range_errors() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
     assert_eq!(
-        app.state.session.diff_reference.as_deref(),
+        app.state.session.diff_reference().as_deref(),
         Some("HEAD~1..HEAD")
     );
     assert_eq!(sorted_filenames(&app), vec!["c2.rs"]);
@@ -2526,7 +2523,7 @@ fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijac
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
     assert_eq!(
-        app.state.session.diff_reference.as_deref(),
+        app.state.session.diff_reference().as_deref(),
         Some("main...-")
     );
 
@@ -2536,7 +2533,7 @@ fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijac
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
     assert_eq!(
-        app.state.session.diff_reference.as_deref(),
+        app.state.session.diff_reference().as_deref(),
         Some("origin/main...-")
     );
 
@@ -2545,7 +2542,7 @@ fn test_compare_filter_ranks_exact_branch_supports_triple_dot_and_does_not_hijac
     type_text(&mut app, "HEAD", screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.active_modal.is_none());
-    assert_eq!(app.state.session.diff_reference.as_deref(), Some("HEAD"));
+    assert_eq!(app.state.session.diff_reference().as_deref(), Some("HEAD"));
 }
 
 #[test]
@@ -2597,7 +2594,7 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
 fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
     let (_dir, backend) = init_repo_with_diff();
     let mut app = open_session(&backend);
-    app.state.session.set_pr_info(PrInfo {
+    app.state.session.source = ReviewSource::GitHubPr(PrInfo {
         number: 42,
         node_id: "PR_42".to_string(),
         repo_owner: "owner".to_string(),
@@ -2738,7 +2735,7 @@ max_anchor_preview_lines = 2
 
     // Switching to hunks-only folds with `hunk_context = 1`: 1 context row above + 1 changed + 1 below + 2 separators = 5 rows.
     app.state.set_hunks_only(true, 17);
-    assert_eq!(app.state.side_by_side_ref().len(), 5);
+    assert_eq!(app.state.session.side_by_side_ref().len(), 5);
 
     // Thread modal respects `max_anchor_preview_lines = 2`.
     let (thread_id, _) = app.state.add_thread(
@@ -2810,7 +2807,7 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     app.state.show_sidebar = false;
     app.state.ui_settings.wrap = true;
     app.state.session.diff_settings.hunks_only = false;
-    app.state.invalidate_cache();
+    app.state.session.invalidate_cache();
     app.state.ensure_cache();
     app.state.scroll = 0;
     app.state.add_thread(
@@ -2871,11 +2868,9 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     send_mouse(&mut app, down, new_code_x, top_y);
     send_mouse(&mut app, drag, row0_right_x, top_y);
     send_mouse(&mut app, up, row0_right_x, top_y);
-    assert_eq!(
-        coordinates::extract_selected_text(&app.state.selection, app.state.side_by_side_ref())
-            .as_deref(),
-        Some("pha beta")
-    );
+    let rows = app.state.session.side_by_side_ref();
+    let selected = coordinates::extract_selected_text(&app.state.selection, rows);
+    assert_eq!(selected.as_deref(), Some("pha beta"));
 
     send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
     assert_eq!(app.state.selection.side, Some(DiffSide::New));
@@ -2957,11 +2952,9 @@ next_file = ["}", "alt+down"]
     }
 }
 
-#[test]
-fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
-    let root = TempDir::new().unwrap();
+fn init_two_repo_workspace(root: &Path) -> Workspace {
     for name in ["api", "web"] {
-        let dir = root.path().join(name);
+        let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init"]);
         git(&dir, &["config", "user.email", "test@example.com"]);
@@ -2971,21 +2964,30 @@ fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
         git(&dir, &["commit", "-m", "init"]);
         std::fs::write(dir.join(format!("{name}.txt")), format!("{name} change\n")).unwrap();
     }
+    Workspace::discover(root, None).expect("workspace")
+}
 
-    let workspace = Workspace::discover(root.path(), None).expect("workspace");
+fn open_workspace_app(workspace: &Workspace) -> App<'_> {
     let options = UiLaunchOptions::default();
     let backend = workspace.backend(0).expect("api backend");
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let session = WorkspaceSession::new(&workspace, 0, options.query.clone());
+    let session = WorkspaceSession::new(workspace, 0, options.query.clone());
     let source = ReviewSource::vcs(options.query.clone(), None);
-    let mut app = App::new(
+    App::new(
         options,
         source,
         file_diffs,
         diff_source,
         backend,
         Some(session),
-    );
+    )
+}
+
+#[test]
+fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
+    let root = TempDir::new().unwrap();
+    let workspace = init_two_repo_workspace(root.path());
+    let mut app = open_workspace_app(&workspace);
     let screen = Rect::new(0, 0, 120, 30);
 
     app.state.add_thread(
@@ -3041,4 +3043,35 @@ fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
     assert_eq!(app.state.sidebar_items[0].path(), "api.txt");
     assert_eq!(app.state.session.threads.len(), 1);
     assert_eq!(app.state.session.threads[0].comments[0].body, "api note");
+}
+
+#[test]
+fn test_workspace_switch_to_stale_parked_repo_reloads_before_sync_and_stats() {
+    let root = TempDir::new().unwrap();
+    let workspace = init_two_repo_workspace(root.path());
+    let mut app = open_workspace_app(&workspace);
+    let screen = Rect::new(0, 0, 120, 30);
+
+    // Switch `api` -> `web`, then mutate `api`'s branch & files while parked so `target_changed`
+    // triggers `needs_reload = true` on switch-back.
+    app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "web.txt");
+
+    let api_dir = root.path().join("api");
+    git(&api_dir, &["checkout", "-b", "feat/fresh"]);
+    std::fs::remove_file(api_dir.join("api.txt")).unwrap();
+    std::fs::write(api_dir.join("fresh.txt"), "fresh content\n").unwrap();
+
+    let stats_gen_before = app.stats_generation;
+    app.handle_event(key(KeyCode::Char('R'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Up, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+
+    assert!(!app.state.session.needs_reload);
+    assert_eq!(sorted_filenames(&app), vec!["fresh.txt"]);
+    assert_eq!(current_name(&app), "fresh.txt");
+    assert!(app.state.session.file_diffs[0].loaded);
+    assert_eq!(app.stats_generation, stats_gen_before + 1);
 }

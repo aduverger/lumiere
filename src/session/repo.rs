@@ -31,7 +31,6 @@ pub struct RepoSession {
     pub diff_settings: DiffSettings,
     pub vcs_name: &'static str,
     pub current_branch: String,
-    pub diff_reference: Option<String>,
     pub watching: bool,
     pub needs_reload: bool,
     pub total_added: usize,
@@ -92,7 +91,6 @@ impl RepoSession {
     ) -> Self {
         let (total_added, total_removed, stats_ready) =
             initial_total_stats(&file_diffs, &diff_source);
-        let diff_reference = source.display_reference();
         Self {
             file_diffs,
             diff_source,
@@ -100,7 +98,6 @@ impl RepoSession {
             diff_settings,
             vcs_name: "git",
             current_branch: "unknown".to_string(),
-            diff_reference,
             watching: false,
             needs_reload: false,
             total_added,
@@ -178,30 +175,23 @@ impl RepoSession {
         self.source.current_commit()
     }
 
+    pub fn diff_reference(&self) -> Option<String> {
+        self.source.display_reference()
+    }
+
     pub fn refresh_branch(&mut self, backend: &dyn VcsBackend) {
         self.current_branch = get_current_branch(backend);
     }
 
-    pub fn set_diff_reference(&mut self, reference: Option<String>) {
-        self.diff_reference = reference;
-    }
-
-    pub fn set_pr_info(&mut self, pr: PrInfo) {
-        self.source = ReviewSource::GitHubPr(pr);
-        self.diff_reference = self.source.display_reference();
-    }
-
     pub fn enter_stacked_mode(&mut self, entries: Vec<StackedEntry>, index: usize) {
-        if let ReviewSource::Vcs { query, stacked } = &mut self.source {
+        if let ReviewSource::Vcs { stacked, .. } = &mut self.source {
             *stacked = StackedState::new(entries, index);
-            query.stacked = stacked.is_some();
         }
     }
 
     pub fn exit_stacked_mode(&mut self) {
-        if let ReviewSource::Vcs { query, stacked } = &mut self.source {
+        if let ReviewSource::Vcs { stacked, .. } = &mut self.source {
             *stacked = None;
-            query.stacked = false;
         }
     }
 
@@ -209,10 +199,8 @@ impl RepoSession {
         self.save_stacked_viewed_files();
         if let ReviewSource::Vcs { query, stacked } = &mut self.source {
             query.reference = reference;
-            query.stacked = false;
             *stacked = None;
         }
-        self.diff_reference = self.source.display_reference();
     }
 
     pub fn set_stacked_index(&mut self, new_index: usize) -> bool {
@@ -713,7 +701,6 @@ impl RepoSession {
         self.needs_reload = false;
         self.cached_trees.old_file_trees.clear();
         self.cached_trees.new_file_trees.clear();
-        self.invalidate_cache();
         self.refresh_thread_anchors();
 
         next_file
