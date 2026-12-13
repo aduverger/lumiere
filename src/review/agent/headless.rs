@@ -6,7 +6,7 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -76,15 +76,29 @@ pub(super) fn read_lf_line<R: BufRead>(
     Ok(Some(String::from_utf8_lossy(buf).into_owned()))
 }
 
+struct StderrState {
+    bytes: Vec<u8>,
+    eof: bool,
+}
+
 #[derive(Clone)]
 pub(super) struct StderrBuffer {
-    bytes: Arc<Mutex<Vec<u8>>>,
+    inner: Arc<(Mutex<StderrState>, Condvar)>,
 }
 
 impl StderrBuffer {
-    pub fn tail(&self) -> String {
-        let guard = self.bytes.lock().unwrap_or_else(PoisonError::into_inner);
-        String::from_utf8_lossy(&guard).trim().to_string()
+    /// Waits briefly for the stderr collector to hit EOF (so immediate startup or crash
+    /// diagnostics aren't lost in a stdout-vs-stderr pipe close race) and returns the tail.
+    pub fn tail_after_eof(&self, timeout: Duration) -> String {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.eof {
+            let (next, _) = cvar
+                .wait_timeout_while(guard, timeout, |state| !state.eof)
+                .unwrap_or_else(PoisonError::into_inner);
+            guard = next;
+        }
+        String::from_utf8_lossy(&guard.bytes).trim().to_string()
     }
 }
 
@@ -97,19 +111,27 @@ pub(super) struct StderrCollector {
 
 impl StderrCollector {
     pub fn spawn(mut stderr: ChildStderr) -> Self {
-        let bytes = Arc::new(Mutex::new(Vec::new()));
-        let shared = Arc::clone(&bytes);
+        let inner = Arc::new((
+            Mutex::new(StderrState {
+                bytes: Vec::new(),
+                eof: false,
+            }),
+            Condvar::new(),
+        ));
+        let shared = Arc::clone(&inner);
         let handle = thread::spawn(move || {
             let mut chunk = [0u8; 1024];
             while let Ok(n) = stderr.read(&mut chunk) {
                 if n == 0 {
                     break;
                 }
-                append_stderr_tail(&shared, &chunk[..n]);
+                append_stderr_tail(&shared.0, &chunk[..n]);
             }
+            shared.0.lock().unwrap_or_else(PoisonError::into_inner).eof = true;
+            shared.1.notify_all();
         });
         Self {
-            buffer: StderrBuffer { bytes },
+            buffer: StderrBuffer { inner },
             handle: Some(handle),
         }
     }
@@ -125,12 +147,12 @@ impl StderrCollector {
     }
 }
 
-fn append_stderr_tail(shared: &Mutex<Vec<u8>>, chunk: &[u8]) {
+fn append_stderr_tail(shared: &Mutex<StderrState>, chunk: &[u8]) {
     let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
-    guard.extend_from_slice(chunk);
-    if guard.len() > STDERR_RING_LIMIT {
-        let excess = guard.len() - STDERR_RING_LIMIT;
-        guard.drain(..excess);
+    guard.bytes.extend_from_slice(chunk);
+    if guard.bytes.len() > STDERR_RING_LIMIT {
+        let excess = guard.bytes.len() - STDERR_RING_LIMIT;
+        guard.bytes.drain(..excess);
     }
 }
 

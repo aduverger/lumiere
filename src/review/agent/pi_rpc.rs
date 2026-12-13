@@ -512,13 +512,15 @@ impl PiRpcHost {
             }
         };
 
+        if std::env::var_os("LUMIERE_BIN").is_none() {
+            if let Ok(exe) = std::env::current_exe() {
+                cmd.env("LUMIERE_BIN", exe);
+            }
+        }
         if self.permissions == HeadlessPermissions::ReadOnly {
             let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
             cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
                 .arg(&shim_path);
-            if let Ok(exe) = std::env::current_exe() {
-                cmd.env("LUMIERE_BIN", exe);
-            }
         }
 
         cmd.current_dir(work_dir)
@@ -690,7 +692,7 @@ impl AgentHost for PiRpcHost {
         let visible_ids: HashSet<&str> = scanned.iter().map(|(_, m)| m.id.as_str()).collect();
 
         let ranked = rank_targets(scanned.iter().filter_map(|(tier, meta)| {
-            if ledger.is_owned_child_fork(HARNESS, &meta.id, &visible_ids) {
+            if ledger.is_owned_child_fork(HARNESS, &meta.id, meta.snapshot, &visible_ids) {
                 return None;
             }
             Some((
@@ -1077,7 +1079,7 @@ fn refresh_fork_snapshot(ctx: &ReaderContext) {
 }
 
 fn exit_error_message(stderr: &StderrBuffer) -> String {
-    let tail = stderr.tail();
+    let tail = stderr.tail_after_eof(Duration::from_millis(100));
     if tail.is_empty() {
         "pi process exited unexpectedly".to_string()
     } else {

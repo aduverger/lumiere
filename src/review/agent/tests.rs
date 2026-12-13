@@ -822,6 +822,7 @@ struct FakeHeadlessHost {
     active_state: Mutex<AgentState>,
     events: Mutex<Vec<String>>,
     attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    detach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl FakeHeadlessHost {
@@ -836,6 +837,7 @@ impl FakeHeadlessHost {
             active_state: Mutex::new(AgentState::Idle),
             events: Mutex::new(Vec::new()),
             attach_gate: Mutex::new(None),
+            detach_gate: Mutex::new(None),
         })
     }
 }
@@ -918,6 +920,11 @@ impl AgentHost for SharedHost {
     }
 
     fn detach_agent(&self, id: &str) {
+        let gate = self.0.detach_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }
         self.0.detached.lock().unwrap().push(id.to_string());
         self.0.events.lock().unwrap().push(format!("detach:{id}"));
     }
@@ -1230,8 +1237,8 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     // stale fork before Drop returns.
     pi.events.lock().unwrap().clear();
     let mut link2 = AgentLink::connect(
-        host,
-        scope,
+        host.clone(),
+        scope.clone(),
         PathBuf::from("/work"),
         None,
         HeadlessPermissions::Auto,
@@ -1248,6 +1255,37 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
         let _ = release_tx.send(());
     });
     drop(link2);
+    releaser.join().unwrap();
+    assert_eq!(
+        pi.events.lock().unwrap().as_slice(),
+        &["attach:s1-fork", "detach:s1-fork"]
+    );
+
+    // Dropping AgentLink while DetachActive is in flight waits for teardown to complete before
+    // Drop returns (preventing premature exit before subprocess reap / snapshot persist).
+    pi.events.lock().unwrap().clear();
+    let mut link3 = AgentLink::connect(
+        host,
+        scope,
+        PathBuf::from("/work"),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut link3, |_, u| u.candidates_changed);
+    let session3 = link3.known_candidates()[0].clone();
+    link3.select_target(Some(session3), false);
+    poll_link_until(&mut link3, |l, _| l.attached_id() == Some("pi:s1-fork"));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *pi.detach_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    link3.select_target(None, false);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        let _ = release_tx.send(());
+    });
+    drop(link3);
     releaser.join().unwrap();
     assert_eq!(
         pi.events.lock().unwrap().as_slice(),
@@ -1545,6 +1583,27 @@ fn test_pi_session_discovery_encoding_folding_and_scope_ranking() {
         .session_info()
         .unwrap();
     assert_eq!(sub_info.summary, "Subdir refactor");
+
+    // Once the user resumes and modifies `s-fork` externally (no Lumiere lock held), it must
+    // surface in the Sessions picker and `s-parent` must stop claiming `ResumableFork`.
+    std::fs::write(
+        &fork_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"s-fork\",\"cwd\":\"{}\"}}\n\
+             {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Continued in terminal\"}}}}\n",
+            scope.roots[0].display()
+        ),
+    )
+    .unwrap();
+    let after_external_edit = host.list_agents(&scope);
+    assert!(after_external_edit.iter().any(|t| t.id == "s-fork"));
+    let parent_after = after_external_edit
+        .iter()
+        .find(|t| t.id == "s-parent")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(parent_after.fork_status, ForkStatus::None);
 }
 
 #[cfg(unix)]
@@ -1755,7 +1814,7 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
 #[cfg(unix)]
 #[test]
 fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
-    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let (tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
     let ro_host = pi_rpc::PiRpcHost::with_test_paths(
         mock_pi,
         HeadlessPermissions::ReadOnly,
@@ -1794,4 +1853,32 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     assert!(ro_log.contains("\"lumiere_bin\":"));
     assert!(ro_log.contains("`lumiere_reply` tool"));
     assert!(ro_log.contains("`lumiere_thread_show`"));
+
+    // Immediate startup crash before `get_state` deterministically surfaces stderr tail.
+    let crash_bin = tmp.path().join("crash-pi");
+    std::fs::write(
+        &crash_bin,
+        "#!/bin/sh\necho 'missing API key for anthropic' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &crash_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let crash_host = pi_rpc::PiRpcHost::with_test_paths(
+        crash_bin,
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(session_dir),
+        None,
+    );
+    let startup_err = crash_host
+        .attach_agent(
+            "new",
+            &ReviewScope::direct(vec![tmp.path().join("repo")]),
+            false,
+        )
+        .unwrap_err();
+    assert!(startup_err.contains("missing API key for anthropic"));
 }

@@ -881,7 +881,8 @@ pub struct AgentLink {
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
     selection_generation: Arc<AtomicU64>,
-    attach_in_flight: Arc<AtomicBool>,
+    session_op_in_flight: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
     pending_attach_generation: Option<u64>,
     searched: bool,
     user_selected: bool,
@@ -891,9 +892,10 @@ pub struct AgentLink {
 
 impl Drop for AgentLink {
     fn drop(&mut self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
         self.selection_generation.fetch_add(1, Ordering::SeqCst);
         let wait_for_worker = self.pending_attach_generation.take().is_some()
-            || self.attach_in_flight.load(Ordering::SeqCst);
+            || self.session_op_in_flight.load(Ordering::SeqCst);
         if let Some(worker) = &mut self.worker {
             worker.shutdown(wait_for_worker);
         }
@@ -917,12 +919,16 @@ impl AgentLink {
         explicit_target_hint: bool,
     ) -> Self {
         let selection_generation = Arc::new(AtomicU64::new(0));
-        let attach_in_flight = Arc::new(AtomicBool::new(false));
+        let session_op_in_flight = Arc::new(AtomicBool::new(false));
+        let shutting_down = Arc::new(AtomicBool::new(false));
         let worker = spawn_worker.then(|| {
             AgentWorker::spawn(
                 Arc::clone(&host),
-                Arc::clone(&selection_generation),
-                Arc::clone(&attach_in_flight),
+                WorkerControl {
+                    selection_generation: Arc::clone(&selection_generation),
+                    session_op_in_flight: Arc::clone(&session_op_in_flight),
+                    shutting_down: Arc::clone(&shutting_down),
+                },
             )
         });
         Self {
@@ -935,7 +941,8 @@ impl AgentLink {
             headless_permissions,
             explicit_target_hint,
             selection_generation,
-            attach_in_flight,
+            session_op_in_flight,
+            shutting_down,
             pending_attach_generation: None,
             searched: false,
             user_selected: false,
@@ -1364,6 +1371,12 @@ enum AgentResponse {
     },
 }
 
+struct WorkerControl {
+    selection_generation: Arc<AtomicU64>,
+    session_op_in_flight: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
+}
+
 /// Runs host discovery and status polling off the UI thread so startup and periodic
 /// refreshes never stall keyboard input.
 struct AgentWorker {
@@ -1373,24 +1386,16 @@ struct AgentWorker {
 }
 
 impl AgentWorker {
-    fn spawn(
-        host: Arc<dyn AgentHost>,
-        selection_generation: Arc<AtomicU64>,
-        attach_in_flight: Arc<AtomicBool>,
-    ) -> Self {
+    fn spawn(host: Arc<dyn AgentHost>, control: WorkerControl) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<AgentRequest>();
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
         let handle = thread::spawn(move || {
             let mut active_session: Option<String> = None;
             while let Ok(request) = req_rx.recv() {
-                let Some(response) = handle_worker_request(
-                    host.as_ref(),
-                    &selection_generation,
-                    &attach_in_flight,
-                    &mut active_session,
-                    request,
-                ) else {
+                let Some(response) =
+                    handle_worker_request(host.as_ref(), &control, &mut active_session, request)
+                else {
                     continue;
                 };
                 if res_tx.send(response).is_err() {
@@ -1436,8 +1441,7 @@ impl Drop for ClearFlagOnDrop<'_> {
 
 fn handle_worker_request(
     host: &dyn AgentHost,
-    selection_generation: &AtomicU64,
-    attach_in_flight: &AtomicBool,
+    control: &WorkerControl,
     active_session: &mut Option<String>,
     request: AgentRequest,
 ) -> Option<AgentResponse> {
@@ -1457,16 +1461,19 @@ fn handle_worker_request(
             id,
             scope,
         } => {
-            if selection_generation.load(Ordering::SeqCst) != generation {
+            control.session_op_in_flight.store(true, Ordering::SeqCst);
+            let _guard = ClearFlagOnDrop(&control.session_op_in_flight);
+            if control.selection_generation.load(Ordering::SeqCst) != generation {
                 return None;
             }
             if let Some(prev_id) = active_session.take() {
                 host.detach_agent(&prev_id);
             }
-            attach_in_flight.store(true, Ordering::SeqCst);
-            let _guard = ClearFlagOnDrop(attach_in_flight);
+            if control.selection_generation.load(Ordering::SeqCst) != generation {
+                return None;
+            }
             let result = host.attach_agent(&id, &scope);
-            if selection_generation.load(Ordering::SeqCst) != generation {
+            if control.selection_generation.load(Ordering::SeqCst) != generation {
                 if let Ok(Some(stale)) = result {
                     host.detach_agent(&stale.id);
                 }
@@ -1478,6 +1485,11 @@ fn handle_worker_request(
             Some(AgentResponse::SessionAttached { generation, result })
         }
         AgentRequest::DetachActive => {
+            control.session_op_in_flight.store(true, Ordering::SeqCst);
+            let _guard = ClearFlagOnDrop(&control.session_op_in_flight);
+            if control.shutting_down.load(Ordering::SeqCst) {
+                return None;
+            }
             if let Some(prev_id) = active_session.take() {
                 host.detach_agent(&prev_id);
             }

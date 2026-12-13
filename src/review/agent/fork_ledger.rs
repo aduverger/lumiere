@@ -84,16 +84,29 @@ pub(super) enum AttachPlan {
 }
 
 /// Read-only in-memory snapshot of `headless-forks.json` for a single discovery pass.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub(super) struct LedgerSnapshot {
     forks: Vec<ForkRecord>,
+    ledger: ForkLedger,
 }
 
 impl LedgerSnapshot {
+    fn is_record_lumiere_exclusive(
+        &self,
+        record: &ForkRecord,
+        current_fork_snapshot: Option<SessionSnapshot>,
+    ) -> bool {
+        if record.fork_snapshot.is_some() && record.fork_snapshot == current_fork_snapshot {
+            return true;
+        }
+        self.ledger.is_fork_locked(&record.harness, &record.fork_id)
+    }
+
     pub fn is_owned_child_fork(
         &self,
         harness: &str,
         session_id: &str,
+        current_fork_snapshot: Option<SessionSnapshot>,
         visible_ids: &HashSet<&str>,
     ) -> bool {
         self.forks.iter().any(|record| {
@@ -103,6 +116,7 @@ impl LedgerSnapshot {
                     .parent_id
                     .as_deref()
                     .is_some_and(|parent| visible_ids.contains(parent))
+                && self.is_record_lumiere_exclusive(record, current_fork_snapshot)
         })
     }
 
@@ -118,7 +132,9 @@ impl LedgerSnapshot {
         parent_id: &str,
         current_parent: Option<SessionSnapshot>,
     ) -> (ForkStatus, Option<&ForkRecord>) {
-        let Some(record) = latest_live_fork_for_parent(&self.forks, harness, parent_id) else {
+        let Some(record) =
+            latest_exclusive_fork_for_parent(&self.forks, &self.ledger, harness, parent_id)
+        else {
             return (ForkStatus::None, None);
         };
         let parent_unchanged =
@@ -175,7 +191,20 @@ impl ForkLedger {
 
     pub fn snapshot(&self) -> LedgerSnapshot {
         let forks = self.load_file().map(|file| file.forks).unwrap_or_default();
-        LedgerSnapshot { forks }
+        LedgerSnapshot {
+            forks,
+            ledger: self.clone(),
+        }
+    }
+
+    /// Returns `true` if another (or this) Lumiere instance currently holds the per-fork lock,
+    /// without creating lock files during read-only discovery.
+    pub fn is_fork_locked(&self, harness: &str, fork_id: &str) -> bool {
+        let lock_path = self.fork_lock_path(harness, fork_id);
+        let Ok(file) = OpenOptions::new().read(true).write(true).open(&lock_path) else {
+            return false;
+        };
+        matches!(file.try_lock(), Err(TryLockError::WouldBlock))
     }
 
     pub fn try_lock_fork(&self, harness: &str, fork_id: &str) -> Result<Option<ForkLock>, String> {
@@ -212,7 +241,8 @@ impl ForkLedger {
         let Ok(file) = self.load_file() else {
             return AttachPlan::ForkParent;
         };
-        let Some(record) = latest_live_fork_for_parent(&file.forks, harness, parent_id).cloned()
+        let Some(record) =
+            latest_exclusive_fork_for_parent(&file.forks, self, harness, parent_id).cloned()
         else {
             return AttachPlan::ForkParent;
         };
@@ -332,17 +362,19 @@ impl ForkLedger {
     }
 }
 
-fn latest_live_fork_for_parent<'a>(
+fn latest_exclusive_fork_for_parent<'a>(
     forks: &'a [ForkRecord],
+    ledger: &ForkLedger,
     harness: &str,
     parent_id: &str,
 ) -> Option<&'a ForkRecord> {
     forks
         .iter()
         .filter(|record| {
-            record.harness == harness
-                && record.parent_id.as_deref() == Some(parent_id)
-                && record.fork_path.as_deref().is_none_or(Path::exists)
+            if record.harness != harness || record.parent_id.as_deref() != Some(parent_id) {
+                return false;
+            }
+            fork_file_unchanged(record) || ledger.is_fork_locked(&record.harness, &record.fork_id)
         })
         .max_by_key(|record| record.updated_at)
 }
