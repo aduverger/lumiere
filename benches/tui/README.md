@@ -52,51 +52,56 @@ Lumiere gathers file changes for 500 ms before reloading, so `file change to scr
 
 ## Benchmarking other tools
 
-Built-in `--tool` presets exist for `lumiere`, `plannotator-tui`, `hunk`, and `lumen`, and `compare` accepts two or more saved labels:
+Built-in `--tool` presets exist for `lumiere`, `codiff`, `revdiff`, `plannotator-tui`, `diffnav`, `hunk`, and `lumen`, and `compare` accepts two or more saved labels:
 
 ```bash
 python3 benches/tui/bench.py run lumiere --tool lumiere --bin target/release/lumiere
+python3 benches/tui/bench.py run codiff --tool codiff
+python3 benches/tui/bench.py run revdiff --tool revdiff
 python3 benches/tui/bench.py run plannotator --tool plannotator-tui
+python3 benches/tui/bench.py run diffnav --tool diffnav
 python3 benches/tui/bench.py run hunk --tool hunk
 python3 benches/tui/bench.py run lumen --tool lumen
-python3 benches/tui/bench.py compare lumiere plannotator hunk lumen
+python3 benches/tui/bench.py compare lumiere codiff revdiff plannotator diffnav hunk lumen
 ```
 
-To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts from saved results:
+To benchmark another viewer, add an entry to `TOOLS` in `bench.py` with its command, optional `stdin_command` / `--watch` argument, key bytes, and fold-toggle marker. To regenerate the light and dark SVG charts from saved results:
 
 ```bash
-python3 benches/tui/chart.py --lumiere lumiere --hunk hunk --plannotator-tui plannotator --lumen lumen
+python3 benches/tui/chart.py --lumiere lumiere --codiff codiff --revdiff revdiff --plannotator-tui plannotator --diffnav diffnav --hunk hunk --lumen lumen
 ```
 
 ## Measured results
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140x40 PTY, warm page cache) against official release binaries. Parentheses show each tool relative to Lumiere (lower is better):
+Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) against official release binaries (`codiff 1.23.1` TUI built from source with `cargo build --release --locked -p codiff` since official Linux releases are `x86_64`-only; `diffnav 0.14.0` paired with `delta 0.23.0`). Parentheses show each tool relative to Lumiere (lower is better):
 
-| Metric | **Lumiere** (`0.2.0`) | **hunk** (`0.25.0`) | **plannotator-tui** (`0.15.1`) | **lumen** (`2.32.0`) |
-| --- | ---: | ---: | ---: | ---: |
-| Start (`small` repo, 3 files) | **21.7 ms** | 508.1 ms *(23.4×)* | 53.3 ms *(2.5×)* | 581.2 ms *(26.8×)* |
-| Peak memory (`small` repo) | **12.1 MB** | 211.6 MB *(17.5×)* | 16.6 MB *(1.4×)* | 41.1 MB *(3.4×)* |
-| Start (`small` repo, `--watch`) | **18.0 ms** | 500.3 ms *(27.8×)* | *no watch* | 599.0 ms *(33.3×)* |
-| File change to screen (`--watch`) | 504.1 ms³ | **277.3 ms** *(0.6×)* | *no watch* | 305.5 ms⁴ |
-| Idle CPU (`--watch`, over 4 s) | **0.0%** | 0.3% | *no watch* | 1.5%⁴ |
-| Start (`many` repo, 300 files) | **25.2 ms** | 851.0 ms *(33.8×)* | 243.4 ms *(9.7×)* | 659.4 ms *(26.2×)* |
-| First key answered (`many`) | 10.5 ms | 73.6 ms *(7.0×)* | **2.7 ms** *(0.3×)* | 5.3 ms *(0.5×)* |
-| Next file (`many`) | 4.5 ms | 12.3 ms *(2.7×)* | **1.0 ms** *(0.2×)* | 5.9 ms *(1.3×)* |
-| Sidebar toggle (`many`, 300 files) | 1.5 ms | 157.6 ms *(105.1×)* | **1.0 ms** *(0.7×)* | 2.9 ms *(1.9×)* |
-| Start (`many` repo, `--watch`) | **31.2 ms** | 943.6 ms *(30.2×)* | *no watch* | 695.7 ms *(22.3×)* |
-| Start (`large` repo, 360k-line file) | **21.8 ms** | 556.7 ms *(25.5×)* | 170.9 ms *(7.8×)* | 749.0 ms *(34.4×)* |
-| Open the 360k-line file (`5.3 MiB`) | **168.3 ms** | *skipped¹* | *streamed²* | 5,620.8 ms *(33.4×)* |
-| Toggle whole-file view (`5.3 MiB`) | **110.1 ms** | *skipped¹* | *capped (5 MiB)²* | *n/a* |
-| Peak memory (`large` repo) | 155.7 MB | 199.7 MB¹ *(1.3×)* | **16.8 MB²** *(0.1×)* | 1,109.5 MB *(7.1×)* |
-| Start (`large` repo, `--watch`) | **20.5 ms** | 681.3 ms *(33.2×)* | *no watch* | 750.9 ms *(36.6×)* |
-| Start (`ignored` repo, 8k `.venv` dirs) | **22.8 ms** | 478.4 ms *(21.0×)* | 56.0 ms *(2.5×)* | 576.0 ms *(25.3×)* |
-| Start (`ignored` repo, `--watch`) | **22.9 ms** | 475.5 ms *(20.8×)* | *no watch* | 1,009.1 ms *(44.1×)* |
-| Scroll step, median (6k-line file) | 1.9 ms | 14.3 ms *(7.5×)* | **1.3 ms** *(0.7×)* | 1.9 ms *(1.0×)* |
-| Scroll step, p95 (6k-line file) | 2.7 ms | 26.1 ms *(9.7×)* | **2.0 ms** *(0.7×)* | 2.3 ms *(0.9×)* |
-| Scroll output (PTY bytes/frame) | 8.4 KB | 10.1 KB *(1.2×)* | 8.7 KB *(1.0×)* | **6.8 KB** *(0.8×)* |
-| Terminal resize (`140×40 ↔ 100×30`) | 2.9 ms | 102.8 ms *(35.4×)* | **1.2 ms** *(0.4×)* | 2.6 ms *(0.9×)* |
+| Metric | **Lumiere** (`0.3.1`) | **codiff** (`1.23.1`) | **revdiff** (`1.15.0`) | **plannotator-tui** (`0.23.0`) | **diffnav** (`0.14.0`) | **hunk** (`0.25.0`) | **lumen** (`2.32.0`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Start (`small` repo, 3 files) | **20.3 ms** | 38.6 ms *(1.9×)* | 51.7 ms *(2.5×)* | 55.0 ms *(2.7×)* | 92.0 ms *(4.5×)* | 472.8 ms *(23.3×)* | 573.4 ms *(28.2×)* |
+| Peak memory (`small` repo) | 20.4 MB | 19.9 MB *(1.0×)* | **17.1 MB** *(0.8×)* | 38.6 MB *(1.9×)* | 21.8 MB *(1.1×)* | 222.6 MB *(10.9×)* | 48.1 MB *(2.4×)* |
+| Start (`small` repo, `--watch`) | **16.7 ms** | *no watch* | *no watch* | *no watch* | 89.0 ms *(5.3×)* | 500.7 ms *(30.0×)* | 567.9 ms *(34.0×)* |
+| File change to screen (`--watch`) | 504.2 ms⁴ | *no watch* | *no watch* | *no watch* | 495.9 ms⁵ *(1.0×)* | **274.5 ms** *(0.5×)* | 103.4 ms⁶ |
+| Idle CPU (`--watch`, over 4 s) | **0.0%** | *no watch* | *no watch* | *no watch* | 1.7%⁵ | 0.3% | 1.3%⁶ |
+| Start (`many` repo, 300 files) | **19.6 ms** | 121.9 ms *(6.2×)* | 66.0 ms *(3.4×)* | 205.6 ms *(10.5×)* | 655.9 ms *(33.5×)* | 742.1 ms *(37.9×)* | 644.8 ms *(32.9×)* |
+| First key answered (`many`) | 9.8 ms | 3.3 ms *(0.3×)* | 33.1 ms *(3.4×)* | **2.8 ms** *(0.3×)* | 65.3 ms *(6.7×)* | 54.5 ms *(5.6×)* | 5.3 ms *(0.5×)* |
+| Next file (`many`) | 5.4 ms | **0.9 ms** *(0.2×)* | 31.6 ms *(5.9×)* | **0.9 ms** *(0.2×)* | 48.1 ms *(8.9×)* | 16.2 ms *(3.0×)* | 5.9 ms *(1.1×)* |
+| Sidebar toggle (`many`, 300 files) | 1.4 ms | 1.7 ms *(1.2×)* | 15.8 ms *(11.3×)* | **1.0 ms** *(0.7×)* | 50.6 ms *(36.1×)* | 145.3 ms *(103.8×)* | 2.7 ms *(1.9×)* |
+| Start (`many` repo, `--watch`) | **24.2 ms** | *no watch* | *no watch* | *no watch* | 673.0 ms *(27.8×)* | 848.0 ms *(35.0×)* | 635.1 ms *(26.2×)* |
+| Start (`large` repo, 360k-line file) | **23.2 ms** | 119.7 ms *(5.2×)* | 49.5 ms *(2.1×)* | 108.4 ms *(4.7×)* | 132.6 ms *(5.7×)* | 492.2 ms *(21.2×)* | 707.6 ms *(30.5×)* |
+| Open the 360k-line file (`5.3 MiB`) | **135.5 ms** | *streamed²* | 26,280.2 ms³ *(193.9×)* | *streamed²* | 63.5 ms² *(patch only)* | *skipped¹* | 5,517.0 ms *(40.7×)* |
+| Toggle whole-file view (`5.3 MiB`) | **93.3 ms** | *n/a²* | *default³* | *capped (5 MiB)²* | *n/a²* | *skipped¹* | *n/a* |
+| Peak memory (`large` repo) | 165.7 MB | **20.0 MB²** *(0.1×)* | 517.0 MB³ *(3.1×)* | 37.1 MB² *(0.2×)* | 26.6 MB² *(0.2×)* | 212.4 MB¹ *(1.3×)* | 1,117.5 MB *(6.7×)* |
+| Start (`large` repo, `--watch`) | **24.8 ms** | *no watch* | *no watch* | *no watch* | 158.3 ms *(6.4×)* | 565.8 ms *(22.8×)* | 724.7 ms *(29.2×)* |
+| Start (`ignored` repo, 8k `.venv` dirs) | 30.8 ms | **29.7 ms** *(1.0×)* | 49.0 ms *(1.6×)* | 46.5 ms *(1.5×)* | 87.7 ms *(2.8×)* | 450.5 ms *(14.6×)* | 569.7 ms *(18.5×)* |
+| Start (`ignored` repo, `--watch`) | **33.4 ms** | *no watch* | *no watch* | *no watch* | 92.3 ms *(2.8×)* | 488.5 ms *(14.6×)* | 889.0 ms *(26.6×)* |
+| Scroll step, median (6k-line file) | 1.1 ms | **0.7 ms** *(0.6×)* | 21.9 ms *(19.9×)* | **0.7 ms** *(0.6×)* | 6.6 ms *(6.0×)* | 13.4 ms *(12.2×)* | 1.9 ms *(1.7×)* |
+| Scroll step, p95 (6k-line file) | 1.5 ms | **0.9 ms** *(0.6×)* | 22.6 ms *(15.1×)* | 1.2 ms *(0.8×)* | 22.4 ms *(14.9×)* | 22.1 ms *(14.7×)* | 2.4 ms *(1.6×)* |
+| Scroll output (PTY bytes/frame) | 7.9 KB | 11.5 KB *(1.5×)* | 12.5 KB *(1.6×)* | 8.7 KB *(1.1×)* | **5.8 KB** *(0.7×)* | 10.1 KB *(1.3×)* | 6.8 KB *(0.9×)* |
+| Terminal resize (`140×40 ↔ 100×30`) | **0.8 ms** | 1.1 ms *(1.4×)* | 43.5 ms *(54.4×)* | 1.1 ms *(1.4×)* | 12.3 ms *(15.4×)* | 103.1 ms *(128.9×)* | 2.6 ms *(3.2×)* |
 
 1. **`hunk`** prints `File too large to render automatically.` on the 5.3 MiB file.
-2. **`plannotator-tui`** streams only patch hunks (`16.8 MB` RSS) and caps whole-file view at 5 MiB.
-3. **Lumiere** intentionally gathers filesystem events for a 500 ms debounce window (`GATHERING_TIME`) before reloading.
-4. **`lumen 2.32.0`** reloads continuously on `EventKind::Access` events in `--watch` mode.
+2. **`codiff`**, **`plannotator-tui`**, and **`diffnav`** render only patch hunks on the 5.3 MiB file (`codiff` and `plannotator-tui` stream `z_large.py`'s first hunk at start, `plannotator-tui` caps whole-file view at 5 MiB, and `diffnav` pipes only the file's patch hunks to `delta`).
+3. **`revdiff`** opens in full-file view by default (no separate unfold step), highlighting all 360k lines on open.
+4. **Lumiere** intentionally gathers filesystem events for a 500 ms debounce window (`GATHERING_TIME`) before reloading.
+5. **`diffnav --watch`** polls `git diff` every 2 s by default (`--watch-interval`).
+6. **`lumen 2.32.0`** reloads continuously on `EventKind::Access` events in `--watch` mode.
