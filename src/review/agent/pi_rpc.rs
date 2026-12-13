@@ -142,13 +142,7 @@ struct ActivePiSession {
     fork_path: Option<PathBuf>,
     cwd: PathBuf,
     summary: String,
-    child: Child,
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-    shared: Arc<Mutex<PiSessionShared>>,
-    stderr: StderrCollector,
-    stderr_buffer: StderrBuffer,
-    reader_handle: Option<thread::JoinHandle<()>>,
-    next_req_id: Arc<AtomicU64>,
+    process: RunningPiProcess,
     fork_lock: ForkLock,
 }
 
@@ -157,7 +151,6 @@ struct RunningPiProcess {
     stdin: Arc<Mutex<Option<ChildStdin>>>,
     shared: Arc<Mutex<PiSessionShared>>,
     stderr: StderrCollector,
-    stderr_buffer: StderrBuffer,
     reader_handle: Option<thread::JoinHandle<()>>,
     next_req_id: Arc<AtomicU64>,
     fork_identity: Arc<Mutex<Option<ForkIdentity>>>,
@@ -182,7 +175,6 @@ impl RunningPiProcess {
         };
 
         let stderr = StderrCollector::spawn(stderr_pipe);
-        let stderr_buffer = stderr.buffer();
         let stdin = Arc::new(Mutex::new(Some(stdin)));
         let shared = Arc::new(Mutex::new(PiSessionShared::new()));
         let fork_identity = Arc::new(Mutex::new(None));
@@ -191,7 +183,7 @@ impl RunningPiProcess {
             ReaderContext {
                 stdin: Arc::clone(&stdin),
                 shared: Arc::clone(&shared),
-                stderr: stderr_buffer.clone(),
+                stderr: stderr.buffer(),
                 ledger,
                 fork_identity: Arc::clone(&fork_identity),
             },
@@ -201,18 +193,29 @@ impl RunningPiProcess {
             stdin,
             shared,
             stderr,
-            stderr_buffer,
             reader_handle: Some(reader_handle),
             next_req_id: Arc::new(AtomicU64::new(1)),
             fork_identity,
         })
     }
 
-    fn abort(mut self) {
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .detaching = true;
+    fn current_state(&self) -> AgentState {
+        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if shared.exited {
+            AgentState::Error
+        } else {
+            shared.state.clone()
+        }
+    }
+
+    fn shutdown(mut self) {
+        {
+            let mut shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            shared.detaching = true;
+            for (_, tx) in shared.pending_responses.drain() {
+                let _ = tx.send(Err("pi session detached".to_string()));
+            }
+        }
         self.stdin
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -536,27 +539,8 @@ impl PiRpcHost {
         }
     }
 
-    fn teardown_session(&self, mut session: ActivePiSession) {
-        {
-            let mut shared = session
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            shared.detaching = true;
-            for (_, tx) in shared.pending_responses.drain() {
-                let _ = tx.send(Err("pi session detached".to_string()));
-            }
-        }
-        session
-            .stdin
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        shutdown_child(&mut session.child, SHUTDOWN_GRACE);
-        if let Some(handle) = session.reader_handle.take() {
-            let _ = handle.join();
-        }
-        session.stderr.join();
+    fn teardown_session(&self, session: ActivePiSession) {
+        session.process.shutdown();
 
         if let Some(path) = &session.fork_path {
             if let Some(snapshot) = SessionSnapshot::from_path(path) {
@@ -579,7 +563,7 @@ impl PiRpcHost {
         let (fork_id, fork_path, summary) = match fetch_initial_state(&proc, spec.summary) {
             Ok(info) => info,
             Err(err) => {
-                proc.abort();
+                proc.shutdown();
                 return Err(err);
             }
         };
@@ -589,11 +573,11 @@ impl PiRpcHost {
             None => match self.ledger.try_lock_fork(HARNESS, &fork_id) {
                 Ok(Some(lock)) => lock,
                 Ok(None) => {
-                    proc.abort();
+                    proc.shutdown();
                     return Err(format!("pi session {fork_id} is locked by another Lumiere"));
                 }
                 Err(err) => {
-                    proc.abort();
+                    proc.shutdown();
                     return Err(err);
                 }
             },
@@ -619,7 +603,7 @@ impl PiRpcHost {
             updated_at: 0,
         };
         if let Err(err) = self.ledger.upsert_record(record) {
-            proc.abort();
+            proc.shutdown();
             drop(fork_lock);
             return Err(err);
         }
@@ -630,13 +614,7 @@ impl PiRpcHost {
             fork_path,
             cwd: work_dir,
             summary,
-            child: proc.child,
-            stdin: proc.stdin,
-            shared: proc.shared,
-            stderr: proc.stderr,
-            stderr_buffer: proc.stderr_buffer,
-            reader_handle: proc.reader_handle,
-            next_req_id: proc.next_req_id,
+            process: proc,
             fork_lock,
         })
     }
@@ -663,10 +641,11 @@ fn fetch_initial_state(
     proc: &RunningPiProcess,
     fallback_summary: String,
 ) -> Result<(String, Option<PathBuf>, String), String> {
+    let stderr = proc.stderr.buffer();
     let state_data = send_rpc_command(
         &proc.stdin,
         &proc.shared,
-        &proc.stderr_buffer,
+        &stderr,
         &proc.next_req_id,
         json!({ "type": "get_state" }),
         HANDSHAKE_TIMEOUT,
@@ -714,27 +693,10 @@ impl AgentHost for PiRpcHost {
             if ledger.is_owned_child_fork(HARNESS, &meta.id, &visible_ids) {
                 return None;
             }
-            let (fork_status, fork_record) =
-                ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
-            let resume_id = match (fork_status, fork_record) {
-                (ForkStatus::ResumableFork, Some(record)) => record.fork_id.as_str(),
-                _ => meta.id.as_str(),
-            };
-            let target = AgentTarget {
-                id: meta.id.clone(),
-                location: meta.summary.clone(),
-                cwd: meta.cwd.clone(),
-                status: AgentStatus::known(KnownAgent::Pi, AgentState::Idle),
-                kind: AgentTargetKind::Session(SessionTargetInfo {
-                    summary: meta.summary.clone(),
-                    updated_at: Some(meta.updated_at),
-                    is_new: false,
-                    resume_command: Some(format!("pi --session {resume_id}")),
-                    fork_status,
-                    parent_id: None,
-                }),
-            };
-            Some(((*tier, meta.updated_at), target))
+            Some((
+                (*tier, meta.updated_at),
+                session_target_from_meta(meta, &ledger),
+            ))
         }));
 
         let new_cwd = scope.roots.first().cloned().unwrap_or_default();
@@ -763,25 +725,7 @@ impl AgentHost for PiRpcHost {
 
         let meta = self.find_session_meta(target_hint, None)?;
         let ledger = self.ledger.snapshot();
-        let (fork_status, fork_record) = ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
-        let resume_id = match (fork_status, fork_record) {
-            (ForkStatus::ResumableFork, Some(record)) => record.fork_id.as_str(),
-            _ => meta.id.as_str(),
-        };
-        Some(AgentTarget {
-            id: meta.id.clone(),
-            location: meta.summary.clone(),
-            cwd: meta.cwd,
-            status: AgentStatus::known(KnownAgent::Pi, AgentState::Idle),
-            kind: AgentTargetKind::Session(SessionTargetInfo {
-                summary: meta.summary,
-                updated_at: Some(meta.updated_at),
-                is_new: false,
-                resume_command: Some(format!("pi --session {resume_id}")),
-                fork_status,
-                parent_id: None,
-            }),
-        })
+        Some(session_target_from_meta(&meta, &ledger))
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
@@ -790,16 +734,10 @@ impl AgentHost for PiRpcHost {
         if session.fork_id != id {
             return None;
         }
-        let shared = session
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let state = if shared.exited {
-            AgentState::Error
-        } else {
-            shared.state.clone()
-        };
-        Some(AgentStatus::known(KnownAgent::Pi, state))
+        Some(AgentStatus::known(
+            KnownAgent::Pi,
+            session.process.current_state(),
+        ))
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -809,10 +747,10 @@ impl AgentHost for PiRpcHost {
                 return Err("pi session is not attached".to_string());
             };
             (
-                Arc::clone(&session.stdin),
-                Arc::clone(&session.shared),
-                session.stderr_buffer.clone(),
-                Arc::clone(&session.next_req_id),
+                Arc::clone(&session.process.stdin),
+                Arc::clone(&session.process.shared),
+                session.process.stderr.buffer(),
+                Arc::clone(&session.process.next_req_id),
             )
         };
 
@@ -901,23 +839,37 @@ fn new_pi_session_target(cwd: PathBuf) -> AgentTarget {
     }
 }
 
-fn active_session_target(session: &ActivePiSession) -> AgentTarget {
-    let state = {
-        let shared = session
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if shared.exited {
-            AgentState::Error
-        } else {
-            shared.state.clone()
-        }
+fn session_target_from_meta(
+    meta: &PiSessionMeta,
+    ledger: &super::fork_ledger::LedgerSnapshot,
+) -> AgentTarget {
+    let (fork_status, fork_record) = ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
+    let resume_id = match (fork_status, fork_record) {
+        (ForkStatus::ResumableFork, Some(record)) => record.fork_id.as_str(),
+        _ => meta.id.as_str(),
     };
+    AgentTarget {
+        id: meta.id.clone(),
+        location: meta.summary.clone(),
+        cwd: meta.cwd.clone(),
+        status: AgentStatus::known(KnownAgent::Pi, AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: meta.summary.clone(),
+            updated_at: Some(meta.updated_at),
+            is_new: false,
+            resume_command: Some(format!("pi --session {resume_id}")),
+            fork_status,
+            parent_id: None,
+        }),
+    }
+}
+
+fn active_session_target(session: &ActivePiSession) -> AgentTarget {
     AgentTarget {
         id: session.fork_id.clone(),
         location: session.summary.clone(),
         cwd: session.cwd.clone(),
-        status: AgentStatus::known(KnownAgent::Pi, state),
+        status: AgentStatus::known(KnownAgent::Pi, session.process.current_state()),
         kind: AgentTargetKind::Session(SessionTargetInfo {
             summary: session.summary.clone(),
             updated_at: None,

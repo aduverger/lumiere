@@ -908,20 +908,23 @@ impl Drop for AgentLink {
 }
 
 impl AgentLink {
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal constructor consolidating shared fields across connect and test constructors"
-    )]
     fn from_parts(
         host: Arc<dyn AgentHost>,
         scope: ReviewScope,
         review_path: PathBuf,
-        worker: Option<AgentWorker>,
-        selection_generation: Arc<AtomicU64>,
-        attach_in_flight: Arc<AtomicBool>,
+        spawn_worker: bool,
         headless_permissions: HeadlessPermissions,
         explicit_target_hint: bool,
     ) -> Self {
+        let selection_generation = Arc::new(AtomicU64::new(0));
+        let attach_in_flight = Arc::new(AtomicBool::new(false));
+        let worker = spawn_worker.then(|| {
+            AgentWorker::spawn(
+                Arc::clone(&host),
+                Arc::clone(&selection_generation),
+                Arc::clone(&attach_in_flight),
+            )
+        });
         Self {
             host,
             scope,
@@ -949,27 +952,21 @@ impl AgentLink {
         headless_permissions: HeadlessPermissions,
     ) -> Self {
         let explicit_target_hint = target_hint.is_some();
-        let selection_generation = Arc::new(AtomicU64::new(0));
-        let attach_in_flight = Arc::new(AtomicBool::new(false));
-        let worker = AgentWorker::spawn(
-            Arc::clone(&host),
-            Arc::clone(&selection_generation),
-            Arc::clone(&attach_in_flight),
-        );
-        worker.request(AgentRequest::Attach {
-            target: target_hint,
-            scope: scope.clone(),
-        });
-        Self::from_parts(
+        let link = Self::from_parts(
             host,
-            scope,
+            scope.clone(),
             review_path,
-            Some(worker),
-            selection_generation,
-            attach_in_flight,
+            true,
             headless_permissions,
             explicit_target_hint,
-        )
+        );
+        if let Some(worker) = &link.worker {
+            worker.request(AgentRequest::Attach {
+                target: target_hint,
+                scope,
+            });
+        }
+        link
     }
 
     #[cfg(test)]
@@ -978,20 +975,11 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
     ) -> Self {
-        let selection_generation = Arc::new(AtomicU64::new(0));
-        let attach_in_flight = Arc::new(AtomicBool::new(false));
-        let worker = AgentWorker::spawn(
-            Arc::clone(&host),
-            Arc::clone(&selection_generation),
-            Arc::clone(&attach_in_flight),
-        );
         Self::from_parts(
             host,
             scope,
             review_path,
-            Some(worker),
-            selection_generation,
-            attach_in_flight,
+            true,
             HeadlessPermissions::Auto,
             false,
         )
@@ -1003,9 +991,7 @@ impl AgentLink {
             host,
             ReviewScope::default(),
             review_path,
-            None,
-            Arc::new(AtomicU64::new(0)),
-            Arc::new(AtomicBool::new(false)),
+            false,
             HeadlessPermissions::Auto,
             false,
         )
