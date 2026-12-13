@@ -648,77 +648,18 @@ fn read_inline_path(tokens: &[Token], start: usize) -> (Vec<String>, usize) {
 }
 
 fn extract_top_level_pub_mods(tokens: &[Token]) -> Vec<PubModDecl> {
-    let mut decls = Vec::new();
-    let mut i = 0;
-    let mut depth = 0usize;
-    let mut doc_hidden = false;
-    let mut cfg_test = false;
-
-    while i < tokens.len() {
-        match &tokens[i].kind {
-            TokenKind::LBrace => {
-                depth += 1;
-                doc_hidden = false;
-                cfg_test = false;
-                i += 1;
-            }
-            TokenKind::RBrace => {
-                depth = depth.saturating_sub(1);
-                doc_hidden = false;
-                cfg_test = false;
-                i += 1;
-            }
-            TokenKind::Hash
-                if depth == 0
-                    && tokens.get(i + 1).map(|t| &t.kind) == Some(&TokenKind::LBracket) =>
-            {
-                if attr_is_doc_hidden(tokens, i) {
-                    doc_hidden = true;
-                }
-                if attr_is_cfg_test(tokens, i) {
-                    cfg_test = true;
-                }
-                i = find_matching_close(tokens, i + 1);
-            }
-            TokenKind::Ident(s) if depth == 0 && s == "pub" => {
-                if let (
-                    Some(Token {
-                        kind: TokenKind::Ident(m),
-                        ..
-                    }),
-                    Some(Token {
-                        kind: TokenKind::Ident(name),
-                        ..
-                    }),
-                ) = (tokens.get(i + 1), tokens.get(i + 2))
-                {
-                    if m == "mod" {
-                        decls.push(PubModDecl {
-                            name: name.clone(),
-                            line: tokens[i].line,
-                            doc_hidden,
-                            cfg_test,
-                        });
-                        doc_hidden = false;
-                        cfg_test = false;
-                        i += 3;
-                        continue;
-                    }
-                }
-                doc_hidden = false;
-                cfg_test = false;
-                i += 1;
-            }
-            _ => {
-                if depth == 0 {
-                    doc_hidden = false;
-                    cfg_test = false;
-                }
-                i += 1;
-            }
-        }
-    }
-    decls
+    extract_top_level_pub_items(tokens)
+        .into_iter()
+        .filter_map(|decl| match decl.item {
+            PubItemKind::Mod(name) => Some(PubModDecl {
+                name,
+                line: decl.line,
+                doc_hidden: decl.doc_hidden,
+                cfg_test: decl.cfg_test,
+            }),
+            PubItemKind::Use(_) | PubItemKind::Other { .. } => None,
+        })
+        .collect()
 }
 
 fn parse_top_level_pub_item(

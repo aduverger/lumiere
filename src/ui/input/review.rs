@@ -16,7 +16,7 @@ use super::{
     clamp_sidebar_h_scroll, ensure_sidebar_visible, find_sbs_index_for_line, lines_are_selected,
 };
 
-pub fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarget)> {
+pub(in crate::ui) fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarget)> {
     let filename = state
         .session
         .file_diffs
