@@ -441,32 +441,24 @@ impl PiRpcHost {
             default_work_dir
         };
 
-        let is_standalone = self
+        match self
             .ledger
-            .snapshot()
-            .is_owned_standalone(HARNESS, &meta.id);
-        let plan = if is_standalone {
-            self.ledger
-                .plan_attach_owned_session(HARNESS, &meta.id, meta.snapshot, force_new_fork)
-        } else {
-            self.ledger
-                .plan_attach_parent(HARNESS, &meta.id, meta.snapshot, force_new_fork)
-        };
-
-        match plan {
+            .plan_attach_session(HARNESS, &meta.id, meta.snapshot, force_new_fork)
+        {
             AttachPlan::ResumeFork { record, lock } => {
                 let fork_path_or_id = record
                     .fork_path
                     .as_ref()
                     .map_or_else(|| record.fork_id.clone(), |p| p.display().to_string());
+                let has_parent = record.parent_id.is_some();
                 Ok(AttachSpec {
                     mode: SpawnMode::Resume {
                         fork_path_or_id,
                         work_dir,
                         lock,
                     },
-                    parent_id: if is_standalone { None } else { Some(meta.id) },
-                    parent_snapshot: if is_standalone { None } else { meta.snapshot },
+                    parent_id: record.parent_id,
+                    parent_snapshot: has_parent.then_some(meta.snapshot).flatten(),
                     summary: meta.summary,
                 })
             }

@@ -1255,11 +1255,11 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
         let _ = release_tx.send(());
     });
     drop(link2);
-    releaser.join().unwrap();
     assert_eq!(
         pi.events.lock().unwrap().as_slice(),
         &["attach:s1-fork", "detach:s1-fork"]
     );
+    releaser.join().unwrap();
 
     // Dropping AgentLink while DetachActive is in flight waits for teardown to complete before
     // Drop returns (preventing premature exit before subprocess reap / snapshot persist).
@@ -1286,11 +1286,11 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
         let _ = release_tx.send(());
     });
     drop(link3);
-    releaser.join().unwrap();
     assert_eq!(
         pi.events.lock().unwrap().as_slice(),
         &["attach:s1-fork", "detach:s1-fork"]
     );
+    releaser.join().unwrap();
 }
 
 fn make_fork_record(
@@ -1334,7 +1334,7 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
     assert_eq!(status, ForkStatus::ResumableFork);
     assert_eq!(rec.unwrap().fork_id, "f1");
 
-    let held_lock = match ledger.plan_attach_parent("pi", "p1", parent_snap, false) {
+    let held_lock = match ledger.plan_attach_session("pi", "p1", parent_snap, false) {
         AttachPlan::ResumeFork { record, lock } => {
             assert_eq!(record.fork_id, "f1");
             lock
@@ -1344,14 +1344,14 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
 
     // Sibling Lumiere hitting WouldBlock on the same fork falls back to ForkParent.
     assert!(matches!(
-        ledger.plan_attach_parent("pi", "p1", parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", parent_snap, false),
         AttachPlan::ForkParent
     ));
     drop(held_lock);
 
     // Explicit force_new_fork bypasses reuse even when unchanged and unlocked.
     assert!(matches!(
-        ledger.plan_attach_parent("pi", "p1", parent_snap, true),
+        ledger.plan_attach_session("pi", "p1", parent_snap, true),
         AttachPlan::ForkParent
     ));
 
@@ -1368,7 +1368,7 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
         .classify_parent("pi", "p1", updated_parent_snap);
     assert_eq!(status, ForkStatus::ParentUpdated);
     assert!(matches!(
-        ledger.plan_attach_parent("pi", "p1", updated_parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", updated_parent_snap, false),
         AttachPlan::ForkParent
     ));
 
@@ -1379,11 +1379,12 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
     )
     .unwrap();
     assert!(matches!(
-        ledger.plan_attach_parent("pi", "p1", parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", parent_snap, false),
         AttachPlan::ForkParent
     ));
 
-    // Owned standalone session resumes when unchanged, forks when forced.
+    // Owned standalone session resumes directly until a child fork exists (e.g. via Ctrl+F
+    // or external edit), after which attaching the standalone parent resumes the child fork.
     let owned_path = tmp.path().join("owned.jsonl");
     std::fs::write(&owned_path, "{\"type\":\"session\",\"id\":\"own1\"}\n").unwrap();
     let owned_snap = SessionSnapshot::from_path(&owned_path);
@@ -1391,12 +1392,31 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
         .upsert_record(make_fork_record(None, None, "own1", &owned_path))
         .unwrap();
     assert!(matches!(
-        ledger.plan_attach_owned_session("pi", "own1", owned_snap, false),
-        AttachPlan::ResumeFork { .. }
+        ledger.plan_attach_session("pi", "own1", owned_snap, false),
+        AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1" && record.parent_id.is_none()
     ));
     assert!(matches!(
-        ledger.plan_attach_owned_session("pi", "own1", owned_snap, true),
+        ledger.plan_attach_session("pi", "own1", owned_snap, true),
         AttachPlan::ForkParent
+    ));
+
+    let owned_child_path = tmp.path().join("owned-child.jsonl");
+    std::fs::write(
+        &owned_child_path,
+        "{\"type\":\"session\",\"id\":\"own1-c1\"}\n",
+    )
+    .unwrap();
+    ledger
+        .upsert_record(make_fork_record(
+            Some("own1"),
+            owned_snap,
+            "own1-c1",
+            &owned_child_path,
+        ))
+        .unwrap();
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "own1", owned_snap, false),
+        AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1-c1" && record.parent_id.as_deref() == Some("own1")
     ));
 
     // Deleting fork_path causes subsequent upsert to prune the dead record.
@@ -1809,6 +1829,7 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
     assert!(log_text.contains("\"streamingBehavior\": \"followUp\""));
     assert!(log_text.contains("\"--session\""));
     assert!(log_text.contains("\"--fork\""));
+    assert!(log_text.contains("\"lumiere_bin\": \""));
 }
 
 #[cfg(unix)]
@@ -1850,7 +1871,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
     assert!(ro_log.contains("--no-mcp"));
     assert!(ro_log.contains(&shim_path.display().to_string()));
-    assert!(ro_log.contains("\"lumiere_bin\":"));
+    assert!(ro_log.contains("\"lumiere_bin\": \""));
     assert!(ro_log.contains("`lumiere_reply` tool"));
     assert!(ro_log.contains("`lumiere_thread_show`"));
 

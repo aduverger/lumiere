@@ -120,12 +120,6 @@ impl LedgerSnapshot {
         })
     }
 
-    pub fn is_owned_standalone(&self, harness: &str, session_id: &str) -> bool {
-        self.forks.iter().any(|record| {
-            record.harness == harness && record.fork_id == session_id && record.parent_id.is_none()
-        })
-    }
-
     pub fn classify_parent(
         &self,
         harness: &str,
@@ -228,11 +222,18 @@ impl ForkLedger {
         }
     }
 
-    pub fn plan_attach_parent(
+    /// Plans how to attach to an existing listed session (`session_id`):
+    /// 1. If `force_new_fork`, always fork.
+    /// 2. If an exclusive child fork exists for `session_id`, resume it only when both parent
+    ///    and fork are unchanged and unlocked; otherwise fork (never falling through to mutate
+    ///    a standalone parent directly while it has a folded child fork).
+    /// 3. Otherwise, if `session_id` itself is an owned standalone (`parent_id: None`) session
+    ///    and unchanged + unlocked, resume it directly; else fork.
+    pub fn plan_attach_session(
         &self,
         harness: &str,
-        parent_id: &str,
-        current_parent: Option<SessionSnapshot>,
+        session_id: &str,
+        current_snapshot: Option<SessionSnapshot>,
         force_new_fork: bool,
     ) -> AttachPlan {
         if force_new_fork {
@@ -241,47 +242,33 @@ impl ForkLedger {
         let Ok(file) = self.load_file() else {
             return AttachPlan::ForkParent;
         };
-        let Some(record) =
-            latest_exclusive_fork_for_parent(&file.forks, self, harness, parent_id).cloned()
-        else {
-            return AttachPlan::ForkParent;
-        };
-        let parent_unchanged =
-            record.parent_snapshot.is_some() && record.parent_snapshot == current_parent;
-        if !parent_unchanged || !fork_file_unchanged(&record) {
-            return AttachPlan::ForkParent;
-        }
-        match self.try_lock_fork(harness, &record.fork_id) {
-            Ok(Some(lock)) => AttachPlan::ResumeFork { record, lock },
-            Ok(None) | Err(_) => AttachPlan::ForkParent,
-        }
-    }
 
-    pub fn plan_attach_owned_session(
-        &self,
-        harness: &str,
-        fork_id: &str,
-        current_fork: Option<SessionSnapshot>,
-        force_new_fork: bool,
-    ) -> AttachPlan {
-        if force_new_fork {
-            return AttachPlan::ForkParent;
+        if let Some(record) =
+            latest_exclusive_fork_for_parent(&file.forks, self, harness, session_id).cloned()
+        {
+            let parent_unchanged =
+                record.parent_snapshot.is_some() && record.parent_snapshot == current_snapshot;
+            if !parent_unchanged || !fork_file_unchanged(&record) {
+                return AttachPlan::ForkParent;
+            }
+            return match self.try_lock_fork(harness, &record.fork_id) {
+                Ok(Some(lock)) => AttachPlan::ResumeFork { record, lock },
+                Ok(None) | Err(_) => AttachPlan::ForkParent,
+            };
         }
-        let Ok(file) = self.load_file() else {
-            return AttachPlan::ForkParent;
-        };
+
         let Some(record) = file
             .forks
             .into_iter()
-            .find(|r| r.harness == harness && r.fork_id == fork_id && r.parent_id.is_none())
+            .find(|r| r.harness == harness && r.fork_id == session_id && r.parent_id.is_none())
         else {
             return AttachPlan::ForkParent;
         };
-        let unchanged = record.fork_snapshot.is_some() && record.fork_snapshot == current_fork;
+        let unchanged = record.fork_snapshot.is_some() && record.fork_snapshot == current_snapshot;
         if !unchanged {
             return AttachPlan::ForkParent;
         }
-        match self.try_lock_fork(harness, fork_id) {
+        match self.try_lock_fork(harness, session_id) {
             Ok(Some(lock)) => AttachPlan::ResumeFork { record, lock },
             Ok(None) | Err(_) => AttachPlan::ForkParent,
         }
