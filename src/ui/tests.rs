@@ -2952,11 +2952,9 @@ next_file = ["}", "alt+down"]
     }
 }
 
-#[test]
-fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
-    let root = TempDir::new().unwrap();
+fn init_two_repo_workspace(root: &Path) -> Workspace {
     for name in ["api", "web"] {
-        let dir = root.path().join(name);
+        let dir = root.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         git(&dir, &["init"]);
         git(&dir, &["config", "user.email", "test@example.com"]);
@@ -2966,21 +2964,30 @@ fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
         git(&dir, &["commit", "-m", "init"]);
         std::fs::write(dir.join(format!("{name}.txt")), format!("{name} change\n")).unwrap();
     }
+    Workspace::discover(root, None).expect("workspace")
+}
 
-    let workspace = Workspace::discover(root.path(), None).expect("workspace");
+fn open_workspace_app(workspace: &Workspace) -> App<'_> {
     let options = UiLaunchOptions::default();
     let backend = workspace.backend(0).expect("api backend");
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let session = WorkspaceSession::new(&workspace, 0, options.query.clone());
+    let session = WorkspaceSession::new(workspace, 0, options.query.clone());
     let source = ReviewSource::vcs(options.query.clone(), None);
-    let mut app = App::new(
+    App::new(
         options,
         source,
         file_diffs,
         diff_source,
         backend,
         Some(session),
-    );
+    )
+}
+
+#[test]
+fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
+    let root = TempDir::new().unwrap();
+    let workspace = init_two_repo_workspace(root.path());
+    let mut app = open_workspace_app(&workspace);
     let screen = Rect::new(0, 0, 120, 30);
 
     app.state.add_thread(
@@ -3041,32 +3048,8 @@ fn test_workspace_picker_switches_repos_rebuilds_sidebar_and_keeps_filters() {
 #[test]
 fn test_workspace_switch_to_stale_parked_repo_reloads_before_sync_and_stats() {
     let root = TempDir::new().unwrap();
-    for name in ["api", "web"] {
-        let dir = root.path().join(name);
-        std::fs::create_dir_all(&dir).unwrap();
-        git(&dir, &["init"]);
-        git(&dir, &["config", "user.email", "test@example.com"]);
-        git(&dir, &["config", "user.name", "Test User"]);
-        std::fs::write(dir.join("README.md"), "hello\n").unwrap();
-        git(&dir, &["add", "."]);
-        git(&dir, &["commit", "-m", "init"]);
-        std::fs::write(dir.join(format!("{name}.txt")), format!("{name} change\n")).unwrap();
-    }
-
-    let workspace = Workspace::discover(root.path(), None).expect("workspace");
-    let options = UiLaunchOptions::default();
-    let backend = workspace.backend(0).expect("api backend");
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let session = WorkspaceSession::new(&workspace, 0, options.query.clone());
-    let source = ReviewSource::vcs(options.query.clone(), None);
-    let mut app = App::new(
-        options,
-        source,
-        file_diffs,
-        diff_source,
-        backend,
-        Some(session),
-    );
+    let workspace = init_two_repo_workspace(root.path());
+    let mut app = open_workspace_app(&workspace);
     let screen = Rect::new(0, 0, 120, 30);
 
     // Switch `api` -> `web`, then mutate `api`'s branch & files while parked so `target_changed`

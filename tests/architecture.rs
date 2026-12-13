@@ -1336,18 +1336,31 @@ fn scanner_handles_grouped_uses_inline_paths_literals_comments_and_cfg_test() {
 }
 
 #[test]
-fn pub_mod_scanner_classifies_visibility_attributes() {
+fn pub_item_and_mod_scanners_classify_top_level_visibility() {
     let sample = r"
         pub mod leaked;
         pub(crate) mod internal;
+        pub use crate::error::LumiereError;
+        pub use crate::session::{RepoSession, WorkspaceSession};
+        pub(crate) use crate::ui::App;
+        pub(super) fn internal_fn() {}
+        pub struct LeakedStruct;
+        pub async fn run_async() {}
+        pub const fn const_api() -> usize { 1 }
         #[doc(hidden)]
         pub mod bench_support {
             pub mod inner_ignored {}
+            pub use crate::diff::FileDiff;
+            pub fn inner_fn_ignored() {}
         }
         #[cfg(test)]
         pub mod test_utils;
+        #[cfg(test)]
+        pub use crate::vcs::test_utils as test_reexport;
     ";
-    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&tokenize(sample))
+    let tokens = tokenize(sample);
+
+    let pub_mods: Vec<(String, bool, bool)> = extract_top_level_pub_mods(&tokens)
         .into_iter()
         .map(|d| (d.name, d.doc_hidden, d.cfg_test))
         .collect();
@@ -1359,32 +1372,15 @@ fn pub_mod_scanner_classifies_visibility_attributes() {
             ("test_utils".into(), false, true),
         ]
     );
-}
 
-#[test]
-fn pub_item_scanner_catches_top_level_pub_use_and_item_leaks_only() {
-    let sample = r"
-        pub use crate::error::LumiereError;
-        pub use crate::session::{RepoSession, WorkspaceSession};
-        pub(crate) use crate::ui::App;
-        pub(super) fn internal_fn() {}
-        pub struct LeakedStruct;
-        pub async fn run_async() {}
-        #[doc(hidden)]
-        pub mod bench_support {
-            pub use crate::diff::FileDiff;
-            pub fn inner_ignored() {}
-        }
-        #[cfg(test)]
-        pub use crate::vcs::test_utils;
-    ";
-    let items: Vec<(PubItemKind, bool, bool)> = extract_top_level_pub_items(&tokenize(sample))
+    let items: Vec<(PubItemKind, bool, bool)> = extract_top_level_pub_items(&tokens)
         .into_iter()
         .map(|d| (d.item, d.doc_hidden, d.cfg_test))
         .collect();
     assert_eq!(
         items,
         vec![
+            (PubItemKind::Mod("leaked".into()), false, false),
             (
                 PubItemKind::Use(vec!["crate".into(), "error".into(), "LumiereError".into()]),
                 false,
@@ -1420,7 +1416,16 @@ fn pub_item_scanner_catches_top_level_pub_use_and_item_leaks_only() {
                 false,
                 false,
             ),
+            (
+                PubItemKind::Other {
+                    kind: "fn".into(),
+                    name: "const_api".into(),
+                },
+                false,
+                false,
+            ),
             (PubItemKind::Mod("bench_support".into()), true, false),
+            (PubItemKind::Mod("test_utils".into()), false, true),
             (
                 PubItemKind::Use(vec!["crate".into(), "vcs".into(), "test_utils".into()]),
                 false,
