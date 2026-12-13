@@ -993,6 +993,21 @@ impl AgentHost for FakeHostProxy {
     }
 }
 
+fn poll_link_until(
+    link: &mut AgentLink,
+    mut predicate: impl FnMut(&AgentLink, &AgentPollUpdate) -> bool,
+) -> AgentPollUpdate {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        let update = link.poll();
+        if predicate(link, &update) {
+            return update;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("timed out waiting for AgentLink poll condition");
+}
+
 #[test]
 fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_lifecycle() {
     let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
@@ -1020,13 +1035,7 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         None,
         HeadlessPermissions::ReadOnly,
     );
-    let deadline = Instant::now() + Duration::from_secs(2);
-    while Instant::now() < deadline {
-        if link.poll().candidates_changed {
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
     assert_eq!(link.known_candidates().len(), 1);
     assert!(!link.is_attached());
     assert_eq!(link.label(), "no agent");
@@ -1041,16 +1050,7 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         "pi is still starting"
     );
 
-    let deadline = Instant::now() + Duration::from_secs(2);
-    let mut attached_update = AgentPollUpdate::default();
-    while Instant::now() < deadline {
-        let update = link.poll();
-        if update.notice.is_some() {
-            attached_update = update;
-            break;
-        }
-        thread::sleep(Duration::from_millis(5));
-    }
+    let attached_update = poll_link_until(&mut link, |_, u| u.notice.is_some());
     assert_eq!(
         attached_update.notice.as_deref(),
         Some("attached to pi session")
@@ -1070,16 +1070,51 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
     // Failed attach clears target and surfaces error.
     *pi.fail_attach.lock().unwrap() = Some("pi binary not found".to_string());
     link.select_target(Some(session), true);
+    let err_update = poll_link_until(&mut link, |_, u| u.error.is_some());
+    assert_eq!(err_update.error.as_deref(), Some("pi binary not found"));
+    assert!(!link.is_attached());
+
+    // Explicit `--agent-target` for a session auto-attaches it on startup.
+    *pi.fail_attach.lock().unwrap() = None;
+    let mut explicit = AgentLink::connect(
+        host,
+        scope,
+        PathBuf::from("/work"),
+        Some("pi:s1".to_string()),
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut explicit, |l, _| l.attached_id() == Some("pi:s1-fork"));
+
+    // A stale attach completion after detach is ignored and detached on the worker.
+    explicit.select_target(None, false);
+    let mut stale_update = AgentPollUpdate::default();
+    let stale_target = make_session_target(
+        "pi:stale-fork",
+        "pi",
+        "Stale",
+        "/work",
+        ForkStatus::None,
+        None,
+    );
+    explicit.apply_session_attached(999, Ok(Some(stale_target)), &mut stale_update);
+    assert!(!explicit.is_attached());
     let deadline = Instant::now() + Duration::from_secs(2);
-    let mut err_update = AgentPollUpdate::default();
     while Instant::now() < deadline {
-        let update = link.poll();
-        if update.error.is_some() {
-            err_update = update;
+        if pi
+            .detached
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|id| id == "stale-fork")
+        {
             break;
         }
         thread::sleep(Duration::from_millis(5));
     }
-    assert_eq!(err_update.error.as_deref(), Some("pi binary not found"));
-    assert!(!link.is_attached());
+    assert!(pi
+        .detached
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|id| id == "stale-fork"));
 }

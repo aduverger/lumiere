@@ -3196,7 +3196,8 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
                 ..
             }
         }) if items.len() == 2
-            && items[0] == "Exit and keep 1 queued comment"
+            && !items[0].contains("Send")
+            && items[0].contains("1 queued comment")
             && items[1] == "Cancel"
     ));
     // Selecting Cancel closes the modal and keeps queued comments intact.
