@@ -391,10 +391,7 @@ impl AgyAcpHost {
         let meta = match_session_hint(&sessions, id)
             .cloned()
             .ok_or_else(|| format!("agy session not found: {id}"))?;
-        let snapshots_by_id: HashMap<&str, SessionSnapshot> = sessions
-            .iter()
-            .filter_map(|s| Some((s.id.as_str(), s.snapshot?)))
-            .collect();
+        let snapshots = snapshots_by_id(&sessions);
         let work_dir = if meta.cwd.is_dir() {
             meta.cwd.clone()
         } else {
@@ -406,7 +403,7 @@ impl AgyAcpHost {
             &meta.id,
             meta.snapshot,
             force_new_fork,
-            |record| snapshots_by_id.get(record.fork_id.as_str()).copied(),
+            |record| snapshots.get(record.fork_id.as_str()).copied(),
         ) {
             AttachPlan::ResumeFork { record, lock } => {
                 let response = rpc
@@ -422,7 +419,7 @@ impl AgyAcpHost {
                     .map_err(|err| format!("agy session/resume failed: {err}"))?;
                 maybe_set_readonly_mode(rpc, self.permissions, &record.fork_id, &response)?;
                 let has_parent = record.parent_id.is_some();
-                let fork_snapshot = snapshots_by_id
+                let fork_snapshot = snapshots
                     .get(record.fork_id.as_str())
                     .copied()
                     .or(record.fork_snapshot);
@@ -605,10 +602,7 @@ impl AgentHost for AgyAcpHost {
         let new_cwd = scope.roots.first().cloned().unwrap_or_default();
         let sessions = self.fetch_all_sessions(&new_cwd).unwrap_or_default();
         let ledger = self.ledger.snapshot();
-        let snapshots_by_id: HashMap<&str, SessionSnapshot> = sessions
-            .iter()
-            .filter_map(|s| Some((s.id.as_str(), s.snapshot?)))
-            .collect();
+        let snapshots = snapshots_by_id(&sessions);
         let scoped: Vec<_> = sessions
             .iter()
             .filter_map(|meta| Some((scope.match_cwd(&meta.cwd)?, meta)))
@@ -621,7 +615,7 @@ impl AgentHost for AgyAcpHost {
             }
             Some((
                 (*tier, meta.updated_at),
-                session_target_from_meta(meta, &ledger, &snapshots_by_id),
+                session_target_from_meta(meta, &ledger, &snapshots),
             ))
         }));
 
@@ -651,12 +645,9 @@ impl AgentHost for AgyAcpHost {
         let work_dir = std::env::current_dir().unwrap_or_default();
         let sessions = self.fetch_all_sessions(&work_dir).ok()?;
         let meta = match_session_hint(&sessions, target_hint)?;
-        let snapshots_by_id: HashMap<&str, SessionSnapshot> = sessions
-            .iter()
-            .filter_map(|s| Some((s.id.as_str(), s.snapshot?)))
-            .collect();
+        let snapshots = snapshots_by_id(&sessions);
         let ledger = self.ledger.snapshot();
-        Some(session_target_from_meta(meta, &ledger, &snapshots_by_id))
+        Some(session_target_from_meta(meta, &ledger, &snapshots))
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
@@ -843,6 +834,13 @@ fn parse_session_entry(entry: &Value) -> Option<AgySessionMeta> {
         updated_at,
         snapshot,
     })
+}
+
+fn snapshots_by_id(sessions: &[AgySessionMeta]) -> HashMap<&str, SessionSnapshot> {
+    sessions
+        .iter()
+        .filter_map(|session| Some((session.id.as_str(), session.snapshot?)))
+        .collect()
 }
 
 fn match_session_hint<'a>(
@@ -1236,8 +1234,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
                 NextAction::None
             }
             Ok(_) => {
-                if let (Some(next_msg), Some(sid)) =
-                    (guard.queued_prompts.pop_front(), session_id.clone())
+                if let (Some(next_msg), Some(sid)) = (guard.queued_prompts.pop_front(), session_id)
                 {
                     let next_id = ctx.rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
                     guard.in_flight_prompt_id = Some(next_id);
