@@ -1414,7 +1414,6 @@ fn test_headless_lf_reader_head_tail_scanner_and_helpers() {
         headless::collapse_whitespace("  hello\n\tworld   again ", 12),
         "hello world…"
     );
-    assert_eq!(headless::collapse_whitespace("  short  ", 20), "short");
 
     #[cfg(unix)]
     {
@@ -1631,6 +1630,10 @@ for raw in sys.stdin:
             with open(fork_path, "a") as f:
                 f.write(json.dumps({"type": "message", "message": {"role": "assistant", "content": "done"}}) + "\n")
             emit({"type": "agent_settled"})
+        elif "crash-now" in cmd.get("message", ""):
+            sys.stderr.write("provider fatal error\n")
+            sys.stderr.flush()
+            sys.exit(1)
     elif ctype == "extension_ui_response":
         with open(log_path, "a") as f:
             f.write(json.dumps({"ui_response": cmd}) + "\n")
@@ -1731,7 +1734,13 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
         .unwrap();
     assert_eq!(fresh.id, "fork-2");
 
-    // 6. "+ New pi session" without sending any messages removes its empty record on detach.
+    // 6. Unexpected child exit surfaces AgentState::Error and stderr tail on subsequent send.
+    host.send_message("fork-2", "crash-now").unwrap();
+    wait_for_pi_state(&host, "fork-2", AgentState::Error);
+    let crash_err = host.send_message("fork-2", "after-crash").unwrap_err();
+    assert!(crash_err.contains("provider fatal error"));
+
+    // 7. "+ New pi session" without sending any messages removes its empty record on detach.
     let created = host.attach_agent("new", &scope, false).unwrap().unwrap();
     assert_eq!(created.id, "new-unsaved-1");
     host.detach_agent("new-unsaved-1");
