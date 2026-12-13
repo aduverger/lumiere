@@ -87,7 +87,7 @@ impl App<'_> {
         }
         let effective_fullscreen = diff.effective_fullscreen(self.state.diff_fullscreen);
         self.state.ensure_cache();
-        let rows = self.state.side_by_side_ref();
+        let rows = self.state.session.side_by_side_ref();
         if rows.is_empty() {
             return;
         }
@@ -99,6 +99,7 @@ impl App<'_> {
         let preferred = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => self
                 .state
+                .session
                 .hunks_ref()
                 .get(*hunk_idx)
                 .copied()
@@ -184,9 +185,11 @@ impl App<'_> {
         }
         self.state.ensure_cache();
         let head_line = self.state.selection.head.line;
-        let Some(row) =
-            nearest_selectable_row(self.state.side_by_side_ref(), target_side, head_line)
-        else {
+        let Some(row) = nearest_selectable_row(
+            self.state.session.side_by_side_ref(),
+            target_side,
+            head_line,
+        ) else {
             return false;
         };
         self.state.start_keyboard_line_select(target_side, row);
@@ -200,7 +203,8 @@ impl App<'_> {
         };
         let head = self.state.selection.head.line;
         self.state.ensure_cache();
-        if let Some(target) = step_selectable_row(self.state.side_by_side_ref(), side, head, delta)
+        if let Some(target) =
+            step_selectable_row(self.state.session.side_by_side_ref(), side, head, delta)
         {
             self.move_line_select(target, extend_range, term_size);
         }
@@ -211,7 +215,7 @@ impl App<'_> {
             return;
         };
         self.state.ensure_cache();
-        let rows = self.state.side_by_side_ref();
+        let rows = self.state.session.side_by_side_ref();
         let target = if to_start {
             rows.iter().position(|row| is_selectable_row(row, side))
         } else {

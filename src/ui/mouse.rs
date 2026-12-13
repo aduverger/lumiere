@@ -110,7 +110,7 @@ impl App<'_> {
         let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
             return;
         };
-        if hit.line_idx >= self.state.side_by_side_ref().len() {
+        if hit.line_idx >= self.state.session.side_by_side_ref().len() {
             return;
         }
         let h_scroll = if self.state.ui_settings.wrap {
@@ -196,7 +196,7 @@ impl App<'_> {
         let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
             return;
         };
-        let sbs_len = self.state.side_by_side_ref().len();
+        let sbs_len = self.state.session.side_by_side_ref().len();
         if sbs_len == 0 {
             return;
         }

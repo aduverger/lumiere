@@ -26,7 +26,6 @@ pub use github::PrInfo;
 pub struct DiffQuery {
     pub reference: Option<CommitReference>,
     pub file_filter: Option<Vec<String>>,
-    pub stacked: bool,
 }
 
 pub struct FileDiff {

@@ -269,7 +269,7 @@ fn collect_viewport_overlays(
     let Some(diff) = diff.filter(|d| !d.is_binary) else {
         return (0, Vec::new(), None);
     };
-    let rows = state.side_by_side_ref();
+    let rows = state.session.side_by_side_ref();
     let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
         || state
             .session
@@ -383,7 +383,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     pub fn max_scroll(&self) -> usize {
-        let total_rows = self.state.side_by_side_ref().len();
+        let total_rows = self.state.session.side_by_side_ref().len();
         if total_rows == 0 || self.viewport_height == 0 {
             return 0;
         }
@@ -403,7 +403,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     pub fn middle_visible_row(&self, current_scroll: usize) -> Option<usize> {
-        let total_rows = self.state.side_by_side_ref().len();
+        let total_rows = self.state.session.side_by_side_ref().len();
         if total_rows == 0 || self.viewport_height == 0 {
             return None;
         }
@@ -530,7 +530,8 @@ impl<'a> DiffViewport<'a> {
             return (current_scroll != 0).then_some(0);
         }
 
-        let (start_row, end_row) = thread_row_span(self.state.side_by_side_ref(), &thread.target)?;
+        let (start_row, end_row) =
+            thread_row_span(self.state.session.side_by_side_ref(), &thread.target)?;
         let anchor_height = self.row_total_height(end_row);
         if current_scroll <= start_row
             && self.range_fits_at(current_scroll, end_row, anchor_height, self.viewport_height)
@@ -561,7 +562,7 @@ impl<'a> DiffViewport<'a> {
         if !self.state.ui_settings.wrap {
             return 1;
         }
-        let Some(diff_line) = self.state.side_by_side_ref().get(row_idx) else {
+        let Some(diff_line) = self.state.session.side_by_side_ref().get(row_idx) else {
             return 1;
         };
         if diff_line.hidden_lines > 0 {
@@ -610,7 +611,7 @@ impl<'a> DiffViewport<'a> {
         if diff.is_binary {
             return 0;
         }
-        let rows = self.state.side_by_side_ref();
+        let rows = self.state.session.side_by_side_ref();
         let ctx_cfg = &self.state.ui_settings.context;
         let panel_context = |side, source, tree| {
             count_context_lines(
@@ -758,7 +759,7 @@ mod tests {
             None,
         );
         state.session.diff_settings.hunks_only = false;
-        state.invalidate_cache();
+        state.session.invalidate_cache();
         state.ensure_cache();
         state
     }
@@ -963,7 +964,7 @@ mod tests {
             None,
         );
         hunks_state.ensure_cache();
-        assert!(hunks_state.side_by_side_ref()[0].hidden_lines > 0);
+        assert!(hunks_state.session.side_by_side_ref()[0].hidden_lines > 0);
         let nested_editor = AnnotationEditor::new(
             "src/lib.rs".to_string(),
             AnnotationTarget::LineRange {

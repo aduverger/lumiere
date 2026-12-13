@@ -204,12 +204,12 @@ fn test_hunks_only_view_keeps_thread_lines_and_top_line_when_toggled() {
         None,
     );
     let top_line = |state: &AppState| {
-        state.side_by_side_ref()[state.scroll as usize].line_number(DiffSide::New)
+        state.session.side_by_side_ref()[state.scroll as usize].line_number(DiffSide::New)
     };
 
     assert_eq!(state.total_lines(), 9);
     assert_eq!(
-        state.line_stats(),
+        state.session.line_stats(),
         LineStats {
             added: 1,
             removed: 1
@@ -458,7 +458,7 @@ fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
         None,
     );
 
-    assert!(!state.current_file_is_too_large_to_parse());
+    assert!(!state.session.file_is_too_large_to_parse(state.current_file));
     assert!(!state.get_highlighters().1.is_empty());
     assert!(state
         .session
@@ -467,7 +467,7 @@ fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
         .contains_key("a_small.py"));
 
     state.select_file(1);
-    assert!(state.current_file_is_too_large_to_parse());
+    assert!(state.session.file_is_too_large_to_parse(state.current_file));
     let (old_hl, new_hl) = state.get_highlighters();
     assert!(old_hl.is_empty() && new_hl.is_empty());
     assert!(!state
@@ -650,7 +650,7 @@ fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed()
     state.set_unviewed_only(true);
     assert!(state.sidebar_scroll <= state.sidebar_selected);
 
-    assert_eq!(state.unviewed_file_count(), 4);
+    assert_eq!(state.session.unviewed_file_count(), 4);
     assert_eq!(
         visible_paths(&state),
         vec![
@@ -670,7 +670,7 @@ fn test_unviewed_only_filters_viewed_files_and_empty_dirs_preserving_collapsed()
         file_idx(&state, "src/b.rs"),
     ];
     state.set_files_viewed(&rest, true, None);
-    assert_eq!(state.unviewed_file_count(), 0);
+    assert_eq!(state.session.unviewed_file_count(), 0);
     assert!(state.sidebar_visible.is_empty());
     assert_eq!(state.sidebar_selected, 0);
     assert_eq!(state.sidebar_scroll, 0);

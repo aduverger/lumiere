@@ -74,8 +74,8 @@ pub fn run() -> Result<(), LumiereError> {
                 query: DiffQuery {
                     reference,
                     file_filter: file,
-                    stacked,
                 },
+                stacked,
                 pr,
                 detect_pr,
                 watch: watch || config.watch,

@@ -98,7 +98,7 @@ fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, 
     let AnnotationTarget::LineRange { side, .. } = thread.target else {
         return None;
     };
-    let (start_row, end_row) = thread_row_span(state.side_by_side_ref(), &thread.target)?;
+    let (start_row, end_row) = thread_row_span(state.session.side_by_side_ref(), &thread.target)?;
     Some((start_row, end_row, side))
 }
 
@@ -124,7 +124,7 @@ fn footer_focus_for(state: &AppState, diff: &FileDiff) -> FooterFocus {
     {
         return FooterFocus::Hunks {
             focused: state.focused_hunk(),
-            total: state.hunks_ref().len(),
+            total: state.session.hunks_ref().len(),
         };
     }
 
@@ -341,7 +341,7 @@ pub fn render_diff(
     let line_stats = if diff.is_binary {
         crate::diff::LineStats::default()
     } else {
-        state.line_stats()
+        state.session.line_stats()
     };
     let selection = selection_footer_for(state, diff, input.editor.is_some());
     render_footer(
@@ -944,7 +944,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
 ) {
     let state = ctx.input.state;
     let diff = ctx.diff;
-    let side_by_side = state.side_by_side_ref();
+    let side_by_side = state.session.side_by_side_ref();
     let (old_area, new_area) = (ctx.geometry.old, ctx.geometry.new);
 
     let old_context = if old_area.is_some() {
@@ -1097,8 +1097,8 @@ fn render_diff_panes(
     let state = ctx.input.state;
     let diff = ctx.diff;
     let t = theme::get();
-    let side_by_side = state.side_by_side_ref();
-    let hunks = state.hunks_ref();
+    let side_by_side = state.session.side_by_side_ref();
+    let hunks = state.session.hunks_ref();
     let (old_area, new_area) = (ctx.geometry.old, ctx.geometry.new);
     let whole_file_single_panel = diff.is_new_file() || diff.is_deleted_file();
 
@@ -1210,7 +1210,7 @@ mod tests {
     fn render_state(state: &mut AppState, width: u16, height: u16) -> (String, FrameHitMap) {
         state.update_search_matches();
         state.get_highlighters();
-        let (old_hl, new_hl) = state.highlighters_ref().unwrap();
+        let (old_hl, new_hl) = state.session.highlighters_ref().unwrap();
         let review = ReviewStatus {
             agent: "pi idle",
             queued_comments: state.session.queued_count(),
@@ -1370,7 +1370,7 @@ mod tests {
     fn render_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
         state.ensure_cache();
         state.get_highlighters();
-        let (old_hl, new_hl) = state.highlighters_ref().unwrap();
+        let (old_hl, new_hl) = state.session.highlighters_ref().unwrap();
         let review = ReviewStatus {
             agent: "none",
             queued_comments: 0,

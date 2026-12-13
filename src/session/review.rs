@@ -515,7 +515,7 @@ impl RepoSession {
     pub fn format_threads_for_export(&self, only_queued: bool) -> String {
         let mut result = String::new();
 
-        if let Some(ref reference) = self.diff_reference {
+        if let Some(reference) = self.diff_reference() {
             let _ = write!(result, "# {reference}\n\n");
         }
 
