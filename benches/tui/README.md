@@ -80,7 +80,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) agai
 | Start (`small` repo, 3 files) | **20.3 ms** | 38.6 ms *(1.9×)* | 51.7 ms *(2.5×)* | 55.0 ms *(2.7×)* | 92.0 ms *(4.5×)* | 472.8 ms *(23.3×)* | 573.4 ms *(28.2×)* |
 | Peak memory (`small` repo) | 20.4 MB | 19.9 MB *(1.0×)* | **17.1 MB** *(0.8×)* | 38.6 MB *(1.9×)* | 21.8 MB *(1.1×)* | 222.6 MB *(10.9×)* | 48.1 MB *(2.4×)* |
 | Start (`small` repo, `--watch`) | **16.7 ms** | *no watch* | *no watch* | *no watch* | 89.0 ms *(5.3×)* | 500.7 ms *(30.0×)* | 567.9 ms *(34.0×)* |
-| File change to screen (`--watch`) | 504.2 ms⁴ | *no watch* | *no watch* | *no watch* | 495.9 ms⁵ *(1.0×)* | **274.5 ms** *(0.5×)* | 103.4 ms⁶ |
+| File change to screen (`--watch`) | 504.2 ms⁴ | *no watch* | *no watch* | *no watch* | 495.9 ms⁵ | **274.5 ms** *(0.5×)* | 103.4 ms⁶ |
 | Idle CPU (`--watch`, over 4 s) | **0.0%** | *no watch* | *no watch* | *no watch* | 1.7%⁵ | 0.3% | 1.3%⁶ |
 | Start (`many` repo, 300 files) | **19.6 ms** | 121.9 ms *(6.2×)* | 66.0 ms *(3.4×)* | 205.6 ms *(10.5×)* | 655.9 ms *(33.5×)* | 742.1 ms *(37.9×)* | 644.8 ms *(32.9×)* |
 | First key answered (`many`) | 9.8 ms | 3.3 ms *(0.3×)* | 33.1 ms *(3.4×)* | **2.8 ms** *(0.3×)* | 65.3 ms *(6.7×)* | 54.5 ms *(5.6×)* | 5.3 ms *(0.5×)* |
@@ -103,5 +103,5 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) agai
 2. **`codiff`**, **`plannotator-tui`**, and **`diffnav`** render only patch hunks on the 5.3 MiB file (`codiff` and `plannotator-tui` stream `z_large.py`'s first hunk at start, `plannotator-tui` caps whole-file view at 5 MiB, and `diffnav` pipes only the file's patch hunks to `delta`).
 3. **`revdiff`** opens in full-file view by default (no separate unfold step), highlighting all 360k lines on open.
 4. **Lumiere** intentionally gathers filesystem events for a 500 ms debounce window (`GATHERING_TIME`) before reloading.
-5. **`diffnav --watch`** polls `git diff` every 2 s by default (`--watch-interval`).
+5. **`diffnav --watch`** polls `git diff` every 2 s by default (`--watch-interval`); the 495.9 ms reading reflects the harness's fixed 1.5 s settle window landing ~0.5 s before the first 2 s poll tick (expected edit-to-screen latency is ~1 s on average, up to ~2.1 s).
 6. **`lumen 2.32.0`** reloads continuously on `EventKind::Access` events in `--watch` mode.
