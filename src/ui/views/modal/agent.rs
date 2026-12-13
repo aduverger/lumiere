@@ -53,6 +53,7 @@ pub struct AgentPickerState {
     live_selected: usize,
     session_selected: usize,
     attached_id: Option<String>,
+    attached_parent_id: Option<String>,
     attached_is_session: bool,
 }
 
@@ -60,6 +61,9 @@ impl AgentPickerState {
     pub fn new(candidates: &[AgentTarget], attached: Option<&AgentTarget>) -> Self {
         let (live_targets, session_targets) = partition_targets(candidates);
         let attached_id = attached.map(|target| target.id.clone());
+        let attached_parent_id = attached
+            .and_then(AgentTarget::session_info)
+            .and_then(|info| info.parent_id.clone());
         let attached_is_session = attached.is_some_and(AgentTarget::is_session);
 
         let active_tab =
@@ -83,13 +87,14 @@ impl AgentPickerState {
             live_selected,
             session_selected: 0,
             attached_id,
+            attached_parent_id,
             attached_is_session,
         };
         state.rebuild_filtered_rows(None);
         if attached_is_session {
             if let Some(pos) = state.filtered_rows.iter().position(|row| match row {
                 SessionRow::Session(idx) => {
-                    Some(state.session_targets[*idx].id.as_str()) == state.attached_id.as_deref()
+                    state.is_attached_session_row(&state.session_targets[*idx])
                 }
                 SessionRow::Detach => false,
             }) {
@@ -97,6 +102,11 @@ impl AgentPickerState {
             }
         }
         state
+    }
+
+    fn is_attached_session_row(&self, target: &AgentTarget) -> bool {
+        self.attached_id.as_deref() == Some(target.id.as_str())
+            || self.attached_parent_id.as_deref() == Some(target.id.as_str())
     }
 
     pub fn update_candidates(
@@ -123,6 +133,9 @@ impl AgentPickerState {
         self.live_targets = live_targets;
         self.session_targets = session_targets;
         self.attached_id = attached.map(|target| target.id.clone());
+        self.attached_parent_id = attached
+            .and_then(AgentTarget::session_info)
+            .and_then(|info| info.parent_id.clone());
         self.attached_is_session = attached.is_some_and(AgentTarget::is_session);
 
         self.live_selected = match highlighted_live_id.as_deref() {
@@ -492,7 +505,7 @@ impl AgentPickerState {
             }
             SessionRow::Session(idx) => {
                 let target = &self.session_targets[idx];
-                let is_active = self.attached_id.as_deref() == Some(target.id.as_str());
+                let is_active = self.is_attached_session_row(target);
                 render_session_row(target, is_active, is_selected, row_width, now, t)
             }
         }

@@ -3110,6 +3110,7 @@ impl AgentHost for HeadlessStubHost {
                 updated_at: None,
                 is_new: false,
                 fork_status: ForkStatus::ResumableFork,
+                parent_id: Some("pi:s1".to_string()),
             }),
         }))
     }

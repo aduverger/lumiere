@@ -3,10 +3,13 @@
 
 mod cmux;
 mod composite;
+mod fork_ledger;
+mod headless;
 mod herdr;
 mod herdr_core;
 mod iterm2;
 mod kitty;
+mod pi_rpc;
 mod process;
 mod rex;
 mod tmux;
@@ -15,7 +18,7 @@ mod zellij;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -163,13 +166,6 @@ pub(super) fn rank_targets<K: Ord>(
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "variants are constructed by concrete headless hosts in follow-up PRs"
-    )
-)]
 pub enum ForkStatus {
     #[default]
     None,
@@ -185,16 +181,11 @@ pub struct SessionTargetInfo {
     pub updated_at: Option<u64>,
     pub is_new: bool,
     pub fork_status: ForkStatus,
+    /// Candidate/parent ID that this forked session corresponds to in the picker, if any.
+    pub parent_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Session variant is constructed by concrete headless hosts in follow-up PRs"
-    )
-)]
 pub enum AgentTargetKind {
     #[default]
     Live,
@@ -238,6 +229,13 @@ impl AgentTarget {
         }
     }
 
+    pub fn matches_attached(&self, attached: &Self) -> bool {
+        self.id == attached.id
+            || attached
+                .session_info()
+                .and_then(|info| info.parent_id.as_deref())
+                == Some(self.id.as_str())
+    }
     pub fn picker_label(&self) -> String {
         let cwd = self.cwd.display().to_string();
         let state = self.status.state.as_str();
@@ -382,6 +380,12 @@ pub trait AgentHost: Send + Sync {
 
     /// Detaches from a previously attached target (stopping any owned headless subprocess).
     fn detach_agent(&self, _id: &str) {}
+
+    /// Detaches any active owned headless session regardless of target ID.
+    /// Returns `true` when the host tracks active sessions directly.
+    fn detach_active(&self) -> bool {
+        false
+    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -505,9 +509,19 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     None
 }
 
+fn build_headless_hosts(
+    permissions: HeadlessPermissions,
+) -> Vec<(&'static str, Box<dyn AgentHost>)> {
+    let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
+    if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
+        hosts.push(("pi", Box::new(pi)));
+    }
+    hosts
+}
+
 pub fn resolve_host(
     kind: Option<AgentHostKind>,
-    _permissions: HeadlessPermissions,
+    permissions: HeadlessPermissions,
 ) -> Arc<dyn AgentHost> {
     let effective = match kind.unwrap_or(AgentHostKind::Auto) {
         AgentHostKind::Auto => {
@@ -525,11 +539,16 @@ pub fn resolve_host(
         AgentHostKind::Kitty => Box::new(kitty::KittyHost::new()),
         AgentHostKind::Iterm2 => Box::new(iterm2::Iterm2Host::new()),
         AgentHostKind::Headless => {
-            return Arc::new(composite::CompositeHost::headless_only(Vec::new()));
+            return Arc::new(composite::CompositeHost::headless_only(
+                build_headless_hosts(permissions),
+            ));
         }
         AgentHostKind::Auto | AgentHostKind::None => return Arc::new(NoopHost),
     };
-    Arc::new(composite::CompositeHost::new(live, Vec::new()))
+    Arc::new(composite::CompositeHost::new(
+        live,
+        build_headless_hosts(permissions),
+    ))
 }
 
 pub(super) enum EnvOverride {
@@ -830,6 +849,7 @@ pub struct AgentLink {
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
     selection_generation: Arc<AtomicU64>,
+    attach_in_flight: Arc<AtomicBool>,
     pending_attach_generation: Option<u64>,
     searched: bool,
     user_selected: bool,
@@ -839,21 +859,34 @@ pub struct AgentLink {
 
 impl Drop for AgentLink {
     fn drop(&mut self) {
-        if let Some(target) = &self.target {
-            if target.is_session() {
-                self.host.detach_agent(&target.id);
+        self.selection_generation.fetch_add(1, Ordering::SeqCst);
+        let wait_for_worker = self.pending_attach_generation.take().is_some()
+            || self.attach_in_flight.load(Ordering::SeqCst);
+        if let Some(worker) = &mut self.worker {
+            worker.shutdown(wait_for_worker);
+        }
+        if !self.host.detach_active() {
+            if let Some(target) = &self.target {
+                if target.is_session() {
+                    self.host.detach_agent(&target.id);
+                }
             }
         }
     }
 }
 
 impl AgentLink {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "internal constructor consolidating shared fields across connect and test constructors"
+    )]
     fn from_parts(
         host: Arc<dyn AgentHost>,
         scope: ReviewScope,
         review_path: PathBuf,
         worker: Option<AgentWorker>,
         selection_generation: Arc<AtomicU64>,
+        attach_in_flight: Arc<AtomicBool>,
         headless_permissions: HeadlessPermissions,
         explicit_target_hint: bool,
     ) -> Self {
@@ -867,6 +900,7 @@ impl AgentLink {
             headless_permissions,
             explicit_target_hint,
             selection_generation,
+            attach_in_flight,
             pending_attach_generation: None,
             searched: false,
             user_selected: false,
@@ -884,7 +918,12 @@ impl AgentLink {
     ) -> Self {
         let explicit_target_hint = target_hint.is_some();
         let selection_generation = Arc::new(AtomicU64::new(0));
-        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
+        let attach_in_flight = Arc::new(AtomicBool::new(false));
+        let worker = AgentWorker::spawn(
+            Arc::clone(&host),
+            Arc::clone(&selection_generation),
+            Arc::clone(&attach_in_flight),
+        );
         worker.request(AgentRequest::Attach {
             target: target_hint,
             scope: scope.clone(),
@@ -895,6 +934,7 @@ impl AgentLink {
             review_path,
             Some(worker),
             selection_generation,
+            attach_in_flight,
             headless_permissions,
             explicit_target_hint,
         )
@@ -907,13 +947,19 @@ impl AgentLink {
         review_path: PathBuf,
     ) -> Self {
         let selection_generation = Arc::new(AtomicU64::new(0));
-        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
+        let attach_in_flight = Arc::new(AtomicBool::new(false));
+        let worker = AgentWorker::spawn(
+            Arc::clone(&host),
+            Arc::clone(&selection_generation),
+            Arc::clone(&attach_in_flight),
+        );
         Self::from_parts(
             host,
             scope,
             review_path,
             Some(worker),
             selection_generation,
+            attach_in_flight,
             HeadlessPermissions::Auto,
             false,
         )
@@ -927,6 +973,7 @@ impl AgentLink {
             review_path,
             None,
             Arc::new(AtomicU64::new(0)),
+            Arc::new(AtomicBool::new(false)),
             HeadlessPermissions::Auto,
             false,
         )
@@ -1014,11 +1061,10 @@ impl AgentLink {
         self.user_selected = true;
         if target
             .as_ref()
-            .is_some_and(|next| self.attached_id() == Some(next.id.as_str()))
-            && !self
-                .target
-                .as_ref()
-                .is_some_and(|cur| cur.status.state == AgentState::Error)
+            .zip(self.target.as_ref())
+            .is_some_and(|(next, cur)| {
+                next.matches_attached(cur) && cur.status.state != AgentState::Error
+            })
         {
             return;
         }
@@ -1294,21 +1340,27 @@ enum AgentResponse {
 /// Runs host discovery and status polling off the UI thread so startup and periodic
 /// refreshes never stall keyboard input.
 struct AgentWorker {
-    tx: Sender<AgentRequest>,
+    tx: Option<Sender<AgentRequest>>,
     rx: Receiver<AgentResponse>,
+    handle: Option<thread::JoinHandle<()>>,
 }
 
 impl AgentWorker {
-    fn spawn(host: Arc<dyn AgentHost>, selection_generation: Arc<AtomicU64>) -> Self {
+    fn spawn(
+        host: Arc<dyn AgentHost>,
+        selection_generation: Arc<AtomicU64>,
+        attach_in_flight: Arc<AtomicBool>,
+    ) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<AgentRequest>();
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
-        thread::spawn(move || {
+        let handle = thread::spawn(move || {
             let mut active_session: Option<String> = None;
             while let Ok(request) = req_rx.recv() {
                 let Some(response) = handle_worker_request(
                     host.as_ref(),
                     &selection_generation,
+                    &attach_in_flight,
                     &mut active_session,
                     request,
                 ) else {
@@ -1321,23 +1373,44 @@ impl AgentWorker {
         });
 
         Self {
-            tx: req_tx,
+            tx: Some(req_tx),
             rx: res_rx,
+            handle: Some(handle),
         }
     }
 
     fn request(&self, req: AgentRequest) {
-        let _ = self.tx.send(req);
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(req);
+        }
     }
 
     fn try_recv(&self) -> Option<AgentResponse> {
         self.rx.try_recv().ok()
+    }
+
+    fn shutdown(&mut self, wait_for_exit: bool) {
+        self.tx.take();
+        if wait_for_exit {
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+struct ClearFlagOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearFlagOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
     }
 }
 
 fn handle_worker_request(
     host: &dyn AgentHost,
     selection_generation: &AtomicU64,
+    attach_in_flight: &AtomicBool,
     active_session: &mut Option<String>,
     request: AgentRequest,
 ) -> Option<AgentResponse> {
@@ -1363,6 +1436,8 @@ fn handle_worker_request(
             if let Some(prev_id) = active_session.take() {
                 host.detach_agent(&prev_id);
             }
+            attach_in_flight.store(true, Ordering::SeqCst);
+            let _guard = ClearFlagOnDrop(attach_in_flight);
             let result = host.attach_agent(&id, &scope);
             if selection_generation.load(Ordering::SeqCst) != generation {
                 if let Ok(Some(stale)) = result {
