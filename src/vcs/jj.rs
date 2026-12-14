@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::{AsyncReadExt, StreamExt};
-use jiff::Zoned;
+use jiff::ZonedDateTime;
 use jj_lib::backend::{MergedTreeValue, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::config::StackedConfig;
@@ -136,7 +136,7 @@ impl JjBackend {
             aliases_map: &RevsetAliasesMap::default(),
             local_variables: HashMap::new(),
             user_email: self.settings.user_email(),
-            current_time: Zoned::now(),
+            current_time: ZonedDateTime::now(),
             default_ignored_remote: None,
             fileset_aliases_map: &FilesetAliasesMap::default(),
             extensions: &RevsetExtensions::default(),
@@ -160,6 +160,7 @@ impl JjBackend {
 
             let resolved = expression
                 .resolve_user_expression(repo_ref, &symbol_resolver)
+                .block_on()
                 .map_err(|e| format_ref_error(revset_str, &format!("resolution error: {e}")))?;
 
             let revset = resolved
@@ -463,6 +464,7 @@ impl VcsBackend for JjBackend {
 
             let resolved = expression
                 .resolve_user_expression(repo_ref, &symbol_resolver)
+                .block_on()
                 .map_err(|_| Self::format_range_error(from, to))?;
 
             let revset = resolved
