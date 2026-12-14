@@ -2122,6 +2122,9 @@ def run_prompt_async(req_id, session_id, text):
         "method": "session/update",
         "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk"}},
     })
+    if "error-turn" in text:
+        emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "quota exceeded"}})
+        return
     if "hold-turn" in text:
         ev = threading.Event()
         held_prompt["id"] = req_id
@@ -2365,12 +2368,14 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
         .unwrap();
     assert_eq!(resumed.id, "agy-fork-1");
 
-    // 5. Force fresh fork creates agy-fork-2, and "+ New" uses session/new.
+    // 5. Force fresh fork creates agy-fork-2; RPC error transitions to AgentState::Error.
     let fresh = host
         .attach_agent("parent-1", &scope, true)
         .unwrap()
         .unwrap();
     assert_eq!(fresh.id, "agy-fork-2");
+    host.send_message("agy-fork-2", "error-turn").unwrap();
+    wait_for_agy_state(&host, "agy-fork-2", AgentState::Error);
     let created = host.attach_agent("new", &scope, false).unwrap().unwrap();
     assert_eq!(created.id, "agy-new-1");
     host.detach_agent("agy-new-1");

@@ -52,6 +52,7 @@ struct AgySessionShared {
     queued_prompts: VecDeque<String>,
     pending_rpc: HashMap<u64, Sender<Result<Value, String>>>,
     pending_snapshot_refreshes: HashSet<u64>,
+    cancel_waiter: Option<Sender<()>>,
 }
 
 impl AgySessionShared {
@@ -64,6 +65,7 @@ impl AgySessionShared {
             queued_prompts: VecDeque::new(),
             pending_rpc: HashMap::new(),
             pending_snapshot_refreshes: HashSet::new(),
+            cancel_waiter: None,
         }
     }
 }
@@ -549,19 +551,29 @@ impl AgyAcpHost {
     }
 
     fn teardown_session(&self, session: ActiveAgySession) {
-        let was_working = session
-            .process
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .in_flight_prompt_id
-            .is_some();
-        if was_working {
+        let cancel_rx = {
+            let mut guard = session
+                .process
+                .rpc
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.detaching = true;
+            guard.queued_prompts.clear();
+            if !guard.exited && guard.in_flight_prompt_id.is_some() {
+                let (tx, rx) = mpsc::channel();
+                guard.cancel_waiter = Some(tx);
+                Some(rx)
+            } else {
+                None
+            }
+        };
+        if let Some(rx) = cancel_rx {
             let _ = session
                 .process
                 .rpc
                 .notify("session/cancel", &json!({ "sessionId": session.fork_id }));
+            let _ = rx.recv_timeout(DETACH_SNAPSHOT_TIMEOUT);
         }
 
         let final_snapshot = fetch_single_snapshot(
@@ -1018,6 +1030,9 @@ fn spawn_stdout_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinH
         guard.in_flight_prompt_id = None;
         guard.queued_prompts.clear();
         guard.pending_snapshot_refreshes.clear();
+        if let Some(tx) = guard.cancel_waiter.take() {
+            let _ = tx.send(());
+        }
         if !guard.detaching {
             guard.state = AgentState::Error;
         }
@@ -1224,6 +1239,9 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         }
         if guard.exited || guard.detaching {
             guard.in_flight_prompt_id = None;
+            if let Some(tx) = guard.cancel_waiter.take() {
+                let _ = tx.send(());
+            }
             return;
         }
         match outcome {
