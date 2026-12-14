@@ -1959,7 +1959,7 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
 }
 
 #[test]
-fn test_fork_ledger_timestamp_only_sessions_and_composite_ordering() {
+fn test_fork_ledger_timestamp_only_sessions() {
     use fork_ledger::{AttachPlan, ForkLedger, ForkRecord, SessionSnapshot};
     use std::collections::HashMap;
 
@@ -2000,7 +2000,29 @@ fn test_fork_ledger_timestamp_only_sessions_and_composite_ordering() {
     };
     drop(lock);
 
-    // Fork updated externally -> stops claiming ResumableFork and plans a fresh fork.
+    // Cold-reload timestamp slightly earlier than the live server's shutdown timestamp still
+    // counts as unchanged: fork stays folded and resumes cleanly without spawning a duplicate.
+    let earlier_snap = SessionSnapshot::from_millis(1_974_000);
+    live_snaps.insert("f1", earlier_snap);
+    let visible = std::collections::HashSet::from(["p1", "f1"]);
+    let snap_earlier = ledger.snapshot();
+    assert!(snap_earlier.is_owned_child_fork("agy", "f1", Some(earlier_snap), &visible));
+    assert_eq!(
+        snap_earlier
+            .classify_parent_with("agy", "p1", Some(p_snap), |r| {
+                live_snaps.get(r.fork_id.as_str()).copied()
+            })
+            .0,
+        ForkStatus::ResumableFork
+    );
+    assert!(matches!(
+        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+            live_snaps.get(r.fork_id.as_str()).copied()
+        }),
+        AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "f1"
+    ));
+
+    // Fork updated externally (strictly newer timestamp) -> un-folds and plans a fresh fork.
     live_snaps.insert("f1", SessionSnapshot::from_millis(3_000_000));
     let (status_after, _) =
         ledger
@@ -2015,8 +2037,10 @@ fn test_fork_ledger_timestamp_only_sessions_and_composite_ordering() {
         }),
         AttachPlan::ForkParent
     ));
+}
 
-    // CompositeHost groups `+ New` rows first, then Direct > ParentWorkspace by updated_at desc.
+#[test]
+fn test_composite_host_groups_new_sessions_and_ranks_by_scope() {
     let scope = ReviewScope::for_single_repo(PathBuf::from("/ws/repo"), None, None);
     let mk = |id: &str, app: &str, cwd: &str, is_new: bool, updated_at: Option<u64>| AgentTarget {
         id: id.to_string(),

@@ -45,6 +45,20 @@ impl SessionSnapshot {
             byte_len: Some(metadata.len()),
         })
     }
+
+    pub fn is_unchanged(recorded: Option<Self>, current: Option<Self>) -> bool {
+        let (Some(expected), Some(actual)) = (recorded, current) else {
+            return false;
+        };
+        match (expected.byte_len, actual.byte_len) {
+            (Some(_), Some(_)) => actual == expected,
+            // Server-backed sessions (e.g. AGY ACP) report an in-memory `updatedAt` while live
+            // that can revert a few seconds earlier to the last persisted turn timestamp after
+            // restart, whereas any subsequent external edit strictly advances `modified_ms`.
+            (None, None) => actual.modified_ms <= expected.modified_ms,
+            _ => false,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -103,7 +117,7 @@ impl LedgerSnapshot {
         record: &ForkRecord,
         current_fork_snapshot: Option<SessionSnapshot>,
     ) -> bool {
-        if record.fork_snapshot.is_some() && record.fork_snapshot == current_fork_snapshot {
+        if SessionSnapshot::is_unchanged(record.fork_snapshot, current_fork_snapshot) {
             return true;
         }
         self.ledger.is_fork_locked(&record.harness, &record.fork_id)
@@ -153,7 +167,7 @@ impl LedgerSnapshot {
             return (ForkStatus::None, None);
         };
         let parent_unchanged =
-            record.parent_snapshot.is_some() && record.parent_snapshot == current_parent;
+            SessionSnapshot::is_unchanged(record.parent_snapshot, current_parent);
         if parent_unchanged {
             (ForkStatus::ResumableFork, Some(record))
         } else {
@@ -274,7 +288,7 @@ impl ForkLedger {
                 .cloned()
         {
             let parent_unchanged =
-                record.parent_snapshot.is_some() && record.parent_snapshot == current_snapshot;
+                SessionSnapshot::is_unchanged(record.parent_snapshot, current_snapshot);
             if !parent_unchanged || !fork_unchanged(&record, &current_fork) {
                 return AttachPlan::ForkParent;
             }
@@ -291,8 +305,7 @@ impl ForkLedger {
         else {
             return AttachPlan::ForkParent;
         };
-        let unchanged = record.fork_snapshot.is_some() && record.fork_snapshot == current_snapshot;
-        if !unchanged {
+        if !SessionSnapshot::is_unchanged(record.fork_snapshot, current_snapshot) {
             return AttachPlan::ForkParent;
         }
         match self.try_lock_fork(harness, session_id) {
@@ -406,8 +419,5 @@ fn fork_unchanged(
     record: &ForkRecord,
     current_fork: &impl Fn(&ForkRecord) -> Option<SessionSnapshot>,
 ) -> bool {
-    let Some(expected) = record.fork_snapshot else {
-        return false;
-    };
-    current_fork(record) == Some(expected)
+    SessionSnapshot::is_unchanged(record.fork_snapshot, current_fork(record))
 }
