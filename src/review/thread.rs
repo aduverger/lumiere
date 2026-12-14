@@ -92,7 +92,7 @@ impl Comment {
     pub fn format_time(&self) -> String {
         let ts = jiff::Timestamp::from_second(self.created_at as i64)
             .unwrap_or(jiff::Timestamp::UNIX_EPOCH);
-        ts.to_zoned(jiff::tz::TimeZone::system())
+        ts.to_zoned_datetime(jiff::tz::TimeZone::system())
             .strftime("%H:%M")
             .to_string()
     }
