@@ -227,6 +227,9 @@ impl AgentHost for CompositeHost {
 
     fn detach_active(&self) -> bool {
         self.detach_active_headless();
+        for (_, host) in &self.headless {
+            host.detach_active();
+        }
         true
     }
 }

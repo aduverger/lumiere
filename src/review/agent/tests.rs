@@ -2116,7 +2116,7 @@ state_file = os.environ["MOCK_AGY_STATE"]
 log_file = os.environ["MOCK_AGY_LOG"]
 args = sys.argv[1:]
 with open(log_file, "a") as f:
-    f.write(json.dumps({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
+    f.write(json.dumps({"pid": os.getpid(), "args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
 
 def load_state():
     with open(state_file, "r") as f:
@@ -2320,6 +2320,7 @@ for raw in sys.stdin:
         log_event({"method": "session/cancel", "sessionId": params.get("sessionId")})
         if held_prompt["event"]:
             held_prompt["event"].set()
+log_event({"event": "exit", "pid": os.getpid()})
 "#;
 
 #[cfg(unix)]
@@ -2536,4 +2537,95 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
         agy_acp::AgyAcpHost::with_test_paths(crash_bin, HeadlessPermissions::Auto, state_dir);
     let err = crash_host.attach_agent("new", &scope, false).unwrap_err();
     assert!(err.contains("agy auth token expired"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state_file = tmp.path().join("agy-state.json");
+    let log_file = tmp.path().join("agy-log.jsonl");
+    let state = serde_json::json!({
+        "sessions": [
+            {"sessionId": "parent-warm", "cwd": repo.display().to_string(), "title": "Warm", "updatedAt": "2026-12-13T11:00:00Z"}
+        ]
+    });
+    std::fs::write(&state_file, state.to_string()).unwrap();
+
+    let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
+    let scope = ReviewScope::direct(vec![repo.clone()]);
+
+    // R1: Dropping AgentLink synchronously shuts down an idle warm process even if another Arc<AgentHost> clone remains alive.
+    let agy_host = agy_acp::AgyAcpHost::with_test_paths(
+        mock_agy.clone(),
+        HeadlessPermissions::Auto,
+        tmp.path().join("state-link"),
+    );
+    let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
+        "agy",
+        Box::new(agy_host),
+    )]));
+    let mut link = AgentLink::connect(
+        Arc::clone(&composite),
+        scope.clone(),
+        repo.clone(),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !link.has_searched() && Instant::now() < deadline {
+        link.poll();
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(link
+        .known_candidates()
+        .iter()
+        .any(|t| t.id == "agy:parent-warm"));
+    drop(link);
+    let log_after_drop = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_after_drop.contains("\"event\": \"exit\""),
+        "warm agy acp should shut down synchronously on AgentLink::drop:\n{log_after_drop}"
+    );
+    drop(composite);
+
+    // R2: Killing a warm process right before list_agents (BrokenPipe race) respawns deterministically.
+    let log_r2 = tmp.path().join("agy-r2.jsonl");
+    let mock_r2 = write_mock_agy_wrapper(tmp.path(), &state_file, &log_r2);
+    let host = agy_acp::AgyAcpHost::with_test_paths(
+        mock_r2,
+        HeadlessPermissions::Auto,
+        tmp.path().join("state-r2"),
+    );
+    assert!(host
+        .list_agents(&scope)
+        .iter()
+        .any(|t| t.id == "parent-warm"));
+    let first_line = std::fs::read_to_string(&log_r2)
+        .unwrap()
+        .lines()
+        .find(|line| line.contains("\"args\":"))
+        .expect("spawn line")
+        .to_string();
+    let pid = serde_json::from_str::<Value>(&first_line).unwrap()["pid"]
+        .as_u64()
+        .expect("pid");
+    let status = Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(status.success());
+
+    assert!(host
+        .list_agents(&scope)
+        .iter()
+        .any(|t| t.id == "parent-warm"));
+    let r2_log = std::fs::read_to_string(&log_r2).unwrap();
+    let r2_spawns = r2_log
+        .lines()
+        .filter(|line| line.contains("\"args\":"))
+        .count();
+    assert_eq!(r2_spawns, 2, "expected respawn after SIGKILL:\n{r2_log}");
 }

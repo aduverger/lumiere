@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
@@ -99,11 +99,12 @@ impl RpcHandle {
         }
 
         if let Err(err) = write_json_line(&self.stdin, &line, HARNESS, &self.stderr) {
-            self.shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending_rpc
-                .remove(&req_id);
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending_rpc.remove(&req_id);
+            guard.exited = true;
+            if !guard.detaching {
+                guard.state = AgentState::Error;
+            }
             return Err(err);
         }
 
@@ -277,6 +278,7 @@ pub(super) struct AgyAcpHost {
     binary: PathBuf,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
+    shutting_down: AtomicBool,
     process: Mutex<Option<RunningAgyProcess>>,
     active: Mutex<Option<ActiveAgySession>>,
 }
@@ -289,6 +291,7 @@ impl AgyAcpHost {
             binary,
             permissions,
             ledger,
+            shutting_down: AtomicBool::new(false),
             process: Mutex::new(None),
             active: Mutex::new(None),
         })
@@ -304,6 +307,7 @@ impl AgyAcpHost {
             binary,
             permissions,
             ledger: ForkLedger::in_state_dir(state_dir),
+            shutting_down: AtomicBool::new(false),
             process: Mutex::new(None),
             active: Mutex::new(None),
         }
@@ -335,6 +339,9 @@ impl AgyAcpHost {
     }
 
     fn ensure_process(&self, work_dir: &Path) -> Result<WarmProcess, String> {
+        if self.shutting_down.load(Ordering::SeqCst) {
+            return Err("agy host is shutting down".to_string());
+        }
         let dead = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(proc) = slot.as_ref() {
@@ -359,15 +366,17 @@ impl AgyAcpHost {
             return Err(format!("agy failed to initialize: {err}"));
         }
 
-        let (warm, extra) = {
+        let (result, extra) = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(existing) = slot.as_ref().filter(|p| !p.is_exited()) {
+            if self.shutting_down.load(Ordering::SeqCst) {
+                (Err("agy host is shutting down".to_string()), Some(proc))
+            } else if let Some(existing) = slot.as_ref().filter(|p| !p.is_exited()) {
                 (
-                    WarmProcess {
+                    Ok(WarmProcess {
                         rpc: existing.rpc.clone(),
                         active_session_id: Arc::clone(&existing.active_session_id),
                         reused: true,
-                    },
+                    }),
                     Some(proc),
                 )
             } else {
@@ -377,13 +386,13 @@ impl AgyAcpHost {
                     reused: false,
                 };
                 let prev = slot.replace(proc);
-                (warm, prev)
+                (Ok(warm), prev)
             }
         };
         if let Some(extra) = extra {
             extra.shutdown();
         }
-        Ok(warm)
+        result
     }
 
     fn reset_process_if_same(&self, rpc: &RpcHandle) {
@@ -729,12 +738,16 @@ impl AgyAcpHost {
         }
         drop(session.fork_lock);
     }
+    fn shutdown_host(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.detach_active_session();
+        self.shutdown_process();
+    }
 }
 
 impl Drop for AgyAcpHost {
     fn drop(&mut self) {
-        self.detach_active_session();
-        self.shutdown_process();
+        self.shutdown_host();
     }
 }
 
@@ -876,7 +889,7 @@ impl AgentHost for AgyAcpHost {
     }
 
     fn detach_active(&self) -> bool {
-        self.detach_active_session();
+        self.shutdown_host();
         true
     }
 }
@@ -1154,23 +1167,33 @@ fn spawn_stdout_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinH
             }
         }
 
+        {
+            let mut guard = ctx
+                .rpc
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            guard.exited = true;
+            guard.in_flight_prompt_id = None;
+            guard.queued_prompts.clear();
+            guard.pending_snapshot_refreshes.clear();
+            if let Some(tx) = guard.cancel_waiter.take() {
+                let _ = tx.send(());
+            }
+            if !guard.detaching {
+                guard.state = AgentState::Error;
+            }
+        }
         let error_msg = exit_error_message(HARNESS, &ctx.rpc.stderr);
-        let mut guard = ctx
+        let pending: Vec<_> = ctx
             .rpc
             .shared
             .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.exited = true;
-        guard.in_flight_prompt_id = None;
-        guard.queued_prompts.clear();
-        guard.pending_snapshot_refreshes.clear();
-        if let Some(tx) = guard.cancel_waiter.take() {
-            let _ = tx.send(());
-        }
-        if !guard.detaching {
-            guard.state = AgentState::Error;
-        }
-        for (_, tx) in guard.pending_rpc.drain() {
+            .unwrap_or_else(PoisonError::into_inner)
+            .pending_rpc
+            .drain()
+            .collect();
+        for (_, tx) in pending {
             let _ = tx.send(Err(error_msg.clone()));
         }
     })
