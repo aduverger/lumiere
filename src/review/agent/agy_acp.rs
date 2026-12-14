@@ -40,7 +40,7 @@ struct AgySessionMeta {
     id: String,
     cwd: PathBuf,
     summary: String,
-    updated_at: u64,
+    updated_at: Option<u64>,
     snapshot: Option<SessionSnapshot>,
 }
 
@@ -626,7 +626,7 @@ impl AgentHost for AgyAcpHost {
                 return None;
             }
             Some((
-                (*tier, meta.updated_at),
+                (*tier, meta.updated_at.unwrap_or(0)),
                 session_target_from_meta(meta, &ledger, &snapshots),
             ))
         }));
@@ -837,7 +837,7 @@ fn parse_session_entry(entry: &Value) -> Option<AgySessionMeta> {
         .get("updatedAt")
         .and_then(Value::as_str)
         .and_then(parse_rfc3339_millis);
-    let updated_at = updated_ms.map_or(0, |ms| ms / 1_000);
+    let updated_at = updated_ms.map(|ms| ms / 1_000);
     let snapshot = updated_ms.map(SessionSnapshot::from_millis);
     Some(AgySessionMeta {
         id,
@@ -981,7 +981,7 @@ fn session_target_from_meta(
         status: AgentStatus::known(KnownAgent::Agy, AgentState::Idle),
         kind: AgentTargetKind::Session(SessionTargetInfo {
             summary: meta.summary.clone(),
-            updated_at: Some(meta.updated_at),
+            updated_at: meta.updated_at,
             is_new: false,
             resume_command: Some(format!("agy --resume {resume_id}")),
             fork_status,

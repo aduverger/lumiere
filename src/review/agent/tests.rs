@@ -1893,7 +1893,7 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
 
     let custom_exe = Path::new("/opt/lumiere/bin/lumiere-dev");
     assert!(is_allowed_lumiere_thread_command(
-        "lumiere thread reply t1 --repo '/repo' --author agy --body 'Use `a | b` && `Vec<T>` -> ok; done'",
+        "lumiere thread reply t1 --repo '/repo' --author agy --body '# Heading: `a | b` && `Vec<T>` -> ok; done'",
         Some(custom_exe),
     ));
     assert!(is_allowed_lumiere_thread_command(
@@ -1902,6 +1902,14 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
     ));
     assert!(is_allowed_lumiere_thread_command(
         "'/opt/lumiere/bin/lumiere-dev' thread reply t1 --body 'ok'",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 # '\nrm -rf / # '",
+        Some(custom_exe),
+    ));
+    assert!(!is_allowed_lumiere_thread_command(
+        "lumiere thread reply t1 # \"\nrm -rf / # \"",
         Some(custom_exe),
     ));
     assert!(!is_allowed_lumiere_thread_command(
@@ -2115,7 +2123,7 @@ def ask_permission(tool_call):
     ev.wait(timeout=5)
     return holder.get("response")
 
-def run_prompt_async(req_id, session_id, text):
+def run_prompt_async(req_id, session_id, text, hold_ev=None):
     log_event({"prompt": {"sessionId": session_id, "text": text}})
     emit({
         "jsonrpc": "2.0",
@@ -2125,11 +2133,8 @@ def run_prompt_async(req_id, session_id, text):
     if "error-turn" in text:
         emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "quota exceeded"}})
         return
-    if "hold-turn" in text:
-        ev = threading.Event()
-        held_prompt["id"] = req_id
-        held_prompt["event"] = ev
-        ev.wait(timeout=5)
+    if hold_ev is not None:
+        hold_ev.wait(timeout=5)
         st = load_state()
         for s in st["sessions"]:
             if s["sessionId"] == session_id:
@@ -2257,7 +2262,16 @@ for raw in sys.stdin:
         emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
     elif method == "session/prompt":
         text = params["prompt"][0]["text"]
-        threading.Thread(target=run_prompt_async, args=(req_id, params["sessionId"], text), daemon=True).start()
+        hold_ev = None
+        if "hold-turn" in text:
+            hold_ev = threading.Event()
+            held_prompt["id"] = req_id
+            held_prompt["event"] = hold_ev
+        threading.Thread(
+            target=run_prompt_async,
+            args=(req_id, params["sessionId"], text, hold_ev),
+            daemon=True,
+        ).start()
     elif method == "session/cancel":
         log_event({"method": "session/cancel", "sessionId": params.get("sessionId")})
         if held_prompt["event"]:
@@ -2312,7 +2326,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
         "initial_mode": "auto",
         "sessions": [
             {"sessionId": "parent-1", "cwd": repo.display().to_string(), "title": "Fix diff\n  cursor", "updatedAt": "2026-12-13T11:00:00Z"},
-            {"sessionId": "ws-1", "cwd": ws.display().to_string(), "title": "Workspace chat", "updatedAt": "2026-12-13T11:30:00Z"},
+            {"sessionId": "ws-1", "cwd": ws.display().to_string(), "title": "Workspace chat"},
             {"sessionId": "other-1", "cwd": other.display().to_string(), "title": "Other repo", "updatedAt": "2026-12-13T11:45:00Z"},
         ]
     });
@@ -2329,6 +2343,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     assert_eq!(ids, vec!["new", "parent-1", "ws-1"]);
     assert_eq!(listed[1].session_info().unwrap().summary, "Fix diff cursor");
     assert_eq!(listed[1].resume_command(), Some("agy --resume parent-1"));
+    assert_eq!(listed[2].session_info().unwrap().updated_at, None);
 
     // 2. First attach forks parent-1 -> agy-fork-1 and folds child fork on subsequent listings.
     let first = host

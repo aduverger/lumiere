@@ -109,20 +109,18 @@ impl AgentHost for CompositeHost {
                 }
             }
         }
-        existing_sessions.sort_by(|a, b| {
-            let key = |target: &AgentTarget| {
-                (
-                    scope.match_cwd(&target.cwd),
-                    target
-                        .session_info()
-                        .and_then(|info| info.updated_at)
-                        .unwrap_or(0),
-                )
-            };
-            key(b).cmp(&key(a))
-        });
+        let ranked_existing = super::rank_targets(existing_sessions.into_iter().map(|target| {
+            let key = (
+                scope.match_cwd(&target.cwd),
+                target
+                    .session_info()
+                    .and_then(|info| info.updated_at)
+                    .unwrap_or(0),
+            );
+            (key, target)
+        }));
         targets.extend(new_sessions);
-        targets.extend(existing_sessions);
+        targets.extend(ranked_existing);
         targets
     }
 

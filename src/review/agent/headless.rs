@@ -439,7 +439,9 @@ fn has_no_shell_metacharacters(command: &str) -> bool {
                 Some('\n' | '\r') | None => return false,
                 Some(_) => {}
             },
-            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | '$' | '\n' | '\r' => return false,
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | '$' | '#' | '\n' | '\r' => {
+                return false;
+            }
             _ => {}
         }
     }
