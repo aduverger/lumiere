@@ -418,10 +418,14 @@ impl AgyAcpHost {
         let warm = self.ensure_process(work_dir)?;
         match fetch_session_list(&warm.rpc, LIST_TIMEOUT) {
             Ok(sessions) => Ok(sessions),
-            Err(_) if warm.reused => {
+            Err(_) if warm.reused && warm.rpc.is_exited() => {
                 self.reset_process_if_same(&warm.rpc);
                 let fresh = self.ensure_process(work_dir)?;
-                fetch_session_list(&fresh.rpc, LIST_TIMEOUT)
+                let result = fetch_session_list(&fresh.rpc, LIST_TIMEOUT);
+                if result.is_err() && fresh.rpc.is_exited() {
+                    self.reset_process_if_same(&fresh.rpc);
+                }
+                result
             }
             Err(err) => {
                 if warm.rpc.is_exited() {
@@ -714,6 +718,9 @@ impl AgyAcpHost {
                 }
                 Ok(None) if session.parent_id.is_none() => {
                     let _ = self.ledger.remove_record(HARNESS, &session.fork_id);
+                }
+                Err(_) if session.rpc.is_exited() => {
+                    self.reset_process_if_same(&session.rpc);
                 }
                 _ => {}
             }
