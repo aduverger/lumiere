@@ -512,13 +512,16 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
 
 fn build_headless_hosts(
     permissions: HeadlessPermissions,
+    headless_agy: bool,
 ) -> Vec<(&'static str, Box<dyn AgentHost>)> {
     let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
     if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
         hosts.push(("pi", Box::new(pi)));
     }
-    if let Some(agy) = agy_acp::AgyAcpHost::detect(permissions) {
-        hosts.push(("agy", Box::new(agy)));
+    if headless_agy {
+        if let Some(agy) = agy_acp::AgyAcpHost::detect(permissions) {
+            hosts.push(("agy", Box::new(agy)));
+        }
     }
     hosts
 }
@@ -526,6 +529,7 @@ fn build_headless_hosts(
 pub fn resolve_host(
     kind: Option<AgentHostKind>,
     permissions: HeadlessPermissions,
+    headless_agy: bool,
 ) -> Arc<dyn AgentHost> {
     let effective = match kind.unwrap_or(AgentHostKind::Auto) {
         AgentHostKind::Auto => {
@@ -544,14 +548,14 @@ pub fn resolve_host(
         AgentHostKind::Iterm2 => Box::new(iterm2::Iterm2Host::new()),
         AgentHostKind::Headless => {
             return Arc::new(composite::CompositeHost::headless_only(
-                build_headless_hosts(permissions),
+                build_headless_hosts(permissions, headless_agy),
             ));
         }
         AgentHostKind::Auto | AgentHostKind::None => return Arc::new(NoopHost),
     };
     Arc::new(composite::CompositeHost::new(
         live,
-        build_headless_hosts(permissions),
+        build_headless_hosts(permissions, headless_agy),
     ))
 }
 

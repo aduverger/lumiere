@@ -301,6 +301,10 @@ scroll_lines = 3
 max_inline_rows = 10
 max_anchor_preview_lines = 8
 
+[agent]
+headless_permissions = "auto" # or "read-only"
+headless_agy = false          # opt-in for headless `agy acp` sessions
+
 [keys]
 compare = "C"
 next_file = ["}", "alt+down"]

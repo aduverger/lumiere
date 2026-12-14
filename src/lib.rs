@@ -90,6 +90,7 @@ pub fn run() -> Result<(), LumiereError> {
                 agent_target,
                 headless_permissions: headless_permissions
                     .unwrap_or(config.agent.headless_permissions),
+                headless_agy: config.agent.headless_agy,
             };
             match Workspace::discover(&cwd, vcs_override) {
                 Some(workspace) => {

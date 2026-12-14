@@ -258,6 +258,7 @@ pub struct UiLaunchOptions {
     pub agent_host: Option<AgentHostKind>,
     pub agent_target: Option<String>,
     pub headless_permissions: HeadlessPermissions,
+    pub headless_agy: bool,
 }
 
 impl Default for UiLaunchOptions {
@@ -277,6 +278,7 @@ impl Default for UiLaunchOptions {
             agent_host: None,
             agent_target: None,
             headless_permissions: HeadlessPermissions::default(),
+            headless_agy: false,
         }
     }
 }
@@ -412,7 +414,11 @@ impl<'a> App<'a> {
 
         let (review_scope, review_path) = resolve_review_scope(workspace_session.as_ref(), backend);
 
-        let host = resolve_host(options.agent_host, options.headless_permissions);
+        let host = resolve_host(
+            options.agent_host,
+            options.headless_permissions,
+            options.headless_agy,
+        );
         let agent = AgentLink::connect(
             host,
             review_scope,

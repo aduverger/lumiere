@@ -612,43 +612,61 @@ fn test_host_detection_precedence_and_noop_host() {
     );
 
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Rex), HeadlessPermissions::Auto).name(),
+        resolve_host(Some(AgentHostKind::Rex), HeadlessPermissions::Auto, false).name(),
         "rex"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Herdr), HeadlessPermissions::Auto).name(),
+        resolve_host(Some(AgentHostKind::Herdr), HeadlessPermissions::Auto, false).name(),
         "herdr"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::HerdrCore), HeadlessPermissions::Auto).name(),
+        resolve_host(
+            Some(AgentHostKind::HerdrCore),
+            HeadlessPermissions::Auto,
+            false
+        )
+        .name(),
         "herdr-core"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Tmux), HeadlessPermissions::Auto).name(),
+        resolve_host(Some(AgentHostKind::Tmux), HeadlessPermissions::Auto, false).name(),
         "tmux"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Zellij), HeadlessPermissions::Auto).name(),
+        resolve_host(
+            Some(AgentHostKind::Zellij),
+            HeadlessPermissions::Auto,
+            false
+        )
+        .name(),
         "zellij"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Cmux), HeadlessPermissions::Auto).name(),
+        resolve_host(Some(AgentHostKind::Cmux), HeadlessPermissions::Auto, false).name(),
         "cmux"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Kitty), HeadlessPermissions::Auto).name(),
+        resolve_host(Some(AgentHostKind::Kitty), HeadlessPermissions::Auto, false).name(),
         "kitty"
     );
     assert_eq!(
-        resolve_host(Some(AgentHostKind::Iterm2), HeadlessPermissions::Auto).name(),
+        resolve_host(
+            Some(AgentHostKind::Iterm2),
+            HeadlessPermissions::Auto,
+            false
+        )
+        .name(),
         "iterm2"
     );
-    assert_eq!(
-        resolve_host(Some(AgentHostKind::Headless), HeadlessPermissions::Auto).name(),
-        "headless"
+    let headless_no_agy = resolve_host(
+        Some(AgentHostKind::Headless),
+        HeadlessPermissions::Auto,
+        false,
     );
+    assert_eq!(headless_no_agy.name(), "headless");
+    assert!(headless_no_agy.find_agent("agy:new").is_none());
 
-    let noop = resolve_host(Some(AgentHostKind::None), HeadlessPermissions::Auto);
+    let noop = resolve_host(Some(AgentHostKind::None), HeadlessPermissions::Auto, false);
     assert_eq!(noop.name(), "none");
     assert!(noop
         .list_agents(&ReviewScope::direct(vec![PathBuf::from("/work")]))
@@ -2154,6 +2172,8 @@ def run_prompt_async(req_id, session_id, text, hold_ev=None):
         "method": "session/update",
         "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk"}},
     })
+    if "crash-process" in text:
+        os._exit(1)
     if "error-turn" in text:
         emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "quota exceeded"}})
         return
@@ -2420,6 +2440,14 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     host.detach_agent("agy-new-1");
 
     let log_text = std::fs::read_to_string(&log_file).unwrap();
+    let spawn_count = log_text
+        .lines()
+        .filter(|line| line.contains("\"args\":"))
+        .count();
+    assert_eq!(
+        spawn_count, 1,
+        "expected single warm agy acp reuse:\n{log_text}"
+    );
     assert!(log_text.contains("\"method\": \"session/fork\""));
     assert!(log_text.contains("\"method\": \"session/resume\""));
     assert!(log_text.contains("\"method\": \"session/cancel\""));
@@ -2462,9 +2490,19 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
     host.send_message(&attached.id, "queued-after-perm")
         .unwrap();
     wait_for_agy_state(&host, &attached.id, AgentState::Idle);
+
+    // Mid-session crash transitions to Error and transparently respawns on next list/attach.
+    host.send_message(&attached.id, "crash-process").unwrap();
+    wait_for_agy_state(&host, &attached.id, AgentState::Error);
     host.detach_agent(&attached.id);
+    assert!(host.list_agents(&scope).iter().any(|t| t.id == "parent-ro"));
 
     let log_text = std::fs::read_to_string(&log_file).unwrap();
+    let spawn_count = log_text
+        .lines()
+        .filter(|line| line.contains("\"args\":"))
+        .count();
+    assert_eq!(spawn_count, 2, "expected respawn after crash:\n{log_text}");
     assert!(log_text.contains("--sandbox"));
     assert!(!log_text.contains("--dangerously-skip-permissions"));
     assert!(log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"default\""));
