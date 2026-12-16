@@ -2702,6 +2702,7 @@ fn seed_codex_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
         "\"cli\"",
         &[
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n<cwd>/tmp</cwd>\\n</environment_context>\"}]}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /repo\\n\\n<INSTRUCTIONS>\\nFollow rules\\n</INSTRUCTIONS>\"}]}}",
             "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Refactor  diff\\nrenderer\"}]}}",
         ],
     );
@@ -2899,17 +2900,41 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
             "threadId": thread_id, "turnId": turn_id, "itemId": "i1", "startedAtMs": 1,
             "command": "lumiere thread reply t1 --repo '/repo' --author codex --body 'looks good'",
         })
+        r_cmd_shell_ok = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i1b", "startedAtMs": 1,
+            "command": "/bin/bash -lc \"lumiere thread reply t1 --repo '/repo' --author codex --body 'a | b'\"",
+        })
         r_cmd_bad = server_call("item/commandExecution/requestApproval", {
             "threadId": thread_id, "turnId": turn_id, "itemId": "i2", "startedAtMs": 2,
             "command": "lumiere thread reply t1 --body 'ok'; rm -rf /",
+        })
+        r_cmd_shell_inner_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2b", "startedAtMs": 2,
+            "command": "/bin/zsh -lc \"lumiere thread reply t1 --body 'ok'; rm -rf /\"",
+        })
+        r_cmd_shell_outer_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2c", "startedAtMs": 2,
+            "command": "/bin/bash -lc \"lumiere thread reply t1 --body 'ok'\" && rm -rf /",
+        })
+        r_cmd_shell_nested_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2d", "startedAtMs": 2,
+            "command": "/bin/bash -lc \"sh -c 'lumiere thread reply t1 --body ok'\"",
         })
         r_v1_ok = server_call("execCommandApproval", {
             "conversationId": thread_id, "callId": "c1", "cwd": "/repo", "parsedCmd": [],
             "command": ["lumiere", "thread", "show", "t1", "--repo", "/repo"],
         })
+        r_v1_shell_ok = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c1b", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/bin/bash", "-lc", "lumiere thread reply t1 --repo '/repo' --body 'ok'"],
+        })
         r_v1_bad = server_call("execCommandApproval", {
             "conversationId": thread_id, "callId": "c2", "cwd": "/repo", "parsedCmd": [],
             "command": ["rm", "-rf", "/"],
+        })
+        r_v1_shell_bad = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c2b", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/bin/bash", "-lc", "lumiere thread reply t1 --body 'ok' && id"],
         })
         r_file = server_call("item/fileChange/requestApproval", {
             "threadId": thread_id, "turnId": turn_id, "itemId": "i3",
@@ -2925,9 +2950,15 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
         log_event({
             "perm_results": {
                 "cmd_ok": r_cmd_ok,
+                "cmd_shell_ok": r_cmd_shell_ok,
                 "cmd_bad": r_cmd_bad,
+                "cmd_shell_inner_bad": r_cmd_shell_inner_bad,
+                "cmd_shell_outer_bad": r_cmd_shell_outer_bad,
+                "cmd_shell_nested_bad": r_cmd_shell_nested_bad,
                 "v1_ok": r_v1_ok,
+                "v1_shell_ok": r_v1_shell_ok,
                 "v1_bad": r_v1_bad,
+                "v1_shell_bad": r_v1_shell_bad,
                 "file": r_file,
                 "patch": r_patch,
                 "perm": r_perm,
@@ -3178,9 +3209,24 @@ fn test_codex_app_server_readonly_approvals_and_startup_crash() {
         .expect("perm_results logged");
     let perms = &serde_json::from_str::<Value>(perm_line).unwrap()["perm_results"];
     assert_eq!(perms["cmd_ok"]["result"]["decision"], "accept");
+    assert_eq!(perms["cmd_shell_ok"]["result"]["decision"], "accept");
     assert_eq!(perms["cmd_bad"]["result"]["decision"], "decline");
+    assert_eq!(
+        perms["cmd_shell_inner_bad"]["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(
+        perms["cmd_shell_outer_bad"]["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(
+        perms["cmd_shell_nested_bad"]["result"]["decision"],
+        "decline"
+    );
     assert_eq!(perms["v1_ok"]["result"]["decision"], "approved");
+    assert_eq!(perms["v1_shell_ok"]["result"]["decision"], "approved");
     assert_eq!(perms["v1_bad"]["result"]["decision"], "denied");
+    assert_eq!(perms["v1_shell_bad"]["result"]["decision"], "denied");
     assert_eq!(perms["file"]["result"]["decision"], "decline");
     assert_eq!(perms["patch"]["result"]["decision"], "denied");
     assert_eq!(

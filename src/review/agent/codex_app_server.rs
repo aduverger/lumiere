@@ -18,9 +18,8 @@ use super::fork_ledger::{
 };
 use super::headless::{
     collapse_whitespace, exit_error_message, expand_tilde, find_binary_on_path,
-    is_allowed_lumiere_thread_argv, is_allowed_lumiere_thread_command, read_lf_line,
-    scan_jsonl_head_and_tail, shutdown_child, write_json_line, StderrBuffer, StderrCollector,
-    SHUTDOWN_GRACE,
+    has_no_shell_metacharacters, is_allowed_lumiere_thread_argv, is_allowed_lumiere_thread_command,
+    read_lf_line, shutdown_child, write_json_line, StderrBuffer, StderrCollector, SHUTDOWN_GRACE,
 };
 use super::{
     rank_targets, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
@@ -345,7 +344,10 @@ impl CodexAppServerHost {
         dirs::home_dir().map(|home| home.join(".codex"))
     }
 
-    fn scan_all_sessions(&self) -> Vec<CodexSessionMeta> {
+    fn scan_sessions(
+        &self,
+        scope: Option<&ReviewScope>,
+    ) -> Vec<(Option<ScopeMatch>, CodexSessionMeta)> {
         let Some(codex_home) = self.effective_codex_home() else {
             return Vec::new();
         };
@@ -356,20 +358,20 @@ impl CodexAppServerHost {
         let mut sessions = Vec::new();
         let mut seen_ids = HashSet::new();
         for path in files {
-            let Some(meta) = parse_codex_session_file(&path, &names) else {
+            let Some((tier, meta)) = parse_codex_session_file(&path, &names, scope) else {
                 continue;
             };
             if seen_ids.insert(meta.id.clone()) {
-                sessions.push(meta);
+                sessions.push((tier, meta));
             }
         }
         sessions
     }
 
     fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<(ScopeMatch, CodexSessionMeta)> {
-        self.scan_all_sessions()
+        self.scan_sessions(Some(scope))
             .into_iter()
-            .filter_map(|meta| Some((scope.match_cwd(&meta.cwd)?, meta)))
+            .filter_map(|(tier, meta)| Some((tier?, meta)))
             .collect()
     }
 
@@ -380,10 +382,14 @@ impl CodexAppServerHost {
                 .effective_codex_home()
                 .map(|home| load_session_index_names(&home.join("session_index.jsonl")))
                 .unwrap_or_default();
-            return parse_codex_session_file(hint_path, &names);
+            return parse_codex_session_file(hint_path, &names, None).map(|(_, meta)| meta);
         }
 
-        let sessions = self.scan_all_sessions();
+        let sessions: Vec<CodexSessionMeta> = self
+            .scan_sessions(None)
+            .into_iter()
+            .map(|(_, meta)| meta)
+            .collect();
         if let Some(exact) = sessions.iter().find(|meta| meta.id == hint) {
             return Some(exact.clone());
         }
@@ -1052,7 +1058,7 @@ fn build_server_request_result(
                 HeadlessPermissions::ReadOnly => params
                     .and_then(|p| p.get("command"))
                     .and_then(Value::as_str)
-                    .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe)),
+                    .is_some_and(|cmd| is_allowed_codex_command_str(cmd, lumiere_exe)),
             };
             Some(json!({ "decision": if allow { "accept" } else { "decline" } }))
         }
@@ -1067,7 +1073,7 @@ fn build_server_request_result(
                             .map(|item| item.as_str().map(ToString::to_string))
                             .collect::<Option<Vec<_>>>()
                     })
-                    .is_some_and(|argv| is_allowed_lumiere_thread_argv(&argv, lumiere_exe)),
+                    .is_some_and(|argv| is_allowed_codex_command_argv(&argv, lumiere_exe)),
             };
             Some(json!({ "decision": if allow { "approved" } else { "denied" } }))
         }
@@ -1394,8 +1400,10 @@ fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 fn parse_codex_session_file(
     path: &Path,
     index_names: &HashMap<String, String>,
-) -> Option<CodexSessionMeta> {
-    let metadata = fs::metadata(path).ok()?;
+    scope: Option<&ReviewScope>,
+) -> Option<(Option<ScopeMatch>, CodexSessionMeta)> {
+    let file = File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
     let updated_at = metadata
         .modified()
         .ok()
@@ -1403,68 +1411,117 @@ fn parse_codex_session_file(
         .map_or(0, |d| d.as_secs());
     let snapshot = SessionSnapshot::from_path(path);
 
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut scanned = 0usize;
     let mut id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
-    let mut is_subagent = false;
-    let mut first_user_message: Option<String> = None;
+    let mut scope_match: Option<ScopeMatch> = None;
+    let mut event_user_message: Option<String> = None;
+    let mut response_user_message: Option<String> = None;
 
-    scan_jsonl_head_and_tail(path, HEAD_SCAN_LIMIT, 0, |line| {
-        let Ok(entry) = serde_json::from_str::<Value>(line) else {
-            return;
+    while scanned < HEAD_SCAN_LIMIT {
+        let Ok(Some(line)) = read_lf_line(&mut reader, &mut buf) else {
+            break;
+        };
+        scanned += buf.len() + 1;
+        let Ok(entry) = serde_json::from_str::<Value>(&line) else {
+            continue;
         };
         let Some(entry_type) = entry.get("type").and_then(Value::as_str) else {
-            return;
+            continue;
         };
         let payload = entry.get("payload");
         match entry_type {
             "session_meta" if id.is_none() => {
-                if let Some(meta) = payload {
-                    id = meta
-                        .get("id")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string);
-                    cwd = meta
-                        .get("cwd")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from);
-                    is_subagent = is_subagent_session_meta(meta);
+                let meta = payload?;
+                if is_subagent_session_meta(meta) {
+                    return None;
+                }
+                let parsed_id = meta
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())?
+                    .to_string();
+                let parsed_cwd = meta
+                    .get("cwd")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from)?;
+                if let Some(review_scope) = scope {
+                    scope_match = Some(review_scope.match_cwd(&parsed_cwd)?);
+                }
+                let indexed = index_names.contains_key(&parsed_id);
+                id = Some(parsed_id);
+                cwd = Some(parsed_cwd);
+                if indexed {
+                    break;
                 }
             }
-            "event_msg" if first_user_message.is_none() => {
+            "event_msg" if event_user_message.is_none() => {
                 if let Some(text) = payload.and_then(extract_event_user_message) {
-                    first_user_message = Some(collapse_whitespace(&text, SUMMARY_MAX_CHARS));
+                    event_user_message = Some(collapse_whitespace(&text, SUMMARY_MAX_CHARS));
+                    if id.is_some() {
+                        break;
+                    }
                 }
             }
-            "response_item" if first_user_message.is_none() => {
+            "response_item" if response_user_message.is_none() => {
                 if let Some(text) = payload.and_then(extract_response_user_message) {
-                    first_user_message = Some(collapse_whitespace(&text, SUMMARY_MAX_CHARS));
+                    response_user_message = Some(collapse_whitespace(&text, SUMMARY_MAX_CHARS));
                 }
             }
             _ => {}
         }
-    })
-    .ok()?;
-
-    if is_subagent {
-        return None;
     }
+
     let id = id?;
     let cwd = cwd?;
     let summary = index_names
         .get(&id)
         .cloned()
-        .or(first_user_message)
+        .or(event_user_message)
+        .or(response_user_message)
         .unwrap_or_else(|| "(empty session)".to_string());
 
-    Some(CodexSessionMeta {
-        id,
-        cwd,
-        summary,
-        updated_at,
-        snapshot,
-    })
+    Some((
+        scope_match,
+        CodexSessionMeta {
+            id,
+            cwd,
+            summary,
+            updated_at,
+            snapshot,
+        },
+    ))
+}
+
+fn is_allowed_codex_command_str(raw_command: &str, lumiere_exe: Option<&Path>) -> bool {
+    if !has_no_shell_metacharacters(raw_command) {
+        return false;
+    }
+    let Some(argv) = shlex::split(raw_command) else {
+        return false;
+    };
+    is_allowed_codex_command_argv(&argv, lumiere_exe)
+}
+
+fn is_allowed_codex_command_argv(argv: &[String], lumiere_exe: Option<&Path>) -> bool {
+    if is_allowed_lumiere_thread_argv(argv, lumiere_exe) {
+        return true;
+    }
+    if argv.len() == 3
+        && is_posix_shell_binary(&argv[0])
+        && matches!(argv[1].as_str(), "-c" | "-lc")
+    {
+        return is_allowed_lumiere_thread_command(&argv[2], lumiere_exe);
+    }
+    false
+}
+
+fn is_posix_shell_binary(arg0: &str) -> bool {
+    let base = arg0.rsplit('/').next().unwrap_or(arg0);
+    matches!(base, "sh" | "bash" | "zsh" | "dash")
 }
 
 fn is_subagent_session_meta(meta: &Value) -> bool {
@@ -1526,5 +1583,6 @@ fn is_injected_user_wrapper(text: &str) -> bool {
         || text.starts_with("<permissions instructions>")
         || text.starts_with("<INSTRUCTIONS>")
         || text.starts_with("<AGENTS.md")
+        || text.starts_with("# AGENTS.md instructions for ")
         || text.starts_with("<turn_aborted>")
 }

@@ -424,7 +424,7 @@ pub(super) fn is_allowed_lumiere_thread_argv(argv: &[String], lumiere_exe: Optio
     argv[1] == "thread" && matches!(argv[2].as_str(), "reply" | "show")
 }
 
-fn has_no_shell_metacharacters(command: &str) -> bool {
+pub(super) fn has_no_shell_metacharacters(command: &str) -> bool {
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
