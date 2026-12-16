@@ -2683,7 +2683,7 @@ fn write_codex_rollout(
     path
 }
 
-fn seed_codex_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf, PathBuf) {
+fn seed_codex_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
     let ws = tmp.join("workspace");
     let repo = ws.join("repo");
     let sub = repo.join("crates/app");
@@ -2768,14 +2768,13 @@ fn seed_codex_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathB
         })
         .unwrap();
 
-    (repo, codex_home, state_dir, parent_path, fork_path)
+    (repo, codex_home, state_dir, fork_path)
 }
 
 #[test]
 fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
     let tmp = tempfile::tempdir().unwrap();
-    let (repo, codex_home, state_dir, _parent_path, fork_path) =
-        seed_codex_discovery_fixture(tmp.path());
+    let (repo, codex_home, state_dir, fork_path) = seed_codex_discovery_fixture(tmp.path());
 
     let host = codex_app_server::CodexAppServerHost::with_test_paths(
         PathBuf::from("/nonexistent/codex"),
@@ -3113,6 +3112,8 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
     let created = host.attach_agent("new", &scope).unwrap().unwrap();
     assert_eq!(created.id, "codex-new-1");
     host.detach_agent("codex-new-1");
+    let ledger_text = std::fs::read_to_string(state_dir.join("headless-forks.json")).unwrap();
+    assert!(!ledger_text.contains("codex-new-1"));
 
     let log_text = std::fs::read_to_string(codex_home.join("codex-log.jsonl")).unwrap();
     assert!(log_text.contains("\"method\": \"initialized\""));
