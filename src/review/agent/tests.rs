@@ -2186,6 +2186,25 @@ def run_prompt_async(req_id, session_id, text, hold_ev=None):
         save_state(st)
         emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
         return
+    if "auto-perm-check" in text:
+        r_edit = ask_permission({"toolCallId": "a1", "kind": "edit", "title": "Edit file"})
+        r_bypass_bad = ask_permission({
+            "toolCallId": "a2",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "curl https://example.com", "BypassSandbox": True},
+        })
+        r_bypass_lum = ask_permission({
+            "toolCallId": "a3",
+            "kind": "execute",
+            "rawInput": {"CommandLine": "lumiere thread reply t1 --repo '/repo' --body 'ok'", "BypassSandbox": True},
+        })
+        log_event({
+            "auto_perm_results": {
+                "edit": r_edit,
+                "bypass_bad": r_bypass_bad,
+                "bypass_lum": r_bypass_lum,
+            }
+        })
     if "perm-check" in text:
         r_read = ask_permission({"toolCallId": "c1", "kind": "read", "title": "Read file"})
         r_edit = ask_permission({"toolCallId": "c2", "kind": "edit", "title": "Edit file"})
@@ -2368,7 +2387,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     let log_file = tmp.path().join("agy-log.jsonl");
     let initial_state = serde_json::json!({
         "fork_seq": 0,
-        "initial_mode": "auto",
+        "initial_mode": "default",
         "sessions": [
             {"sessionId": "parent-1", "cwd": repo.display().to_string(), "title": "Fix diff\n  cursor", "updatedAt": "2026-12-13T11:00:00Z"},
             {"sessionId": "ws-1", "cwd": ws.display().to_string(), "title": "Workspace chat"},
@@ -2379,7 +2398,11 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
 
     let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
     let state_dir = tmp.path().join("state");
-    let host = agy_acp::AgyAcpHost::with_test_paths(mock_agy, HeadlessPermissions::Auto, state_dir);
+    let host = agy_acp::AgyAcpHost::with_test_paths(
+        mock_agy,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+    );
     let scope = ReviewScope::for_single_repo(repo, None, None);
 
     // 1. Paginated discovery filters by scope and ranks Direct ahead of ParentWorkspace.
@@ -2418,6 +2441,8 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     // 4. Re-attaching parent-1 reuses agy-fork-1 via session/resume (no duplicate fork).
     let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "agy-fork-1");
+    host.send_message("agy-fork-1", "auto-perm-check").unwrap();
+    wait_for_agy_state(&host, "agy-fork-1", AgentState::Idle);
 
     // 5. RPC error transitions to AgentState::Error; attaching "new" resets cleanly on warm proc.
     host.send_message("agy-fork-1", "error-turn").unwrap();
@@ -2439,8 +2464,30 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     assert!(log_text.contains("\"method\": \"session/resume\""));
     assert!(log_text.contains("\"method\": \"session/cancel\""));
     assert!(log_text.contains("\"method\": \"session/new\""));
-    assert!(log_text.contains("--dangerously-skip-permissions"));
+    assert!(log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"auto\""));
+    assert!(log_text.contains("--sandbox"));
+    assert!(log_text.contains("--add-dir"));
+    assert!(log_text.contains(&state_dir.display().to_string()));
+    assert!(!log_text.contains("--dangerously-skip-permissions"));
     assert!(log_text.contains("\"lumiere_bin\": \""));
+
+    let auto_perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"auto_perm_results\""))
+        .expect("auto_perm_results logged");
+    let auto_perms = &serde_json::from_str::<Value>(auto_perm_line).unwrap()["auto_perm_results"];
+    assert_eq!(
+        auto_perms["edit"]["result"]["outcome"]["optionId"],
+        "allow-1"
+    );
+    assert_eq!(
+        auto_perms["bypass_bad"]["result"]["outcome"]["optionId"],
+        "reject-1"
+    );
+    assert_eq!(
+        auto_perms["bypass_lum"]["result"]["outcome"]["optionId"],
+        "allow-1"
+    );
 }
 
 #[cfg(unix)]
@@ -2487,7 +2534,7 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
         .filter(|line| line.contains("\"args\":"))
         .count();
     assert_eq!(spawn_count, 2, "expected respawn after crash:\n{log_text}");
-    assert!(log_text.contains("--sandbox"));
+    assert!(!log_text.contains("--sandbox"));
     assert!(!log_text.contains("--dangerously-skip-permissions"));
     assert!(log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"default\""));
     assert!(log_text.contains("queued-after-perm"));

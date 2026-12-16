@@ -316,13 +316,10 @@ impl AgyAcpHost {
     fn build_command(&self, work_dir: &Path) -> Command {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("acp");
-        match self.permissions {
-            HeadlessPermissions::Auto => {
-                cmd.arg("--dangerously-skip-permissions");
-            }
-            HeadlessPermissions::ReadOnly => {
-                cmd.arg("--sandbox");
-            }
+        if self.permissions == HeadlessPermissions::Auto {
+            let state_dir = self.ledger.state_dir();
+            let _ = std::fs::create_dir_all(state_dir);
+            cmd.arg("--sandbox").arg("--add-dir").arg(state_dir);
         }
         if std::env::var_os("LUMIERE_BIN").is_none() {
             if let Ok(exe) = std::env::current_exe() {
@@ -461,7 +458,7 @@ impl AgyAcpHost {
             )
             .map_err(|err| format!("agy session/new failed: {err}"))?;
         let fork_id = extract_session_id(&response, "session/new")?;
-        maybe_set_readonly_mode(rpc, self.permissions, &fork_id, &response)?;
+        maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
         let fork_lock = self.acquire_fork_lock(&fork_id)?;
         let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
             .ok()
@@ -511,7 +508,7 @@ impl AgyAcpHost {
                         SESSION_OP_TIMEOUT,
                     )
                     .map_err(|err| format!("agy session/resume failed: {err}"))?;
-                maybe_set_readonly_mode(rpc, self.permissions, &record.fork_id, &response)?;
+                maybe_set_session_mode(rpc, self.permissions, &record.fork_id, &response)?;
                 let has_parent = record.parent_id.is_some();
                 let fork_snapshot = snapshots
                     .get(record.fork_id.as_str())
@@ -540,7 +537,7 @@ impl AgyAcpHost {
                     )
                     .map_err(|err| format!("agy session/fork failed: {err}"))?;
                 let fork_id = extract_session_id(&response, "session/fork")?;
-                maybe_set_readonly_mode(rpc, self.permissions, &fork_id, &response)?;
+                maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
                 let fork_lock = self.acquire_fork_lock(&fork_id)?;
                 let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
                     .ok()
@@ -1015,36 +1012,37 @@ fn extract_session_id(result: &Value, method: &str) -> Result<String, String> {
         .ok_or_else(|| format!("agy {method} response did not include sessionId"))
 }
 
-fn maybe_set_readonly_mode(
+fn maybe_set_session_mode(
     rpc: &RpcHandle,
     permissions: HeadlessPermissions,
     session_id: &str,
     session_response: &Value,
 ) -> Result<(), String> {
-    if permissions != HeadlessPermissions::ReadOnly {
-        return Ok(());
-    }
+    let target_mode = match permissions {
+        HeadlessPermissions::Auto => "auto",
+        HeadlessPermissions::ReadOnly => "default",
+    };
     let Some(modes) = session_response.get("modes") else {
         return Ok(());
     };
-    if modes.get("currentModeId").and_then(Value::as_str) == Some("default") {
+    if modes.get("currentModeId").and_then(Value::as_str) == Some(target_mode) {
         return Ok(());
     }
-    let has_default = modes
+    let has_target = modes
         .get("availableModes")
         .and_then(Value::as_array)
         .is_some_and(|list| {
             list.iter()
-                .any(|mode| mode.get("id").and_then(Value::as_str) == Some("default"))
+                .any(|mode| mode.get("id").and_then(Value::as_str) == Some(target_mode))
         });
-    if !has_default {
+    if !has_target {
         return Ok(());
     }
     rpc.call(
         "session/set_mode",
         &json!({
             "sessionId": session_id,
-            "modeId": "default",
+            "modeId": target_mode,
         }),
         SESSION_OP_TIMEOUT,
     )
@@ -1228,7 +1226,9 @@ fn decide_permission_outcome(
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array);
     let allow = match permissions {
-        HeadlessPermissions::Auto => true,
+        HeadlessPermissions::Auto => params
+            .and_then(|p| p.get("toolCall"))
+            .is_none_or(|tool_call| is_auto_sandbox_tool_call(tool_call, lumiere_exe)),
         HeadlessPermissions::ReadOnly => params
             .and_then(|p| p.get("toolCall"))
             .is_some_and(|tool_call| is_readonly_tool_call(tool_call, lumiere_exe)),
@@ -1272,6 +1272,23 @@ fn first_option_id(options: Option<&Vec<Value>>) -> Option<&str> {
         .first()
         .and_then(|opt| opt.get("optionId"))
         .and_then(Value::as_str)
+}
+
+fn is_auto_sandbox_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>) -> bool {
+    if !requests_sandbox_bypass(tool_call) {
+        return true;
+    }
+    extract_command_line(tool_call)
+        .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe))
+}
+
+fn requests_sandbox_bypass(tool_call: &Value) -> bool {
+    let Some(raw_input) = tool_call.get("rawInput") else {
+        return false;
+    };
+    ["BypassSandbox", "bypassSandbox", "bypass_sandbox"]
+        .iter()
+        .any(|key| raw_input.get(key).and_then(Value::as_bool) == Some(true))
 }
 
 fn is_readonly_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>) -> bool {
