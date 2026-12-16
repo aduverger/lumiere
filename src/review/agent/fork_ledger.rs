@@ -223,22 +223,17 @@ impl ForkLedger {
     }
 
     /// Plans how to attach to an existing listed session (`session_id`):
-    /// 1. If `force_new_fork`, always fork.
-    /// 2. If an exclusive child fork exists for `session_id`, resume it only when both parent
+    /// 1. If an exclusive child fork exists for `session_id`, resume it only when both parent
     ///    and fork are unchanged and unlocked; otherwise fork (never falling through to mutate
     ///    a standalone parent directly while it has a folded child fork).
-    /// 3. Otherwise, if `session_id` itself is an owned standalone (`parent_id: None`) session
+    /// 2. Otherwise, if `session_id` itself is an owned standalone (`parent_id: None`) session
     ///    and unchanged + unlocked, resume it directly; else fork.
     pub fn plan_attach_session(
         &self,
         harness: &str,
         session_id: &str,
         current_snapshot: Option<SessionSnapshot>,
-        force_new_fork: bool,
     ) -> AttachPlan {
-        if force_new_fork {
-            return AttachPlan::ForkParent;
-        }
         let Ok(file) = self.load_file() else {
             return AttachPlan::ForkParent;
         };

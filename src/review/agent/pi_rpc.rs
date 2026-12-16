@@ -408,12 +408,7 @@ impl PiRpcHost {
             .collect()
     }
 
-    fn plan_attach(
-        &self,
-        id: &str,
-        scope: &ReviewScope,
-        force_new_fork: bool,
-    ) -> Result<AttachSpec, String> {
+    fn plan_attach(&self, id: &str, scope: &ReviewScope) -> Result<AttachSpec, String> {
         let default_work_dir = scope
             .roots
             .first()
@@ -443,7 +438,7 @@ impl PiRpcHost {
 
         match self
             .ledger
-            .plan_attach_session(HARNESS, &meta.id, meta.snapshot, force_new_fork)
+            .plan_attach_session(HARNESS, &meta.id, meta.snapshot)
         {
             AttachPlan::ResumeFork { record, lock } => {
                 let fork_path_or_id = record
@@ -782,14 +777,9 @@ impl AgentHost for PiRpcHost {
         Ok(())
     }
 
-    fn attach_agent(
-        &self,
-        id: &str,
-        scope: &ReviewScope,
-        force_new_fork: bool,
-    ) -> Result<Option<AgentTarget>, String> {
+    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         self.detach_active_session();
-        let spec = self.plan_attach(id, scope, force_new_fork)?;
+        let spec = self.plan_attach(id, scope)?;
         let session = self.spawn_and_handshake(spec)?;
         let target = active_session_target(&session);
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
@@ -826,7 +816,6 @@ fn new_pi_session_target(cwd: PathBuf) -> AgentTarget {
             summary: "+ New pi session".to_string(),
             updated_at: None,
             is_new: true,
-            resume_command: None,
             fork_status: ForkStatus::None,
             parent_id: None,
         }),
@@ -837,11 +826,7 @@ fn session_target_from_meta(
     meta: &PiSessionMeta,
     ledger: &super::fork_ledger::LedgerSnapshot,
 ) -> AgentTarget {
-    let (fork_status, fork_record) = ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
-    let resume_id = match (fork_status, fork_record) {
-        (ForkStatus::ResumableFork, Some(record)) => record.fork_id.as_str(),
-        _ => meta.id.as_str(),
-    };
+    let (fork_status, _) = ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
     AgentTarget {
         id: meta.id.clone(),
         location: meta.summary.clone(),
@@ -851,7 +836,6 @@ fn session_target_from_meta(
             summary: meta.summary.clone(),
             updated_at: Some(meta.updated_at),
             is_new: false,
-            resume_command: Some(format!("pi --session {resume_id}")),
             fork_status,
             parent_id: None,
         }),
@@ -868,7 +852,6 @@ fn active_session_target(session: &ActivePiSession) -> AgentTarget {
             summary: session.summary.clone(),
             updated_at: None,
             is_new: false,
-            resume_command: Some(format!("pi --session {}", session.fork_id)),
             fork_status: ForkStatus::ResumableFork,
             parent_id: session.parent_id.clone(),
         }),

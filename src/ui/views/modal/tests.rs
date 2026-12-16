@@ -1020,8 +1020,7 @@ fn test_agent_picker_highlights_parent_row_for_attached_fork() {
     use std::path::PathBuf;
 
     use crate::review::agent::{
-        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, HeadlessPermissions,
-        SessionTargetInfo,
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
     };
     use crate::ui::views::modal::agent::AgentPickerTab;
 
@@ -1034,7 +1033,6 @@ fn test_agent_picker_highlights_parent_row_for_attached_fork() {
             summary: "Refactor query planner".to_string(),
             updated_at: Some(1_700_000_000),
             is_new: false,
-            resume_command: Some("pi --session s1-fork".to_string()),
             fork_status: ForkStatus::ResumableFork,
             parent_id: None,
         }),
@@ -1048,12 +1046,11 @@ fn test_agent_picker_highlights_parent_row_for_attached_fork() {
             summary: "Refactor query planner".to_string(),
             updated_at: None,
             is_new: false,
-            resume_command: Some("pi --session s1-fork".to_string()),
             fork_status: ForkStatus::ResumableFork,
             parent_id: Some("pi:s1".to_string()),
         }),
     };
-    let mut modal = Modal::agent_picker(&[parent], Some(&attached_fork), HeadlessPermissions::Auto);
+    let mut modal = Modal::agent_picker(&[parent], Some(&attached_fork));
     assert!(matches!(
         modal.content,
         ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions

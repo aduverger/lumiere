@@ -874,10 +874,6 @@ pub struct AgentLink {
     target: Option<AgentTarget>,
     candidates: Vec<AgentTarget>,
     review_path: PathBuf,
-    #[expect(
-        dead_code,
-        reason = "used by headless prompt formatting in follow-up PRs"
-    )]
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
     selection_generation: Arc<AtomicU64>,

@@ -1204,7 +1204,6 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
             "Refactor auth",
             "/work",
             ForkStatus::ResumableFork,
-            None,
         )],
     );
     let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
@@ -1222,11 +1221,11 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     let session = link.known_candidates()[0].clone();
 
     // Attaching parent `pi:s1` yields `pi:s1-fork` with `parent_id = Some("pi:s1")`.
-    // Re-selecting `pi:s1` without `force_new_fork` is a no-op; `force_new_fork` re-attaches.
-    link.select_target(Some(session.clone()), false);
+    // Re-selecting `pi:s1` while attached is a no-op.
+    link.select_target(Some(session.clone()));
     poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:s1-fork"));
     let count_before = pi.attached.lock().unwrap().len();
-    link.select_target(Some(session.clone()), false);
+    link.select_target(Some(session.clone()));
     assert_eq!(pi.attached.lock().unwrap().len(), count_before);
 
     // Dropping AgentLink while an active session exists detaches synchronously via detach_active.
@@ -1247,7 +1246,7 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *pi.attach_gate.lock().unwrap() = Some((entered_tx, release_rx));
-    link2.select_target(Some(session), false);
+    link2.select_target(Some(session));
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
     let releaser = thread::spawn(move || {
@@ -1273,13 +1272,13 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     );
     poll_link_until(&mut link3, |_, u| u.candidates_changed);
     let session3 = link3.known_candidates()[0].clone();
-    link3.select_target(Some(session3), false);
+    link3.select_target(Some(session3));
     poll_link_until(&mut link3, |l, _| l.attached_id() == Some("pi:s1-fork"));
 
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
     *pi.detach_gate.lock().unwrap() = Some((entered_tx, release_rx));
-    link3.select_target(None, false);
+    link3.select_target(None);
     entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
     let releaser = thread::spawn(move || {
         thread::sleep(Duration::from_millis(25));
@@ -1334,7 +1333,7 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
     assert_eq!(status, ForkStatus::ResumableFork);
     assert_eq!(rec.unwrap().fork_id, "f1");
 
-    let held_lock = match ledger.plan_attach_session("pi", "p1", parent_snap, false) {
+    let held_lock = match ledger.plan_attach_session("pi", "p1", parent_snap) {
         AttachPlan::ResumeFork { record, lock } => {
             assert_eq!(record.fork_id, "f1");
             lock
@@ -1344,16 +1343,10 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
 
     // Sibling Lumiere hitting WouldBlock on the same fork falls back to ForkParent.
     assert!(matches!(
-        ledger.plan_attach_session("pi", "p1", parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", parent_snap),
         AttachPlan::ForkParent
     ));
     drop(held_lock);
-
-    // Explicit force_new_fork bypasses reuse even when unchanged and unlocked.
-    assert!(matches!(
-        ledger.plan_attach_session("pi", "p1", parent_snap, true),
-        AttachPlan::ForkParent
-    ));
 
     // Parent file updated -> ParentUpdated badge and ForkParent plan.
     std::fs::write(
@@ -1368,7 +1361,7 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
         .classify_parent("pi", "p1", updated_parent_snap);
     assert_eq!(status, ForkStatus::ParentUpdated);
     assert!(matches!(
-        ledger.plan_attach_session("pi", "p1", updated_parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", updated_parent_snap),
         AttachPlan::ForkParent
     ));
 
@@ -1379,12 +1372,12 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
     )
     .unwrap();
     assert!(matches!(
-        ledger.plan_attach_session("pi", "p1", parent_snap, false),
+        ledger.plan_attach_session("pi", "p1", parent_snap),
         AttachPlan::ForkParent
     ));
 
-    // Owned standalone session resumes directly until a child fork exists (e.g. via Ctrl+F
-    // or external edit), after which attaching the standalone parent resumes the child fork.
+    // Owned standalone session resumes directly until a child fork exists (e.g. after an
+    // external edit), after which attaching the standalone parent resumes the child fork.
     let owned_path = tmp.path().join("owned.jsonl");
     std::fs::write(&owned_path, "{\"type\":\"session\",\"id\":\"own1\"}\n").unwrap();
     let owned_snap = SessionSnapshot::from_path(&owned_path);
@@ -1392,12 +1385,8 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
         .upsert_record(make_fork_record(None, None, "own1", &owned_path))
         .unwrap();
     assert!(matches!(
-        ledger.plan_attach_session("pi", "own1", owned_snap, false),
+        ledger.plan_attach_session("pi", "own1", owned_snap),
         AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1" && record.parent_id.is_none()
-    ));
-    assert!(matches!(
-        ledger.plan_attach_session("pi", "own1", owned_snap, true),
-        AttachPlan::ForkParent
     ));
 
     let owned_child_path = tmp.path().join("owned-child.jsonl");
@@ -1415,7 +1404,7 @@ fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
         ))
         .unwrap();
     assert!(matches!(
-        ledger.plan_attach_session("pi", "own1", owned_snap, false),
+        ledger.plan_attach_session("pi", "own1", owned_snap),
         AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1-c1" && record.parent_id.as_deref() == Some("own1")
     ));
 
@@ -1592,10 +1581,6 @@ fn test_pi_session_discovery_encoding_folding_and_scope_ranking() {
         .unwrap();
     assert_eq!(parent_info.summary, "First prompt text");
     assert_eq!(parent_info.fork_status, ForkStatus::ResumableFork);
-    assert_eq!(
-        parent_info.resume_command.as_deref(),
-        Some("pi --session s-fork")
-    );
     let sub_info = listed
         .iter()
         .find(|t| t.id == "s-sub")
@@ -1778,16 +1763,12 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
     );
 
     // 1. First attach forks parent-1 -> fork-1, returning parent_id = Some("parent-1").
-    let first = host
-        .attach_agent("parent-1", &scope, false)
-        .unwrap()
-        .unwrap();
+    let first = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(first.id, "fork-1");
     assert_eq!(
         first.session_info().unwrap().parent_id.as_deref(),
         Some("parent-1")
     );
-    assert_eq!(first.resume_command(), Some("pi --session fork-1"));
 
     // 2. Prompt 1 triggers agent_start + extension_ui_request -> auto-cancelled without deadlock.
     host.send_message("fork-1", "trigger-ui").unwrap();
@@ -1800,27 +1781,17 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
     // 4. Detach cleanly, then re-attach parent-1 -> resumes fork-1 via `--session` (no new fork).
     host.detach_agent("fork-1");
     assert_eq!(host.inspect_agent("fork-1"), None);
-    let resumed = host
-        .attach_agent("parent-1", &scope, false)
-        .unwrap()
-        .unwrap();
+    let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "fork-1");
 
-    // 5. Force fresh fork -> creates fork-2 via `--fork`.
-    let fresh = host
-        .attach_agent("parent-1", &scope, true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(fresh.id, "fork-2");
-
-    // 6. Unexpected child exit surfaces AgentState::Error and stderr tail on subsequent send.
-    host.send_message("fork-2", "crash-now").unwrap();
-    wait_for_pi_state(&host, "fork-2", AgentState::Error);
-    let crash_err = host.send_message("fork-2", "after-crash").unwrap_err();
+    // 5. Unexpected child exit surfaces AgentState::Error and stderr tail on subsequent send.
+    host.send_message("fork-1", "crash-now").unwrap();
+    wait_for_pi_state(&host, "fork-1", AgentState::Error);
+    let crash_err = host.send_message("fork-1", "after-crash").unwrap_err();
     assert!(crash_err.contains("provider fatal error"));
 
-    // 7. "+ New pi session" without sending any messages removes its empty record on detach.
-    let created = host.attach_agent("new", &scope, false).unwrap().unwrap();
+    // 6. "+ New pi session" without sending any messages removes its empty record on detach.
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
     assert_eq!(created.id, "new-unsaved-1");
     host.detach_agent("new-unsaved-1");
 
@@ -1895,11 +1866,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
         None,
     );
     let startup_err = crash_host
-        .attach_agent(
-            "new",
-            &ReviewScope::direct(vec![tmp.path().join("repo")]),
-            false,
-        )
+        .attach_agent("new", &ReviewScope::direct(vec![tmp.path().join("repo")]))
         .unwrap_err();
     assert!(startup_err.contains("missing API key for anthropic"));
 }
