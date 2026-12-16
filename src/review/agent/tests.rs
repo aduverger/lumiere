@@ -96,6 +96,7 @@ fn make_session_target(
             updated_at: Some(1_700_000_000),
             is_new: false,
             fork_status,
+            parent_id: None,
         }),
     }
 }
@@ -189,43 +190,34 @@ fn test_label_lifecycle_and_send_safety() {
 
 #[test]
 fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
+    let shell_msg = |path: &str, body: &str, author: Option<&str>, earlier: bool| {
+        message_for_agent(Path::new(path), body, author, earlier, PromptMode::ShellCli)
+    };
     let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
     let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
+    assert!(!shell_msg("/work", first, Some("pi"), false).contains("thread show"));
+    assert!(shell_msg("/work", first, Some("antigravity"), false).contains("--author agy --body"));
     assert!(
-        !message_for_agent(Path::new("/work"), first, Some("pi"), false).contains("thread show")
+        shell_msg("/work", first, Some("claude-code"), false).contains("--author claude --body")
     );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("antigravity"), false)
-            .contains("--author agy --body")
-    );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("claude-code"), false)
-            .contains("--author claude --body")
-    );
-    assert!(
-        message_for_agent(Path::new("/work"), first, Some("grok-build"), false)
-            .contains("--author grok --body")
-    );
-    assert!(!message_for_agent(Path::new("/work"), first, None, false).contains("--author"));
-    assert!(message_for_agent(Path::new("/work"), follow_up, None, true)
+    assert!(shell_msg("/work", first, Some("grok-build"), false).contains("--author grok --body"));
+    assert!(!shell_msg("/work", first, None, false).contains("--author"));
+    assert!(shell_msg("/work", follow_up, None, true)
         .contains("thread show <thread-id> --repo '/work'"));
 
     // Structured flag drives the `thread show` hint rather than sniffing prose.
-    assert!(!message_for_agent(Path::new("/work"), follow_up, None, false).contains("thread show"));
+    assert!(!shell_msg("/work", follow_up, None, false).contains("thread show"));
 
     // Single quotes in `--repo` and binary paths are shell-escaped, `Earlier comments` sits
     // on its own header line, and the versioned metadata trailer is emitted only for Pi.
-    let non_pi_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, None, true);
+    let non_pi_msg = shell_msg("/Users/bob's/repo", follow_up, None, true);
     assert!(non_pi_msg.contains("--repo '/Users/bob'\\''s/repo'"));
     assert!(non_pi_msg.contains("\nEarlier comments of a thread: "));
     assert!(non_pi_msg.contains("thread show <thread-id> --repo '/Users/bob'\\''s/repo'"));
     assert!(!non_pi_msg.contains("<!-- lumiere:v1 "));
-    assert!(
-        !message_for_agent(Path::new("/work"), first, Some("claude-code"), false)
-            .contains("<!-- lumiere:v1 ")
-    );
+    assert!(!shell_msg("/work", first, Some("claude-code"), false).contains("<!-- lumiere:v1 "));
 
-    let pi_msg = message_for_agent(Path::new("/Users/bob's/repo"), follow_up, Some("pi"), true);
+    let pi_msg = shell_msg("/Users/bob's/repo", follow_up, Some("pi"), true);
     let trailer_line = pi_msg.lines().last().unwrap();
     let trailer_json = trailer_line
         .strip_prefix("<!-- lumiere:v1 ")
@@ -255,6 +247,35 @@ fn test_message_earlier_comments_shell_quoting_and_command_resolution() {
         command_for(Path::new("/opt/bob's/lumiere"), None),
         "'/opt/bob'\\''s/lumiere'"
     );
+}
+
+#[test]
+fn test_message_for_agent_pi_tools_prompt_mode() {
+    let first = "## Thread 1a2b · a.rs line 2 (RIGHT)\n\nyou: why?";
+    let follow_up = "## Thread 1a2b · a.rs line 2 (RIGHT) · earlier comments: 2\n\nyou: ok";
+
+    let with_earlier = message_for_agent(
+        Path::new("/Users/bob's/repo"),
+        follow_up,
+        Some("pi"),
+        true,
+        PromptMode::PiTools,
+    );
+    assert!(with_earlier.contains("`lumiere_reply` tool"));
+    assert!(with_earlier.contains("`repo` (\"/Users/bob's/repo\")"));
+    assert!(with_earlier.contains("`lumiere_thread_show`"));
+    assert!(!with_earlier.contains("<!-- lumiere:v1 "));
+    assert!(!with_earlier.contains("thread reply"));
+
+    let without_earlier = message_for_agent(
+        Path::new("/work"),
+        first,
+        Some("pi"),
+        false,
+        PromptMode::PiTools,
+    );
+    assert!(without_earlier.contains("`lumiere_reply` tool"));
+    assert!(!without_earlier.contains("lumiere_thread_show"));
 }
 
 #[test]
@@ -801,6 +822,7 @@ struct FakeHeadlessHost {
     active_state: Mutex<AgentState>,
     events: Mutex<Vec<String>>,
     attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    detach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
 }
 
 impl FakeHeadlessHost {
@@ -815,6 +837,7 @@ impl FakeHeadlessHost {
             active_state: Mutex::new(AgentState::Idle),
             events: Mutex::new(Vec::new()),
             attach_gate: Mutex::new(None),
+            detach_gate: Mutex::new(None),
         })
     }
 }
@@ -883,16 +906,25 @@ impl AgentHost for SharedHost {
             .lock()
             .unwrap()
             .push(format!("attach:{fork_id}"));
-        Ok(Some(make_session_target(
+        let mut target = make_session_target(
             &fork_id,
             self.0.name,
             "Forked session",
             "/work",
             ForkStatus::ResumableFork,
-        )))
+        );
+        if let AgentTargetKind::Session(ref mut info) = target.kind {
+            info.parent_id = Some(id.to_string());
+        }
+        Ok(Some(target))
     }
 
     fn detach_agent(&self, id: &str) {
+        let gate = self.0.detach_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }
         self.0.detached.lock().unwrap().push(id.to_string());
         self.0.events.lock().unwrap().push(format!("detach:{id}"));
     }
@@ -1159,4 +1191,682 @@ fn test_agent_link_detaches_superseded_and_pre_poll_headless_attaches() {
         pi.events.lock().unwrap().as_slice(),
         &["attach:s1-fork", "detach:s1-fork"]
     );
+}
+
+#[test]
+fn test_agent_link_drop_and_parent_id_reselect_noop() {
+    let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
+    let pi = FakeHeadlessHost::new(
+        "pi",
+        vec![make_session_target(
+            "s1",
+            "pi",
+            "Refactor auth",
+            "/work",
+            ForkStatus::ResumableFork,
+        )],
+    );
+    let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
+        "pi",
+        Box::new(SharedHost(pi.clone())),
+    )]));
+    let mut link = AgentLink::connect(
+        host.clone(),
+        scope.clone(),
+        PathBuf::from("/work"),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut link, |_, u| u.candidates_changed);
+    let session = link.known_candidates()[0].clone();
+
+    // Attaching parent `pi:s1` yields `pi:s1-fork` with `parent_id = Some("pi:s1")`.
+    // Re-selecting `pi:s1` while attached is a no-op.
+    link.select_target(Some(session.clone()));
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:s1-fork"));
+    let count_before = pi.attached.lock().unwrap().len();
+    link.select_target(Some(session.clone()));
+    assert_eq!(pi.attached.lock().unwrap().len(), count_before);
+
+    // Dropping AgentLink while an active session exists detaches synchronously via detach_active.
+    drop(link);
+    assert_eq!(pi.detached.lock().unwrap().as_slice(), &["s1-fork"]);
+
+    // Dropping AgentLink while an attach is blocked mid-spawn joins the worker and detaches the
+    // stale fork before Drop returns.
+    pi.events.lock().unwrap().clear();
+    let mut link2 = AgentLink::connect(
+        host.clone(),
+        scope.clone(),
+        PathBuf::from("/work"),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut link2, |_, u| u.candidates_changed);
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *pi.attach_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    link2.select_target(Some(session));
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        let _ = release_tx.send(());
+    });
+    drop(link2);
+    assert_eq!(
+        pi.events.lock().unwrap().as_slice(),
+        &["attach:s1-fork", "detach:s1-fork"]
+    );
+    releaser.join().unwrap();
+
+    // Dropping AgentLink while DetachActive is in flight waits for teardown to complete before
+    // Drop returns (preventing premature exit before subprocess reap / snapshot persist).
+    pi.events.lock().unwrap().clear();
+    let mut link3 = AgentLink::connect(
+        host,
+        scope,
+        PathBuf::from("/work"),
+        None,
+        HeadlessPermissions::Auto,
+    );
+    poll_link_until(&mut link3, |_, u| u.candidates_changed);
+    let session3 = link3.known_candidates()[0].clone();
+    link3.select_target(Some(session3));
+    poll_link_until(&mut link3, |l, _| l.attached_id() == Some("pi:s1-fork"));
+
+    let (entered_tx, entered_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    *pi.detach_gate.lock().unwrap() = Some((entered_tx, release_rx));
+    link3.select_target(None);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    let releaser = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(25));
+        let _ = release_tx.send(());
+    });
+    drop(link3);
+    assert_eq!(
+        pi.events.lock().unwrap().as_slice(),
+        &["attach:s1-fork", "detach:s1-fork"]
+    );
+    releaser.join().unwrap();
+}
+
+fn make_fork_record(
+    parent_id: Option<&str>,
+    parent_snapshot: Option<fork_ledger::SessionSnapshot>,
+    fork_id: &str,
+    fork_path: &Path,
+) -> fork_ledger::ForkRecord {
+    fork_ledger::ForkRecord {
+        harness: "pi".to_string(),
+        parent_id: parent_id.map(ToString::to_string),
+        parent_snapshot,
+        fork_id: fork_id.to_string(),
+        fork_path: Some(fork_path.to_path_buf()),
+        fork_snapshot: fork_ledger::SessionSnapshot::from_path(fork_path),
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[test]
+fn test_fork_ledger_reuse_refork_external_edit_lock_and_prune() {
+    use fork_ledger::{AttachPlan, ForkLedger, SessionSnapshot};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ledger = ForkLedger::in_state_dir(tmp.path().join("state"));
+
+    let parent_path = tmp.path().join("parent.jsonl");
+    let fork_path = tmp.path().join("fork-1.jsonl");
+    std::fs::write(&parent_path, "{\"type\":\"session\",\"id\":\"p1\"}\n").unwrap();
+    std::fs::write(&fork_path, "{\"type\":\"session\",\"id\":\"f1\"}\n").unwrap();
+    let parent_snap = SessionSnapshot::from_path(&parent_path);
+
+    ledger
+        .upsert_record(make_fork_record(Some("p1"), parent_snap, "f1", &fork_path))
+        .unwrap();
+
+    // Unchanged parent + unchanged fork + unlocked -> ResumeFork with active lock.
+    let snap = ledger.snapshot();
+    let (status, rec) = snap.classify_parent("pi", "p1", parent_snap);
+    assert_eq!(status, ForkStatus::ResumableFork);
+    assert_eq!(rec.unwrap().fork_id, "f1");
+
+    let held_lock = match ledger.plan_attach_session("pi", "p1", parent_snap) {
+        AttachPlan::ResumeFork { record, lock } => {
+            assert_eq!(record.fork_id, "f1");
+            lock
+        }
+        AttachPlan::ForkParent => panic!("expected ResumeFork"),
+    };
+
+    // Sibling Lumiere hitting WouldBlock on the same fork falls back to ForkParent.
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "p1", parent_snap),
+        AttachPlan::ForkParent
+    ));
+    drop(held_lock);
+
+    // Parent file updated -> ParentUpdated badge and ForkParent plan.
+    std::fs::write(
+        &parent_path,
+        "{\"type\":\"session\",\"id\":\"p1\"}\n{\"type\":\"message\"}\n",
+    )
+    .unwrap();
+    let updated_parent_snap = SessionSnapshot::from_path(&parent_path);
+    assert_ne!(updated_parent_snap, parent_snap);
+    let (status, _) = ledger
+        .snapshot()
+        .classify_parent("pi", "p1", updated_parent_snap);
+    assert_eq!(status, ForkStatus::ParentUpdated);
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "p1", updated_parent_snap),
+        AttachPlan::ForkParent
+    ));
+
+    // Fork modified externally (even with original parent_snap) -> ForkParent.
+    std::fs::write(
+        &fork_path,
+        "{\"type\":\"session\",\"id\":\"f1\"}\n{\"external\":true}\n",
+    )
+    .unwrap();
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "p1", parent_snap),
+        AttachPlan::ForkParent
+    ));
+
+    // Owned standalone session resumes directly until a child fork exists (e.g. after an
+    // external edit), after which attaching the standalone parent resumes the child fork.
+    let owned_path = tmp.path().join("owned.jsonl");
+    std::fs::write(&owned_path, "{\"type\":\"session\",\"id\":\"own1\"}\n").unwrap();
+    let owned_snap = SessionSnapshot::from_path(&owned_path);
+    ledger
+        .upsert_record(make_fork_record(None, None, "own1", &owned_path))
+        .unwrap();
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "own1", owned_snap),
+        AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1" && record.parent_id.is_none()
+    ));
+
+    let owned_child_path = tmp.path().join("owned-child.jsonl");
+    std::fs::write(
+        &owned_child_path,
+        "{\"type\":\"session\",\"id\":\"own1-c1\"}\n",
+    )
+    .unwrap();
+    ledger
+        .upsert_record(make_fork_record(
+            Some("own1"),
+            owned_snap,
+            "own1-c1",
+            &owned_child_path,
+        ))
+        .unwrap();
+    assert!(matches!(
+        ledger.plan_attach_session("pi", "own1", owned_snap),
+        AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "own1-c1" && record.parent_id.as_deref() == Some("own1")
+    ));
+
+    // Deleting fork_path causes subsequent upsert to prune the dead record.
+    std::fs::remove_file(&fork_path).unwrap();
+    ledger
+        .upsert_record(make_fork_record(None, None, "own1", &owned_path))
+        .unwrap();
+    let (status_after_prune, _) = ledger.snapshot().classify_parent("pi", "p1", parent_snap);
+    assert_eq!(status_after_prune, ForkStatus::None);
+}
+
+#[test]
+fn test_headless_lf_reader_head_tail_scanner_and_helpers() {
+    use std::io::Cursor;
+
+    // U+2028 and U+2029 inside JSON must NOT split records; CRLF and LF strip cleanly.
+    let raw = b"{\"text\":\"a\xe2\x80\xa8b\xe2\x80\xa9c\"}\r\n{\"n\":2}\n";
+    let mut cursor = Cursor::new(&raw[..]);
+    let mut buf = Vec::new();
+    let first = headless::read_lf_line(&mut cursor, &mut buf)
+        .unwrap()
+        .unwrap();
+    assert!(first.contains('\u{2028}') && first.contains('\u{2029}'));
+    assert_eq!(
+        headless::read_lf_line(&mut cursor, &mut buf)
+            .unwrap()
+            .as_deref(),
+        Some("{\"n\":2}")
+    );
+    assert_eq!(headless::read_lf_line(&mut cursor, &mut buf).unwrap(), None);
+
+    // Head+tail scanner sees line 1 and late rename beyond head_limit.
+    let tmp = tempfile::tempdir().unwrap();
+    let big_file = tmp.path().join("big.jsonl");
+    let mut content = String::from("{\"type\":\"session\",\"id\":\"s1\"}\n");
+    for _ in 0..80 {
+        content.push_str("{\"type\":\"padding\",\"data\":\"");
+        content.push_str(&"x".repeat(64));
+        content.push_str("\"}\n");
+    }
+    content.push_str("{\"type\":\"session_info\",\"name\":\"Late Title\"}\n");
+    std::fs::write(&big_file, &content).unwrap();
+
+    let mut lines = Vec::new();
+    headless::scan_jsonl_head_and_tail(&big_file, 256, 256, |line| {
+        lines.push(line.to_string());
+    })
+    .unwrap();
+    assert!(lines.iter().any(|l| l.contains("\"id\":\"s1\"")));
+    assert!(lines.iter().any(|l| l.contains("Late Title")));
+
+    assert_eq!(
+        headless::collapse_whitespace("  hello\n\tworld   again ", 12),
+        "hello world…"
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let bin_dir = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let non_exec = bin_dir.join("not-exec");
+        let exec_bin = bin_dir.join("fake-pi");
+        std::fs::write(&non_exec, "#!/bin/sh\n").unwrap();
+        std::fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = std::env::join_paths([&bin_dir]).unwrap();
+        assert_eq!(
+            headless::find_binary_in_paths("not-exec", Some(&path_var)),
+            None
+        );
+        assert_eq!(
+            headless::find_binary_in_paths("fake-pi", Some(&path_var)),
+            Some(exec_bin)
+        );
+    }
+}
+
+fn write_pi_session_file(
+    sessions_root: &Path,
+    dir_cwd: &Path,
+    id: &str,
+    extra_lines: &[&str],
+) -> PathBuf {
+    let dir = sessions_root.join(pi_rpc::encode_pi_cwd(dir_cwd));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("2026-01-01_{id}.jsonl"));
+    let mut body = format!(
+        "{{\"type\":\"session\",\"version\":3,\"id\":\"{id}\",\"cwd\":\"{}\"}}\n",
+        dir_cwd.display()
+    );
+    for line in extra_lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+#[test]
+fn test_pi_session_discovery_encoding_folding_and_scope_ranking() {
+    use fork_ledger::{ForkLedger, SessionSnapshot};
+
+    assert_eq!(
+        pi_rpc::encode_pi_cwd(Path::new("/home/alice/code/api")),
+        "--home-alice-code-api--"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    let api_dir = ws_root.join("api");
+    let api_sub = api_dir.join("crates/core");
+    let other_dir = ws_root.join("api-other");
+    std::fs::create_dir_all(&api_sub).unwrap();
+    std::fs::create_dir_all(&other_dir).unwrap();
+
+    let agent_dir = tmp.path().join("pi-agent");
+    let root = agent_dir.join("sessions");
+    let parent_path = write_pi_session_file(
+        &root,
+        &api_dir,
+        "s-parent",
+        &["{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":\"First\\n  prompt text\"}}"],
+    );
+    let fork_path = write_pi_session_file(&root, &api_dir, "s-fork", &[]);
+    write_pi_session_file(
+        &root,
+        &api_sub,
+        "s-sub",
+        &["{\"type\":\"session_info\",\"name\":\"Subdir refactor\"}"],
+    );
+    write_pi_session_file(
+        &root,
+        &ws_root,
+        "s-ws",
+        &["{\"type\":\"message\",\"message\":{\"role\":\"user\",\"content\":[{\"type\":\"text\",\"text\":\"Workspace chat\"}]}}"],
+    );
+    write_pi_session_file(&root, &other_dir, "s-other", &[]);
+
+    let state_dir = tmp.path().join("lumiere-state");
+    ForkLedger::in_state_dir(state_dir.clone())
+        .upsert_record(make_fork_record(
+            Some("s-parent"),
+            SessionSnapshot::from_path(&parent_path),
+            "s-fork",
+            &fork_path,
+        ))
+        .unwrap();
+
+    let host = pi_rpc::PiRpcHost::with_test_paths(
+        PathBuf::from("/nonexistent/pi"),
+        HeadlessPermissions::Auto,
+        state_dir,
+        None,
+        Some(agent_dir),
+    );
+    let scope = ReviewScope::for_single_repo(api_dir, None, None);
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+
+    assert_eq!(ids[0], "new");
+    assert!(listed[0].session_info().unwrap().is_new);
+    assert!(!ids.contains(&"s-fork"));
+    assert!(!ids.contains(&"s-other"));
+    assert_eq!(ids.len(), 4);
+    assert_eq!(*ids.last().unwrap(), "s-ws");
+
+    let parent_info = listed
+        .iter()
+        .find(|t| t.id == "s-parent")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(parent_info.summary, "First prompt text");
+    assert_eq!(parent_info.fork_status, ForkStatus::ResumableFork);
+    let sub_info = listed
+        .iter()
+        .find(|t| t.id == "s-sub")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(sub_info.summary, "Subdir refactor");
+
+    // Once the user resumes and modifies `s-fork` externally (no Lumiere lock held), it must
+    // surface in the Sessions picker and `s-parent` must stop claiming `ResumableFork`.
+    std::fs::write(
+        &fork_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"s-fork\",\"cwd\":\"{}\"}}\n\
+             {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Continued in terminal\"}}}}\n",
+            scope.roots[0].display()
+        ),
+    )
+    .unwrap();
+    let after_external_edit = host.list_agents(&scope);
+    assert!(after_external_edit.iter().any(|t| t.id == "s-fork"));
+    let parent_after = after_external_edit
+        .iter()
+        .find(|t| t.id == "s-parent")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(parent_after.fork_status, ForkStatus::None);
+}
+
+#[cfg(unix)]
+const MOCK_PI_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys
+
+args = sys.argv[1:]
+session_dir = None
+fork_arg = None
+session_arg = None
+i = 0
+while i < len(args):
+    if args[i] == "--session-dir":
+        session_dir = args[i + 1]; i += 2
+    elif args[i] == "--fork":
+        fork_arg = args[i + 1]; i += 2
+    elif args[i] == "--session":
+        session_arg = args[i + 1]; i += 2
+    else:
+        i += 1
+
+log_path = os.path.join(session_dir, "invocations.jsonl")
+with open(log_path, "a") as f:
+    f.write(json.dumps({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
+
+if session_arg:
+    fork_path = session_arg
+    with open(fork_path, "r") as f:
+        header = json.loads(f.readline())
+    session_id = header["id"]
+elif fork_arg:
+    counter_path = os.path.join(session_dir, "fork-counter.txt")
+    n = int(open(counter_path).read().strip()) + 1 if os.path.exists(counter_path) else 1
+    open(counter_path, "w").write(str(n))
+    session_id = f"fork-{n}"
+    fork_path = os.path.join(session_dir, f"{session_id}.jsonl")
+    with open(fork_path, "w") as f:
+        f.write(json.dumps({"type": "session", "version": 3, "id": session_id, "cwd": os.getcwd(), "parentSession": fork_arg}) + "\n")
+else:
+    session_id = "new-unsaved-1"
+    fork_path = os.path.join(session_dir, f"{session_id}.jsonl")
+
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+
+pending_ui_id = None
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    cmd = json.loads(line)
+    ctype = cmd.get("type")
+    if ctype == "get_state":
+        emit({
+            "id": cmd["id"],
+            "type": "response",
+            "command": "get_state",
+            "success": True,
+            "data": {"sessionId": session_id, "sessionFile": fork_path, "isStreaming": False},
+        })
+    elif ctype == "prompt":
+        with open(log_path, "a") as f:
+            f.write(json.dumps({"prompt": cmd}) + "\n")
+        emit({
+            "id": cmd["id"],
+            "type": "response",
+            "command": "prompt",
+            "success": True,
+            "data": {"disposition": "started"},
+        })
+        if "trigger-ui" in cmd.get("message", ""):
+            emit({"type": "agent_start"})
+            pending_ui_id = "ui-confirm-1"
+            emit({
+                "type": "extension_ui_request",
+                "id": pending_ui_id,
+                "method": "confirm",
+                "title": "Confirm",
+                "message": "Proceed?",
+            })
+        elif "settle-now" in cmd.get("message", ""):
+            with open(fork_path, "a") as f:
+                f.write(json.dumps({"type": "message", "message": {"role": "assistant", "content": "done"}}) + "\n")
+            emit({"type": "agent_settled"})
+        elif "crash-now" in cmd.get("message", ""):
+            sys.stderr.write("provider fatal error\n")
+            sys.stderr.flush()
+            sys.exit(1)
+    elif ctype == "extension_ui_response":
+        with open(log_path, "a") as f:
+            f.write(json.dumps({"ui_response": cmd}) + "\n")
+        if cmd.get("id") == pending_ui_id and cmd.get("cancelled") is True:
+            pending_ui_id = None
+"#;
+
+#[cfg(unix)]
+fn write_mock_pi_script(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("mock-pi");
+    std::fs::write(&script, MOCK_PI_SCRIPT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn wait_for_pi_state(host: &pi_rpc::PiRpcHost, id: &str, expected: AgentState) {
+    let want = Some(AgentStatus::known(KnownAgent::Pi, expected));
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if host.inspect_agent(id) == want {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.inspect_agent(id), want);
+}
+
+#[cfg(unix)]
+fn setup_mock_pi_env() -> (tempfile::TempDir, PathBuf, PathBuf, PathBuf, ReviewScope) {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_dir = tmp.path().join("repo");
+    let session_dir = tmp.path().join("sessions");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::write(
+        session_dir.join("parent-1.jsonl"),
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"parent-1\",\"cwd\":\"{}\"}}\n\
+             {{\"type\":\"message\",\"message\":{{\"role\":\"user\",\"content\":\"Fix parser\"}}}}\n",
+            repo_dir.display()
+        ),
+    )
+    .unwrap();
+    let mock_pi = write_mock_pi_script(tmp.path());
+    let scope = ReviewScope::direct(vec![repo_dir]);
+    (tmp, mock_pi, session_dir, state_dir, scope)
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
+    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let host = pi_rpc::PiRpcHost::with_test_paths(
+        mock_pi,
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(session_dir.clone()),
+        None,
+    );
+
+    // 1. First attach forks parent-1 -> fork-1, returning parent_id = Some("parent-1").
+    let first = host.attach_agent("parent-1", &scope).unwrap().unwrap();
+    assert_eq!(first.id, "fork-1");
+    assert_eq!(
+        first.session_info().unwrap().parent_id.as_deref(),
+        Some("parent-1")
+    );
+
+    // 2. Prompt 1 triggers agent_start + extension_ui_request -> auto-cancelled without deadlock.
+    host.send_message("fork-1", "trigger-ui").unwrap();
+    wait_for_pi_state(&host, "fork-1", AgentState::Working);
+
+    // 3. Prompt 2 while Working sends streamingBehavior=followUp and settles back to Idle.
+    host.send_message("fork-1", "settle-now").unwrap();
+    wait_for_pi_state(&host, "fork-1", AgentState::Idle);
+
+    // 4. Detach cleanly, then re-attach parent-1 -> resumes fork-1 via `--session` (no new fork).
+    host.detach_agent("fork-1");
+    assert_eq!(host.inspect_agent("fork-1"), None);
+    let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
+    assert_eq!(resumed.id, "fork-1");
+
+    // 5. Unexpected child exit surfaces AgentState::Error and stderr tail on subsequent send.
+    host.send_message("fork-1", "crash-now").unwrap();
+    wait_for_pi_state(&host, "fork-1", AgentState::Error);
+    let crash_err = host.send_message("fork-1", "after-crash").unwrap_err();
+    assert!(crash_err.contains("provider fatal error"));
+
+    // 6. "+ New pi session" without sending any messages removes its empty record on detach.
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
+    assert_eq!(created.id, "new-unsaved-1");
+    host.detach_agent("new-unsaved-1");
+
+    let log_text = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    assert!(log_text.contains("\"cancelled\": true"));
+    assert!(log_text.contains("\"streamingBehavior\": \"followUp\""));
+    assert!(log_text.contains("\"--session\""));
+    assert!(log_text.contains("\"--fork\""));
+    assert!(log_text.contains("\"lumiere_bin\": \""));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
+    let (tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let ro_host = pi_rpc::PiRpcHost::with_test_paths(
+        mock_pi,
+        HeadlessPermissions::ReadOnly,
+        state_dir.clone(),
+        Some(session_dir.clone()),
+        None,
+    );
+
+    // Works out of the box without @aduverger/pi-lumiere installed, injecting Lumiere's
+    // zero-dependency read-only tool shim via `-e` and disabling bash/write/MCP tools.
+    let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
+        "pi",
+        Box::new(ro_host),
+    )]));
+    let repo_dir = scope.roots[0].clone();
+    let mut link = AgentLink::connect(
+        composite,
+        scope,
+        repo_dir,
+        Some("pi:parent-1".to_string()),
+        HeadlessPermissions::ReadOnly,
+    );
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:fork-1"));
+    link.send_comments("you: check this", true).unwrap();
+    drop(link);
+
+    let shim_path = state_dir.join("pi-readonly-tools.js");
+    let shim_js = std::fs::read_to_string(&shim_path).unwrap();
+    assert!(shim_js.contains("lumiere_reply"));
+    assert!(shim_js.contains("lumiere_thread_show"));
+
+    let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
+    assert!(ro_log.contains("--no-mcp"));
+    assert!(ro_log.contains(&shim_path.display().to_string()));
+    assert!(ro_log.contains("\"lumiere_bin\": \""));
+    assert!(ro_log.contains("`lumiere_reply` tool"));
+    assert!(ro_log.contains("`lumiere_thread_show`"));
+
+    // Immediate startup crash before `get_state` deterministically surfaces stderr tail.
+    let crash_bin = tmp.path().join("crash-pi");
+    std::fs::write(
+        &crash_bin,
+        "#!/bin/sh\necho 'missing API key for anthropic' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &crash_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let crash_host = pi_rpc::PiRpcHost::with_test_paths(
+        crash_bin,
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(session_dir),
+        None,
+    );
+    let startup_err = crash_host
+        .attach_agent("new", &ReviewScope::direct(vec![tmp.path().join("repo")]))
+        .unwrap_err();
+    assert!(startup_err.contains("missing API key for anthropic"));
 }

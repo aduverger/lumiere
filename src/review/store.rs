@@ -488,7 +488,7 @@ fn read_reviews_dir(state_dir: &Path, common_dir: &Path) -> Result<Option<fs::Re
     }
 }
 
-fn short_hash(bytes: &[u8]) -> String {
+pub(crate) fn short_hash(bytes: &[u8]) -> String {
     encode_hex(&Sha256::digest(bytes)[..8])
 }
 
@@ -500,7 +500,7 @@ fn repository_state_directory(state_dir: &Path, common_dir: &Path) -> (PathBuf, 
     (state_dir.join(root_hash), canonical)
 }
 
-fn read_versioned_json<T: serde::de::DeserializeOwned>(
+pub(crate) fn read_versioned_json<T: serde::de::DeserializeOwned>(
     path: &Path,
     expected_version: u64,
 ) -> Result<Option<T>, String> {
@@ -522,7 +522,7 @@ fn read_versioned_json<T: serde::de::DeserializeOwned>(
     serde_json::from_value(json).map(Some).map_err(invalid)
 }
 
-fn acquire_store_lock(directory: &Path, lock_path: &Path) -> Result<File, String> {
+pub(crate) fn acquire_store_lock(directory: &Path, lock_path: &Path) -> Result<File, String> {
     let failed = |action: &str, error: std::io::Error| {
         format!("cannot {action} in {}: {error}", directory.display())
     };
@@ -533,7 +533,7 @@ fn acquire_store_lock(directory: &Path, lock_path: &Path) -> Result<File, String
     Ok(lock)
 }
 
-fn write_json_atomically<T: Serialize>(
+pub(crate) fn write_json_atomically<T: Serialize>(
     directory: &Path,
     file_name: &str,
     value: &T,
@@ -543,12 +543,12 @@ fn write_json_atomically<T: Serialize>(
     };
     let json = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
     let temporary_path = directory.join(format!("{file_name}.{}.tmp", std::process::id()));
-    fs::write(&temporary_path, json).map_err(|error| failed("write review", error))?;
+    fs::write(&temporary_path, json).map_err(|error| failed("write state", error))?;
     fs::rename(&temporary_path, directory.join(file_name))
-        .map_err(|error| failed("replace review", error))
+        .map_err(|error| failed("replace state", error))
 }
 
-fn now_seconds() -> u64 {
+pub(crate) fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -560,12 +560,12 @@ fn now_seconds() -> u64 {
     clippy::unnecessary_wraps,
     reason = "matches non-test default_state_dir signature"
 )]
-fn default_state_dir() -> Option<PathBuf> {
+pub(crate) fn default_state_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join(format!("lumiere-test-state-{}", std::process::id())))
 }
 
 #[cfg(not(test))]
-fn default_state_dir() -> Option<PathBuf> {
+pub(crate) fn default_state_dir() -> Option<PathBuf> {
     dirs::state_dir()
         .or_else(dirs::data_local_dir)
         .map(|state_dir| state_dir.join("lumiere"))

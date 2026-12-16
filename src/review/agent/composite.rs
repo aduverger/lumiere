@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, PoisonError};
 
-use super::{AgentHost, AgentStatus, AgentTarget, ReviewScope};
+use super::{AgentHost, AgentStatus, AgentTarget, AgentTargetKind, ReviewScope};
 
 const LIVE_PREFIX: &str = "live";
 
@@ -47,6 +47,11 @@ impl CompositeHost {
 
     fn prefix_target(prefix: &str, mut target: AgentTarget) -> AgentTarget {
         target.id = Self::encode(prefix, &target.id);
+        if let AgentTargetKind::Session(ref mut info) = target.kind {
+            if let Some(parent_id) = info.parent_id.as_deref() {
+                info.parent_id = Some(Self::encode(prefix, parent_id));
+            }
+        }
         target
     }
 
@@ -201,5 +206,10 @@ impl AgentHost for CompositeHost {
                 *active = None;
             }
         }
+    }
+
+    fn detach_active(&self) -> bool {
+        self.detach_active_headless();
+        true
     }
 }
