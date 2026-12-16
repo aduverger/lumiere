@@ -2007,7 +2007,7 @@ fn test_fork_ledger_timestamp_only_sessions() {
     assert_eq!(status, ForkStatus::ResumableFork);
     assert_eq!(rec.unwrap().fork_id, "f1");
 
-    let lock = match ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+    let lock = match ledger.plan_attach_session_with("agy", "p1", Some(p_snap), |r| {
         live_snaps.get(r.fork_id.as_str()).copied()
     }) {
         AttachPlan::ResumeFork { record, lock } => {
@@ -2034,7 +2034,7 @@ fn test_fork_ledger_timestamp_only_sessions() {
         ForkStatus::ResumableFork
     );
     assert!(matches!(
-        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), |r| {
             live_snaps.get(r.fork_id.as_str()).copied()
         }),
         AttachPlan::ResumeFork { ref record, .. } if record.fork_id == "f1"
@@ -2050,7 +2050,7 @@ fn test_fork_ledger_timestamp_only_sessions() {
             });
     assert_eq!(status_after, ForkStatus::None);
     assert!(matches!(
-        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), false, |r| {
+        ledger.plan_attach_session_with("agy", "p1", Some(p_snap), |r| {
             live_snaps.get(r.fork_id.as_str()).copied()
         }),
         AttachPlan::ForkParent
@@ -2387,20 +2387,15 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
     assert_eq!(ids, vec!["new", "parent-1", "ws-1"]);
     assert_eq!(listed[1].session_info().unwrap().summary, "Fix diff cursor");
-    assert_eq!(listed[1].resume_command(), Some("agy --resume parent-1"));
     assert_eq!(listed[2].session_info().unwrap().updated_at, None);
 
     // 2. First attach forks parent-1 -> agy-fork-1 and folds child fork on subsequent listings.
-    let first = host
-        .attach_agent("parent-1", &scope, false)
-        .unwrap()
-        .unwrap();
+    let first = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(first.id, "agy-fork-1");
     assert_eq!(
         first.session_info().unwrap().parent_id.as_deref(),
         Some("parent-1")
     );
-    assert_eq!(first.resume_command(), Some("agy --resume agy-fork-1"));
 
     let listed_while_attached = host.list_agents(&scope);
     assert!(!listed_while_attached.iter().any(|t| t.id == "agy-fork-1"));
@@ -2412,7 +2407,6 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
         parent_row.session_info().unwrap().fork_status,
         ForkStatus::ResumableFork
     );
-    assert_eq!(parent_row.resume_command(), Some("agy --resume agy-fork-1"));
 
     // 3. Message 1 holds Working; message 2 queues client-side; detach sends session/cancel.
     host.send_message("agy-fork-1", "hold-turn").unwrap();
@@ -2422,21 +2416,13 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     assert_eq!(host.inspect_agent("agy-fork-1"), None);
 
     // 4. Re-attaching parent-1 reuses agy-fork-1 via session/resume (no duplicate fork).
-    let resumed = host
-        .attach_agent("parent-1", &scope, false)
-        .unwrap()
-        .unwrap();
+    let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "agy-fork-1");
 
-    // 5. Force fresh fork creates agy-fork-2; RPC error transitions to AgentState::Error.
-    let fresh = host
-        .attach_agent("parent-1", &scope, true)
-        .unwrap()
-        .unwrap();
-    assert_eq!(fresh.id, "agy-fork-2");
-    host.send_message("agy-fork-2", "error-turn").unwrap();
-    wait_for_agy_state(&host, "agy-fork-2", AgentState::Error);
-    let created = host.attach_agent("new", &scope, false).unwrap().unwrap();
+    // 5. RPC error transitions to AgentState::Error; attaching "new" resets cleanly on warm proc.
+    host.send_message("agy-fork-1", "error-turn").unwrap();
+    wait_for_agy_state(&host, "agy-fork-1", AgentState::Error);
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
     assert_eq!(created.id, "agy-new-1");
     host.detach_agent("agy-new-1");
 
@@ -2483,10 +2469,7 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
         state_dir.clone(),
     );
 
-    let attached = host
-        .attach_agent("parent-ro", &scope, false)
-        .unwrap()
-        .unwrap();
+    let attached = host.attach_agent("parent-ro", &scope).unwrap().unwrap();
     host.send_message(&attached.id, "perm-check").unwrap();
     host.send_message(&attached.id, "queued-after-perm")
         .unwrap();
@@ -2535,7 +2518,7 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
     .unwrap();
     let crash_host =
         agy_acp::AgyAcpHost::with_test_paths(crash_bin, HeadlessPermissions::Auto, state_dir);
-    let err = crash_host.attach_agent("new", &scope, false).unwrap_err();
+    let err = crash_host.attach_agent("new", &scope).unwrap_err();
     assert!(err.contains("agy auth token expired"));
 }
 

@@ -482,7 +482,6 @@ impl AgyAcpHost {
         rpc: &RpcHandle,
         id: &str,
         default_work_dir: PathBuf,
-        force_new_fork: bool,
     ) -> Result<OpenedSession, String> {
         let sessions = fetch_session_list(rpc, LIST_TIMEOUT)?;
         let meta = match_session_hint(&sessions, id)
@@ -495,13 +494,11 @@ impl AgyAcpHost {
             default_work_dir
         };
 
-        match self.ledger.plan_attach_session_with(
-            HARNESS,
-            &meta.id,
-            meta.snapshot,
-            force_new_fork,
-            |record| snapshots.get(record.fork_id.as_str()).copied(),
-        ) {
+        match self
+            .ledger
+            .plan_attach_session_with(HARNESS, &meta.id, meta.snapshot, |record| {
+                snapshots.get(record.fork_id.as_str()).copied()
+            }) {
             AttachPlan::ResumeFork { record, lock } => {
                 let response = rpc
                     .call(
@@ -575,21 +572,15 @@ impl AgyAcpHost {
         rpc: &RpcHandle,
         id: &str,
         default_work_dir: PathBuf,
-        force_new_fork: bool,
     ) -> Result<OpenedSession, String> {
         if id == NEW_SESSION_ID {
             self.open_new_session(rpc, default_work_dir)
         } else {
-            self.open_existing_session(rpc, id, default_work_dir, force_new_fork)
+            self.open_existing_session(rpc, id, default_work_dir)
         }
     }
 
-    fn spawn_and_attach(
-        &self,
-        id: &str,
-        scope: &ReviewScope,
-        force_new_fork: bool,
-    ) -> Result<ActiveAgySession, String> {
+    fn spawn_and_attach(&self, id: &str, scope: &ReviewScope) -> Result<ActiveAgySession, String> {
         let default_work_dir = scope
             .roots
             .first()
@@ -598,21 +589,20 @@ impl AgyAcpHost {
             .unwrap_or_else(|| PathBuf::from("."));
 
         let mut warm = self.ensure_process(&default_work_dir)?;
-        let opened =
-            match self.open_session(&warm.rpc, id, default_work_dir.clone(), force_new_fork) {
-                Ok(opened) => opened,
-                Err(_) if warm.reused && warm.rpc.is_exited() => {
+        let opened = match self.open_session(&warm.rpc, id, default_work_dir.clone()) {
+            Ok(opened) => opened,
+            Err(_) if warm.reused && warm.rpc.is_exited() => {
+                self.reset_process_if_same(&warm.rpc);
+                warm = self.ensure_process(&default_work_dir)?;
+                self.open_session(&warm.rpc, id, default_work_dir)?
+            }
+            Err(err) => {
+                if warm.rpc.is_exited() {
                     self.reset_process_if_same(&warm.rpc);
-                    warm = self.ensure_process(&default_work_dir)?;
-                    self.open_session(&warm.rpc, id, default_work_dir, force_new_fork)?
                 }
-                Err(err) => {
-                    if warm.rpc.is_exited() {
-                        self.reset_process_if_same(&warm.rpc);
-                    }
-                    return Err(err);
-                }
-            };
+                return Err(err);
+            }
+        };
 
         let WarmProcess {
             rpc,
@@ -861,14 +851,9 @@ impl AgentHost for AgyAcpHost {
         Ok(())
     }
 
-    fn attach_agent(
-        &self,
-        id: &str,
-        scope: &ReviewScope,
-        force_new_fork: bool,
-    ) -> Result<Option<AgentTarget>, String> {
+    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         self.detach_active_session();
-        let session = self.spawn_and_attach(id, scope, force_new_fork)?;
+        let session = self.spawn_and_attach(id, scope)?;
         let target = active_session_target(&session);
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
         Ok(Some(target))
@@ -1101,7 +1086,6 @@ fn new_agy_session_target(cwd: PathBuf) -> AgentTarget {
             summary: "+ New agy session".to_string(),
             updated_at: None,
             is_new: true,
-            resume_command: None,
             fork_status: ForkStatus::None,
             parent_id: None,
         }),
@@ -1113,14 +1097,10 @@ fn session_target_from_meta(
     ledger: &LedgerSnapshot,
     snapshots_by_id: &HashMap<&str, SessionSnapshot>,
 ) -> AgentTarget {
-    let (fork_status, fork_record) =
+    let (fork_status, _) =
         ledger.classify_parent_with(HARNESS, &meta.id, meta.snapshot, |record| {
             snapshots_by_id.get(record.fork_id.as_str()).copied()
         });
-    let resume_id = match (fork_status, fork_record) {
-        (ForkStatus::ResumableFork, Some(record)) => record.fork_id.as_str(),
-        _ => meta.id.as_str(),
-    };
     AgentTarget {
         id: meta.id.clone(),
         location: meta.summary.clone(),
@@ -1130,7 +1110,6 @@ fn session_target_from_meta(
             summary: meta.summary.clone(),
             updated_at: meta.updated_at,
             is_new: false,
-            resume_command: Some(format!("agy --resume {resume_id}")),
             fork_status,
             parent_id: None,
         }),
@@ -1147,7 +1126,6 @@ fn active_session_target(session: &ActiveAgySession) -> AgentTarget {
             summary: session.summary.clone(),
             updated_at: None,
             is_new: false,
-            resume_command: Some(format!("agy --resume {}", session.fork_id)),
             fork_status: ForkStatus::ResumableFork,
             parent_id: session.parent_id.clone(),
         }),
