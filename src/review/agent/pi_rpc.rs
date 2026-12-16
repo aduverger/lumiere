@@ -15,7 +15,7 @@ use serde_json::{json, Value};
 
 use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 use super::headless::{
-    collapse_whitespace, exit_error_message, find_binary_on_path, read_lf_line,
+    collapse_whitespace, exit_error_message, expand_tilde, find_binary_on_path, read_lf_line,
     scan_jsonl_head_and_tail, shutdown_child, write_json_line, StderrBuffer, StderrCollector,
     SHUTDOWN_GRACE,
 };
@@ -1220,16 +1220,4 @@ fn extract_user_message_text(entry: &Value) -> Option<String> {
     } else {
         Some(joined.join(" "))
     }
-}
-
-fn expand_tilde(raw: &str) -> PathBuf {
-    if raw == "~" {
-        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
-    }
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Some(home) = dirs::home_dir() {
-            return home.join(rest);
-        }
-    }
-    PathBuf::from(raw)
 }
