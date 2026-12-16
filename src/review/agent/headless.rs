@@ -3,9 +3,9 @@
 
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
+use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr};
+use std::process::{Child, ChildStderr, ChildStdin};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDERR_RING_LIMIT: usize = 4096;
+const EXIT_STDERR_WAIT: Duration = Duration::from_millis(100);
 
 pub(super) fn find_binary_on_path(binary: &str) -> Option<PathBuf> {
     find_binary_in_paths(binary, std::env::var_os("PATH").as_deref())
@@ -249,4 +250,217 @@ pub(super) fn scan_jsonl_head_and_tail(
     }
 
     Ok(())
+}
+
+pub(super) fn exit_error_message(harness: &str, stderr: &StderrBuffer) -> String {
+    let tail = stderr.tail_after_eof(EXIT_STDERR_WAIT);
+    if tail.is_empty() {
+        format!("{harness} process exited unexpectedly")
+    } else {
+        format!("{harness} exited: {tail}")
+    }
+}
+
+pub(super) fn write_json_line(
+    stdin: &Arc<Mutex<Option<ChildStdin>>>,
+    line: &str,
+    harness: &str,
+    stderr: &StderrBuffer,
+) -> Result<(), String> {
+    let mut guard = stdin.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(pipe) = guard.as_mut() else {
+        return Err(format!("{harness} stdin is closed"));
+    };
+    pipe.write_all(line.as_bytes())
+        .and_then(|()| pipe.write_all(b"\n"))
+        .and_then(|()| pipe.flush())
+        .map_err(|err| {
+            if err.kind() == io::ErrorKind::BrokenPipe {
+                exit_error_message(harness, stderr)
+            } else {
+                format!("cannot write to {harness}: {err}")
+            }
+        })
+}
+
+/// Parses an RFC 3339 timestamp (e.g. `2026-12-13T23:31:53.123Z` or `+02:00`) into
+/// Unix epoch milliseconds without external date-crate dependencies.
+pub(super) fn parse_rfc3339_millis(raw: &str) -> Option<u64> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() < 20 {
+        return None;
+    }
+    if bytes[4] != b'-'
+        || bytes[7] != b'-'
+        || !matches!(bytes[10], b'T' | b't' | b' ')
+        || bytes[13] != b':'
+        || bytes[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = std::str::from_utf8(&bytes[0..4]).ok()?.parse().ok()?;
+    let month: u32 = std::str::from_utf8(&bytes[5..7]).ok()?.parse().ok()?;
+    let day: u32 = std::str::from_utf8(&bytes[8..10]).ok()?.parse().ok()?;
+    let hour: i64 = std::str::from_utf8(&bytes[11..13]).ok()?.parse().ok()?;
+    let minute: i64 = std::str::from_utf8(&bytes[14..16]).ok()?.parse().ok()?;
+    let second: i64 = std::str::from_utf8(&bytes[17..19]).ok()?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || day == 0
+        || day > days_in_month(year, month)
+        || !(0..=23).contains(&hour)
+        || !(0..=59).contains(&minute)
+        || !(0..=60).contains(&second)
+    {
+        return None;
+    }
+
+    let mut idx = 19;
+    let mut millis: i64 = 0;
+    if bytes.get(idx) == Some(&b'.') {
+        idx += 1;
+        let frac_start = idx;
+        let mut scale = 100i64;
+        while let Some(&b) = bytes.get(idx) {
+            if !b.is_ascii_digit() {
+                break;
+            }
+            if scale > 0 {
+                millis += i64::from(b - b'0') * scale;
+                scale /= 10;
+            }
+            idx += 1;
+        }
+        if idx == frac_start {
+            return None;
+        }
+    }
+
+    let tz_offset_secs = parse_rfc3339_offset(&bytes[idx..])?;
+    let days = days_from_civil(year, i64::from(month), i64::from(day));
+    let total_secs = days
+        .checked_mul(86_400)?
+        .checked_add(hour * 3_600 + minute * 60 + second.min(59))?
+        .checked_sub(tz_offset_secs)?;
+    let total_millis = total_secs.checked_mul(1_000)?.checked_add(millis)?;
+    u64::try_from(total_millis).ok()
+}
+
+fn parse_rfc3339_offset(tail: &[u8]) -> Option<i64> {
+    match tail {
+        [b'Z' | b'z'] => Some(0),
+        [sign @ (b'+' | b'-'), h1, h2, b':', m1, m2] => {
+            let hours: i64 = std::str::from_utf8(&[*h1, *h2]).ok()?.parse().ok()?;
+            let mins: i64 = std::str::from_utf8(&[*m1, *m2]).ok()?.parse().ok()?;
+            if !(0..=23).contains(&hours) || !(0..=59).contains(&mins) {
+                return None;
+            }
+            let total = hours * 3_600 + mins * 60;
+            Some(if *sign == b'-' { -total } else { total })
+        }
+        _ => None,
+    }
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+            if leap {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let m = month + if month > 2 { -3 } else { 9 };
+    let doy = (153 * m + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// Validates that a shell command string is strictly a single `lumiere thread reply` or
+/// `lumiere thread show` invocation with no shell chaining, redirection, or command substitution.
+pub(super) fn is_allowed_lumiere_thread_command(
+    raw_command: &str,
+    lumiere_exe: Option<&Path>,
+) -> bool {
+    if !has_no_shell_metacharacters(raw_command) {
+        return false;
+    }
+    let Some(argv) = shlex::split(raw_command) else {
+        return false;
+    };
+    if argv.len() < 3 {
+        return false;
+    }
+    if !is_lumiere_executable(&argv[0], lumiere_exe) {
+        return false;
+    }
+    argv[1] == "thread" && matches!(argv[2].as_str(), "reply" | "show")
+}
+
+fn has_no_shell_metacharacters(command: &str) -> bool {
+    let mut chars = command.chars().peekable();
+    let mut in_single = false;
+    let mut in_double = false;
+    while let Some(ch) = chars.next() {
+        if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+            continue;
+        }
+        if in_double {
+            match ch {
+                '"' => in_double = false,
+                '\\' => {
+                    if chars.next().is_none() {
+                        return false;
+                    }
+                }
+                '$' | '`' => return false,
+                _ => {}
+            }
+            continue;
+        }
+        match ch {
+            '\'' => in_single = true,
+            '"' => in_double = true,
+            '\\' => match chars.next() {
+                Some('\n' | '\r') | None => return false,
+                Some(_) => {}
+            },
+            ';' | '|' | '&' | '>' | '<' | '(' | ')' | '`' | '$' | '#' | '\n' | '\r' => {
+                return false;
+            }
+            _ => {}
+        }
+    }
+    !in_single && !in_double
+}
+
+fn is_lumiere_executable(arg0: &str, lumiere_exe: Option<&Path>) -> bool {
+    if arg0 == "lumiere" {
+        return true;
+    }
+    let Some(expected) = lumiere_exe else {
+        return false;
+    };
+    let candidate = Path::new(arg0);
+    if candidate == expected {
+        return true;
+    }
+    matches!(
+        (candidate.canonicalize(), expected.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
 }

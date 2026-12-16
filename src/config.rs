@@ -59,6 +59,7 @@ impl Default for AnnotationsConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct AgentConfig {
     pub headless_permissions: HeadlessPermissions,
+    pub headless_agy: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,6 +223,7 @@ max_anchor_preview_lines = 4
 
 [agent]
 headless_permissions = "read-only"
+headless_agy = true
 
 [keys]
 compare = "B"
@@ -245,6 +247,7 @@ next_file = ["}", "alt+down"]
             config.agent.headless_permissions,
             HeadlessPermissions::ReadOnly
         );
+        assert!(config.agent.headless_agy);
         assert_eq!(config.raw_keys.len(), 2);
 
         let diff = config.diff_settings(None);
@@ -262,6 +265,7 @@ next_file = ["}", "alt+down"]
         assert!(!empty.watch);
         assert!(empty.sidebar);
         assert_eq!(empty.agent.headless_permissions, HeadlessPermissions::Auto);
+        assert!(!empty.agent.headless_agy);
         assert_eq!(empty.diff_settings(None), DiffSettings::default());
     }
 

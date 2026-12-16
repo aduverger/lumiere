@@ -97,13 +97,30 @@ impl AgentHost for CompositeHost {
             .into_iter()
             .map(|target| Self::prefix_target(LIVE_PREFIX, target))
             .collect();
+        let mut new_sessions = Vec::new();
+        let mut existing_sessions = Vec::new();
         for (prefix, host) in &self.headless {
-            targets.extend(
-                host.list_agents(scope)
-                    .into_iter()
-                    .map(|target| Self::prefix_target(prefix, target)),
-            );
+            for target in host.list_agents(scope) {
+                let prefixed = Self::prefix_target(prefix, target);
+                if prefixed.session_info().is_some_and(|info| info.is_new) {
+                    new_sessions.push(prefixed);
+                } else {
+                    existing_sessions.push(prefixed);
+                }
+            }
         }
+        let ranked_existing = super::rank_targets(existing_sessions.into_iter().map(|target| {
+            let key = (
+                scope.match_cwd(&target.cwd),
+                target
+                    .session_info()
+                    .and_then(|info| info.updated_at)
+                    .unwrap_or(0),
+            );
+            (key, target)
+        }));
+        targets.extend(new_sessions);
+        targets.extend(ranked_existing);
         targets
     }
 
@@ -210,6 +227,9 @@ impl AgentHost for CompositeHost {
 
     fn detach_active(&self) -> bool {
         self.detach_active_headless();
+        for (_, host) in &self.headless {
+            host.detach_active();
+        }
         true
     }
 }
