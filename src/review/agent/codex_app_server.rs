@@ -34,7 +34,6 @@ const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
 const HEAD_SCAN_LIMIT: usize = 128 * 1024;
-const TAIL_SCAN_LIMIT: usize = 32 * 1024;
 const MAX_SCAN_DEPTH: usize = 4;
 const SUMMARY_MAX_CHARS: usize = 80;
 
@@ -788,7 +787,7 @@ impl AgentHost for CodexAppServerHost {
                     .map(ToString::to_string);
                 let early_status = {
                     let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    if guard.active_turn_id.is_none() {
+                    if guard.turn_in_flight && guard.active_turn_id.is_none() {
                         guard.active_turn_id = turn_id;
                     }
                     guard.completed_before_ack.take()
@@ -1063,11 +1062,10 @@ fn build_server_request_result(
                 HeadlessPermissions::ReadOnly => params
                     .and_then(|p| p.get("command"))
                     .and_then(Value::as_array)
-                    .map(|arr| {
+                    .and_then(|arr| {
                         arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(ToString::to_string)
-                            .collect::<Vec<_>>()
+                            .map(|item| item.as_str().map(ToString::to_string))
+                            .collect::<Option<Vec<_>>>()
                     })
                     .is_some_and(|argv| is_allowed_lumiere_thread_argv(&argv, lumiere_exe)),
             };
@@ -1225,7 +1223,7 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
                     .shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if guard.active_turn_id.is_none() {
+                if guard.turn_in_flight && guard.active_turn_id.is_none() {
                     guard.active_turn_id = turn_id;
                 }
             }
@@ -1276,6 +1274,12 @@ fn finalize_turn_completion(
             guard.active_turn_id = None;
             guard.queued_prompts.clear();
             guard.state = AgentState::Error;
+            None
+        } else if status != "completed" {
+            guard.turn_in_flight = false;
+            guard.active_turn_id = None;
+            guard.queued_prompts.clear();
+            guard.state = AgentState::Idle;
             None
         } else if let (Some(next_msg), Some(id_info)) =
             (guard.queued_prompts.pop_front(), &identity)
@@ -1404,7 +1408,7 @@ fn parse_codex_session_file(
     let mut is_subagent = false;
     let mut first_user_message: Option<String> = None;
 
-    scan_jsonl_head_and_tail(path, HEAD_SCAN_LIMIT, TAIL_SCAN_LIMIT, |line| {
+    scan_jsonl_head_and_tail(path, HEAD_SCAN_LIMIT, 0, |line| {
         let Ok(entry) = serde_json::from_str::<Value>(line) else {
             return;
         };
