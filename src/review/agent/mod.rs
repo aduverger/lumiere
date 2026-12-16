@@ -184,7 +184,6 @@ pub struct SessionTargetInfo {
     pub summary: String,
     pub updated_at: Option<u64>,
     pub is_new: bool,
-    pub resume_command: Option<String>,
     pub fork_status: ForkStatus,
 }
 
@@ -237,11 +236,6 @@ impl AgentTarget {
             AgentTargetKind::Session(info) => Some(info),
             AgentTargetKind::Live => None,
         }
-    }
-
-    pub fn resume_command(&self) -> Option<&str> {
-        self.session_info()
-            .and_then(|info| info.resume_command.as_deref())
     }
 
     pub fn picker_label(&self) -> String {
@@ -382,12 +376,7 @@ pub trait AgentHost: Send + Sync {
 
     /// Attaches to (or spawns/forks) a target off the UI thread.
     /// Live multiplexer hosts need no spawn step and return `Ok(None)`.
-    fn attach_agent(
-        &self,
-        _id: &str,
-        _scope: &ReviewScope,
-        _force_new_fork: bool,
-    ) -> Result<Option<AgentTarget>, String> {
+    fn attach_agent(&self, _id: &str, _scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         Ok(None)
     }
 
@@ -403,15 +392,6 @@ pub enum HeadlessPermissions {
     Auto,
     /// Restrict headless agents to read/search tools plus review replies
     ReadOnly,
-}
-
-impl HeadlessPermissions {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Auto => "auto",
-            Self::ReadOnly => "read-only",
-        }
-    }
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -843,6 +823,10 @@ pub struct AgentLink {
     target: Option<AgentTarget>,
     candidates: Vec<AgentTarget>,
     review_path: PathBuf,
+    #[expect(
+        dead_code,
+        reason = "used by headless prompt formatting in follow-up PRs"
+    )]
     headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
     selection_generation: Arc<AtomicU64>,
@@ -974,7 +958,7 @@ impl AgentLink {
             };
             match chosen {
                 Some(target) if target.is_session() => {
-                    self.begin_session_attach(target, false);
+                    self.begin_session_attach(target);
                 }
                 other => {
                     self.target = other;
@@ -1017,10 +1001,6 @@ impl AgentLink {
             .map(|target| target.status.app.as_str())
     }
 
-    pub fn headless_permissions(&self) -> HeadlessPermissions {
-        self.headless_permissions
-    }
-
     pub fn known_candidates(&self) -> &[AgentTarget] {
         &self.candidates
     }
@@ -1030,12 +1010,11 @@ impl AgentLink {
         self.searched = true;
     }
 
-    pub fn select_target(&mut self, target: Option<AgentTarget>, force_new_fork: bool) {
+    pub fn select_target(&mut self, target: Option<AgentTarget>) {
         self.user_selected = true;
-        if !force_new_fork
-            && target
-                .as_ref()
-                .is_some_and(|next| self.attached_id() == Some(next.id.as_str()))
+        if target
+            .as_ref()
+            .is_some_and(|next| self.attached_id() == Some(next.id.as_str()))
             && !self
                 .target
                 .as_ref()
@@ -1052,7 +1031,7 @@ impl AgentLink {
                         self.host.detach_agent(&prev.id);
                     }
                 }
-                self.begin_session_attach(next, force_new_fork);
+                self.begin_session_attach(next);
             }
             other => {
                 self.selection_generation.fetch_add(1, Ordering::SeqCst);
@@ -1067,10 +1046,10 @@ impl AgentLink {
 
     #[cfg(test)]
     pub fn set_target(&mut self, target: Option<AgentTarget>) {
-        self.select_target(target, false);
+        self.select_target(target);
     }
 
-    fn begin_session_attach(&mut self, mut target: AgentTarget, force_new_fork: bool) {
+    fn begin_session_attach(&mut self, mut target: AgentTarget) {
         let id = target.id.clone();
         let generation = self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1;
         target.status.state = AgentState::Starting;
@@ -1081,10 +1060,9 @@ impl AgentLink {
                 generation,
                 id,
                 scope: self.scope.clone(),
-                force_new_fork,
             });
         } else {
-            let result = self.host.attach_agent(&id, &self.scope, force_new_fork);
+            let result = self.host.attach_agent(&id, &self.scope);
             let mut unused = AgentPollUpdate::default();
             self.apply_session_attached(generation, result, &mut unused);
         }
@@ -1296,7 +1274,6 @@ enum AgentRequest {
         generation: u64,
         id: String,
         scope: ReviewScope,
-        force_new_fork: bool,
     },
     DetachActive,
 }
@@ -1379,7 +1356,6 @@ fn handle_worker_request(
             generation,
             id,
             scope,
-            force_new_fork,
         } => {
             if selection_generation.load(Ordering::SeqCst) != generation {
                 return None;
@@ -1387,7 +1363,7 @@ fn handle_worker_request(
             if let Some(prev_id) = active_session.take() {
                 host.detach_agent(&prev_id);
             }
-            let result = host.attach_agent(&id, &scope, force_new_fork);
+            let result = host.attach_agent(&id, &scope);
             if selection_generation.load(Ordering::SeqCst) != generation {
                 if let Ok(Some(stale)) = result {
                     host.detach_agent(&stale.id);

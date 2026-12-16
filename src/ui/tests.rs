@@ -3097,12 +3097,7 @@ impl AgentHost for HeadlessStubHost {
         Ok(())
     }
 
-    fn attach_agent(
-        &self,
-        _id: &str,
-        _scope: &ReviewScope,
-        _force_new_fork: bool,
-    ) -> Result<Option<AgentTarget>, String> {
+    fn attach_agent(&self, _id: &str, _scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         use crate::review::agent::{AgentTargetKind, ForkStatus, SessionTargetInfo};
 
         Ok(Some(AgentTarget {
@@ -3114,7 +3109,6 @@ impl AgentHost for HeadlessStubHost {
                 summary: "Forked".to_string(),
                 updated_at: None,
                 is_new: false,
-                resume_command: Some("pi --session s1-fork".to_string()),
                 fork_status: ForkStatus::ResumableFork,
             }),
         }))
@@ -3124,16 +3118,13 @@ impl AgentHost for HeadlessStubHost {
 fn attach_stub_headless_session(app: &mut App<'_>, root: &Path) {
     use crate::review::agent::{AgentTargetKind, SessionTargetInfo};
 
-    app.agent.select_target(
-        Some(AgentTarget {
-            id: "pi:s1".to_string(),
-            location: "Review".to_string(),
-            cwd: root.to_path_buf(),
-            status: AgentStatus::new("pi", AgentState::Idle),
-            kind: AgentTargetKind::Session(SessionTargetInfo::default()),
-        }),
-        false,
-    );
+    app.agent.select_target(Some(AgentTarget {
+        id: "pi:s1".to_string(),
+        location: "Review".to_string(),
+        cwd: root.to_path_buf(),
+        status: AgentStatus::new("pi", AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo::default()),
+    }));
     let deadline = Instant::now() + Duration::from_secs(2);
     while Instant::now() < deadline {
         app.poll_background_updates();

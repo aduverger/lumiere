@@ -7,7 +7,7 @@ use ratatui::{
     widgets::{List, ListItem, Padding, Paragraph},
 };
 
-use crate::review::agent::{AgentTarget, ForkStatus, HeadlessPermissions};
+use crate::review::agent::{AgentTarget, ForkStatus};
 use crate::search::fuzzy_filter_multi;
 use crate::ui::text::{erase_word_backward, str_width, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
@@ -19,7 +19,7 @@ use crate::ui::views::modal::{
 const MODAL_MAX_WIDTH: u16 = 88;
 const MAX_VISIBLE_ROWS: usize = 12;
 const LIVE_CHROME_ROWS: u16 = 4;
-const SESSIONS_CHROME_ROWS: u16 = 7;
+const SESSIONS_CHROME_ROWS: u16 = 6;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentPickerTab {
@@ -54,22 +54,13 @@ pub struct AgentPickerState {
     session_selected: usize,
     attached_id: Option<String>,
     attached_is_session: bool,
-    attached_resume_command: Option<String>,
-    permissions: HeadlessPermissions,
 }
 
 impl AgentPickerState {
-    pub fn new(
-        candidates: &[AgentTarget],
-        attached: Option<&AgentTarget>,
-        permissions: HeadlessPermissions,
-    ) -> Self {
+    pub fn new(candidates: &[AgentTarget], attached: Option<&AgentTarget>) -> Self {
         let (live_targets, session_targets) = partition_targets(candidates);
         let attached_id = attached.map(|target| target.id.clone());
         let attached_is_session = attached.is_some_and(AgentTarget::is_session);
-        let attached_resume_command = attached
-            .and_then(AgentTarget::resume_command)
-            .map(ToString::to_string);
 
         let active_tab =
             if attached_is_session || (live_targets.is_empty() && !session_targets.is_empty()) {
@@ -93,8 +84,6 @@ impl AgentPickerState {
             session_selected: 0,
             attached_id,
             attached_is_session,
-            attached_resume_command,
-            permissions,
         };
         state.rebuild_filtered_rows(None);
         if attached_is_session {
@@ -135,9 +124,6 @@ impl AgentPickerState {
         self.session_targets = session_targets;
         self.attached_id = attached.map(|target| target.id.clone());
         self.attached_is_session = attached.is_some_and(AgentTarget::is_session);
-        self.attached_resume_command = attached
-            .and_then(AgentTarget::resume_command)
-            .map(ToString::to_string);
 
         self.live_selected = match highlighted_live_id.as_deref() {
             Some(id) => self
@@ -286,10 +272,7 @@ impl AgentPickerState {
                     .live_selected
                     .checked_sub(1)
                     .and_then(|idx| self.live_targets.get(idx).cloned());
-                Some(ModalResult::AgentSelect {
-                    target,
-                    force_new_fork: false,
-                })
+                Some(ModalResult::AgentSelect { target })
             }
             _ => None,
         }
@@ -299,19 +282,6 @@ impl AgentPickerState {
         edit(&mut self.query);
         self.session_selected = 0;
         self.rebuild_filtered_rows(None);
-    }
-
-    fn selected_session_target(&self) -> Option<&AgentTarget> {
-        match self.filtered_rows.get(self.session_selected)? {
-            SessionRow::Detach => None,
-            SessionRow::Session(idx) => self.session_targets.get(*idx),
-        }
-    }
-
-    fn active_resume_command(&self) -> Option<&str> {
-        self.selected_session_target()
-            .and_then(AgentTarget::resume_command)
-            .or(self.attached_resume_command.as_deref())
     }
 
     fn handle_sessions_input(
@@ -334,28 +304,10 @@ impl AgentPickerState {
                 }
                 None
             }
-            KeyCode::Char('f') if ctrl => {
-                let target = self.selected_session_target().cloned()?;
-                let force_new_fork = !target.session_info().is_some_and(|info| info.is_new);
-                Some(ModalResult::AgentSelect {
-                    target: Some(target),
-                    force_new_fork,
-                })
-            }
-            KeyCode::Char('y') if ctrl => {
-                self.active_resume_command()
-                    .map(|command| ModalResult::CopyResumeCommand {
-                        command: command.to_string(),
-                    })
-            }
             KeyCode::Enter => match self.filtered_rows.get(self.session_selected)? {
-                SessionRow::Detach => Some(ModalResult::AgentSelect {
-                    target: None,
-                    force_new_fork: false,
-                }),
+                SessionRow::Detach => Some(ModalResult::AgentSelect { target: None }),
                 SessionRow::Session(idx) => Some(ModalResult::AgentSelect {
                     target: self.session_targets.get(*idx).cloned(),
-                    force_new_fork: false,
                 }),
             },
             KeyCode::Backspace if alt => {
@@ -424,7 +376,11 @@ impl AgentPickerState {
         let scroll_offset = self
             .live_selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = area.width as usize;
+        let row_width = if total_rows > visible_count {
+            area.width.saturating_sub(2) as usize
+        } else {
+            area.width as usize
+        };
 
         let items: Vec<ListItem> = (0..total_rows)
             .skip(scroll_offset)
@@ -453,7 +409,6 @@ impl AgentPickerState {
                 Constraint::Length(1),
                 Constraint::Length(1),
                 Constraint::Min(1),
-                Constraint::Length(1),
             ])
             .split(area);
 
@@ -471,7 +426,6 @@ impl AgentPickerState {
         );
 
         self.render_sessions_list(frame, chunks[2], t);
-        self.render_sessions_footer(frame, chunks[3], t);
     }
 
     fn render_sessions_list(&self, frame: &mut Frame, list_area: Rect, t: &Theme) {
@@ -495,7 +449,11 @@ impl AgentPickerState {
         let scroll_offset = self
             .session_selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = list_area.width as usize;
+        let row_width = if self.filtered_rows.len() > visible_count {
+            list_area.width.saturating_sub(2) as usize
+        } else {
+            list_area.width as usize
+        };
         let now = current_unix_seconds();
 
         let items: Vec<ListItem> = self
@@ -538,27 +496,6 @@ impl AgentPickerState {
                 render_session_row(target, is_active, is_selected, row_width, now, t)
             }
         }
-    }
-
-    fn render_sessions_footer(&self, frame: &mut Frame, area: Rect, t: &Theme) {
-        let mode_label = format!("mode: {}", self.permissions.as_str());
-        let hints = if self.active_resume_command().is_some() {
-            "enter attach · ctrl+f fresh fork · ctrl+y copy resume"
-        } else {
-            "enter attach · ctrl+f fresh fork · tab switch"
-        };
-        let width = area.width as usize;
-        let mode_w = str_width(&mode_label);
-        let hints_budget = width.saturating_sub(mode_w + 2);
-        let hints_text = truncate_with_ellipsis(hints, hints_budget);
-        let pad = width.saturating_sub(mode_w + str_width(&hints_text));
-        let muted = Style::default().fg(t.ui.text_muted);
-        let line = Line::from(vec![
-            Span::styled(mode_label, Style::default().fg(t.ui.text_secondary)),
-            Span::raw(" ".repeat(pad)),
-            Span::styled(hints_text, muted),
-        ]);
-        frame.render_widget(Paragraph::new(line), area);
     }
 }
 

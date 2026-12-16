@@ -18,7 +18,7 @@ use ratatui::{
 };
 
 use crate::diff::{DiffSide, FileDiff, FileStatus};
-use crate::review::agent::{AgentTarget, HeadlessPermissions};
+use crate::review::agent::AgentTarget;
 use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
@@ -151,10 +151,6 @@ pub enum ModalResult {
     },
     AgentSelect {
         target: Option<AgentTarget>,
-        force_new_fork: bool,
-    },
-    CopyResumeCommand {
-        command: String,
     },
 }
 
@@ -262,9 +258,8 @@ pub(super) fn render_vertical_scrollbar(
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
-        .track_symbol(Some("│"))
-        .track_style(Style::default().fg(t.ui.border))
-        .thumb_symbol("█")
+        .track_symbol(None)
+        .thumb_symbol("┃")
         .thumb_style(Style::default().fg(t.ui.text_muted));
     let mut state = ScrollbarState::new(content_len.saturating_sub(visible_len)).position(position);
     frame.render_stateful_widget(scrollbar, area, &mut state);
@@ -430,17 +425,9 @@ impl Modal {
         }
     }
 
-    pub fn agent_picker(
-        candidates: &[AgentTarget],
-        attached: Option<&AgentTarget>,
-        permissions: HeadlessPermissions,
-    ) -> Self {
+    pub fn agent_picker(candidates: &[AgentTarget], attached: Option<&AgentTarget>) -> Self {
         Self {
-            content: ModalContent::AgentPicker(AgentPickerState::new(
-                candidates,
-                attached,
-                permissions,
-            )),
+            content: ModalContent::AgentPicker(AgentPickerState::new(candidates, attached)),
         }
     }
 

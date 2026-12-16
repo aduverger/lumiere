@@ -933,8 +933,7 @@ fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
     use std::path::PathBuf;
 
     use crate::review::agent::{
-        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, HeadlessPermissions,
-        SessionTargetInfo,
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
     };
     use crate::ui::views::modal::agent::AgentPickerTab;
 
@@ -953,7 +952,6 @@ fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
             summary: "Refactor query planner".to_string(),
             updated_at: Some(1_700_000_000),
             is_new: false,
-            resume_command: Some("pi --session s1-fork".to_string()),
             fork_status: ForkStatus::ResumableFork,
         }),
     };
@@ -966,20 +964,18 @@ fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
             summary: "Fix auth redirect".to_string(),
             updated_at: Some(1_700_000_100),
             is_new: false,
-            resume_command: None,
             fork_status: ForkStatus::ParentUpdated,
         }),
     };
 
     // Opens on Live tab when a live agent exists and no session is attached.
-    let mut modal =
-        Modal::agent_picker(&[live, s1.clone(), s2], None, HeadlessPermissions::ReadOnly);
+    let mut modal = Modal::agent_picker(&[live, s1.clone(), s2], None);
     assert!(matches!(
         modal.content,
         ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Live
     ));
 
-    // Switch to Sessions tab and verify rendered badges & permission mode.
+    // Switch to Sessions tab and verify rendered badges without a footer bar.
     modal.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 24, &[]);
     assert!(matches!(
         modal.content,
@@ -991,7 +987,8 @@ fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
     assert!(rendered.contains("Refactor query planner"));
     assert!(rendered.contains("fork"));
     assert!(rendered.contains("updated"));
-    assert!(rendered.contains("mode: read-only"));
+    assert!(!rendered.contains("mode:"));
+    assert!(!rendered.contains("fresh fork"));
 
     // Typing `q` filters the Sessions tab rather than dismissing it.
     assert!(modal
@@ -1002,31 +999,14 @@ fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
         )
         .is_none());
 
-    // Ctrl+F requests a forced fresh fork on the filtered match (`pi:s1`).
+    // Enter selects the filtered session (`pi:s1`).
     assert!(matches!(
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        ),
-        Some(ModalResult::AgentSelect {
-            target: Some(ref target),
-            force_new_fork: true,
-        }) if target.id == "pi:s1"
-    ));
-
-    // Ctrl+Y copies the resume command.
-    assert!(matches!(
-        modal.handle_input(
-            KeyEvent::new(KeyCode::Char('y'), KeyModifiers::CONTROL),
-            24,
-            &[],
-        ),
-        Some(ModalResult::CopyResumeCommand { ref command }) if command == "pi --session s1-fork"
+        modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
+        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "pi:s1"
     ));
 
     // Opens directly on Sessions tab when no live agents exist.
-    let sessions_only = Modal::agent_picker(&[s1], None, HeadlessPermissions::Auto);
+    let sessions_only = Modal::agent_picker(&[s1], None);
     assert!(matches!(
         sessions_only.content,
         ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions

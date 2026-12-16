@@ -200,21 +200,9 @@ impl App<'_> {
                 let result = self.apply_commit_selection(index);
                 self.finish_compare_modal_action(result, term_size);
             }
-            ModalResult::AgentSelect {
-                target,
-                force_new_fork,
-            } => {
+            ModalResult::AgentSelect { target } => {
                 self.active_modal = None;
-                self.agent.select_target(target, force_new_fork);
-            }
-            ModalResult::CopyResumeCommand { command } => {
-                self.active_modal = None;
-                let notice =
-                    match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(&command)) {
-                        Ok(()) => format!("copied: {command}"),
-                        Err(_) => format!("resume: {command}"),
-                    };
-                self.set_notice(notice);
+                self.agent.select_target(target);
             }
             ModalResult::Dismissed => {
                 dismiss_modal(&self.state, &mut self.active_modal);

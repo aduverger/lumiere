@@ -430,7 +430,11 @@ impl CompareModalState {
         let scroll_offset = self
             .compare_selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = list_area.width as usize;
+        let row_width = if self.filtered_rows.len() > visible_count {
+            list_area.width.saturating_sub(2) as usize
+        } else {
+            list_area.width as usize
+        };
 
         let items: Vec<ListItem> = self
             .filtered_rows
@@ -517,7 +521,11 @@ impl CompareModalState {
         let scroll_offset = self
             .commit_selected
             .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = body_area.width as usize;
+        let row_width = if total_rows > visible_count {
+            body_area.width.saturating_sub(2) as usize
+        } else {
+            body_area.width as usize
+        };
 
         let commit_count = self.commits.iter().filter(|e| !e.is_working_tree()).count();
         let has_wt = self.commits.iter().any(StackedEntry::is_working_tree);

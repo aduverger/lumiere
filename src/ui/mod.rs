@@ -302,11 +302,7 @@ pub(crate) fn inline_editor_for<'a>(
 }
 
 pub(crate) fn agent_picker(agent: &AgentLink) -> Modal {
-    Modal::agent_picker(
-        agent.known_candidates(),
-        agent.attached_target(),
-        agent.headless_permissions(),
-    )
+    Modal::agent_picker(agent.known_candidates(), agent.attached_target())
 }
 
 pub(crate) fn close_deleted_thread_modal(

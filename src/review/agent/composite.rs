@@ -152,12 +152,7 @@ impl AgentHost for CompositeHost {
         host.send_message(inner, message)
     }
 
-    fn attach_agent(
-        &self,
-        id: &str,
-        scope: &ReviewScope,
-        force_new_fork: bool,
-    ) -> Result<Option<AgentTarget>, String> {
+    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         let Some((prefix, inner)) = id.split_once(':') else {
             return Err(format!("invalid agent target id: {id}"));
         };
@@ -165,14 +160,14 @@ impl AgentHost for CompositeHost {
             self.detach_active_headless();
             return self
                 .live
-                .attach_agent(inner, scope, force_new_fork)
+                .attach_agent(inner, scope)
                 .map(|opt| opt.map(|target| Self::prefix_target(LIVE_PREFIX, target)));
         }
         let Some((slot_idx, host)) = self.find_headless_slot(prefix) else {
             return Err(format!("unknown agent host: {prefix}"));
         };
         self.detach_active_headless();
-        let attached = host.attach_agent(inner, scope, force_new_fork)?;
+        let attached = host.attach_agent(inner, scope)?;
         if let Some(target) = attached {
             let active_inner = target.id.clone();
             *self
