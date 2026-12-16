@@ -347,6 +347,7 @@ impl CodexAppServerHost {
     fn scan_sessions(
         &self,
         scope: Option<&ReviewScope>,
+        id_hint: Option<&str>,
     ) -> Vec<(Option<ScopeMatch>, CodexSessionMeta)> {
         let Some(codex_home) = self.effective_codex_home() else {
             return Vec::new();
@@ -358,7 +359,7 @@ impl CodexAppServerHost {
         let mut sessions = Vec::new();
         let mut seen_ids = HashSet::new();
         for path in files {
-            let Some((tier, meta)) = parse_codex_session_file(&path, &names, scope) else {
+            let Some((tier, meta)) = parse_codex_session_file(&path, &names, scope, id_hint) else {
                 continue;
             };
             if seen_ids.insert(meta.id.clone()) {
@@ -369,7 +370,7 @@ impl CodexAppServerHost {
     }
 
     fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<(ScopeMatch, CodexSessionMeta)> {
-        self.scan_sessions(Some(scope))
+        self.scan_sessions(Some(scope), None)
             .into_iter()
             .filter_map(|(tier, meta)| Some((tier?, meta)))
             .collect()
@@ -382,11 +383,11 @@ impl CodexAppServerHost {
                 .effective_codex_home()
                 .map(|home| load_session_index_names(&home.join("session_index.jsonl")))
                 .unwrap_or_default();
-            return parse_codex_session_file(hint_path, &names, None).map(|(_, meta)| meta);
+            return parse_codex_session_file(hint_path, &names, None, None).map(|(_, meta)| meta);
         }
 
         let sessions: Vec<CodexSessionMeta> = self
-            .scan_sessions(None)
+            .scan_sessions(None, Some(hint))
             .into_iter()
             .map(|(_, meta)| meta)
             .collect();
@@ -1401,6 +1402,7 @@ fn parse_codex_session_file(
     path: &Path,
     index_names: &HashMap<String, String>,
     scope: Option<&ReviewScope>,
+    id_hint: Option<&str>,
 ) -> Option<(Option<ScopeMatch>, CodexSessionMeta)> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
@@ -1443,6 +1445,13 @@ fn parse_codex_session_file(
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())?
                     .to_string();
+                if let Some(hint) = id_hint {
+                    let matches_hint =
+                        parsed_id == hint || (hint.len() >= 6 && parsed_id.starts_with(hint));
+                    if !matches_hint {
+                        return None;
+                    }
+                }
                 let parsed_cwd = meta
                     .get("cwd")
                     .and_then(Value::as_str)
@@ -1520,8 +1529,40 @@ fn is_allowed_codex_command_argv(argv: &[String], lumiere_exe: Option<&Path>) ->
 }
 
 fn is_posix_shell_binary(arg0: &str) -> bool {
-    let base = arg0.rsplit('/').next().unwrap_or(arg0);
-    matches!(base, "sh" | "bash" | "zsh" | "dash")
+    if !arg0.contains('/') {
+        return matches!(arg0, "sh" | "bash" | "zsh" | "dash");
+    }
+    let path = Path::new(arg0);
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return false;
+    }
+    if path.parent().is_some_and(|dir| {
+        matches!(
+            dir.to_str(),
+            Some(
+                "/bin"
+                    | "/usr/bin"
+                    | "/usr/local/bin"
+                    | "/opt/homebrew/bin"
+                    | "/run/current-system/sw/bin"
+            )
+        )
+    }) {
+        return true;
+    }
+    let Some(resolved) = find_binary_on_path(base) else {
+        return false;
+    };
+    matches!(
+        (path.canonicalize(), resolved.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
 }
 
 fn is_subagent_session_meta(meta: &Value) -> bool {

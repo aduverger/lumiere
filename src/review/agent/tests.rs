@@ -2920,6 +2920,10 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
             "threadId": thread_id, "turnId": turn_id, "itemId": "i2d", "startedAtMs": 2,
             "command": "/bin/bash -lc \"sh -c 'lumiere thread reply t1 --body ok'\"",
         })
+        r_cmd_shell_rel_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2e", "startedAtMs": 2,
+            "command": "./sh -c \"lumiere thread reply t1 --body 'ok'\"",
+        })
         r_v1_ok = server_call("execCommandApproval", {
             "conversationId": thread_id, "callId": "c1", "cwd": "/repo", "parsedCmd": [],
             "command": ["lumiere", "thread", "show", "t1", "--repo", "/repo"],
@@ -2935,6 +2939,10 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
         r_v1_shell_bad = server_call("execCommandApproval", {
             "conversationId": thread_id, "callId": "c2b", "cwd": "/repo", "parsedCmd": [],
             "command": ["/bin/bash", "-lc", "lumiere thread reply t1 --body 'ok' && id"],
+        })
+        r_v1_shell_tmp_bad = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c2c", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/tmp/bash", "-lc", "lumiere thread reply t1 --body 'ok'"],
         })
         r_file = server_call("item/fileChange/requestApproval", {
             "threadId": thread_id, "turnId": turn_id, "itemId": "i3",
@@ -2955,10 +2963,12 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
                 "cmd_shell_inner_bad": r_cmd_shell_inner_bad,
                 "cmd_shell_outer_bad": r_cmd_shell_outer_bad,
                 "cmd_shell_nested_bad": r_cmd_shell_nested_bad,
+                "cmd_shell_rel_bad": r_cmd_shell_rel_bad,
                 "v1_ok": r_v1_ok,
                 "v1_shell_ok": r_v1_shell_ok,
                 "v1_bad": r_v1_bad,
                 "v1_shell_bad": r_v1_shell_bad,
+                "v1_shell_tmp_bad": r_v1_shell_tmp_bad,
                 "file": r_file,
                 "patch": r_patch,
                 "perm": r_perm,
@@ -3223,10 +3233,12 @@ fn test_codex_app_server_readonly_approvals_and_startup_crash() {
         perms["cmd_shell_nested_bad"]["result"]["decision"],
         "decline"
     );
+    assert_eq!(perms["cmd_shell_rel_bad"]["result"]["decision"], "decline");
     assert_eq!(perms["v1_ok"]["result"]["decision"], "approved");
     assert_eq!(perms["v1_shell_ok"]["result"]["decision"], "approved");
     assert_eq!(perms["v1_bad"]["result"]["decision"], "denied");
     assert_eq!(perms["v1_shell_bad"]["result"]["decision"], "denied");
+    assert_eq!(perms["v1_shell_tmp_bad"]["result"]["decision"], "denied");
     assert_eq!(perms["file"]["result"]["decision"], "decline");
     assert_eq!(perms["patch"]["result"]["decision"], "denied");
     assert_eq!(
