@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
-use crate::review::agent::AgentHostKind;
+use crate::review::agent::{AgentHostKind, HeadlessPermissions};
 use crate::vcs::{CommitReference, VcsKind};
 
 /// How much of each changed file the diff shows.
@@ -90,10 +90,14 @@ pub enum Commands {
         #[arg(value_enum, long = "agent-host")]
         agent_host: Option<AgentHostKind>,
 
-        /// Target pane or terminal ID of the coding agent that answers review comments
-        /// (default: the latest active agent at this repository or folder)
+        /// Target pane, terminal ID, or headless session (`<harness>:<id|new>`) of the coding
+        /// agent that answers review comments (default: latest active live agent for this repo)
         #[arg(long = "agent-target", value_name = "TARGET")]
         agent_target: Option<String>,
+
+        /// Tool permission policy for forked headless agent sessions [default: auto]
+        #[arg(value_enum, long = "headless-permissions")]
+        headless_permissions: Option<HeadlessPermissions>,
     },
     /// Read and answer the review threads written in `lumiere diff`
     Thread {
@@ -338,10 +342,34 @@ mod tests {
             Some(AgentHostKind::Iterm2)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "headless"]),
+            Some(AgentHostKind::Headless)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "none"]),
             Some(AgentHostKind::None)
         );
         assert!(Cli::try_parse_from(["lumiere", "diff", "--agent-host", "unknown"]).is_err());
+
+        let perms_of = |args: &[&str]| match Cli::try_parse_from(args).unwrap().command {
+            Commands::Diff {
+                headless_permissions,
+                ..
+            } => headless_permissions,
+            _ => panic!("expected diff command"),
+        };
+        assert_eq!(perms_of(&["lumiere", "diff"]), None);
+        assert_eq!(
+            perms_of(&["lumiere", "diff", "--headless-permissions", "auto"]),
+            Some(HeadlessPermissions::Auto)
+        );
+        assert_eq!(
+            perms_of(&["lumiere", "diff", "--headless-permissions", "read-only"]),
+            Some(HeadlessPermissions::ReadOnly)
+        );
+        assert!(
+            Cli::try_parse_from(["lumiere", "diff", "--headless-permissions", "invalid"]).is_err()
+        );
     }
 
     #[test]

@@ -379,15 +379,7 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
                 session.session_active,
             );
             let location = location_for(&session);
-            ranked.push((
-                rank,
-                AgentTarget {
-                    id: session.id,
-                    location,
-                    cwd,
-                    status,
-                },
-            ));
+            ranked.push((rank, AgentTarget::live(session.id, location, cwd, status)));
         }
 
         rank_targets(ranked)
@@ -414,12 +406,7 @@ impl<T: Iterm2Transport> AgentHost for Iterm2Host<T> {
                 .unwrap_or_default()
         };
         let location = location_for(&session);
-        Some(AgentTarget {
-            id: session.id,
-            location,
-            cwd,
-            status,
-        })
+        Some(AgentTarget::live(session.id, location, cwd, status))
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {

@@ -1,3 +1,4 @@
+pub mod agent;
 pub mod compare;
 mod global_search;
 #[cfg(test)]
@@ -17,6 +18,7 @@ use ratatui::{
 };
 
 use crate::diff::{DiffSide, FileDiff, FileStatus};
+use crate::review::agent::AgentTarget;
 use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
@@ -25,21 +27,29 @@ use crate::ui::text::erase_word_backward;
 use crate::ui::theme::{self, Theme};
 use crate::ui::UiSettings;
 
+pub use agent::AgentPickerState;
 pub use compare::{CompareModalInput, CompareModalState};
 pub use global_search::GlobalSearchModalState;
 pub use thread::ThreadViewState;
 pub use threads_list::{ordered_threads_for_tab, ThreadsListState, ThreadsTab};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuitPickerMode {
+    SendToAgent,
+    ExportStdout,
+    KeepOnly,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
     Repository,
-    Agent,
-    Quit,
+    Quit(QuitPickerMode),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConfirmAction {
     ExportQueuedOnExit,
+    QuitWhileHeadlessWorking,
 }
 
 #[derive(Clone)]
@@ -82,6 +92,7 @@ pub enum ModalContent {
     Annotations(ThreadsListState),
     ThreadView(ThreadViewState),
     Compare(CompareModalState),
+    AgentPicker(AgentPickerState),
     GlobalSearch {
         title: String,
         state: Box<GlobalSearchModalState>,
@@ -137,6 +148,9 @@ pub enum ModalResult {
     },
     CompareCommit {
         index: Option<usize>,
+    },
+    AgentSelect {
+        target: Option<AgentTarget>,
     },
 }
 
@@ -244,9 +258,8 @@ pub(super) fn render_vertical_scrollbar(
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None)
-        .track_symbol(Some("│"))
-        .track_style(Style::default().fg(t.ui.border))
-        .thumb_symbol("█")
+        .track_symbol(None)
+        .thumb_symbol("┃")
         .thumb_style(Style::default().fg(t.ui.text_muted));
     let mut state = ScrollbarState::new(content_len.saturating_sub(visible_len)).position(position);
     frame.render_stateful_widget(scrollbar, area, &mut state);
@@ -412,6 +425,25 @@ impl Modal {
         }
     }
 
+    pub fn agent_picker(candidates: &[AgentTarget], attached: Option<&AgentTarget>) -> Self {
+        Self {
+            content: ModalContent::AgentPicker(AgentPickerState::new(candidates, attached)),
+        }
+    }
+
+    pub fn update_agent_picker(
+        &mut self,
+        candidates: &[AgentTarget],
+        attached: Option<&AgentTarget>,
+    ) -> bool {
+        if let ModalContent::AgentPicker(state) = &mut self.content {
+            state.update_candidates(candidates, attached);
+            true
+        } else {
+            false
+        }
+    }
+
     pub fn set_compare_error(&mut self, error: String) {
         if let ModalContent::Compare(state) = &mut self.content {
             state.set_error(error);
@@ -506,6 +538,7 @@ impl Modal {
                 (width, height)
             }
             ModalContent::Compare(state) => state.modal_dimensions(area),
+            ModalContent::AgentPicker(state) => state.modal_dimensions(area),
             ModalContent::GlobalSearch { .. } => (area.width, area.height),
         }
     }
@@ -585,6 +618,7 @@ impl Modal {
                 }
             }
             ModalContent::Compare(state) => state.render(frame, modal_area),
+            ModalContent::AgentPicker(state) => state.render(frame, modal_area),
             ModalContent::GlobalSearch { .. } => {}
         }
     }
@@ -623,6 +657,7 @@ impl Modal {
             ModalContent::Annotations(list) => list.handle_mouse(mouse),
             ModalContent::ThreadView(view) => view.handle_mouse(mouse),
             ModalContent::Compare(state) => state.handle_mouse(mouse),
+            ModalContent::AgentPicker(state) => state.handle_mouse(mouse),
             ModalContent::GlobalSearch { state, .. } => {
                 state.handle_mouse(mouse, terminal_width, terminal_height)
             }
@@ -641,6 +676,7 @@ impl Modal {
             ModalContent::FilePicker { .. }
                 | ModalContent::GlobalSearch { .. }
                 | ModalContent::Compare(_)
+                | ModalContent::AgentPicker(_)
         ) && (key.code == KeyCode::Esc
             || key.code == KeyCode::Char('q')
             || (key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)))
@@ -677,6 +713,7 @@ impl Modal {
             ModalContent::Annotations(list) => list.handle_input(key, threads),
             ModalContent::ThreadView(view) => view.handle_input(key),
             ModalContent::Compare(state) => state.handle_input(key),
+            ModalContent::AgentPicker(state) => state.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => state.handle_input(key, terminal_height),
         }
     }

@@ -226,12 +226,7 @@ fn to_target(surface: CmuxSurface, snapshot: &ProcessSnapshot) -> Option<AgentTa
     let status = running_agent(&surface, snapshot)?;
     let id = surface.canonical_id().to_string();
     let location = location_for(&surface);
-    Some(AgentTarget {
-        id,
-        location,
-        cwd: surface.cwd,
-        status,
-    })
+    Some(AgentTarget::live(id, location, surface.cwd, status))
 }
 
 pub(super) struct CmuxHost<T = CmuxCli> {

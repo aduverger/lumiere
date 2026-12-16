@@ -75,7 +75,7 @@ fn test_the_help_shows_its_longest_row_in_full_when_the_terminal_has_room() {
 )]
 fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
     let mut select = Modal::select(
-        PickerKind::Agent,
+        PickerKind::Repository,
         "Pick",
         vec!["a".into(), "b".into(), "c".into()],
         0,
@@ -101,7 +101,7 @@ fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
     assert!(matches!(
         select.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
         Some(ModalResult::Selected {
-            kind: PickerKind::Agent,
+            kind: PickerKind::Repository,
             index: 0,
         })
     ));
@@ -925,5 +925,90 @@ fn test_compare_modal_query_deletion_resets_selection_to_top() {
         Some(ModalResult::CompareSelect {
             reference: Some(CommitReference::MergeBaseToWorkingTree { ref from })
         }) if from.as_deref() == Some("feat/alpha")
+    ));
+}
+
+#[test]
+fn test_agent_picker_tabs_filter_fork_and_resume_copy() {
+    use std::path::PathBuf;
+
+    use crate::review::agent::{
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
+    };
+    use crate::ui::views::modal::agent::AgentPickerTab;
+
+    let live = AgentTarget::live(
+        "live:p1".to_string(),
+        "main".to_string(),
+        PathBuf::from("/work"),
+        AgentStatus::new("pi", AgentState::Idle),
+    );
+    let s1 = AgentTarget {
+        id: "pi:s1".to_string(),
+        location: "Refactor query planner".to_string(),
+        cwd: PathBuf::from("/work"),
+        status: AgentStatus::new("pi", AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: "Refactor query planner".to_string(),
+            updated_at: Some(1_700_000_000),
+            is_new: false,
+            fork_status: ForkStatus::ResumableFork,
+        }),
+    };
+    let s2 = AgentTarget {
+        id: "claude:c1".to_string(),
+        location: "Fix auth redirect".to_string(),
+        cwd: PathBuf::from("/work"),
+        status: AgentStatus::new("claude", AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: "Fix auth redirect".to_string(),
+            updated_at: Some(1_700_000_100),
+            is_new: false,
+            fork_status: ForkStatus::ParentUpdated,
+        }),
+    };
+
+    // Opens on Live tab when a live agent exists and no session is attached.
+    let mut modal = Modal::agent_picker(&[live, s1.clone(), s2], None);
+    assert!(matches!(
+        modal.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Live
+    ));
+
+    // Switch to Sessions tab and verify rendered badges without a footer bar.
+    modal.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 24, &[]);
+    assert!(matches!(
+        modal.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions
+    ));
+    let rendered = drawn_with_editor(&mut modal, &[], None, 92, 18);
+    assert!(rendered.contains("Live (1)"));
+    assert!(rendered.contains("Sessions (2)"));
+    assert!(rendered.contains("Refactor query planner"));
+    assert!(rendered.contains("fork"));
+    assert!(rendered.contains("updated"));
+    assert!(!rendered.contains("mode:"));
+    assert!(!rendered.contains("fresh fork"));
+
+    // Typing `q` filters the Sessions tab rather than dismissing it.
+    assert!(modal
+        .handle_input(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::NONE),
+            24,
+            &[]
+        )
+        .is_none());
+
+    // Enter selects the filtered session (`pi:s1`).
+    assert!(matches!(
+        modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
+        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "pi:s1"
+    ));
+
+    // Opens directly on Sessions tab when no live agents exist.
+    let sessions_only = Modal::agent_picker(&[s1], None);
+    assert!(matches!(
+        sessions_only.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions
     ));
 }

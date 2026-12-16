@@ -165,12 +165,7 @@ fn to_target(pane: TmuxPane, snapshot: &ProcessSnapshot) -> Option<AgentTarget> 
     } else {
         pane.location
     };
-    Some(AgentTarget {
-        id: pane.pane_id,
-        location,
-        cwd: pane.cwd,
-        status,
-    })
+    Some(AgentTarget::live(pane.pane_id, location, pane.cwd, status))
 }
 
 pub(super) struct TmuxHost<T = TmuxCli> {

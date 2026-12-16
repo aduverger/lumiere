@@ -256,12 +256,12 @@ fn location_for(window: &KittyWindow) -> String {
 fn to_target(window: &KittyWindow, cwd: PathBuf) -> Option<AgentTarget> {
     let status = running_agent(window)?;
     let location = location_for(window);
-    Some(AgentTarget {
-        id: window.id.to_string(),
+    Some(AgentTarget::live(
+        window.id.to_string(),
         location,
         cwd,
         status,
-    })
+    ))
 }
 
 pub(super) struct KittyHost<T = KittyCli> {

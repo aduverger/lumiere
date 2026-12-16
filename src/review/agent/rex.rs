@@ -189,12 +189,12 @@ fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget
     let (updated_at, status) = running_agent(&pane)?;
     Some((
         updated_at,
-        AgentTarget {
-            id: SessionScope::Named(session.id.clone()).encode(&pane.block),
-            location: session.label.clone(),
-            cwd: pane.cwd,
+        AgentTarget::live(
+            SessionScope::Named(session.id.clone()).encode(&pane.block),
+            session.label.clone(),
+            pane.cwd,
             status,
-        },
+        ),
     ))
 }
 

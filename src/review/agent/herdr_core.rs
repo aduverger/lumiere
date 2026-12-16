@@ -150,12 +150,12 @@ fn to_target(terminal: HcTerminal) -> Option<AgentTarget> {
     } else {
         terminal.name
     };
-    Some(AgentTarget {
-        id: terminal.address,
+    Some(AgentTarget::live(
+        terminal.address,
         location,
-        cwd: terminal.cwd,
+        terminal.cwd,
         status,
-    })
+    ))
 }
 
 pub(super) struct HerdrCoreHost<T = HcCli> {

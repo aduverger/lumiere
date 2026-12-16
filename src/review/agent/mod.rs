@@ -2,6 +2,7 @@
 //! discovery/polling, and safe message delivery behind the `AgentLink` facade.
 
 mod cmux;
+mod composite;
 mod herdr;
 mod herdr_core;
 mod iterm2;
@@ -14,6 +15,7 @@ mod zellij;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
@@ -34,6 +36,7 @@ const PROGRAM_NAME: &str = "lumiere";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum AgentState {
+    Starting,
     Idle,
     Working,
     Blocked,
@@ -49,6 +52,7 @@ impl AgentState {
         let normalized = raw.trim().to_ascii_lowercase();
         match normalized.as_str() {
             "" | "unknown" => Self::Unknown,
+            "starting" => Self::Starting,
             "idle" => Self::Idle,
             "working" => Self::Working,
             "blocked" => Self::Blocked,
@@ -60,6 +64,7 @@ impl AgentState {
 
     pub fn as_str(&self) -> &str {
         match self {
+            Self::Starting => "starting",
             Self::Idle => "idle",
             Self::Working => "working",
             Self::Blocked => "blocked",
@@ -79,7 +84,7 @@ impl AgentState {
             Self::Blocked => 4,
             Self::Error => 3,
             Self::Done => 2,
-            Self::Working => 1,
+            Self::Starting | Self::Working => 1,
             Self::Idle | Self::Other(_) | Self::Unknown => 0,
         }
     }
@@ -157,6 +162,45 @@ pub(super) fn rank_targets<K: Ord>(
     ranked.into_iter().map(|(_, target)| target).collect()
 }
 
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "variants are constructed by concrete headless hosts in follow-up PRs"
+    )
+)]
+pub enum ForkStatus {
+    #[default]
+    None,
+    /// A Lumiere-owned review fork exists and the parent has not changed since.
+    ResumableFork,
+    /// The parent session moved ahead since Lumiere's last fork; attaching creates a fresh fork.
+    ParentUpdated,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SessionTargetInfo {
+    pub summary: String,
+    pub updated_at: Option<u64>,
+    pub is_new: bool,
+    pub fork_status: ForkStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "Session variant is constructed by concrete headless hosts in follow-up PRs"
+    )
+)]
+pub enum AgentTargetKind {
+    #[default]
+    Live,
+    Session(SessionTargetInfo),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentTarget {
     /// Opaque host-owned identifier (for example, an encoded session+block in Rex).
@@ -165,9 +209,35 @@ pub struct AgentTarget {
     pub location: String,
     pub cwd: PathBuf,
     pub status: AgentStatus,
+    pub kind: AgentTargetKind,
 }
 
 impl AgentTarget {
+    pub fn live(id: String, location: String, cwd: PathBuf, status: AgentStatus) -> Self {
+        Self {
+            id,
+            location,
+            cwd,
+            status,
+            kind: AgentTargetKind::Live,
+        }
+    }
+
+    pub fn is_live(&self) -> bool {
+        matches!(self.kind, AgentTargetKind::Live)
+    }
+
+    pub fn is_session(&self) -> bool {
+        matches!(self.kind, AgentTargetKind::Session(_))
+    }
+
+    pub fn session_info(&self) -> Option<&SessionTargetInfo> {
+        match &self.kind {
+            AgentTargetKind::Session(info) => Some(info),
+            AgentTargetKind::Live => None,
+        }
+    }
+
     pub fn picker_label(&self) -> String {
         let cwd = self.cwd.display().to_string();
         let state = self.status.state.as_str();
@@ -303,6 +373,25 @@ pub trait AgentHost: Send + Sync {
 
     /// Delivers a sanitized review prompt into the target and submits it.
     fn send_message(&self, id: &str, message: &str) -> Result<(), String>;
+
+    /// Attaches to (or spawns/forks) a target off the UI thread.
+    /// Live multiplexer hosts need no spawn step and return `Ok(None)`.
+    fn attach_agent(&self, _id: &str, _scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
+        Ok(None)
+    }
+
+    /// Detaches from a previously attached target (stopping any owned headless subprocess).
+    fn detach_agent(&self, _id: &str) {}
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum HeadlessPermissions {
+    /// Full tool access so headless agents can reply and apply approved edits
+    #[default]
+    Auto,
+    /// Restrict headless agents to read/search tools plus review replies
+    ReadOnly,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -329,7 +418,9 @@ pub enum AgentHostKind {
     Kitty,
     /// iTerm2 terminal emulator (macOS)
     Iterm2,
-    /// Disable live agent integration
+    /// Headless forked sessions only (skip multiplexer probing)
+    Headless,
+    /// Disable live and headless agent integration
     None,
 }
 
@@ -414,24 +505,31 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     None
 }
 
-pub fn resolve_host(kind: Option<AgentHostKind>) -> Arc<dyn AgentHost> {
+pub fn resolve_host(
+    kind: Option<AgentHostKind>,
+    _permissions: HeadlessPermissions,
+) -> Arc<dyn AgentHost> {
     let effective = match kind.unwrap_or(AgentHostKind::Auto) {
         AgentHostKind::Auto => {
-            detect_host_kind_with(|key| std::env::var(key).ok()).unwrap_or(AgentHostKind::None)
+            detect_host_kind_with(|key| std::env::var(key).ok()).unwrap_or(AgentHostKind::Headless)
         }
         explicit => explicit,
     };
-    match effective {
-        AgentHostKind::Rex => Arc::new(rex::RexHost::new()),
-        AgentHostKind::Herdr => Arc::new(herdr::HerdrHost::new()),
-        AgentHostKind::HerdrCore => Arc::new(herdr_core::HerdrCoreHost::new()),
-        AgentHostKind::Tmux => Arc::new(tmux::TmuxHost::new()),
-        AgentHostKind::Zellij => Arc::new(zellij::ZellijHost::new()),
-        AgentHostKind::Cmux => Arc::new(cmux::CmuxHost::new()),
-        AgentHostKind::Kitty => Arc::new(kitty::KittyHost::new()),
-        AgentHostKind::Iterm2 => Arc::new(iterm2::Iterm2Host::new()),
-        AgentHostKind::Auto | AgentHostKind::None => Arc::new(NoopHost),
-    }
+    let live: Box<dyn AgentHost> = match effective {
+        AgentHostKind::Rex => Box::new(rex::RexHost::new()),
+        AgentHostKind::Herdr => Box::new(herdr::HerdrHost::new()),
+        AgentHostKind::HerdrCore => Box::new(herdr_core::HerdrCoreHost::new()),
+        AgentHostKind::Tmux => Box::new(tmux::TmuxHost::new()),
+        AgentHostKind::Zellij => Box::new(zellij::ZellijHost::new()),
+        AgentHostKind::Cmux => Box::new(cmux::CmuxHost::new()),
+        AgentHostKind::Kitty => Box::new(kitty::KittyHost::new()),
+        AgentHostKind::Iterm2 => Box::new(iterm2::Iterm2Host::new()),
+        AgentHostKind::Headless => {
+            return Arc::new(composite::CompositeHost::headless_only(Vec::new()));
+        }
+        AgentHostKind::Auto | AgentHostKind::None => return Arc::new(NoopHost),
+    };
+    Arc::new(composite::CompositeHost::new(live, Vec::new()))
 }
 
 pub(super) enum EnvOverride {
@@ -710,10 +808,12 @@ fn message_for_agent(
         .collect()
 }
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentPollUpdate {
     pub status_changed: bool,
     pub candidates_changed: bool,
+    pub notice: Option<String>,
+    pub error: Option<String>,
 }
 
 pub struct AgentLink {
@@ -723,10 +823,28 @@ pub struct AgentLink {
     target: Option<AgentTarget>,
     candidates: Vec<AgentTarget>,
     review_path: PathBuf,
+    #[expect(
+        dead_code,
+        reason = "used by headless prompt formatting in follow-up PRs"
+    )]
+    headless_permissions: HeadlessPermissions,
+    explicit_target_hint: bool,
+    selection_generation: Arc<AtomicU64>,
+    pending_attach_generation: Option<u64>,
     searched: bool,
     user_selected: bool,
     refreshed_at: Instant,
     refreshes_in_flight: usize,
+}
+
+impl Drop for AgentLink {
+    fn drop(&mut self) {
+        if let Some(target) = &self.target {
+            if target.is_session() {
+                self.host.detach_agent(&target.id);
+            }
+        }
+    }
 }
 
 impl AgentLink {
@@ -735,6 +853,9 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
         worker: Option<AgentWorker>,
+        selection_generation: Arc<AtomicU64>,
+        headless_permissions: HeadlessPermissions,
+        explicit_target_hint: bool,
     ) -> Self {
         Self {
             host,
@@ -743,6 +864,10 @@ impl AgentLink {
             target: None,
             candidates: Vec::new(),
             review_path,
+            headless_permissions,
+            explicit_target_hint,
+            selection_generation,
+            pending_attach_generation: None,
             searched: false,
             user_selected: false,
             refreshed_at: Instant::now(),
@@ -755,13 +880,24 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
         target_hint: Option<String>,
+        headless_permissions: HeadlessPermissions,
     ) -> Self {
-        let worker = AgentWorker::spawn(Arc::clone(&host));
+        let explicit_target_hint = target_hint.is_some();
+        let selection_generation = Arc::new(AtomicU64::new(0));
+        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
         worker.request(AgentRequest::Attach {
             target: target_hint,
             scope: scope.clone(),
         });
-        Self::from_parts(host, scope, review_path, Some(worker))
+        Self::from_parts(
+            host,
+            scope,
+            review_path,
+            Some(worker),
+            selection_generation,
+            headless_permissions,
+            explicit_target_hint,
+        )
     }
 
     #[cfg(test)]
@@ -770,13 +906,30 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
     ) -> Self {
-        let worker = AgentWorker::spawn(Arc::clone(&host));
-        Self::from_parts(host, scope, review_path, Some(worker))
+        let selection_generation = Arc::new(AtomicU64::new(0));
+        let worker = AgentWorker::spawn(Arc::clone(&host), Arc::clone(&selection_generation));
+        Self::from_parts(
+            host,
+            scope,
+            review_path,
+            Some(worker),
+            selection_generation,
+            HeadlessPermissions::Auto,
+            false,
+        )
     }
 
     #[cfg(test)]
     fn new(host: Arc<dyn AgentHost>, review_path: PathBuf) -> Self {
-        Self::from_parts(host, ReviewScope::default(), review_path, None)
+        Self::from_parts(
+            host,
+            ReviewScope::default(),
+            review_path,
+            None,
+            Arc::new(AtomicU64::new(0)),
+            HeadlessPermissions::Auto,
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -791,13 +944,26 @@ impl AgentLink {
 
     #[cfg(test)]
     fn attach(&mut self, target_hint: Option<&str>, scope: &ReviewScope) {
+        self.explicit_target_hint = target_hint.is_some();
         let candidates = discover_initial_candidates(self.host.as_ref(), target_hint, scope);
         self.apply_attached(candidates);
     }
 
     pub(crate) fn apply_attached(&mut self, candidates: Vec<AgentTarget>) {
         if !self.user_selected {
-            self.target = candidates.first().cloned();
+            let chosen = if self.explicit_target_hint {
+                candidates.first().cloned()
+            } else {
+                candidates.iter().find(|target| target.is_live()).cloned()
+            };
+            match chosen {
+                Some(target) if target.is_session() => {
+                    self.begin_session_attach(target);
+                }
+                other => {
+                    self.target = other;
+                }
+            }
         }
         self.candidates = candidates;
         self.searched = true;
@@ -807,8 +973,32 @@ impl AgentLink {
         self.target.is_some()
     }
 
+    pub fn is_attached_session(&self) -> bool {
+        self.target.as_ref().is_some_and(AgentTarget::is_session)
+    }
+
+    pub fn is_working_headless(&self) -> bool {
+        self.target.as_ref().is_some_and(|target| {
+            target.is_session()
+                && matches!(
+                    target.status.state,
+                    AgentState::Working | AgentState::Starting
+                )
+        })
+    }
+
     pub fn attached_id(&self) -> Option<&str> {
         self.target.as_ref().map(|target| target.id.as_str())
+    }
+
+    pub fn attached_target(&self) -> Option<&AgentTarget> {
+        self.target.as_ref()
+    }
+
+    pub fn attached_app(&self) -> Option<&str> {
+        self.target
+            .as_ref()
+            .map(|target| target.status.app.as_str())
     }
 
     pub fn known_candidates(&self) -> &[AgentTarget] {
@@ -820,9 +1010,103 @@ impl AgentLink {
         self.searched = true;
     }
 
-    pub fn set_target(&mut self, target: Option<AgentTarget>) {
-        self.target = target;
+    pub fn select_target(&mut self, target: Option<AgentTarget>) {
         self.user_selected = true;
+        if target
+            .as_ref()
+            .is_some_and(|next| self.attached_id() == Some(next.id.as_str()))
+            && !self
+                .target
+                .as_ref()
+                .is_some_and(|cur| cur.status.state == AgentState::Error)
+        {
+            return;
+        }
+        let had_session = self.target.as_ref().is_some_and(AgentTarget::is_session)
+            || self.pending_attach_generation.is_some();
+        match target {
+            Some(next) if next.is_session() => {
+                if self.worker.is_none() && had_session {
+                    if let Some(prev) = &self.target {
+                        self.host.detach_agent(&prev.id);
+                    }
+                }
+                self.begin_session_attach(next);
+            }
+            other => {
+                self.selection_generation.fetch_add(1, Ordering::SeqCst);
+                self.pending_attach_generation = None;
+                if had_session {
+                    self.request_detach_active();
+                }
+                self.target = other;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn set_target(&mut self, target: Option<AgentTarget>) {
+        self.select_target(target);
+    }
+
+    fn begin_session_attach(&mut self, mut target: AgentTarget) {
+        let id = target.id.clone();
+        let generation = self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        target.status.state = AgentState::Starting;
+        self.pending_attach_generation = Some(generation);
+        self.target = Some(target);
+        if let Some(worker) = &self.worker {
+            worker.request(AgentRequest::AttachSession {
+                generation,
+                id,
+                scope: self.scope.clone(),
+            });
+        } else {
+            let result = self.host.attach_agent(&id, &self.scope);
+            let mut unused = AgentPollUpdate::default();
+            self.apply_session_attached(generation, result, &mut unused);
+        }
+    }
+
+    fn request_detach_active(&self) {
+        if let Some(worker) = &self.worker {
+            worker.request(AgentRequest::DetachActive);
+        } else if let Some(prev) = &self.target {
+            if prev.is_session() {
+                self.host.detach_agent(&prev.id);
+            }
+        }
+    }
+
+    fn apply_session_attached(
+        &mut self,
+        generation: u64,
+        result: Result<Option<AgentTarget>, String>,
+        update: &mut AgentPollUpdate,
+    ) {
+        if self.pending_attach_generation != Some(generation) {
+            return;
+        }
+        self.pending_attach_generation = None;
+        self.refreshed_at = Instant::now();
+        update.status_changed = true;
+        match result {
+            Ok(Some(active)) => {
+                let app = active.status.app.clone();
+                self.target = Some(active);
+                update.candidates_changed = true;
+                update.notice = Some(format!("attached to {app} session"));
+            }
+            Ok(None) => {
+                if let Some(target) = &mut self.target {
+                    target.status.state = AgentState::Idle;
+                }
+            }
+            Err(error) => {
+                self.target = None;
+                update.error = Some(error);
+            }
+        }
     }
 
     pub fn label(&self) -> String {
@@ -860,7 +1144,7 @@ impl AgentLink {
                 }
                 AgentResponse::Refreshed { id, status } => {
                     self.refreshes_in_flight = self.refreshes_in_flight.saturating_sub(1);
-                    if self.apply_refresh(&id, status) {
+                    if self.pending_attach_generation.is_none() && self.apply_refresh(&id, status) {
                         update.status_changed = true;
                     }
                 }
@@ -868,10 +1152,14 @@ impl AgentLink {
                     self.apply_candidates(candidates);
                     update.candidates_changed = true;
                 }
+                AgentResponse::SessionAttached { generation, result } => {
+                    self.apply_session_attached(generation, result, &mut update);
+                }
             }
         }
 
         if self.searched
+            && self.pending_attach_generation.is_none()
             && self.refreshes_in_flight == 0
             && self.refreshed_at.elapsed() > REFRESH_INTERVAL
         {
@@ -881,6 +1169,9 @@ impl AgentLink {
     }
 
     fn schedule_refresh(&mut self) {
+        if self.pending_attach_generation.is_some() {
+            return;
+        }
         if let Some(id) = self.attached_id().map(str::to_string) {
             if let Some(worker) = &self.worker {
                 worker.request(AgentRequest::Refresh { id });
@@ -891,6 +1182,9 @@ impl AgentLink {
     }
 
     fn refresh(&mut self) {
+        if self.pending_attach_generation.is_some() {
+            return;
+        }
         let Some(id) = self.target.as_ref().map(|target| target.id.clone()) else {
             return;
         };
@@ -926,13 +1220,30 @@ impl AgentLink {
         comments: &str,
         has_earlier_comments: bool,
     ) -> Result<(), String> {
-        let Some(agent) = self.target.as_ref().map(|target| target.status.app.clone()) else {
+        let Some((agent, was_session)) = self
+            .target
+            .as_ref()
+            .map(|target| (target.status.app.clone(), target.is_session()))
+        else {
             return Err("no agent attached".to_string());
         };
+        if self.pending_attach_generation.is_some() {
+            return Err(format!("{agent} is still starting"));
+        }
         self.refresh();
         let Some(target) = &self.target else {
-            return Err(format!("the pane no longer runs {agent}"));
+            return Err(if was_session {
+                format!("{agent} session is no longer running")
+            } else {
+                format!("the pane no longer runs {agent}")
+            });
         };
+        if target.status.state == AgentState::Starting {
+            return Err(format!("{agent} is still starting"));
+        }
+        if target.is_session() && target.status.state == AgentState::Error {
+            return Err(format!("{agent} stopped with an error"));
+        }
         if target.status.state.is_blocked() {
             return Err(format!("{agent} is waiting for you"));
         }
@@ -959,6 +1270,12 @@ enum AgentRequest {
     FindCandidates {
         scope: ReviewScope,
     },
+    AttachSession {
+        generation: u64,
+        id: String,
+        scope: ReviewScope,
+    },
+    DetachActive,
 }
 
 enum AgentResponse {
@@ -968,6 +1285,10 @@ enum AgentResponse {
         status: Option<AgentStatus>,
     },
     Candidates(Vec<AgentTarget>),
+    SessionAttached {
+        generation: u64,
+        result: Result<Option<AgentTarget>, String>,
+    },
 }
 
 /// Runs host discovery and status polling off the UI thread so startup and periodic
@@ -978,23 +1299,20 @@ struct AgentWorker {
 }
 
 impl AgentWorker {
-    fn spawn(host: Arc<dyn AgentHost>) -> Self {
+    fn spawn(host: Arc<dyn AgentHost>, selection_generation: Arc<AtomicU64>) -> Self {
         let (req_tx, req_rx) = mpsc::channel::<AgentRequest>();
         let (res_tx, res_rx) = mpsc::channel::<AgentResponse>();
 
         thread::spawn(move || {
+            let mut active_session: Option<String> = None;
             while let Ok(request) = req_rx.recv() {
-                let response = match request {
-                    AgentRequest::Attach { target, scope } => AgentResponse::Attached(
-                        discover_initial_candidates(host.as_ref(), target.as_deref(), &scope),
-                    ),
-                    AgentRequest::Refresh { id } => {
-                        let status = host.inspect_agent(&id);
-                        AgentResponse::Refreshed { id, status }
-                    }
-                    AgentRequest::FindCandidates { scope } => {
-                        AgentResponse::Candidates(host.list_agents(&scope))
-                    }
+                let Some(response) = handle_worker_request(
+                    host.as_ref(),
+                    &selection_generation,
+                    &mut active_session,
+                    request,
+                ) else {
+                    continue;
                 };
                 if res_tx.send(response).is_err() {
                     break;
@@ -1014,6 +1332,55 @@ impl AgentWorker {
 
     fn try_recv(&self) -> Option<AgentResponse> {
         self.rx.try_recv().ok()
+    }
+}
+
+fn handle_worker_request(
+    host: &dyn AgentHost,
+    selection_generation: &AtomicU64,
+    active_session: &mut Option<String>,
+    request: AgentRequest,
+) -> Option<AgentResponse> {
+    match request {
+        AgentRequest::Attach { target, scope } => Some(AgentResponse::Attached(
+            discover_initial_candidates(host, target.as_deref(), &scope),
+        )),
+        AgentRequest::Refresh { id } => {
+            let status = host.inspect_agent(&id);
+            Some(AgentResponse::Refreshed { id, status })
+        }
+        AgentRequest::FindCandidates { scope } => {
+            Some(AgentResponse::Candidates(host.list_agents(&scope)))
+        }
+        AgentRequest::AttachSession {
+            generation,
+            id,
+            scope,
+        } => {
+            if selection_generation.load(Ordering::SeqCst) != generation {
+                return None;
+            }
+            if let Some(prev_id) = active_session.take() {
+                host.detach_agent(&prev_id);
+            }
+            let result = host.attach_agent(&id, &scope);
+            if selection_generation.load(Ordering::SeqCst) != generation {
+                if let Ok(Some(stale)) = result {
+                    host.detach_agent(&stale.id);
+                }
+                return None;
+            }
+            if let Ok(Some(active)) = &result {
+                *active_session = Some(active.id.clone());
+            }
+            Some(AgentResponse::SessionAttached { generation, result })
+        }
+        AgentRequest::DetachActive => {
+            if let Some(prev_id) = active_session.take() {
+                host.detach_agent(&prev_id);
+            }
+            None
+        }
     }
 }
 
