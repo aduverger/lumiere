@@ -69,6 +69,7 @@ struct CodexSessionShared {
     exited: bool,
     detaching: bool,
     turn_in_flight: bool,
+    #[cfg(unix)]
     saw_turn_notification: bool,
     active_turn_id: Option<String>,
     lumiere_turn_ids: HashSet<String>,
@@ -87,6 +88,7 @@ impl CodexSessionShared {
             exited: false,
             detaching: false,
             turn_in_flight: false,
+            #[cfg(unix)]
             saw_turn_notification: false,
             active_turn_id: None,
             lumiere_turn_ids: HashSet::new(),
@@ -1133,19 +1135,7 @@ impl AgentHost for CodexAppServerHost {
             TURN_START_TIMEOUT,
         );
         match response {
-            Ok(result) => {
-                let turn_id = extract_turn_id(&result);
-                let early = {
-                    let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.record_lumiere_turn_ack(turn_id.clone());
-                    guard.completed_before_ack.take()
-                };
-                if let Some((completed_id, status)) = early {
-                    let tid = completed_id.as_deref().or(turn_id.as_deref());
-                    finalize_turn_completion(&rpc, &self.ledger, &identity, tid, &status);
-                }
-                Ok(())
-            }
+            Ok(_) => Ok(()),
             Err(err) => {
                 let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.turn_in_flight = false;
@@ -1608,7 +1598,10 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.saw_turn_notification = true;
+            #[cfg(unix)]
+            {
+                guard.saw_turn_notification = true;
+            }
             if !guard.exited && !guard.detaching {
                 guard.turn_in_flight = true;
                 if let Some(tid) = turn_id {
@@ -1633,7 +1626,10 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                     .shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                guard.saw_turn_notification = true;
+                #[cfg(unix)]
+                {
+                    guard.saw_turn_notification = true;
+                }
                 if !guard.detaching && guard.direct_turn_start_id.is_some() {
                     guard.completed_before_ack =
                         Some((turn_id.map(ToString::to_string), status.to_string()));
@@ -1716,14 +1712,36 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
 
     if is_direct_turn_start {
         let outcome = extract_rpc_result(record);
-        if let Ok(result) = &outcome {
-            // Record turn_id synchronously on the reader thread before reading the next frame
-            // so immediate approval requests for this turn match `lumiere_turn_ids`.
-            ctx.rpc
+        let early_match = if let Ok(result) = &outcome {
+            let turn_id = extract_turn_id(result);
+            let mut guard = ctx
+                .rpc
                 .shared
                 .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .record_lumiere_turn_ack(extract_turn_id(result));
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(tid) = &turn_id {
+                guard.lumiere_turn_ids.insert(tid.clone());
+                guard.active_turn_id = Some(tid.clone());
+            }
+            guard
+                .completed_before_ack
+                .take()
+                .and_then(|(completed_id, status)| {
+                    let matches =
+                        completed_id.is_none() || turn_id.is_none() || completed_id == turn_id;
+                    matches.then(|| (completed_id.or(turn_id), status))
+                })
+        } else {
+            None
+        };
+        if let Some((completed_id, status)) = early_match {
+            finalize_turn_completion(
+                &ctx.rpc,
+                &ctx.ledger,
+                &ctx.identity,
+                completed_id.as_deref(),
+                &status,
+            );
         }
         if let Some(tx) = rpc_sender {
             let _ = tx.send(outcome);
