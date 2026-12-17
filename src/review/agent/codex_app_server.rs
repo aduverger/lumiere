@@ -16,7 +16,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(unix)]
+use std::time::Instant;
+use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
@@ -31,8 +33,8 @@ use super::headless::{
     read_lf_line, shutdown_child, StderrBuffer, StderrCollector, SHUTDOWN_GRACE,
 };
 use super::{
-    rank_targets, run_cli_output, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind,
-    ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch, SessionTargetInfo,
+    rank_targets, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
+    HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch, SessionTargetInfo,
 };
 
 const HARNESS: &str = "codex";
@@ -67,10 +69,11 @@ struct CodexSessionShared {
     exited: bool,
     detaching: bool,
     turn_in_flight: bool,
+    saw_turn_notification: bool,
     active_turn_id: Option<String>,
-    lumiere_turn_starting: bool,
     lumiere_turn_ids: HashSet<String>,
-    completed_before_ack: Option<String>,
+    completed_before_ack: Option<(Option<String>, String)>,
+    direct_turn_start_id: Option<u64>,
     queued_turn_start_id: Option<u64>,
     queued_prompts: VecDeque<String>,
     pending_rpc: HashMap<u64, Sender<Result<Value, String>>>,
@@ -84,10 +87,11 @@ impl CodexSessionShared {
             exited: false,
             detaching: false,
             turn_in_flight: false,
+            saw_turn_notification: false,
             active_turn_id: None,
-            lumiere_turn_starting: false,
             lumiere_turn_ids: HashSet::new(),
             completed_before_ack: None,
+            direct_turn_start_id: None,
             queued_turn_start_id: None,
             queued_prompts: VecDeque::new(),
             pending_rpc: HashMap::new(),
@@ -96,7 +100,6 @@ impl CodexSessionShared {
     }
 
     fn record_lumiere_turn_ack(&mut self, turn_id: Option<String>) {
-        self.lumiere_turn_starting = false;
         if !self.turn_in_flight {
             return;
         }
@@ -114,6 +117,7 @@ impl CodexSessionShared {
     ) -> Option<(String, mpsc::Receiver<()>)> {
         self.detaching = true;
         self.queued_prompts.clear();
+        self.direct_turn_start_id = None;
         self.queued_turn_start_id = None;
         if self.exited {
             return None;
@@ -199,6 +203,20 @@ impl RpcHandle {
     }
 
     fn call(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
+        self.call_with_hook(method, params, timeout, false)
+    }
+
+    fn call_turn_start(&self, params: &Value, timeout: Duration) -> Result<Value, String> {
+        self.call_with_hook("turn/start", params, timeout, true)
+    }
+
+    fn call_with_hook(
+        &self,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+        track_direct_turn: bool,
+    ) -> Result<Value, String> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
         let payload = json!({
             "jsonrpc": "2.0",
@@ -214,12 +232,18 @@ impl RpcHandle {
             if guard.exited {
                 return Err(self.disconnect_error());
             }
+            if track_direct_turn {
+                guard.direct_turn_start_id = Some(req_id);
+            }
             guard.pending_rpc.insert(req_id, tx);
         }
 
         if let Err(err) = self.write_line(&line) {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending_rpc.remove(&req_id);
+            if track_direct_turn && guard.direct_turn_start_id == Some(req_id) {
+                guard.direct_turn_start_id = None;
+            }
             guard.exited = true;
             if !guard.detaching {
                 guard.state = AgentState::Error;
@@ -230,11 +254,11 @@ impl RpcHandle {
         match rx.recv_timeout(timeout) {
             Ok(result) => result,
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pending_rpc
-                    .remove(&req_id);
+                let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.pending_rpc.remove(&req_id);
+                if track_direct_turn && guard.direct_turn_start_id == Some(req_id) {
+                    guard.direct_turn_start_id = None;
+                }
                 Err(format!("codex did not respond to {method} in time"))
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnect_error()),
@@ -691,12 +715,27 @@ impl CodexAppServerHost {
     #[cfg(unix)]
     fn start_and_connect_daemon(&self, socket_path: &Path) -> Option<(UnixWsWriter, UnixWsReader)> {
         let mut cmd = Command::new(&self.binary);
-        cmd.args(["app-server", "daemon", "start"]);
+        cmd.args(["app-server", "daemon", "start"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         if let Some(codex_home) = &self.codex_home_override {
             cmd.env("CODEX_HOME", codex_home);
         }
-        let output = run_cli_output(&mut cmd, "codex daemon", None, DAEMON_START_TIMEOUT).ok()?;
-        if !output.status.success() {
+        let mut child = cmd.spawn().ok()?;
+        let start_deadline = Instant::now() + DAEMON_START_TIMEOUT;
+        let started = loop {
+            match child.try_wait().ok()? {
+                Some(status) => break status.success(),
+                None if Instant::now() >= start_deadline => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                None => thread::sleep(DAEMON_SOCKET_POLL),
+            }
+        };
+        if !started {
             return None;
         }
         let deadline = Instant::now() + DAEMON_SOCKET_WAIT;
@@ -783,8 +822,19 @@ impl CodexAppServerHost {
         };
 
         let writable_roots = self.writable_roots(scope);
-        let params =
-            self.thread_open_params(&work_dir, &writable_roots, target_thread_id.as_deref());
+        // Pre-populate identity for `thread/resume` so immediate notifications sent behind
+        // the resume response are never dropped before the caller thread wakes up.
+        if let Some(resume_id) = &target_thread_id {
+            *conn.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(SessionIdentity {
+                thread_id: resume_id.clone(),
+                fork_path: None,
+                turn_sandbox_policy: None,
+            });
+        }
+        let params = match &target_thread_id {
+            Some(resume_id) => json!({ "threadId": resume_id }),
+            None => self.thread_open_params(&work_dir, &writable_roots, None),
+        };
         let response = match conn.rpc.call(method, &params, SESSION_OP_TIMEOUT) {
             Ok(resp) => resp,
             Err(err) => {
@@ -802,14 +852,16 @@ impl CodexAppServerHost {
         };
 
         let turn_sandbox_policy = merged_turn_sandbox_policy(&response, &writable_roots);
-        if is_thread_active(&response) {
+        {
             let mut guard = conn
                 .rpc
                 .shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            guard.turn_in_flight = true;
-            guard.state = AgentState::Working;
+            if !guard.saw_turn_notification && is_thread_active(&response) {
+                guard.turn_in_flight = true;
+                guard.state = AgentState::Working;
+            }
         }
         *conn.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(SessionIdentity {
             thread_id: thread_id.clone(),
@@ -1072,31 +1124,25 @@ impl AgentHost for CodexAppServerHost {
             }
             guard.turn_in_flight = true;
             guard.active_turn_id = None;
-            guard.lumiere_turn_starting = true;
             guard.completed_before_ack = None;
             guard.state = AgentState::Working;
         }
 
-        let response = rpc.call(
-            "turn/start",
+        let response = rpc.call_turn_start(
             &turn_start_params(&thread_id, message, sandbox_override.as_ref()),
             TURN_START_TIMEOUT,
         );
         match response {
             Ok(result) => {
-                let turn_id = result
-                    .get("turn")
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
-                let early_status = {
+                let turn_id = extract_turn_id(&result);
+                let early = {
                     let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                    guard.record_lumiere_turn_ack(turn_id);
+                    guard.record_lumiere_turn_ack(turn_id.clone());
                     guard.completed_before_ack.take()
                 };
-                if let Some(status) = early_status {
-                    finalize_turn_completion(&rpc, &self.ledger, &identity, None, &status);
+                if let Some((completed_id, status)) = early {
+                    let tid = completed_id.as_deref().or(turn_id.as_deref());
+                    finalize_turn_completion(&rpc, &self.ledger, &identity, tid, &status);
                 }
                 Ok(())
             }
@@ -1104,7 +1150,6 @@ impl AgentHost for CodexAppServerHost {
                 let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.turn_in_flight = false;
                 guard.active_turn_id = None;
-                guard.lumiere_turn_starting = false;
                 guard.completed_before_ack = None;
                 guard.state = if guard.exited {
                     AgentState::Error
@@ -1186,6 +1231,7 @@ fn turn_start_params(thread_id: &str, message: &str, sandbox_policy: Option<&Val
     params
 }
 
+#[cfg(unix)]
 fn merged_turn_sandbox_policy(response: &Value, required_roots: &[String]) -> Option<Value> {
     if required_roots.is_empty() {
         return None;
@@ -1219,6 +1265,7 @@ fn merged_turn_sandbox_policy(response: &Value, required_roots: &[String]) -> Op
     Some(merged)
 }
 
+#[cfg(unix)]
 fn is_thread_active(response: &Value) -> bool {
     response
         .get("thread")
@@ -1367,9 +1414,9 @@ fn finish_reader(ctx: &ReaderContext) {
         guard.exited = true;
         guard.turn_in_flight = false;
         guard.active_turn_id = None;
-        guard.lumiere_turn_starting = false;
         guard.lumiere_turn_ids.clear();
         guard.completed_before_ack = None;
+        guard.direct_turn_start_id = None;
         guard.queued_turn_start_id = None;
         guard.queued_prompts.clear();
         if let Some(tx) = guard.interrupt_waiter.take() {
@@ -1418,18 +1465,24 @@ fn should_handle_shared_server_request(ctx: &ReaderContext, params: Option<&Valu
     let req_thread = params
         .and_then(|p| p.get("threadId").or_else(|| p.get("conversationId")))
         .and_then(Value::as_str);
-    if active_thread.as_deref() != req_thread {
+    let (Some(active), Some(req)) = (active_thread.as_deref(), req_thread) else {
+        return false;
+    };
+    if active != req {
         return false;
     }
+    let guard = ctx
+        .rpc
+        .shared
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     if let Some(turn_id) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
-        let guard = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        return guard.lumiere_turn_starting || guard.lumiere_turn_ids.contains(turn_id);
+        return guard.lumiere_turn_ids.contains(turn_id);
     }
-    true
+    guard
+        .active_turn_id
+        .as_deref()
+        .is_some_and(|tid| guard.lumiere_turn_ids.contains(tid))
 }
 
 fn handle_server_request(ctx: &ReaderContext, method: &str, record: &Value) {
@@ -1549,23 +1602,16 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
     }
     match method {
         "turn/started" => {
-            let turn_id = params
-                .and_then(|p| p.get("turn"))
-                .and_then(|t| t.get("id"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToString::to_string);
+            let turn_id = params.and_then(extract_turn_id);
             let mut guard = ctx
                 .rpc
                 .shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
+            guard.saw_turn_notification = true;
             if !guard.exited && !guard.detaching {
                 guard.turn_in_flight = true;
                 if let Some(tid) = turn_id {
-                    if guard.lumiere_turn_starting {
-                        guard.lumiere_turn_ids.insert(tid.clone());
-                    }
                     guard.active_turn_id = Some(tid);
                 }
                 guard.state = AgentState::Working;
@@ -1587,12 +1633,10 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                     .shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner);
-                if !guard.detaching
-                    && guard.turn_in_flight
-                    && guard.active_turn_id.is_none()
-                    && guard.queued_turn_start_id.is_none()
-                {
-                    guard.completed_before_ack = Some(status.to_string());
+                guard.saw_turn_notification = true;
+                if !guard.detaching && guard.direct_turn_start_id.is_some() {
+                    guard.completed_before_ack =
+                        Some((turn_id.map(ToString::to_string), status.to_string()));
                     true
                 } else {
                     false
@@ -1638,24 +1682,54 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
     }
 }
 
+fn extract_turn_id(value: &Value) -> Option<String> {
+    value
+        .get("turn")
+        .and_then(|t| t.get("id"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
 fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
     let Some(req_id) = record.get("id").and_then(Value::as_u64) else {
         return;
     };
 
-    let (rpc_sender, is_queued_turn_start) = {
+    let (rpc_sender, is_direct_turn_start, is_queued_turn_start) = {
         let mut guard = ctx
             .rpc
             .shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         let sender = guard.pending_rpc.remove(&req_id);
+        let direct = guard.direct_turn_start_id == Some(req_id);
+        if direct {
+            guard.direct_turn_start_id = None;
+        }
         let queued = guard.queued_turn_start_id == Some(req_id);
         if queued {
             guard.queued_turn_start_id = None;
         }
-        (sender, queued)
+        (sender, direct, queued)
     };
+
+    if is_direct_turn_start {
+        let outcome = extract_rpc_result(record);
+        if let Ok(result) = &outcome {
+            // Record turn_id synchronously on the reader thread before reading the next frame
+            // so immediate approval requests for this turn match `lumiere_turn_ids`.
+            ctx.rpc
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .record_lumiere_turn_ack(extract_turn_id(result));
+        }
+        if let Some(tx) = rpc_sender {
+            let _ = tx.send(outcome);
+        }
+        return;
+    }
 
     if let Some(tx) = rpc_sender {
         let _ = tx.send(extract_rpc_result(record));
@@ -1664,17 +1738,11 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
     if is_queued_turn_start {
         match extract_rpc_result(record) {
             Ok(result) => {
-                let turn_id = result
-                    .get("turn")
-                    .and_then(|t| t.get("id"))
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.is_empty())
-                    .map(ToString::to_string);
                 ctx.rpc
                     .shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
-                    .record_lumiere_turn_ack(turn_id);
+                    .record_lumiere_turn_ack(extract_turn_id(&result));
             }
             Err(_) => {
                 let mut guard = ctx
@@ -1684,7 +1752,6 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
                     .unwrap_or_else(PoisonError::into_inner);
                 guard.turn_in_flight = false;
                 guard.active_turn_id = None;
-                guard.lumiere_turn_starting = false;
                 guard.queued_prompts.clear();
                 if !guard.detaching {
                     guard.state = AgentState::Error;
@@ -1711,7 +1778,6 @@ fn finalize_turn_completion(
         if let Some(tid) = completed_turn_id {
             guard.lumiere_turn_ids.remove(tid);
         }
-        guard.lumiere_turn_starting = false;
         if guard.exited || guard.detaching {
             guard.turn_in_flight = false;
             guard.active_turn_id = None;
@@ -1742,7 +1808,6 @@ fn finalize_turn_completion(
             let next_id = rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
             guard.turn_in_flight = true;
             guard.active_turn_id = None;
-            guard.lumiere_turn_starting = true;
             guard.queued_turn_start_id = Some(next_id);
             guard.state = AgentState::Working;
             Some((
@@ -1771,7 +1836,6 @@ fn finalize_turn_completion(
             let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.turn_in_flight = false;
             guard.active_turn_id = None;
-            guard.lumiere_turn_starting = false;
             guard.queued_turn_start_id = None;
             guard.queued_prompts.clear();
             guard.state = AgentState::Error;

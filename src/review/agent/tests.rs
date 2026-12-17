@@ -3368,7 +3368,7 @@ fn handle_mock_ws_message(
             let resp = serde_json::json!({
                 "id": id,
                 "result": {
-                    "thread": {"id": tid, "cwd": params["cwd"], "status": {"type": "idle"}},
+                    "thread": {"id": tid, "cwd": "/repo", "status": {"type": "active"}},
                     "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeSlashTmp": false, "excludeTmpdirEnvVar": false},
                     "approvalPolicy": "on-request",
                 }
@@ -3381,13 +3381,14 @@ fn handle_mock_ws_message(
                     "params": {"threadId": "unrelated-thread", "turn": {"id": "other-t1", "status": "inProgress"}}
                 }),
                 serde_json::json!({
-                    "method": "turn/started",
-                    "params": {"threadId": tid, "turn": {"id": "tui-turn-1", "status": "inProgress"}}
-                }),
-                serde_json::json!({
                     "id": 9001,
                     "method": "item/commandExecution/requestApproval",
                     "params": {"threadId": tid, "turnId": "tui-turn-1", "itemId": "i1", "startedAtMs": 1, "command": "echo hi"}
+                }),
+                serde_json::json!({
+                    "id": 9003,
+                    "method": "execCommandApproval",
+                    "params": {"conversationId": tid, "callId": "c1", "cwd": "/repo", "parsedCmd": [], "command": ["echo", "tui"]}
                 }),
             ] {
                 ws_write_server_frame(writer, true, 0x1, notif.to_string().as_bytes());
@@ -3548,12 +3549,18 @@ fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe(
         "expected WebSocket Pong reply"
     );
     let msgs = daemon.recorded.lock().unwrap();
-    assert!(msgs.iter().any(|m| m["method"] == "thread/resume"));
+    assert!(msgs.iter().any(|m| {
+        m["method"] == "thread/resume"
+            && m["params"].get("sandbox").is_none()
+            && m["params"].get("approvalPolicy").is_none()
+    }));
     assert!(!msgs.iter().any(|m| m["method"] == "thread/fork"));
     assert!(msgs.iter().any(|m| m["method"] == "thread/unsubscribe"));
     assert!(!msgs.iter().any(|m| m["method"] == "turn/interrupt"));
-    // Never hijack approval request 9001 (TUI's turn), but DO approve 9002 (Lumiere's turn).
+    // Never hijack approval requests 9001 or 9003 (TUI's turn, with or without turnId),
+    // but DO approve 9002 (Lumiere's own turn).
     assert!(!msgs.iter().any(|m| m["id"] == 9001));
+    assert!(!msgs.iter().any(|m| m["id"] == 9003));
     assert!(msgs
         .iter()
         .any(|m| m["id"] == 9002 && m["result"]["decision"] == "accept"));
