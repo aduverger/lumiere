@@ -4,6 +4,8 @@
 mod agy_acp;
 mod cmux;
 mod codex_app_server;
+#[cfg(unix)]
+mod codex_ws;
 mod composite;
 mod fork_ledger;
 mod headless;

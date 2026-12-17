@@ -2849,6 +2849,9 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
 const MOCK_CODEX_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, threading
 
+if sys.argv[1:4] == ["app-server", "daemon", "start"]:
+    sys.exit(1)
+
 codex_home = os.environ["CODEX_HOME"]
 log_file = os.path.join(codex_home, "codex-log.jsonl")
 counter_file = os.path.join(codex_home, "fork-counter.txt")
@@ -3269,4 +3272,307 @@ fn test_codex_app_server_readonly_approvals_and_startup_crash() {
     );
     let err = crash_host.attach_agent("new", &scope).unwrap_err();
     assert!(err.contains("codex login required"));
+}
+
+#[cfg(unix)]
+fn ws_write_server_frame(
+    stream: &mut std::os::unix::net::UnixStream,
+    fin: bool,
+    opcode: u8,
+    data: &[u8],
+) {
+    use std::io::Write;
+    let b0 = if fin { 0x80 | opcode } else { opcode };
+    let mut hdr = vec![b0];
+    if data.len() < 126 {
+        hdr.push(u8::try_from(data.len()).unwrap());
+    } else {
+        hdr.push(126);
+        hdr.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+    }
+    stream.write_all(&hdr).unwrap();
+    stream.write_all(data).unwrap();
+    stream.flush().unwrap();
+}
+
+#[cfg(unix)]
+fn ws_read_client_frame(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+) -> Option<(u8, Vec<u8>)> {
+    use std::io::Read;
+    let mut h = [0u8; 2];
+    if reader.read_exact(&mut h).is_err() {
+        return None;
+    }
+    let opcode = h[0] & 0x0F;
+    let masked = (h[1] & 0x80) != 0;
+    let len_code = h[1] & 0x7F;
+    let len: usize = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).ok()?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).ok()?;
+            usize::try_from(u64::from_be_bytes(ext)).ok()?
+        }
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m).ok()?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).ok()?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Some((opcode, payload))
+}
+
+#[cfg(unix)]
+struct MockWsDaemon {
+    recorded: Arc<Mutex<Vec<Value>>>,
+    got_pong: Arc<Mutex<bool>>,
+    complete_tui_tx: Sender<()>,
+    handle: thread::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+fn handle_mock_ws_message(
+    msg: &Value,
+    writer: &mut std::os::unix::net::UnixStream,
+    complete_tui_rx: &mut Option<Receiver<()>>,
+) {
+    let method = msg.get("method").and_then(Value::as_str);
+    let id = msg.get("id").cloned();
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    match method {
+        Some("initialize") => {
+            ws_write_server_frame(writer, true, 0x9, b"ping-1");
+            let resp =
+                serde_json::json!({"id": id, "result": {"userAgent": "mock-daemon"}}).to_string();
+            let split = resp.len() / 2;
+            ws_write_server_frame(writer, false, 0x1, &resp.as_bytes()[..split]);
+            ws_write_server_frame(writer, true, 0x0, &resp.as_bytes()[split..]);
+        }
+        Some("thread/resume") => {
+            let tid = params["threadId"].as_str().unwrap().to_string();
+            let resp = serde_json::json!({
+                "id": id,
+                "result": {
+                    "thread": {"id": tid, "cwd": params["cwd"], "status": {"type": "idle"}},
+                    "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeSlashTmp": false, "excludeTmpdirEnvVar": false},
+                    "approvalPolicy": "on-request",
+                }
+            })
+            .to_string();
+            ws_write_server_frame(writer, true, 0x1, resp.as_bytes());
+            for notif in [
+                serde_json::json!({
+                    "method": "turn/started",
+                    "params": {"threadId": "unrelated-thread", "turn": {"id": "other-t1", "status": "inProgress"}}
+                }),
+                serde_json::json!({
+                    "method": "turn/started",
+                    "params": {"threadId": tid, "turn": {"id": "tui-turn-1", "status": "inProgress"}}
+                }),
+                serde_json::json!({
+                    "id": 9001,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": tid, "turnId": "tui-turn-1", "itemId": "i1", "startedAtMs": 1, "command": "echo hi"}
+                }),
+            ] {
+                ws_write_server_frame(writer, true, 0x1, notif.to_string().as_bytes());
+            }
+            if let Some(rx) = complete_tui_rx.take() {
+                let mut w2 = writer.try_clone().unwrap();
+                thread::spawn(move || {
+                    if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                        let done = serde_json::json!({
+                            "method": "turn/completed",
+                            "params": {"threadId": tid, "turn": {"id": "tui-turn-1", "status": "completed"}}
+                        })
+                        .to_string();
+                        ws_write_server_frame(&mut w2, true, 0x1, done.as_bytes());
+                    }
+                });
+            }
+        }
+        Some("turn/start") => {
+            let tid = params["threadId"].as_str().unwrap();
+            for frame in [
+                serde_json::json!({"id": id, "result": {"turn": {"id": "lumiere-turn-1", "status": "inProgress"}}}),
+                serde_json::json!({
+                    "id": 9002,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": tid, "turnId": "lumiere-turn-1", "itemId": "i2", "startedAtMs": 2, "command": "lumiere thread reply t1 --body ok"}
+                }),
+                serde_json::json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": tid, "turn": {"id": "lumiere-turn-1", "status": "completed"}}
+                }),
+            ] {
+                ws_write_server_frame(writer, true, 0x1, frame.to_string().as_bytes());
+            }
+        }
+        Some("thread/unsubscribe") => {
+            let resp =
+                serde_json::json!({"id": id, "result": {"status": "unsubscribed"}}).to_string();
+            ws_write_server_frame(writer, true, 0x1, resp.as_bytes());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(unix)]
+fn spawn_mock_codex_ws_daemon(sock_path: &Path) -> MockWsDaemon {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(sock_path).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let got_pong = Arc::new(Mutex::new(false));
+    let (complete_tui_tx, complete_tui_rx) = mpsc::channel();
+    let rec_bg = Arc::clone(&recorded);
+    let pong_bg = Arc::clone(&got_pong);
+
+    let handle = thread::spawn(move || {
+        let Ok((mut writer, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(writer.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        writer
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+        writer.flush().unwrap();
+
+        let mut complete_tui_rx = Some(complete_tui_rx);
+        while let Some((opcode, payload)) = ws_read_client_frame(&mut reader) {
+            if opcode == 0x8 {
+                break;
+            }
+            if opcode == 0xA {
+                *pong_bg.lock().unwrap() = payload == b"ping-1";
+                continue;
+            }
+            if opcode != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            rec_bg.lock().unwrap().push(msg.clone());
+            handle_mock_ws_message(&msg, &mut writer, &mut complete_tui_rx);
+        }
+    });
+    MockWsDaemon {
+        recorded,
+        got_pong,
+        complete_tui_tx,
+        handle,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_codex_rollout(
+        &codex_home.join("sessions"),
+        "2026/12/17",
+        "parent-shared-1",
+        &repo,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Shared thread\"}}"],
+    );
+
+    let sock_path = codex_home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    let daemon = spawn_mock_codex_ws_daemon(&sock_path);
+
+    let scope = ReviewScope::direct(vec![repo]);
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        PathBuf::from("/nonexistent/codex"),
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(codex_home),
+    );
+
+    // 1. Auto mode connects directly to shared daemon and resumes main thread with no fork.
+    let attached = host
+        .attach_agent("parent-shared-1", &scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attached.id, "parent-shared-1");
+    assert_eq!(attached.session_info().unwrap().parent_id, None);
+    assert_eq!(
+        attached.session_info().unwrap().fork_status,
+        ForkStatus::None
+    );
+    assert!(!state_dir.join("headless-forks.json").exists());
+
+    // 2. External TUI turn puts Lumiere into Working; sending a comment queues until TUI turn ends,
+    //    then dispatches turn/start with merged writableRoots preserving networkAccess=true.
+    wait_for_codex_state(&host, "parent-shared-1", AgentState::Working);
+    host.send_message("parent-shared-1", "review comment")
+        .unwrap();
+    daemon.complete_tui_tx.send(()).unwrap();
+    wait_for_codex_state(&host, "parent-shared-1", AgentState::Idle);
+
+    // 3. Detach sends thread/unsubscribe (and never turn/interrupt for TUI turns).
+    host.detach_agent("parent-shared-1");
+    daemon.handle.join().unwrap();
+
+    assert!(
+        *daemon.got_pong.lock().unwrap(),
+        "expected WebSocket Pong reply"
+    );
+    let msgs = daemon.recorded.lock().unwrap();
+    assert!(msgs.iter().any(|m| m["method"] == "thread/resume"));
+    assert!(!msgs.iter().any(|m| m["method"] == "thread/fork"));
+    assert!(msgs.iter().any(|m| m["method"] == "thread/unsubscribe"));
+    assert!(!msgs.iter().any(|m| m["method"] == "turn/interrupt"));
+    // Never hijack approval request 9001 (TUI's turn), but DO approve 9002 (Lumiere's turn).
+    assert!(!msgs.iter().any(|m| m["id"] == 9001));
+    assert!(msgs
+        .iter()
+        .any(|m| m["id"] == 9002 && m["result"]["decision"] == "accept"));
+
+    let turn_start = msgs
+        .iter()
+        .find(|m| m["method"] == "turn/start")
+        .expect("turn/start recorded");
+    assert_eq!(turn_start["params"]["sandboxPolicy"]["networkAccess"], true);
+    let roots = turn_start["params"]["sandboxPolicy"]["writableRoots"]
+        .as_array()
+        .unwrap();
+    let canonical_state = state_dir
+        .canonicalize()
+        .unwrap_or(state_dir)
+        .display()
+        .to_string();
+    assert!(roots
+        .iter()
+        .any(|r| r.as_str() == Some(canonical_state.as_str())));
+    assert!(turn_start["params"].get("approvalPolicy").is_none());
 }
