@@ -3492,9 +3492,13 @@ fn spawn_mock_codex_ws_daemon(sock_path: &Path) -> MockWsDaemon {
 #[cfg(unix)]
 #[test]
 fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = tempfile::Builder::new()
+        .prefix("lcx-")
+        .tempdir_in("/tmp")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
     let repo = tmp.path().join("repo");
-    let codex_home = tmp.path().join("codex-home");
+    let codex_home = tmp.path().join("c");
     let state_dir = tmp.path().join("state");
     std::fs::create_dir_all(&repo).unwrap();
     write_codex_rollout(
