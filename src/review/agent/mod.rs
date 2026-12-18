@@ -3,6 +3,9 @@
 
 mod agy_acp;
 mod cmux;
+mod codex_app_server;
+#[cfg(unix)]
+mod codex_ws;
 mod composite;
 mod fork_ledger;
 mod headless;
@@ -517,6 +520,9 @@ fn build_headless_hosts(
     let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
     if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
         hosts.push(("pi", Box::new(pi)));
+    }
+    if let Some(codex) = codex_app_server::CodexAppServerHost::detect(permissions) {
+        hosts.push(("codex", Box::new(codex)));
     }
     if headless_agy {
         if let Some(agy) = agy_acp::AgyAcpHost::detect(permissions) {

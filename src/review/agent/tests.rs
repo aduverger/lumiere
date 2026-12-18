@@ -2659,3 +2659,931 @@ fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
         .count();
     assert_eq!(r2_spawns, 2, "expected respawn after SIGKILL:\n{r2_log}");
 }
+
+fn write_codex_rollout(
+    sessions_root: &Path,
+    date_path: &str,
+    id: &str,
+    cwd: &Path,
+    source_json: &str,
+    extra_lines: &[&str],
+) -> PathBuf {
+    let dir = sessions_root.join(date_path);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("rollout-2026-12-16T00-00-00-{id}.jsonl"));
+    let mut body = format!(
+        "{{\"timestamp\":\"2026-12-16T00:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"{id}\",\"cwd\":\"{}\",\"source\":{source_json}}}}}\n",
+        cwd.display()
+    );
+    for line in extra_lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn seed_codex_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let ws = tmp.join("workspace");
+    let repo = ws.join("repo");
+    let sub = repo.join("crates/app");
+    let other = ws.join("other");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let codex_home = tmp.join("codex-home");
+    let sessions_root = codex_home.join("sessions");
+
+    let parent_path = write_codex_rollout(
+        &sessions_root,
+        "2026/12/15",
+        "019c0000-parent-0001",
+        &repo,
+        "\"cli\"",
+        &[
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"<environment_context>\\n<cwd>/tmp</cwd>\\n</environment_context>\"}]}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"# AGENTS.md instructions for /repo\\n\\n<INSTRUCTIONS>\\nFollow rules\\n</INSTRUCTIONS>\"}]}}",
+            "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"Refactor  diff\\nrenderer\"}]}}",
+        ],
+    );
+    let fork_path = write_codex_rollout(
+        &sessions_root,
+        "2026/12/16",
+        "019c0000-fork-0001",
+        &repo,
+        "\"appServer\"",
+        &[],
+    );
+    write_codex_rollout(
+        &sessions_root,
+        "2026/12/16",
+        "019c0000-indexed-0002",
+        &sub,
+        "\"vscode\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Fallback msg\"}}"],
+    );
+    write_codex_rollout(
+        &sessions_root,
+        "2026/12/14",
+        "019c0000-workspace-0003",
+        &ws,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Workspace question\"}}"],
+    );
+    write_codex_rollout(
+        &sessions_root,
+        "2026/12/16",
+        "019c0000-subagent-0004",
+        &repo,
+        "{\"subAgent\":\"review\"}",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Subagent prompt\"}}"],
+    );
+    write_codex_rollout(
+        &sessions_root,
+        "2026/12/16",
+        "019c0000-other-0005",
+        &other,
+        "\"cli\"",
+        &[],
+    );
+
+    // Later entry in session_index.jsonl overrides earlier title for the same thread ID.
+    std::fs::write(
+        codex_home.join("session_index.jsonl"),
+        "{\"id\":\"019c0000-indexed-0002\",\"thread_name\":\"Old name\"}\n\
+         {\"id\":\"019c0000-indexed-0002\",\"thread_name\":\"Indexed  title\\nupdated\"}\n",
+    )
+    .unwrap();
+
+    let state_dir = tmp.join("state");
+    fork_ledger::ForkLedger::in_state_dir(state_dir.clone())
+        .upsert_record(fork_ledger::ForkRecord {
+            harness: "codex".to_string(),
+            parent_id: Some("019c0000-parent-0001".to_string()),
+            parent_snapshot: fork_ledger::SessionSnapshot::from_path(&parent_path),
+            fork_id: "019c0000-fork-0001".to_string(),
+            fork_path: Some(fork_path.clone()),
+            fork_snapshot: fork_ledger::SessionSnapshot::from_path(&fork_path),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    (repo, codex_home, state_dir, fork_path)
+}
+
+#[test]
+fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, codex_home, state_dir, fork_path) = seed_codex_discovery_fixture(tmp.path());
+
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        PathBuf::from("/nonexistent/codex"),
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(codex_home),
+    );
+    let scope = ReviewScope::for_single_repo(repo.clone(), None, None);
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+
+    assert_eq!(ids[0], "new");
+    assert!(listed[0].session_info().unwrap().is_new);
+    assert!(!ids.contains(&"019c0000-fork-0001"));
+    assert!(!ids.contains(&"019c0000-subagent-0004"));
+    assert!(!ids.contains(&"019c0000-other-0005"));
+    assert_eq!(ids.len(), 4);
+    assert_eq!(*ids.last().unwrap(), "019c0000-workspace-0003");
+
+    let parent_info = listed
+        .iter()
+        .find(|t| t.id == "019c0000-parent-0001")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(parent_info.summary, "Refactor diff renderer");
+    assert_eq!(parent_info.fork_status, ForkStatus::ResumableFork);
+
+    let indexed_info = listed
+        .iter()
+        .find(|t| t.id == "019c0000-indexed-0002")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(indexed_info.summary, "Indexed title updated");
+
+    assert_eq!(
+        host.find_agent("019c0000-indexed").map(|t| t.id),
+        Some("019c0000-indexed-0002".to_string())
+    );
+    assert_eq!(
+        host.find_agent("new").map(|t| t.id),
+        Some("new".to_string())
+    );
+
+    // External modification to the fork rollout un-folds it and clears ResumableFork on parent.
+    std::fs::write(
+        &fork_path,
+        format!(
+            "{{\"timestamp\":\"2026-12-16T00:01:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"019c0000-fork-0001\",\"cwd\":\"{}\",\"source\":\"cli\"}}}}\n\
+             {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Edited externally\"}}}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    let after_edit = host.list_agents(&scope);
+    assert!(after_edit.iter().any(|t| t.id == "019c0000-fork-0001"));
+    assert_eq!(
+        after_edit
+            .iter()
+            .find(|t| t.id == "019c0000-parent-0001")
+            .unwrap()
+            .session_info()
+            .unwrap()
+            .fork_status,
+        ForkStatus::None
+    );
+}
+
+#[cfg(unix)]
+const MOCK_CODEX_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+if sys.argv[1:4] == ["app-server", "daemon", "start"]:
+    sys.exit(1)
+
+codex_home = os.environ["CODEX_HOME"]
+log_file = os.path.join(codex_home, "codex-log.jsonl")
+counter_file = os.path.join(codex_home, "fork-counter.txt")
+
+with open(log_file, "a") as f:
+    f.write(json.dumps({"args": sys.argv[1:], "lumiere_bin": os.environ.get("LUMIERE_BIN")}) + "\n")
+
+out_lock = threading.Lock()
+def emit(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def log_event(obj):
+    with open(log_file, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+pending_req = {}
+req_seq = [500]
+turn_seq = [0]
+active_threads = {}
+held_turns = {}
+
+def next_server_id():
+    req_seq[0] += 1
+    return req_seq[0]
+
+def server_call(method, params):
+    rid = next_server_id()
+    ev = threading.Event()
+    holder = {}
+    pending_req[rid] = (ev, holder)
+    emit({"id": rid, "method": method, "params": params})
+    ev.wait(timeout=5)
+    return holder.get("response")
+
+def run_turn(thread_id, turn_id, text, hold_ev=None):
+    log_event({"turn": {"threadId": thread_id, "turnId": turn_id, "text": text}})
+    emit({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "inProgress"}}})
+    if "crash-now" in text:
+        sys.stderr.write("codex backend disconnected\n")
+        sys.stderr.flush()
+        os._exit(1)
+    if "fail-turn" in text:
+        emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "failed"}}})
+        return
+    if "perm-check" in text:
+        r_cmd_ok = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i1", "startedAtMs": 1,
+            "command": "lumiere thread reply t1 --repo '/repo' --author codex --body 'looks good'",
+        })
+        r_cmd_shell_ok = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i1b", "startedAtMs": 1,
+            "command": "/bin/bash -lc \"lumiere thread reply t1 --repo '/repo' --author codex --body 'a | b'\"",
+        })
+        r_cmd_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2", "startedAtMs": 2,
+            "command": "lumiere thread reply t1 --body 'ok'; rm -rf /",
+        })
+        r_cmd_shell_inner_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2b", "startedAtMs": 2,
+            "command": "/bin/zsh -lc \"lumiere thread reply t1 --body 'ok'; rm -rf /\"",
+        })
+        r_cmd_shell_outer_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2c", "startedAtMs": 2,
+            "command": "/bin/bash -lc \"lumiere thread reply t1 --body 'ok'\" && rm -rf /",
+        })
+        r_cmd_shell_nested_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2d", "startedAtMs": 2,
+            "command": "/bin/bash -lc \"sh -c 'lumiere thread reply t1 --body ok'\"",
+        })
+        r_cmd_shell_rel_bad = server_call("item/commandExecution/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i2e", "startedAtMs": 2,
+            "command": "./sh -c \"lumiere thread reply t1 --body 'ok'\"",
+        })
+        r_v1_ok = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c1", "cwd": "/repo", "parsedCmd": [],
+            "command": ["lumiere", "thread", "show", "t1", "--repo", "/repo"],
+        })
+        r_v1_shell_ok = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c1b", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/bin/bash", "-lc", "lumiere thread reply t1 --repo '/repo' --body 'ok'"],
+        })
+        r_v1_bad = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c2", "cwd": "/repo", "parsedCmd": [],
+            "command": ["rm", "-rf", "/"],
+        })
+        r_v1_shell_bad = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c2b", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/bin/bash", "-lc", "lumiere thread reply t1 --body 'ok' && id"],
+        })
+        r_v1_shell_tmp_bad = server_call("execCommandApproval", {
+            "conversationId": thread_id, "callId": "c2c", "cwd": "/repo", "parsedCmd": [],
+            "command": ["/tmp/bash", "-lc", "lumiere thread reply t1 --body 'ok'"],
+        })
+        r_file = server_call("item/fileChange/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i3",
+        })
+        r_patch = server_call("applyPatchApproval", {"conversationId": thread_id, "callId": "c3"})
+        r_perm = server_call("item/permissions/requestApproval", {
+            "threadId": thread_id, "turnId": turn_id, "itemId": "i4",
+            "permissions": {"network": {"enabled": True}},
+        })
+        r_input = server_call("item/tool/requestUserInput", {"threadId": thread_id, "turnId": turn_id})
+        r_elicit = server_call("mcpServer/elicitation/request", {"threadId": thread_id, "serverName": "s"})
+        r_unk = server_call("unknown/serverRequest", {})
+        log_event({
+            "perm_results": {
+                "cmd_ok": r_cmd_ok,
+                "cmd_shell_ok": r_cmd_shell_ok,
+                "cmd_bad": r_cmd_bad,
+                "cmd_shell_inner_bad": r_cmd_shell_inner_bad,
+                "cmd_shell_outer_bad": r_cmd_shell_outer_bad,
+                "cmd_shell_nested_bad": r_cmd_shell_nested_bad,
+                "cmd_shell_rel_bad": r_cmd_shell_rel_bad,
+                "v1_ok": r_v1_ok,
+                "v1_shell_ok": r_v1_shell_ok,
+                "v1_bad": r_v1_bad,
+                "v1_shell_bad": r_v1_shell_bad,
+                "v1_shell_tmp_bad": r_v1_shell_tmp_bad,
+                "file": r_file,
+                "patch": r_patch,
+                "perm": r_perm,
+                "input": r_input,
+                "elicit": r_elicit,
+                "unknown": r_unk,
+            }
+        })
+    if hold_ev is not None:
+        interrupted = hold_ev.wait(timeout=5)
+        status = "interrupted" if interrupted else "completed"
+        emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": status}}})
+        return
+    if "hold-release" in text:
+        ev = threading.Event()
+        held_turns[turn_id] = ev
+        ev.wait(timeout=0.15)
+    path = active_threads.get(thread_id)
+    if path and os.path.exists(path):
+        with open(path, "a") as f:
+            f.write(json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "text": text}}) + "\n")
+    emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "completed"}}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        entry = pending_req.pop(msg["id"], None)
+        if entry:
+            ev, holder = entry
+            holder["response"] = msg
+            ev.set()
+        continue
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({"id": req_id, "result": {"userAgent": "mock-codex", "codexHome": codex_home}})
+    elif method == "initialized":
+        log_event({"method": "initialized"})
+    elif method == "thread/fork":
+        n = int(open(counter_file).read().strip()) + 1 if os.path.exists(counter_file) else 1
+        open(counter_file, "w").write(str(n))
+        fid = f"codex-fork-{n}"
+        sess_dir = os.path.join(codex_home, "sessions", "2026", "12", "16")
+        os.makedirs(sess_dir, exist_ok=True)
+        fpath = os.path.join(sess_dir, f"rollout-2026-12-16-{fid}.jsonl")
+        with open(fpath, "w") as f:
+            f.write(json.dumps({"type": "session_meta", "payload": {"id": fid, "cwd": params["cwd"], "source": "appServer"}}) + "\n")
+        active_threads[fid] = fpath
+        log_event({"method": "thread/fork", "params": params, "fork_id": fid})
+        emit({"id": req_id, "result": {"thread": {"id": fid, "path": fpath, "cwd": params["cwd"], "forkedFromId": params["threadId"]}}})
+    elif method == "thread/resume":
+        fid = params["threadId"]
+        fpath = os.path.join(codex_home, "sessions", "2026", "12", "16", f"rollout-2026-12-16-{fid}.jsonl")
+        active_threads[fid] = fpath
+        log_event({"method": "thread/resume", "params": params})
+        emit({"id": req_id, "result": {"thread": {"id": fid, "path": fpath, "cwd": params["cwd"]}}})
+    elif method == "thread/start":
+        nid = "codex-new-1"
+        npath = os.path.join(codex_home, "sessions", "2026", "12", "16", f"rollout-2026-12-16-{nid}.jsonl")
+        active_threads[nid] = npath
+        log_event({"method": "thread/start", "params": params})
+        emit({"id": req_id, "result": {"thread": {"id": nid, "path": npath, "cwd": params["cwd"]}}})
+    elif method == "turn/start":
+        turn_seq[0] += 1
+        tid = f"turn-{turn_seq[0]}"
+        text = params["input"][0]["text"]
+        hold_ev = threading.Event() if "wait-interrupt" in text else None
+        if hold_ev is not None:
+            held_turns[tid] = hold_ev
+        emit({"id": req_id, "result": {"turn": {"id": tid, "status": "inProgress"}}})
+        threading.Thread(
+            target=run_turn,
+            args=(params["threadId"], tid, text, hold_ev),
+            daemon=True,
+        ).start()
+    elif method == "turn/interrupt":
+        tid = params.get("turnId")
+        log_event({"method": "turn/interrupt", "params": params})
+        ev = held_turns.get(tid)
+        if ev is not None:
+            ev.set()
+        emit({"id": req_id, "result": {}})
+"#;
+
+#[cfg(unix)]
+fn write_mock_codex_script(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("mock-codex");
+    std::fs::write(&script, MOCK_CODEX_SCRIPT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn wait_for_codex_state(
+    host: &codex_app_server::CodexAppServerHost,
+    id: &str,
+    expected: AgentState,
+) {
+    let want = Some(AgentStatus::known(KnownAgent::Codex, expected));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if host.inspect_agent(id) == want {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.inspect_agent(id), want);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_codex_rollout(
+        &codex_home.join("sessions"),
+        "2026/12/15",
+        "parent-codex-1",
+        &repo,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Audit parser\"}}"],
+    );
+
+    let mock_codex = write_mock_codex_script(tmp.path());
+    let scope = ReviewScope::direct(vec![repo.clone()]);
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        mock_codex,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(codex_home.clone()),
+    );
+
+    // 1. First attach forks parent-codex-1 -> codex-fork-1.
+    let first = host
+        .attach_agent("parent-codex-1", &scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(first.id, "codex-fork-1");
+    assert_eq!(
+        first.session_info().unwrap().parent_id.as_deref(),
+        Some("parent-codex-1")
+    );
+
+    // 2. Prompt 1 holds briefly; prompt 2 queues client-side and runs automatically after turn 1.
+    host.send_message("codex-fork-1", "hold-release first")
+        .unwrap();
+    host.send_message("codex-fork-1", "queued second").unwrap();
+    wait_for_codex_state(&host, "codex-fork-1", AgentState::Idle);
+
+    // 3. Interrupt active turn cleanly on detach, then re-attach parent-codex-1 -> resumes codex-fork-1.
+    host.send_message("codex-fork-1", "wait-interrupt").unwrap();
+    wait_for_codex_state(&host, "codex-fork-1", AgentState::Working);
+    host.detach_agent("codex-fork-1");
+    assert_eq!(host.inspect_agent("codex-fork-1"), None);
+
+    let resumed = host
+        .attach_agent("parent-codex-1", &scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.id, "codex-fork-1");
+
+    // 4. Failed turn transitions to Error; unexpected exit surfaces stderr tail.
+    host.send_message("codex-fork-1", "fail-turn").unwrap();
+    wait_for_codex_state(&host, "codex-fork-1", AgentState::Error);
+    host.send_message("codex-fork-1", "crash-now").unwrap();
+    wait_for_codex_state(&host, "codex-fork-1", AgentState::Error);
+    let err = host
+        .send_message("codex-fork-1", "after-crash")
+        .unwrap_err();
+    assert!(err.contains("codex backend disconnected"));
+
+    // 5. "+ New codex session" without messages drops its unused ledger entry on detach.
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
+    assert_eq!(created.id, "codex-new-1");
+    host.detach_agent("codex-new-1");
+    let ledger_text = std::fs::read_to_string(state_dir.join("headless-forks.json")).unwrap();
+    assert!(!ledger_text.contains("codex-new-1"));
+
+    let log_text = std::fs::read_to_string(codex_home.join("codex-log.jsonl")).unwrap();
+    assert!(log_text.contains("\"method\": \"initialized\""));
+    assert!(log_text.contains("\"method\": \"thread/fork\""));
+    assert!(log_text.contains("\"method\": \"thread/resume\""));
+    assert!(log_text.contains("\"method\": \"thread/start\""));
+    assert!(log_text.contains("\"method\": \"turn/interrupt\""));
+    assert!(log_text.contains("\"sandbox\": \"workspace-write\""));
+    assert!(log_text.contains("\"approvalPolicy\": \"never\""));
+    assert!(log_text.contains("\"approvalsReviewer\": \"user\""));
+    assert!(log_text.contains("sandbox_workspace_write.writable_roots"));
+    let canonical_state = state_dir
+        .canonicalize()
+        .unwrap_or_else(|_| state_dir.clone());
+    assert!(log_text.contains(&canonical_state.display().to_string()));
+    assert!(log_text.contains("queued second"));
+    assert!(log_text.contains("\"lumiere_bin\": \""));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_codex_app_server_readonly_approvals_and_startup_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_codex_rollout(
+        &codex_home.join("sessions"),
+        "2026/12/15",
+        "parent-codex-ro",
+        &repo,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"RO check\"}}"],
+    );
+
+    let mock_codex = write_mock_codex_script(tmp.path());
+    let scope = ReviewScope::direct(vec![repo]);
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        mock_codex,
+        HeadlessPermissions::ReadOnly,
+        state_dir.clone(),
+        Some(codex_home.clone()),
+    );
+
+    let attached = host
+        .attach_agent("parent-codex-ro", &scope)
+        .unwrap()
+        .unwrap();
+    host.send_message(&attached.id, "perm-check").unwrap();
+    wait_for_codex_state(&host, &attached.id, AgentState::Idle);
+    host.detach_agent(&attached.id);
+
+    let log_text = std::fs::read_to_string(codex_home.join("codex-log.jsonl")).unwrap();
+    assert!(log_text.contains("\"sandbox\": \"read-only\""));
+    assert!(log_text.contains("\"approvalPolicy\": \"on-request\""));
+    assert!(!log_text.contains("sandbox_workspace_write.writable_roots"));
+
+    let perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"perm_results\""))
+        .expect("perm_results logged");
+    let perms = &serde_json::from_str::<Value>(perm_line).unwrap()["perm_results"];
+    assert_eq!(perms["cmd_ok"]["result"]["decision"], "accept");
+    assert_eq!(perms["cmd_shell_ok"]["result"]["decision"], "accept");
+    assert_eq!(perms["cmd_bad"]["result"]["decision"], "decline");
+    assert_eq!(
+        perms["cmd_shell_inner_bad"]["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(
+        perms["cmd_shell_outer_bad"]["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(
+        perms["cmd_shell_nested_bad"]["result"]["decision"],
+        "decline"
+    );
+    assert_eq!(perms["cmd_shell_rel_bad"]["result"]["decision"], "decline");
+    assert_eq!(perms["v1_ok"]["result"]["decision"], "approved");
+    assert_eq!(perms["v1_shell_ok"]["result"]["decision"], "approved");
+    assert_eq!(perms["v1_bad"]["result"]["decision"], "denied");
+    assert_eq!(perms["v1_shell_bad"]["result"]["decision"], "denied");
+    assert_eq!(perms["v1_shell_tmp_bad"]["result"]["decision"], "denied");
+    assert_eq!(perms["file"]["result"]["decision"], "decline");
+    assert_eq!(perms["patch"]["result"]["decision"], "denied");
+    assert_eq!(
+        perms["perm"]["result"]["permissions"],
+        serde_json::json!({})
+    );
+    assert_eq!(perms["input"]["result"]["answers"], serde_json::json!({}));
+    assert_eq!(perms["elicit"]["result"]["action"], "decline");
+    assert_eq!(perms["unknown"]["error"]["code"], -32601);
+
+    // Immediate startup crash before initialize surfaces stderr tail deterministically.
+    let crash_bin = tmp.path().join("crash-codex");
+    std::fs::write(
+        &crash_bin,
+        "#!/bin/sh\necho 'codex login required' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &crash_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let crash_host = codex_app_server::CodexAppServerHost::with_test_paths(
+        crash_bin,
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(codex_home),
+    );
+    let err = crash_host.attach_agent("new", &scope).unwrap_err();
+    assert!(err.contains("codex login required"));
+}
+
+#[cfg(unix)]
+fn ws_write_server_frame(
+    stream: &mut std::os::unix::net::UnixStream,
+    fin: bool,
+    opcode: u8,
+    data: &[u8],
+) {
+    use std::io::Write;
+    let b0 = if fin { 0x80 | opcode } else { opcode };
+    let mut hdr = vec![b0];
+    if data.len() < 126 {
+        hdr.push(u8::try_from(data.len()).unwrap());
+    } else {
+        hdr.push(126);
+        hdr.extend_from_slice(&u16::try_from(data.len()).unwrap().to_be_bytes());
+    }
+    stream.write_all(&hdr).unwrap();
+    stream.write_all(data).unwrap();
+    stream.flush().unwrap();
+}
+
+#[cfg(unix)]
+fn ws_read_client_frame(
+    reader: &mut std::io::BufReader<std::os::unix::net::UnixStream>,
+) -> Option<(u8, Vec<u8>)> {
+    use std::io::Read;
+    let mut h = [0u8; 2];
+    if reader.read_exact(&mut h).is_err() {
+        return None;
+    }
+    let opcode = h[0] & 0x0F;
+    let masked = (h[1] & 0x80) != 0;
+    let len_code = h[1] & 0x7F;
+    let len: usize = match len_code {
+        0..=125 => usize::from(len_code),
+        126 => {
+            let mut ext = [0u8; 2];
+            reader.read_exact(&mut ext).ok()?;
+            usize::from(u16::from_be_bytes(ext))
+        }
+        _ => {
+            let mut ext = [0u8; 8];
+            reader.read_exact(&mut ext).ok()?;
+            usize::try_from(u64::from_be_bytes(ext)).ok()?
+        }
+    };
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        reader.read_exact(&mut m).ok()?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len];
+    reader.read_exact(&mut payload).ok()?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Some((opcode, payload))
+}
+
+#[cfg(unix)]
+struct MockWsDaemon {
+    recorded: Arc<Mutex<Vec<Value>>>,
+    got_pong: Arc<Mutex<bool>>,
+    complete_tui_tx: Sender<()>,
+    handle: thread::JoinHandle<()>,
+}
+
+#[cfg(unix)]
+fn handle_mock_ws_message(
+    msg: &Value,
+    writer: &mut std::os::unix::net::UnixStream,
+    complete_tui_rx: &mut Option<Receiver<()>>,
+) {
+    let method = msg.get("method").and_then(Value::as_str);
+    let id = msg.get("id").cloned();
+    let params = msg.get("params").cloned().unwrap_or(Value::Null);
+    match method {
+        Some("initialize") => {
+            ws_write_server_frame(writer, true, 0x9, b"ping-1");
+            let resp =
+                serde_json::json!({"id": id, "result": {"userAgent": "mock-daemon"}}).to_string();
+            let split = resp.len() / 2;
+            ws_write_server_frame(writer, false, 0x1, &resp.as_bytes()[..split]);
+            ws_write_server_frame(writer, true, 0x0, &resp.as_bytes()[split..]);
+        }
+        Some("thread/resume") => {
+            let tid = params["threadId"].as_str().unwrap().to_string();
+            let resp = serde_json::json!({
+                "id": id,
+                "result": {
+                    "thread": {"id": tid, "cwd": "/repo", "status": {"type": "active"}},
+                    "sandbox": {"type": "workspaceWrite", "writableRoots": [], "networkAccess": true, "excludeSlashTmp": false, "excludeTmpdirEnvVar": false},
+                    "approvalPolicy": "on-request",
+                }
+            })
+            .to_string();
+            ws_write_server_frame(writer, true, 0x1, resp.as_bytes());
+            for notif in [
+                serde_json::json!({
+                    "method": "turn/started",
+                    "params": {"threadId": "unrelated-thread", "turn": {"id": "other-t1", "status": "inProgress"}}
+                }),
+                serde_json::json!({
+                    "id": 9001,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": tid, "turnId": "tui-turn-1", "itemId": "i1", "startedAtMs": 1, "command": "echo hi"}
+                }),
+                serde_json::json!({
+                    "id": 9003,
+                    "method": "execCommandApproval",
+                    "params": {"conversationId": tid, "callId": "c1", "cwd": "/repo", "parsedCmd": [], "command": ["echo", "tui"]}
+                }),
+            ] {
+                ws_write_server_frame(writer, true, 0x1, notif.to_string().as_bytes());
+            }
+            if let Some(rx) = complete_tui_rx.take() {
+                let mut w2 = writer.try_clone().unwrap();
+                thread::spawn(move || {
+                    if rx.recv_timeout(Duration::from_secs(3)).is_ok() {
+                        let done = serde_json::json!({
+                            "method": "turn/completed",
+                            "params": {"threadId": tid, "turn": {"id": "tui-turn-1", "status": "completed"}}
+                        })
+                        .to_string();
+                        ws_write_server_frame(&mut w2, true, 0x1, done.as_bytes());
+                    }
+                });
+            }
+        }
+        Some("turn/start") => {
+            let tid = params["threadId"].as_str().unwrap();
+            for frame in [
+                serde_json::json!({"id": id, "result": {"turn": {"id": "lumiere-turn-1", "status": "inProgress"}}}),
+                serde_json::json!({
+                    "id": 9002,
+                    "method": "item/commandExecution/requestApproval",
+                    "params": {"threadId": tid, "turnId": "lumiere-turn-1", "itemId": "i2", "startedAtMs": 2, "command": "lumiere thread reply t1 --body ok"}
+                }),
+                serde_json::json!({
+                    "method": "turn/completed",
+                    "params": {"threadId": tid, "turn": {"id": "lumiere-turn-1", "status": "completed"}}
+                }),
+            ] {
+                ws_write_server_frame(writer, true, 0x1, frame.to_string().as_bytes());
+            }
+        }
+        Some("thread/unsubscribe") => {
+            let resp =
+                serde_json::json!({"id": id, "result": {"status": "unsubscribed"}}).to_string();
+            ws_write_server_frame(writer, true, 0x1, resp.as_bytes());
+        }
+        _ => {}
+    }
+}
+
+#[cfg(unix)]
+fn spawn_mock_codex_ws_daemon(sock_path: &Path) -> MockWsDaemon {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    std::fs::create_dir_all(sock_path.parent().unwrap()).unwrap();
+    let listener = UnixListener::bind(sock_path).unwrap();
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let got_pong = Arc::new(Mutex::new(false));
+    let (complete_tui_tx, complete_tui_rx) = mpsc::channel();
+    let rec_bg = Arc::clone(&recorded);
+    let pong_bg = Arc::clone(&got_pong);
+
+    let handle = thread::spawn(move || {
+        let Ok((mut writer, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(writer.try_clone().unwrap());
+        loop {
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                break;
+            }
+        }
+        writer
+            .write_all(
+                b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+            )
+            .unwrap();
+        writer.flush().unwrap();
+
+        let mut complete_tui_rx = Some(complete_tui_rx);
+        while let Some((opcode, payload)) = ws_read_client_frame(&mut reader) {
+            if opcode == 0x8 {
+                break;
+            }
+            if opcode == 0xA {
+                *pong_bg.lock().unwrap() = payload == b"ping-1";
+                continue;
+            }
+            if opcode != 0x1 {
+                continue;
+            }
+            let msg: Value = serde_json::from_slice(&payload).unwrap();
+            rec_bg.lock().unwrap().push(msg.clone());
+            handle_mock_ws_message(&msg, &mut writer, &mut complete_tui_rx);
+        }
+    });
+    MockWsDaemon {
+        recorded,
+        got_pong,
+        complete_tui_tx,
+        handle,
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe() {
+    let tmp = tempfile::Builder::new()
+        .prefix("lcx-")
+        .tempdir_in("/tmp")
+        .or_else(|_| tempfile::tempdir())
+        .unwrap();
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("c");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_codex_rollout(
+        &codex_home.join("sessions"),
+        "2026/12/17",
+        "parent-shared-1",
+        &repo,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Shared thread\"}}"],
+    );
+
+    let sock_path = codex_home
+        .join("app-server-control")
+        .join("app-server-control.sock");
+    let daemon = spawn_mock_codex_ws_daemon(&sock_path);
+
+    let scope = ReviewScope::direct(vec![repo]);
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        PathBuf::from("/nonexistent/codex"),
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(codex_home),
+    );
+
+    // 1. Auto mode connects directly to shared daemon and resumes main thread with no fork.
+    let attached = host
+        .attach_agent("parent-shared-1", &scope)
+        .unwrap()
+        .unwrap();
+    assert_eq!(attached.id, "parent-shared-1");
+    assert_eq!(attached.session_info().unwrap().parent_id, None);
+    assert_eq!(
+        attached.session_info().unwrap().fork_status,
+        ForkStatus::None
+    );
+    assert!(!state_dir.join("headless-forks.json").exists());
+
+    // 2. External TUI turn puts Lumiere into Working; sending a comment queues until TUI turn ends,
+    //    then dispatches turn/start with merged writableRoots preserving networkAccess=true.
+    wait_for_codex_state(&host, "parent-shared-1", AgentState::Working);
+    host.send_message("parent-shared-1", "review comment")
+        .unwrap();
+    daemon.complete_tui_tx.send(()).unwrap();
+    wait_for_codex_state(&host, "parent-shared-1", AgentState::Idle);
+
+    // 3. Detach sends thread/unsubscribe (and never turn/interrupt for TUI turns).
+    host.detach_agent("parent-shared-1");
+    daemon.handle.join().unwrap();
+
+    assert!(
+        *daemon.got_pong.lock().unwrap(),
+        "expected WebSocket Pong reply"
+    );
+    let msgs = daemon.recorded.lock().unwrap();
+    assert!(msgs.iter().any(|m| {
+        m["method"] == "thread/resume"
+            && m["params"].get("sandbox").is_none()
+            && m["params"].get("approvalPolicy").is_none()
+    }));
+    assert!(!msgs.iter().any(|m| m["method"] == "thread/fork"));
+    assert!(msgs.iter().any(|m| m["method"] == "thread/unsubscribe"));
+    assert!(!msgs.iter().any(|m| m["method"] == "turn/interrupt"));
+    // Never hijack approval requests 9001 or 9003 (TUI's turn, with or without turnId),
+    // but DO approve 9002 (Lumiere's own turn).
+    assert!(!msgs.iter().any(|m| m["id"] == 9001));
+    assert!(!msgs.iter().any(|m| m["id"] == 9003));
+    assert!(msgs
+        .iter()
+        .any(|m| m["id"] == 9002 && m["result"]["decision"] == "accept"));
+
+    let turn_start = msgs
+        .iter()
+        .find(|m| m["method"] == "turn/start")
+        .expect("turn/start recorded");
+    assert_eq!(turn_start["params"]["sandboxPolicy"]["networkAccess"], true);
+    let roots = turn_start["params"]["sandboxPolicy"]["writableRoots"]
+        .as_array()
+        .unwrap();
+    let canonical_state = state_dir
+        .canonicalize()
+        .unwrap_or(state_dir)
+        .display()
+        .to_string();
+    assert!(roots
+        .iter()
+        .any(|r| r.as_str() == Some(canonical_state.as_str())));
+    assert!(turn_start["params"].get("approvalPolicy").is_none());
+}

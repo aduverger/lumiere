@@ -387,6 +387,18 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
+pub(super) fn expand_tilde(raw: &str) -> PathBuf {
+    if raw == "~" {
+        return dirs::home_dir().unwrap_or_else(|| PathBuf::from(raw));
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(home) = dirs::home_dir() {
+            return home.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
 /// Validates that a shell command string is strictly a single `lumiere thread reply` or
 /// `lumiere thread show` invocation with no shell chaining, redirection, or command substitution.
 pub(super) fn is_allowed_lumiere_thread_command(
@@ -399,6 +411,10 @@ pub(super) fn is_allowed_lumiere_thread_command(
     let Some(argv) = shlex::split(raw_command) else {
         return false;
     };
+    is_allowed_lumiere_thread_argv(&argv, lumiere_exe)
+}
+
+pub(super) fn is_allowed_lumiere_thread_argv(argv: &[String], lumiere_exe: Option<&Path>) -> bool {
     if argv.len() < 3 {
         return false;
     }
@@ -408,7 +424,7 @@ pub(super) fn is_allowed_lumiere_thread_command(
     argv[1] == "thread" && matches!(argv[2].as_str(), "reply" | "show")
 }
 
-fn has_no_shell_metacharacters(command: &str) -> bool {
+pub(super) fn has_no_shell_metacharacters(command: &str) -> bool {
     let mut chars = command.chars().peekable();
     let mut in_single = false;
     let mut in_double = false;
