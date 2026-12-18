@@ -203,7 +203,7 @@ impl AgentHost for CompositeHost {
         if session.info().id != inner {
             return None;
         }
-        Some(AgentStatus::known(harness.kind(), session.current_state()))
+        Some(session.current_status().into_agent_status(harness.kind()))
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -253,7 +253,7 @@ impl AgentHost for CompositeHost {
         self.detach_active_headless();
         let session = harness.attach(inner, scope)?;
         let target =
-            active_session_target(harness.kind(), &session.info(), session.current_state());
+            active_session_target(harness.kind(), &session.info(), session.current_status());
         *self
             .active_headless
             .lock()

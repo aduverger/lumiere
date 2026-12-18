@@ -18,8 +18,8 @@ use super::headless::{
     extra_workspace_dirs, find_binary_on_path, is_allowed_lumiere_thread_command,
     jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, parse_rfc3339_millis,
     resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
-    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, StdioSink, TurnFinishAction,
-    TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
+    TurnFinishAction, TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
@@ -171,15 +171,12 @@ impl HeadlessSession for ActiveAgySession {
         self.info.clone()
     }
 
-    fn current_state(&self) -> AgentState {
-        if self.rpc.is_closed() {
-            return AgentState::Error;
-        }
+    fn current_status(&self) -> SessionStatus {
         self.shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turn
-            .current_state()
+            .current_status_with_rpc(&self.rpc, HARNESS)
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
@@ -209,7 +206,7 @@ impl HeadlessSession for ActiveAgySession {
                 if guard.in_flight_prompt_id == Some(prompt_req_id) {
                     guard.in_flight_prompt_id = None;
                 }
-                guard.turn.on_start_write_failed(true);
+                guard.turn.on_start_write_failed(true, Some(err.clone()));
             }
             self.rpc.close_with_error(&err);
             return Err(err);
@@ -252,6 +249,7 @@ impl HeadlessSession for ActiveAgySession {
                 guard.turn.exited || self.rpc.is_closed() || guard.in_flight_prompt_id.is_some();
             if !unhealthy {
                 guard.turn.state = AgentState::Idle;
+                guard.turn.error = None;
             }
             unhealthy
         };
@@ -916,16 +914,16 @@ fn write_prompt_request(
 }
 
 fn handle_stdout_eof(ctx: &ReaderContext) {
+    let error_msg = ctx.rpc.disconnect_error();
     let waiter = {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.in_flight_prompt_id = None;
         guard.pending_snapshot_refreshes.clear();
-        guard.turn.on_eof()
+        guard.turn.on_eof(error_msg.clone())
     };
     if let Some(tx) = waiter {
         let _ = tx.send(());
     }
-    let error_msg = ctx.rpc.disconnect_error();
     ctx.rpc.close_with_error(&error_msg);
 }
 
@@ -1109,10 +1107,9 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         if guard.in_flight_prompt_id != Some(req_id) {
             return;
         }
-        let turn_outcome = if outcome.is_ok() {
-            TurnFinishOutcome::Succeeded
-        } else {
-            TurnFinishOutcome::Failed
+        let turn_outcome = match outcome {
+            Ok(_) => TurnFinishOutcome::Succeeded,
+            Err(err) => TurnFinishOutcome::Failed(Some(err.clone())),
         };
         let (waiter, action) = guard.turn.on_turn_finished(turn_outcome);
         let next = match action {
@@ -1163,7 +1160,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
                     if guard.in_flight_prompt_id == Some(next_id) {
                         guard.in_flight_prompt_id = None;
                     }
-                    guard.turn.on_start_write_failed(true);
+                    guard.turn.on_start_write_failed(true, Some(err.clone()));
                 }
                 ctx.rpc.close_with_error(&err);
             }

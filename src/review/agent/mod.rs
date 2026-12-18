@@ -38,6 +38,8 @@ pub use process::{detect_calling_agent, KnownAgent};
 pub(super) const CLI_TIMEOUT: Duration = Duration::from_secs(3);
 const CLI_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const REFRESH_INTERVAL: Duration = Duration::from_secs(3);
+const HEADLESS_REFRESH_INTERVAL: Duration = Duration::from_millis(250);
+const ERROR_NOTICE_MAX_CHARS: usize = 120;
 pub(super) const TARGET_ID_SEP: char = '\x1f';
 
 const PROGRAM_NAME: &str = "lumiere";
@@ -98,28 +100,99 @@ impl AgentState {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum AgentError {
+    /// Latest turn failed, but the session is still alive and can accept retries.
+    Recoverable(String),
+    /// The underlying process or connection exited; re-attach is required.
+    Fatal(String),
+}
+
+impl AgentError {
+    pub fn detail(&self) -> &str {
+        match self {
+            Self::Recoverable(detail) | Self::Fatal(detail) => detail.as_str(),
+        }
+    }
+
+    pub fn is_fatal(&self) -> bool {
+        matches!(self, Self::Fatal(_))
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct AgentStatus {
     pub app: String,
     pub state: AgentState,
+    pub error: Option<AgentError>,
 }
 
 impl AgentStatus {
     pub fn new(app: impl Into<String>, state: AgentState) -> Self {
         let raw = app.into();
         let app = KnownAgent::from_name(&raw).map_or(raw, |agent| agent.as_str().to_string());
-        Self { app, state }
+        Self {
+            app,
+            state,
+            error: None,
+        }
     }
 
     pub fn known(agent: KnownAgent, state: AgentState) -> Self {
         Self {
             app: agent.as_str().to_string(),
             state,
+            error: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_error(mut self, error: Option<AgentError>) -> Self {
+        self.error = error;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn error_detail(&self) -> Option<&str> {
+        self.error
+            .as_ref()
+            .map(AgentError::detail)
+            .filter(|detail| !detail.is_empty())
+    }
+
+    pub fn is_fatal_error(&self) -> bool {
+        self.state == AgentState::Error && !matches!(self.error, Some(AgentError::Recoverable(_)))
     }
 
     pub(super) fn unknown_known(agent: KnownAgent) -> Self {
         Self::known(agent, AgentState::Unknown)
+    }
+}
+
+fn format_agent_error_notice(status: &AgentStatus) -> String {
+    let app = status.app.as_str();
+    let Some(error) = &status.error else {
+        return format!("{app} stopped with an error");
+    };
+    let detail = headless::collapse_whitespace(error.detail(), ERROR_NOTICE_MAX_CHARS);
+    if detail.is_empty() {
+        return if error.is_fatal() {
+            format!("{app} stopped with an error")
+        } else {
+            format!("{app} turn failed")
+        };
+    }
+    let already_prefixed = detail
+        .get(..app.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(app))
+        && detail
+            .as_bytes()
+            .get(app.len())
+            .is_some_and(|b| matches!(b, b' ' | b':'));
+    if already_prefixed {
+        detail
+    } else {
+        format!("{app} error: {detail}")
     }
 }
 
@@ -1110,6 +1183,7 @@ impl AgentLink {
         let id = target.id.clone();
         let generation = self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1;
         target.status.state = AgentState::Starting;
+        target.status.error = None;
         self.pending_attach_generation = Some(generation);
         self.target = Some(target);
         if let Some(worker) = &self.worker {
@@ -1157,6 +1231,7 @@ impl AgentLink {
             Ok(None) => {
                 if let Some(target) = &mut self.target {
                     target.status.state = AgentState::Idle;
+                    target.status.error = None;
                 }
             }
             Err(error) => {
@@ -1201,9 +1276,7 @@ impl AgentLink {
                 }
                 AgentResponse::Refreshed { id, status } => {
                     self.refreshes_in_flight = self.refreshes_in_flight.saturating_sub(1);
-                    if self.pending_attach_generation.is_none() && self.apply_refresh(&id, status) {
-                        update.status_changed = true;
-                    }
+                    self.apply_refresh_update(&id, status, &mut update);
                 }
                 AgentResponse::Candidates(candidates) => {
                     self.apply_candidates(candidates);
@@ -1215,10 +1288,15 @@ impl AgentLink {
             }
         }
 
-        if self.searched
+        let refresh_interval = if self.is_attached_session() {
+            HEADLESS_REFRESH_INTERVAL
+        } else {
+            REFRESH_INTERVAL
+        };
+        if self.target.is_some()
             && self.pending_attach_generation.is_none()
             && self.refreshes_in_flight == 0
-            && self.refreshed_at.elapsed() > REFRESH_INTERVAL
+            && self.refreshed_at.elapsed() > refresh_interval
         {
             self.schedule_refresh();
         }
@@ -1246,27 +1324,62 @@ impl AgentLink {
             return;
         };
         let status = self.host.inspect_agent(&id);
-        self.apply_refresh(&id, status);
+        let _ = self.apply_refresh(&id, status);
+    }
+
+    fn apply_refresh_update(
+        &mut self,
+        id: &str,
+        status: Option<AgentStatus>,
+        update: &mut AgentPollUpdate,
+    ) {
+        if self.pending_attach_generation.is_some() {
+            return;
+        }
+        let (changed, error_notice) = self.apply_refresh_inner(id, status);
+        if changed {
+            update.status_changed = true;
+        }
+        if let Some(notice) = error_notice {
+            update.notice = Some(notice);
+        }
     }
 
     /// Applies an asynchronous refresh only if the same target is still attached.
     /// Returns true if the visible state changed.
     fn apply_refresh(&mut self, id: &str, status: Option<AgentStatus>) -> bool {
+        self.apply_refresh_inner(id, status).0
+    }
+
+    fn apply_refresh_inner(
+        &mut self,
+        id: &str,
+        status: Option<AgentStatus>,
+    ) -> (bool, Option<String>) {
         let Some(target) = &mut self.target else {
-            return false;
+            return (false, None);
         };
         if target.id != id {
-            return false;
+            return (false, None);
         }
         match status {
             Some(next) if next != target.status => {
+                let error_notice = if target.is_session()
+                    && next.state == AgentState::Error
+                    && (target.status.state != AgentState::Error
+                        || target.status.error != next.error)
+                {
+                    Some(format_agent_error_notice(&next))
+                } else {
+                    None
+                };
                 target.status = next;
-                true
+                (true, error_notice)
             }
-            Some(_) => false,
+            Some(_) => (false, None),
             None => {
                 self.target = None;
-                true
+                (true, None)
             }
         }
     }
@@ -1298,8 +1411,8 @@ impl AgentLink {
         if target.status.state == AgentState::Starting {
             return Err(format!("{agent} is still starting"));
         }
-        if target.is_session() && target.status.state == AgentState::Error {
-            return Err(format!("{agent} stopped with an error"));
+        if target.is_session() && target.status.is_fatal_error() {
+            return Err(format_agent_error_notice(&target.status));
         }
         if target.status.state.is_blocked() {
             return Err(format!("{agent} is waiting for you"));
@@ -1312,7 +1425,19 @@ impl AgentLink {
             has_earlier_comments,
             prompt_mode,
         );
-        self.host.send_message(&target.id, &message)?;
+        let target_id = target.id.clone();
+        if let Err(err) = self.host.send_message(&target_id, &message) {
+            if was_session {
+                self.refresh();
+            }
+            return Err(err);
+        }
+        if was_session {
+            if let Some(target) = &mut self.target {
+                target.status.state = AgentState::Working;
+                target.status.error = None;
+            }
+        }
         self.schedule_refresh();
         Ok(())
     }

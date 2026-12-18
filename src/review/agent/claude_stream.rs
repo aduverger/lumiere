@@ -25,8 +25,8 @@ use super::headless::{
     is_allowed_lumiere_thread_command, resolve_work_dir, resolve_write_error,
     scan_jsonl_head_and_tail, scan_matching_subdirs, spawn_ndjson_reader, write_json_line,
     ActiveSessionInfo, DiscoveredSession, EnqueueAction, HeadlessHarness, HeadlessSession,
-    PendingRequests, PipedChild, StderrBuffer, TurnFinishAction, TurnFinishOutcome, TurnQueue,
-    NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    PendingRequests, PipedChild, SessionStatus, StderrBuffer, TurnFinishAction, TurnFinishOutcome,
+    TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
@@ -250,19 +250,22 @@ impl HeadlessSession for ActiveClaudeSession {
         self.info.clone()
     }
 
-    fn current_state(&self) -> AgentState {
+    fn current_status(&self) -> SessionStatus {
         self.shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turn
-            .current_state()
+            .current_status()
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
         let action = {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             match guard.turn.enqueue_or_start(message) {
-                Ok(action) => action,
+                Ok(action) => {
+                    guard.last_result_error = None;
+                    action
+                }
                 Err(()) => {
                     drop(guard);
                     return Err(claude_exit_error(&self.shared, &self.stderr));
@@ -279,7 +282,7 @@ impl HeadlessSession for ActiveClaudeSession {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .turn
-                .on_start_write_failed(true);
+                .on_start_write_failed(true, Some(err.clone()));
             return Err(err);
         }
         Ok(())
@@ -716,7 +719,7 @@ fn handle_stdout_eof(ctx: &ReaderContext) {
     let (error_msg, interrupt_waiter) = {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let msg = format_claude_exit_error(stderr_msg, guard.last_result_error.as_deref());
-        let waiter = guard.turn.on_eof();
+        let waiter = guard.turn.on_eof(msg.clone());
         (msg, waiter)
     };
     if let Some(waiter) = interrupt_waiter {
@@ -928,12 +931,13 @@ fn handle_result_record(ctx: &ReaderContext, record: &Value) {
 
     let (waiter, action) = {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(detail) = error_detail {
-            guard.last_result_error = Some(detail);
-        }
         let outcome = if is_error {
-            TurnFinishOutcome::Failed
+            guard.last_result_error.clone_from(&error_detail);
+            TurnFinishOutcome::Failed(
+                error_detail.or_else(|| Some("claude turn failed".to_string())),
+            )
         } else {
+            guard.last_result_error = None;
             TurnFinishOutcome::Succeeded
         };
         guard.turn.on_turn_finished(outcome)
@@ -949,12 +953,12 @@ fn handle_result_record(ctx: &ReaderContext, record: &Value) {
             .unwrap_or_else(PoisonError::into_inner)
             .fork_id
             .clone();
-        if write_user_message(&ctx.stdin, &ctx.stderr, &fork_id, &prompt).is_err() {
+        if let Err(err) = write_user_message(&ctx.stdin, &ctx.stderr, &fork_id, &prompt) {
             ctx.shared
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .turn
-                .on_start_write_failed(true);
+                .on_start_write_failed(true, Some(err));
         }
     }
 }

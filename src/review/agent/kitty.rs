@@ -754,18 +754,12 @@ mod tests {
         }];
         assert_eq!(
             running_agent(&omitted_app),
-            Some(AgentStatus {
-                app: "claude".to_string(),
-                state: AgentState::Blocked,
-            })
+            Some(AgentStatus::known(KnownAgent::Claude, AgentState::Blocked))
         );
         omitted_app.program_status[0].app = "claude-code".to_string();
         assert_eq!(
             running_agent(&omitted_app),
-            Some(AgentStatus {
-                app: "claude".to_string(),
-                state: AgentState::Blocked,
-            })
+            Some(AgentStatus::known(KnownAgent::Claude, AgentState::Blocked))
         );
 
         // 3. Wrapped/SSH agent (`fg == None`) with coexisting live `working` and unseen `done`:

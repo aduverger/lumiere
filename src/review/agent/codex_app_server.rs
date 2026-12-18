@@ -38,8 +38,8 @@ use super::headless::{
     is_allowed_shell_wrapped_lumiere_argv, is_allowed_shell_wrapped_lumiere_command,
     jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, read_lf_line,
     resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
-    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, StdioSink, TurnFinishAction,
-    TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
+    TurnFinishAction, TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch};
 
@@ -62,13 +62,20 @@ const MAX_SCAN_DEPTH: usize = 4;
 #[cfg(test)]
 pub(super) type CodexAppServerHost = HeadlessHost<CodexHarness>;
 
+struct EarlyTurnCompletion {
+    turn_id: Option<String>,
+    status: String,
+    error_detail: Option<String>,
+}
+
 struct CodexSessionShared {
     turn: TurnQueue,
     #[cfg(unix)]
     saw_turn_notification: bool,
     active_turn_id: Option<String>,
     lumiere_turn_ids: HashSet<String>,
-    completed_before_ack: Option<(Option<String>, String)>,
+    completed_before_ack: Option<EarlyTurnCompletion>,
+    last_turn_error: Option<String>,
     direct_turn_start_id: Option<u64>,
     queued_turn_start_id: Option<u64>,
 }
@@ -82,6 +89,7 @@ impl CodexSessionShared {
             active_turn_id: None,
             lumiere_turn_ids: HashSet::new(),
             completed_before_ack: None,
+            last_turn_error: None,
             direct_turn_start_id: None,
             queued_turn_start_id: None,
         }
@@ -372,15 +380,12 @@ impl HeadlessSession for ActiveCodexSession {
         self.info.clone()
     }
 
-    fn current_state(&self) -> AgentState {
-        if self.rpc.is_closed() {
-            return AgentState::Error;
-        }
+    fn current_status(&self) -> SessionStatus {
         self.shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turn
-            .current_state()
+            .current_status_with_rpc(&self.rpc, HARNESS)
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
@@ -403,6 +408,7 @@ impl HeadlessSession for ActiveCodexSession {
                     let req_id = self.rpc.next_id();
                     guard.active_turn_id = None;
                     guard.completed_before_ack = None;
+                    guard.last_turn_error = None;
                     guard.direct_turn_start_id = Some(req_id);
                     req_id
                 }
@@ -422,13 +428,14 @@ impl HeadlessSession for ActiveCodexSession {
         match response {
             Ok(_) => Ok(()),
             Err(err) => {
+                let closed = self.rpc.is_closed();
                 let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if guard.direct_turn_start_id == Some(req_id) {
                     guard.direct_turn_start_id = None;
                 }
                 guard.active_turn_id = None;
                 guard.completed_before_ack = None;
-                guard.turn.on_start_write_failed(self.rpc.is_closed());
+                guard.turn.on_start_write_failed(closed, Some(err.clone()));
                 Err(err)
             }
         }
@@ -1115,19 +1122,20 @@ fn spawn_ws_reader(
 }
 
 fn finish_reader(ctx: &ReaderContext) {
+    let error_msg = ctx.rpc.disconnect_error();
     let waiter = {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.active_turn_id = None;
         guard.lumiere_turn_ids.clear();
         guard.completed_before_ack = None;
+        guard.last_turn_error = None;
         guard.direct_turn_start_id = None;
         guard.queued_turn_start_id = None;
-        guard.turn.on_eof()
+        guard.turn.on_eof(error_msg.clone())
     };
     if let Some(tx) = waiter {
         let _ = tx.send(());
     }
-    let error_msg = ctx.rpc.disconnect_error();
     ctx.rpc.close_with_error(&error_msg);
 }
 
@@ -1284,6 +1292,8 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
             }
             if !guard.turn.exited && !guard.turn.detaching {
                 guard.turn.in_flight = true;
+                guard.turn.error = None;
+                guard.last_turn_error = None;
                 if let Some(tid) = turn_id {
                     guard.active_turn_id = Some(tid);
                 }
@@ -1300,6 +1310,7 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(|t| t.get("status"))
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
+            let error_detail = extract_codex_error(turn).or_else(|| extract_codex_error(params));
             let defer_to_ack = {
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 #[cfg(unix)]
@@ -1307,15 +1318,18 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                     guard.saw_turn_notification = true;
                 }
                 if !guard.turn.detaching && guard.direct_turn_start_id.is_some() {
-                    guard.completed_before_ack =
-                        Some((turn_id.map(ToString::to_string), status.to_string()));
+                    guard.completed_before_ack = Some(EarlyTurnCompletion {
+                        turn_id: turn_id.map(ToString::to_string),
+                        status: status.to_string(),
+                        error_detail: error_detail.clone(),
+                    });
                     true
                 } else {
                     false
                 }
             };
             if !defer_to_ack {
-                finalize_turn_completion(ctx, turn_id, status);
+                finalize_turn_completion(ctx, turn_id, status, error_detail);
             }
         }
         "error" => {
@@ -1324,22 +1338,29 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !will_retry {
+                let detail =
+                    extract_codex_error(params).unwrap_or_else(|| "codex turn failed".to_string());
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if !guard.turn.exited && !guard.turn.detaching && !guard.turn.in_flight {
-                    guard.turn.state = AgentState::Error;
+                if !guard.turn.exited && !guard.turn.detaching {
+                    if guard.turn.in_flight {
+                        guard.last_turn_error = Some(detail);
+                    } else {
+                        guard.turn.set_recoverable_error(detail);
+                    }
                 }
             }
         }
         "thread/status/changed" => {
-            let status_type = params
-                .and_then(|p| p.get("status"))
+            let status_obj = params.and_then(|p| p.get("status"));
+            let status_type = status_obj
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str);
             if status_type == Some("systemError") {
+                let detail = extract_codex_error(status_obj)
+                    .or_else(|| extract_codex_error(params))
+                    .unwrap_or_else(|| "codex system error".to_string());
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if !guard.turn.exited && !guard.turn.detaching {
-                    guard.turn.state = AgentState::Error;
-                }
+                guard.turn.set_recoverable_error(detail);
             }
         }
         _ => {}
@@ -1351,6 +1372,31 @@ fn extract_turn_id(value: &Value) -> Option<String> {
         .get("turn")
         .and_then(|t| t.get("id"))
         .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn extract_codex_error(value: Option<&Value>) -> Option<String> {
+    let value = value?;
+    if let Some(err) = value.get("error") {
+        if let Some(text) = err.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+            return Some(text.to_string());
+        }
+        for key in ["message", "additionalDetails"] {
+            if let Some(text) = err
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                return Some(text.to_string());
+            }
+        }
+    }
+    value
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
 }
@@ -1383,19 +1429,25 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
                 guard.lumiere_turn_ids.insert(tid.clone());
                 guard.active_turn_id = Some(tid.clone());
             }
-            guard
-                .completed_before_ack
-                .take()
-                .and_then(|(completed_id, status)| {
-                    let matches =
-                        completed_id.is_none() || turn_id.is_none() || completed_id == turn_id;
-                    matches.then(|| (completed_id.or(turn_id), status))
+            guard.completed_before_ack.take().and_then(|early| {
+                let matches =
+                    early.turn_id.is_none() || turn_id.is_none() || early.turn_id == turn_id;
+                matches.then(|| EarlyTurnCompletion {
+                    turn_id: early.turn_id.or(turn_id),
+                    status: early.status,
+                    error_detail: early.error_detail,
                 })
+            })
         } else {
             None
         };
-        if let Some((completed_id, status)) = early_match {
-            finalize_turn_completion(ctx, completed_id.as_deref(), &status);
+        if let Some(early) = early_match {
+            finalize_turn_completion(
+                ctx,
+                early.turn_id.as_deref(),
+                &early.status,
+                early.error_detail,
+            );
         }
         if let Some(tx) = rpc_sender {
             let _ = tx.send(outcome);
@@ -1415,27 +1467,33 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
                     .unwrap_or_else(PoisonError::into_inner)
                     .record_lumiere_turn_ack(extract_turn_id(&result));
             }
-            Err(_) => {
+            Err(err) => {
+                let closed = ctx.rpc.is_closed();
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.active_turn_id = None;
-                let _ = guard.turn.on_turn_finished(TurnFinishOutcome::Failed);
+                if closed {
+                    guard.turn.on_start_write_failed(true, Some(err));
+                } else {
+                    let _ = guard
+                        .turn
+                        .on_turn_finished(TurnFinishOutcome::Failed(Some(err)));
+                }
             }
         }
     }
 }
 
-fn finalize_turn_completion(ctx: &ReaderContext, completed_turn_id: Option<&str>, status: &str) {
+fn finalize_turn_completion(
+    ctx: &ReaderContext,
+    completed_turn_id: Option<&str>,
+    status: &str,
+    error_detail: Option<String>,
+) {
     let identity = ctx
         .identity
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-
-    let outcome = match status {
-        "failed" => TurnFinishOutcome::Failed,
-        "completed" => TurnFinishOutcome::Succeeded,
-        _ => TurnFinishOutcome::Interrupted,
-    };
 
     let (waiter, next_dispatch) = {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1443,6 +1501,16 @@ fn finalize_turn_completion(ctx: &ReaderContext, completed_turn_id: Option<&str>
             guard.lumiere_turn_ids.remove(tid);
         }
         guard.active_turn_id = None;
+        let last_err = guard.last_turn_error.take();
+        let outcome = match status {
+            "failed" => TurnFinishOutcome::Failed(
+                error_detail
+                    .or(last_err)
+                    .or_else(|| Some("codex turn failed".to_string())),
+            ),
+            "completed" => TurnFinishOutcome::Succeeded,
+            _ => TurnFinishOutcome::Interrupted,
+        };
         let (waiter, action) = guard.turn.on_turn_finished(outcome);
         let dispatch = match action {
             TurnFinishAction::DispatchNext(next_msg) => {
@@ -1477,11 +1545,14 @@ fn finalize_turn_completion(ctx: &ReaderContext, completed_turn_id: Option<&str>
             "method": "turn/start",
             "params": turn_start_params(&thread_id, &message, sandbox_policy.as_ref()),
         });
-        if ctx.rpc.write_value(&payload).is_err() {
-            let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.active_turn_id = None;
-            guard.queued_turn_start_id = None;
-            guard.turn.on_start_write_failed(true);
+        if let Err(err) = ctx.rpc.write_value(&payload) {
+            {
+                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.active_turn_id = None;
+                guard.queued_turn_start_id = None;
+                guard.turn.on_start_write_failed(true, Some(err.clone()));
+            }
+            ctx.rpc.close_with_error(&err);
         }
     } else if !ctx.is_shared_daemon {
         if let Some(SessionIdentity {
