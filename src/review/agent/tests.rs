@@ -2881,15 +2881,43 @@ def run_prompt_async(req_id, session_id, text, hold_ev=None):
         r_fetch = ask_permission({"toolCallId": "r3", "kind": "fetch", "title": "https://example.com"})
         r_think = ask_permission({"toolCallId": "r4", "kind": "think", "title": "Explore subagent"})
         r_edit = ask_permission({"toolCallId": "r5", "kind": "edit", "title": "src/main.rs"})
+        # Mirror OpenCode v1 ACP (#7370): emit command on session/update tool_call_update,
+        # then send session/request_permission with empty rawInput: {} for the same toolCallId.
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "r6",
+                    "status": "in_progress",
+                    "rawInput": {"command": "lumiere thread reply t1 --repo '/repo' --author opencode --body 'ok'"},
+                },
+            },
+        })
         r_lum = ask_permission({
             "toolCallId": "r6",
             "kind": "execute",
-            "rawInput": {"command": "lumiere thread reply t1 --repo '/repo' --author opencode --body 'ok'"},
+            "rawInput": {},
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "r7",
+                    "status": "in_progress",
+                    "rawInput": {"command": "git push --force"},
+                },
+            },
         })
         r_bad = ask_permission({
             "toolCallId": "r7",
             "kind": "execute",
-            "rawInput": {"command": "git push --force"},
+            "rawInput": {},
         })
         log_event({
             "ro_perm_results": {
@@ -3225,7 +3253,9 @@ fn assert_opencode_readonly_log(log_file: &Path) {
         .as_str()
         .expect("OPENCODE_CONFIG_CONTENT set in ReadOnly mode");
     let cfg: Value = serde_json::from_str(cfg_raw).unwrap();
-    assert_eq!(cfg["permission"]["*"], "deny");
+    for tool in ["*", "edit", "write", "patch", "task", "todowrite"] {
+        assert_eq!(cfg["permission"][tool], "deny", "expected {tool} deny");
+    }
     for tool in ["read", "glob", "grep", "webfetch", "websearch"] {
         assert_eq!(cfg["permission"][tool], "allow", "expected {tool} allow");
     }

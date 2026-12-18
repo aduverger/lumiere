@@ -34,7 +34,7 @@ const MAX_LIST_PAGES: usize = 20;
 /// Read-only permission override passed to `opencode acp` via `OPENCODE_CONFIG_CONTENT`.
 /// Uses the `"permission"` key so both `OpenCode` v1 (native) and v2 (auto-migrated to
 /// `"permissions"` with `bash` -> `shell` and `task` -> `subagent`) enforce the policy.
-const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","webfetch":"allow","websearch":"allow","bash":"ask","external_directory":"ask"}}"#;
+const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","edit":"deny","write":"deny","patch":"deny","task":"deny","todowrite":"deny","read":"allow","glob":"allow","grep":"allow","webfetch":"allow","websearch":"allow","bash":"ask","external_directory":"ask"}}"#;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub(super) enum AcpBackend {
@@ -108,19 +108,17 @@ impl AcpBackend {
         self,
         permissions: HeadlessPermissions,
         tool_call: Option<&Value>,
+        cached_command: Option<&str>,
         lumiere_exe: Option<&Path>,
     ) -> bool {
         match (self, permissions) {
-            (Self::Agy, HeadlessPermissions::Auto) => {
-                tool_call.is_none_or(|tc| is_auto_sandbox_tool_call(tc, lumiere_exe))
-            }
-            (Self::Agy, HeadlessPermissions::ReadOnly) => {
-                tool_call.is_some_and(|tc| is_readonly_tool_call(tc, lumiere_exe, true))
-            }
+            (Self::Agy, HeadlessPermissions::Auto) => tool_call
+                .is_none_or(|tc| is_auto_sandbox_tool_call(tc, cached_command, lumiere_exe)),
+            (Self::Agy, HeadlessPermissions::ReadOnly) => tool_call
+                .is_some_and(|tc| is_readonly_tool_call(tc, cached_command, lumiere_exe, true)),
             (Self::OpenCode, HeadlessPermissions::Auto) => true,
-            (Self::OpenCode, HeadlessPermissions::ReadOnly) => {
-                tool_call.is_some_and(|tc| is_readonly_tool_call(tc, lumiere_exe, false))
-            }
+            (Self::OpenCode, HeadlessPermissions::ReadOnly) => tool_call
+                .is_some_and(|tc| is_readonly_tool_call(tc, cached_command, lumiere_exe, false)),
         }
     }
 }
@@ -139,6 +137,7 @@ struct AcpSessionShared {
     turn: TurnQueue,
     in_flight_prompt_id: Option<u64>,
     pending_snapshot_refreshes: HashSet<u64>,
+    tool_call_commands: HashMap<String, String>,
 }
 
 impl AcpSessionShared {
@@ -147,6 +146,7 @@ impl AcpSessionShared {
             turn: TurnQueue::new(),
             in_flight_prompt_id: None,
             pending_snapshot_refreshes: HashSet::new(),
+            tool_call_commands: HashMap::new(),
         }
     }
 }
@@ -236,6 +236,7 @@ impl RunningAcpProcess {
             guard.turn.detaching = true;
             guard.turn.queued_prompts.clear();
             guard.pending_snapshot_refreshes.clear();
+            guard.tool_call_commands.clear();
         }
         self.rpc
             .close_with_error(&format!("{} session detached", self.backend.name()));
@@ -351,6 +352,7 @@ impl HeadlessSession for ActiveAcpSession {
         let cancel_rx = {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending_snapshot_refreshes.clear();
+            guard.tool_call_commands.clear();
             guard.turn.begin_detach()
         };
         if let Some(rx) = cancel_rx {
@@ -748,6 +750,7 @@ impl AcpHarness {
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.turn.reset_for_reuse();
             guard.pending_snapshot_refreshes.clear();
+            guard.tool_call_commands.clear();
         }
         *active_session_id
             .lock()
@@ -1134,6 +1137,7 @@ fn handle_stdout_eof(ctx: &ReaderContext) {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.in_flight_prompt_id = None;
         guard.pending_snapshot_refreshes.clear();
+        guard.tool_call_commands.clear();
         guard.turn.on_eof(error_msg.clone())
     };
     if let Some(tx) = waiter {
@@ -1148,9 +1152,49 @@ fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
 
     match (has_method, has_id) {
         (Some(method), true) => handle_agent_request(ctx, method, record),
+        (Some("session/update"), false) => handle_session_update(ctx, record),
         (None, true) => handle_rpc_response(ctx, record),
         _ => {}
     }
+}
+
+fn handle_session_update(ctx: &ReaderContext, record: &Value) {
+    let Some(params) = record.get("params") else {
+        return;
+    };
+    let active_id = ctx
+        .active_session_id
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone();
+    let Some(active_id) = active_id else {
+        return;
+    };
+    if params.get("sessionId").and_then(Value::as_str) != Some(active_id.as_str()) {
+        return;
+    }
+    let Some(update) = params.get("update") else {
+        return;
+    };
+    let update_kind = update.get("sessionUpdate").and_then(Value::as_str);
+    if !matches!(update_kind, Some("tool_call" | "tool_call_update")) {
+        return;
+    }
+    let Some(tool_call_id) = update
+        .get("toolCallId")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return;
+    };
+    let Some(command) = extract_command_line(update) else {
+        return;
+    };
+    ctx.shared
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tool_call_commands
+        .insert(tool_call_id.to_string(), command.to_string());
 }
 
 fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
@@ -1158,10 +1202,13 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
         return;
     };
     let response = if method == "session/request_permission" {
+        let params = record.get("params");
+        let cached_command = lookup_cached_tool_command(ctx, params);
         let outcome = decide_permission_outcome(
             ctx.backend,
             ctx.permissions,
-            record.get("params"),
+            params,
+            cached_command.as_deref(),
             ctx.lumiere_exe.as_deref(),
         );
         jsonrpc2_result_response(id, &json!({ "outcome": outcome }))
@@ -1171,17 +1218,32 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
     let _ = ctx.rpc.write_value(&response);
 }
 
+fn lookup_cached_tool_command(ctx: &ReaderContext, params: Option<&Value>) -> Option<String> {
+    let tool_call = params?.get("toolCall")?;
+    if extract_command_line(tool_call).is_some() {
+        return None;
+    }
+    let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str)?;
+    ctx.shared
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .tool_call_commands
+        .get(tool_call_id)
+        .cloned()
+}
+
 fn decide_permission_outcome(
     backend: AcpBackend,
     permissions: HeadlessPermissions,
     params: Option<&Value>,
+    cached_command: Option<&str>,
     lumiere_exe: Option<&Path>,
 ) -> Value {
     let options = params
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array);
     let tool_call = params.and_then(|p| p.get("toolCall"));
-    let allow = backend.allow_permission(permissions, tool_call, lumiere_exe);
+    let allow = backend.allow_permission(permissions, tool_call, cached_command, lumiere_exe);
 
     let selected = if allow {
         pick_option_id(options, &["allow_once", "allow_always"])
@@ -1223,11 +1285,16 @@ fn first_option_id(options: Option<&Vec<Value>>) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-fn is_auto_sandbox_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>) -> bool {
+fn is_auto_sandbox_tool_call(
+    tool_call: &Value,
+    cached_command: Option<&str>,
+    lumiere_exe: Option<&Path>,
+) -> bool {
     if !requests_sandbox_bypass(tool_call) {
         return true;
     }
     extract_command_line(tool_call)
+        .or(cached_command)
         .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe))
 }
 
@@ -1240,7 +1307,12 @@ fn requests_sandbox_bypass(tool_call: &Value) -> bool {
         .any(|key| raw_input.get(key).and_then(Value::as_bool) == Some(true))
 }
 
-fn is_readonly_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>, allow_think: bool) -> bool {
+fn is_readonly_tool_call(
+    tool_call: &Value,
+    cached_command: Option<&str>,
+    lumiere_exe: Option<&Path>,
+    allow_think: bool,
+) -> bool {
     let kind = tool_call
         .get("kind")
         .and_then(Value::as_str)
@@ -1249,6 +1321,7 @@ fn is_readonly_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>, allow_th
         "read" | "search" | "fetch" => true,
         "think" => allow_think,
         "execute" => extract_command_line(tool_call)
+            .or(cached_command)
             .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe)),
         _ => false,
     }
@@ -1319,6 +1392,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         if guard.in_flight_prompt_id != Some(req_id) {
             return;
         }
+        guard.tool_call_commands.clear();
         let turn_outcome = match outcome {
             Ok(_) => TurnFinishOutcome::Succeeded,
             Err(err) => TurnFinishOutcome::Failed(err.clone()),
