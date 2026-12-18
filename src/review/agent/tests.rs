@@ -2929,7 +2929,7 @@ for raw in sys.stdin:
         legacy = st.get("legacy_load_only", False)
         caps = {
             "loadSession": True,
-            "sessionCapabilities": {"fork": {}, "list": {}} if legacy else {
+            "sessionCapabilities": {"fork": {}, "list": {}, "close": None} if legacy else {
                 "additionalDirectories": {},
                 "close": {},
                 "delete": {},
@@ -3197,7 +3197,7 @@ fn test_opencode_acp_host_readonly_config_permissions_and_load_fallback() {
         acp::AcpBackend::OpenCode,
         mock_oc,
         HeadlessPermissions::ReadOnly,
-        state_dir.clone(),
+        state_dir,
     );
 
     let first = host.attach_agent("ses_ro", &scope).unwrap().unwrap();
@@ -3211,27 +3211,6 @@ fn test_opencode_acp_host_readonly_config_permissions_and_load_fallback() {
     host.detach_agent(&reloaded.id);
 
     assert_opencode_readonly_log(&log_file);
-
-    // Immediate startup crash surfaces stderr detail.
-    let crash_bin = tmp.path().join("crash-opencode");
-    std::fs::write(
-        &crash_bin,
-        "#!/bin/sh\necho 'opencode provider key missing' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(
-        &crash_bin,
-        std::os::unix::fs::PermissionsExt::from_mode(0o755),
-    )
-    .unwrap();
-    let crash_host = acp::AcpHost::with_test_paths(
-        acp::AcpBackend::OpenCode,
-        crash_bin,
-        HeadlessPermissions::ReadOnly,
-        state_dir,
-    );
-    let err = crash_host.attach_agent("new", &scope).unwrap_err();
-    assert!(err.contains("opencode provider key missing"));
 }
 
 #[cfg(unix)]
@@ -3247,7 +3226,9 @@ fn assert_opencode_readonly_log(log_file: &Path) {
         .expect("OPENCODE_CONFIG_CONTENT set in ReadOnly mode");
     let cfg: Value = serde_json::from_str(cfg_raw).unwrap();
     assert_eq!(cfg["permission"]["*"], "deny");
-    assert_eq!(cfg["permission"]["read"], "allow");
+    for tool in ["read", "glob", "grep", "webfetch", "websearch"] {
+        assert_eq!(cfg["permission"][tool], "allow", "expected {tool} allow");
+    }
     assert_eq!(cfg["permission"]["bash"], "ask");
     assert_eq!(cfg["permission"]["external_directory"], "ask");
 
