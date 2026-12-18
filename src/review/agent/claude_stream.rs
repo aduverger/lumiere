@@ -575,6 +575,14 @@ impl ClaudeHarness {
         if let Some(config_dir) = &self.config_dir_override {
             cmd.env("CLAUDE_CONFIG_DIR", config_dir);
         }
+        // Only disable nonessential traffic on Lumiere-owned standalone sessions (`parent_id: None`).
+        // Setting this on a forked session alters Claude's tool/feature flags relative to the
+        // interactive parent and invalidates the parent's prompt cache.
+        if spec.parent_id.is_none()
+            && std::env::var_os("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC").is_none()
+        {
+            cmd.env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
+        }
         configure_headless_command(&mut cmd, Some(&spec.work_dir));
         cmd
     }
