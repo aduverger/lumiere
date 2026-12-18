@@ -2489,7 +2489,7 @@ fn write_mock_agy_wrapper(dir: &Path, state_file: &Path, log_file: &Path) -> Pat
 }
 
 #[cfg(unix)]
-fn wait_for_agy_state(host: &agy_acp::AgyAcpHost, id: &str, expected: &AgentState) -> AgentStatus {
+fn wait_for_acp_state(host: &acp::AcpHost, id: &str, expected: &AgentState) -> AgentStatus {
     wait_for_host_state(host, id, expected)
 }
 
@@ -2518,7 +2518,8 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
 
     let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
     let state_dir = tmp.path().join("state");
-    let host = agy_acp::AgyAcpHost::with_test_paths(
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Agy,
         mock_agy,
         HeadlessPermissions::Auto,
         state_dir.clone(),
@@ -2553,7 +2554,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
 
     // 3. Message 1 holds Working; message 2 queues client-side; detach sends session/cancel.
     host.send_message("agy-fork-1", "hold-turn").unwrap();
-    wait_for_agy_state(&host, "agy-fork-1", &AgentState::Working);
+    wait_for_acp_state(&host, "agy-fork-1", &AgentState::Working);
     host.send_message("agy-fork-1", "queued-followup").unwrap();
     host.detach_agent("agy-fork-1");
     assert_eq!(host.inspect_agent("agy-fork-1"), None);
@@ -2562,7 +2563,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "agy-fork-1");
     host.send_message("agy-fork-1", "auto-perm-check").unwrap();
-    wait_for_agy_state(&host, "agy-fork-1", &AgentState::Idle);
+    wait_for_acp_state(&host, "agy-fork-1", &AgentState::Idle);
 
     // 5. RPC error surfaces recoverable error detail and allows retry without re-attaching;
     // attaching "new" resets cleanly on the warm process.
@@ -2640,7 +2641,8 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
     let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
     let state_dir = tmp.path().join("state");
     let scope = ReviewScope::direct(vec![repo]);
-    let host = agy_acp::AgyAcpHost::with_test_paths(
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Agy,
         mock_agy,
         HeadlessPermissions::ReadOnly,
         state_dir.clone(),
@@ -2650,11 +2652,11 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
     host.send_message(&attached.id, "perm-check").unwrap();
     host.send_message(&attached.id, "queued-after-perm")
         .unwrap();
-    wait_for_agy_state(&host, &attached.id, &AgentState::Idle);
+    wait_for_acp_state(&host, &attached.id, &AgentState::Idle);
 
     // Mid-session crash transitions to Error and transparently respawns on next list/attach.
     host.send_message(&attached.id, "crash-process").unwrap();
-    let crash_status = wait_for_agy_state(&host, &attached.id, &AgentState::Error);
+    let crash_status = wait_for_acp_state(&host, &attached.id, &AgentState::Error);
     assert!(crash_status.is_fatal_error());
     host.detach_agent(&attached.id);
     assert!(host.list_agents(&scope).iter().any(|t| t.id == "parent-ro"));
@@ -2694,8 +2696,12 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
         std::os::unix::fs::PermissionsExt::from_mode(0o755),
     )
     .unwrap();
-    let crash_host =
-        agy_acp::AgyAcpHost::with_test_paths(crash_bin, HeadlessPermissions::Auto, state_dir);
+    let crash_host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Agy,
+        crash_bin,
+        HeadlessPermissions::Auto,
+        state_dir,
+    );
     let err = crash_host.attach_agent("new", &scope).unwrap_err();
     assert!(err.contains("agy auth token expired"));
 }
@@ -2719,7 +2725,8 @@ fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
     let scope = ReviewScope::direct(vec![repo.clone()]);
 
     // R1: Dropping AgentLink synchronously shuts down an idle warm process even if another Arc<AgentHost> clone remains alive.
-    let agy_harness = agy_acp::AgyHarness::with_test_paths(
+    let agy_harness = acp::AcpHarness::with_test_paths(
+        acp::AcpBackend::Agy,
         mock_agy.clone(),
         HeadlessPermissions::Auto,
         tmp.path().join("state-link"),
@@ -2749,7 +2756,8 @@ fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
     // R2: Killing a warm process right before list_agents (BrokenPipe race) respawns deterministically.
     let log_r2 = tmp.path().join("agy-r2.jsonl");
     let mock_r2 = write_mock_agy_wrapper(tmp.path(), &state_file, &log_r2);
-    let host = agy_acp::AgyAcpHost::with_test_paths(
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Agy,
         mock_r2,
         HeadlessPermissions::Auto,
         tmp.path().join("state-r2"),
@@ -2783,6 +2791,500 @@ fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
         .filter(|line| line.contains("\"args\":"))
         .count();
     assert_eq!(r2_spawns, 2, "expected respawn after SIGKILL:\n{r2_log}");
+}
+
+#[cfg(unix)]
+const MOCK_OPENCODE_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+state_file = os.environ["MOCK_OC_STATE"]
+log_file = os.environ["MOCK_OC_LOG"]
+args = sys.argv[1:]
+with open(log_file, "a") as f:
+    f.write(json.dumps({
+        "pid": os.getpid(),
+        "args": args,
+        "config_content": os.environ.get("OPENCODE_CONFIG_CONTENT"),
+    }) + "\n")
+
+def load_state():
+    with open(state_file, "r") as f:
+        return json.load(f)
+
+def save_state(st):
+    with open(state_file, "w") as f:
+        json.dump(st, f)
+
+out_lock = threading.Lock()
+def emit(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def log_event(obj):
+    with open(log_file, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+pending_perm = {}
+held_prompt = {"id": None, "event": None}
+req_counter = [200]
+unprompted = set()
+
+def next_server_id():
+    req_counter[0] += 1
+    return req_counter[0]
+
+def ask_permission(tool_call):
+    pid = next_server_id()
+    ev = threading.Event()
+    holder = {}
+    pending_perm[pid] = (ev, holder)
+    emit({
+        "jsonrpc": "2.0",
+        "id": pid,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": "active",
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "always", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "reject", "name": "Reject", "kind": "reject_once"},
+            ],
+        },
+    })
+    ev.wait(timeout=5)
+    return holder.get("response")
+
+def run_prompt_async(req_id, session_id, text, hold_ev=None):
+    unprompted.discard(session_id)
+    log_event({"prompt": {"sessionId": session_id, "text": text}})
+    if "error-turn" in text:
+        emit({"jsonrpc": "2.0", "id": req_id, "error": {"code": -32000, "message": "provider rate limited"}})
+        return
+    if hold_ev is not None:
+        hold_ev.wait(timeout=5)
+        st = load_state()
+        for s in st["sessions"]:
+            if s["sessionId"] == session_id:
+                s["updatedAt"] = "2026-12-18T12:05:00.250Z"
+        save_state(st)
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "cancelled"}})
+        return
+    if "auto-perm-check" in text:
+        r_edit = ask_permission({"toolCallId": "a1", "kind": "edit", "title": "Edit file"})
+        r_shell = ask_permission({"toolCallId": "a2", "kind": "execute", "rawInput": {"command": "cargo test"}})
+        log_event({"auto_perm_results": {"edit": r_edit, "shell": r_shell}})
+    if "ro-perm-check" in text:
+        r_read = ask_permission({"toolCallId": "r1", "kind": "read", "title": "src/main.rs"})
+        r_search = ask_permission({"toolCallId": "r2", "kind": "search", "title": "grep"})
+        r_fetch = ask_permission({"toolCallId": "r3", "kind": "fetch", "title": "https://example.com"})
+        r_think = ask_permission({"toolCallId": "r4", "kind": "think", "title": "Explore subagent"})
+        r_edit = ask_permission({"toolCallId": "r5", "kind": "edit", "title": "src/main.rs"})
+        # Mirror OpenCode v1 ACP (#7370): emit command on session/update tool_call_update,
+        # then send session/request_permission with empty rawInput: {} for the same toolCallId.
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "r6",
+                    "status": "in_progress",
+                    "rawInput": {"command": "lumiere thread reply t1 --repo '/repo' --author opencode --body 'ok'"},
+                },
+            },
+        })
+        r_lum = ask_permission({
+            "toolCallId": "r6",
+            "kind": "execute",
+            "rawInput": {},
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": session_id,
+                "update": {
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": "r7",
+                    "status": "in_progress",
+                    "rawInput": {"command": "git push --force"},
+                },
+            },
+        })
+        r_bad = ask_permission({
+            "toolCallId": "r7",
+            "kind": "execute",
+            "rawInput": {},
+        })
+        log_event({
+            "ro_perm_results": {
+                "read": r_read,
+                "search": r_search,
+                "fetch": r_fetch,
+                "think": r_think,
+                "edit": r_edit,
+                "lumiere": r_lum,
+                "bad": r_bad,
+            }
+        })
+    st = load_state()
+    for s in st["sessions"]:
+        if s["sessionId"] == session_id:
+            s["updatedAt"] = "2026-12-18T12:10:00.500Z"
+    save_state(st)
+    emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        entry = pending_perm.pop(msg["id"], None)
+        if entry:
+            ev, holder = entry
+            holder["response"] = msg
+            ev.set()
+        continue
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        st = load_state()
+        legacy = st.get("legacy_load_only", False)
+        caps = {
+            "loadSession": True,
+            "sessionCapabilities": {"fork": {}, "list": {}, "close": None} if legacy else {
+                "additionalDirectories": {},
+                "close": {},
+                "delete": {},
+                "fork": {},
+                "list": {},
+                "resume": {},
+            },
+        }
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": caps,
+                "agentInfo": {"name": "OpenCode", "version": "2.6.4"},
+            },
+        })
+    elif method == "session/list":
+        st = load_state()
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": st["sessions"]}})
+    elif method == "session/fork":
+        st = load_state()
+        st["fork_seq"] = st.get("fork_seq", 0) + 1
+        fid = f"ses_fork_{st['fork_seq']}"
+        st["sessions"].append({
+            "sessionId": fid,
+            "cwd": params["cwd"],
+            "title": "Forked OpenCode",
+            "updatedAt": f"2026-12-18T12:0{st['fork_seq']}:00.000Z",
+        })
+        save_state(st)
+        log_event({
+            "method": "session/fork",
+            "parent": params["sessionId"],
+            "cwd": params["cwd"],
+            "additionalDirectories": params.get("additionalDirectories"),
+            "fork_id": fid,
+        })
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "sessionId": fid,
+                "modes": {
+                    "currentModeId": "build",
+                    "availableModes": [{"id": "build"}, {"id": "plan"}, {"id": "auto"}, {"id": "default"}],
+                },
+            },
+        })
+    elif method in ("session/resume", "session/load"):
+        log_event({
+            "method": method,
+            "sessionId": params["sessionId"],
+            "cwd": params["cwd"],
+            "additionalDirectories": params.get("additionalDirectories"),
+        })
+        if method == "session/load":
+            emit({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {"sessionId": params["sessionId"], "update": {"sessionUpdate": "user_message_chunk"}},
+            })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"configOptions": []}})
+    elif method == "session/new":
+        st = load_state()
+        nid = "ses_new_1"
+        unprompted.add(nid)
+        st["sessions"].append({
+            "sessionId": nid,
+            "cwd": params["cwd"],
+            "title": "New session",
+            "updatedAt": "2026-12-18T12:00:00.000Z",
+        })
+        save_state(st)
+        log_event({
+            "method": "session/new",
+            "cwd": params["cwd"],
+            "additionalDirectories": params.get("additionalDirectories"),
+            "sessionId": nid,
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": nid}})
+    elif method == "session/close":
+        sid = params["sessionId"]
+        log_event({"method": "session/close", "sessionId": sid})
+        if sid in unprompted:
+            unprompted.discard(sid)
+            st = load_state()
+            st["sessions"] = [s for s in st["sessions"] if s["sessionId"] != sid]
+            save_state(st)
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/set_mode":
+        log_event({"method": "session/set_mode", "modeId": params.get("modeId")})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        hold_ev = None
+        if "hold-turn" in text:
+            hold_ev = threading.Event()
+            held_prompt["id"] = req_id
+            held_prompt["event"] = hold_ev
+        threading.Thread(
+            target=run_prompt_async,
+            args=(req_id, params["sessionId"], text, hold_ev),
+            daemon=True,
+        ).start()
+    elif method == "session/cancel":
+        log_event({"method": "session/cancel", "sessionId": params.get("sessionId")})
+        if held_prompt["event"]:
+            held_prompt["event"].set()
+log_event({"event": "exit", "pid": os.getpid()})
+"#;
+
+#[cfg(unix)]
+fn write_mock_opencode_wrapper(dir: &Path, state_file: &Path, log_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let py_script = dir.join("mock-opencode.py");
+    std::fs::write(&py_script, MOCK_OPENCODE_SCRIPT).unwrap();
+    let wrapper = dir.join("mock-opencode");
+    let body = format!(
+        "#!/bin/sh\nexport MOCK_OC_STATE='{}'\nexport MOCK_OC_LOG='{}'\nexec python3 '{}' \"$@\"\n",
+        state_file.display(),
+        log_file.display(),
+        py_script.display(),
+    );
+    std::fs::write(&wrapper, body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[cfg(unix)]
+#[test]
+fn test_opencode_acp_host_discovery_fork_close_additional_dirs_and_retry() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let api = ws.join("api");
+    let web = ws.join("web");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+
+    let state_file = tmp.path().join("oc-state.json");
+    let log_file = tmp.path().join("oc-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "sessions": [
+            {"sessionId": "ses_parent", "cwd": api.display().to_string(), "title": "Review API", "updatedAt": "2026-12-18T11:00:00.000Z"},
+            {
+                "sessionId": "ses_subagent",
+                "cwd": api.display().to_string(),
+                "title": "Explore codebase",
+                "updatedAt": "2026-12-18T11:30:00.000Z",
+                "_meta": {"opencode/child-session": {"id": "ses_subagent", "parentID": "ses_parent", "title": "Explore codebase"}}
+            },
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_oc = write_mock_opencode_wrapper(tmp.path(), &state_file, &log_file);
+    let state_dir = tmp.path().join("state");
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::OpenCode,
+        mock_oc,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+    );
+    let scope = ReviewScope::direct(vec![api.clone(), web.clone()]);
+
+    // Discovery filters out OpenCode subagent child sessions.
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["new", "ses_parent"]);
+    assert_eq!(listed[1].status.app, "opencode");
+
+    // First attach forks ses_parent, passes additionalDirectories for multi-repo workspace,
+    // holds Working, then detach sends session/cancel + session/close.
+    let first = host.attach_agent("ses_parent", &scope).unwrap().unwrap();
+    assert_eq!(first.id, "ses_fork_1");
+    host.send_message("ses_fork_1", "hold-turn").unwrap();
+    wait_for_acp_state(&host, "ses_fork_1", &AgentState::Working);
+    host.detach_agent("ses_fork_1");
+
+    // Re-attaching ses_parent reuses ses_fork_1 via session/resume; Auto picks allow_once ("once").
+    let resumed = host.attach_agent("ses_parent", &scope).unwrap().unwrap();
+    assert_eq!(resumed.id, "ses_fork_1");
+    host.send_message("ses_fork_1", "auto-perm-check").unwrap();
+    wait_for_acp_state(&host, "ses_fork_1", &AgentState::Idle);
+    host.send_message("ses_fork_1", "error-turn").unwrap();
+    assert_recoverable_error_and_retry(&host, "ses_fork_1", "provider rate limited");
+    host.detach_agent("ses_fork_1");
+
+    // Unprompted "+ New" session is discarded by session/close and pruned from ForkLedger.
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
+    assert_eq!(created.id, "ses_new_1");
+    host.detach_agent("ses_new_1");
+    let ledger_text = std::fs::read_to_string(state_dir.join("headless-forks.json")).unwrap();
+    assert!(ledger_text.contains("\"ses_fork_1\""), "{ledger_text}");
+    assert!(!ledger_text.contains("\"ses_new_1\""), "{ledger_text}");
+
+    assert_opencode_auto_log(&log_file, &web);
+}
+
+#[cfg(unix)]
+fn assert_opencode_auto_log(log_file: &Path, extra_repo: &Path) {
+    let log_text = std::fs::read_to_string(log_file).unwrap();
+    let spawn_lines: Vec<Value> = log_text
+        .lines()
+        .filter(|line| line.contains("\"args\":"))
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    assert_eq!(spawn_lines.len(), 1, "expected warm reuse:\n{log_text}");
+    assert_eq!(spawn_lines[0]["args"], serde_json::json!(["acp"]));
+    assert!(spawn_lines[0]["config_content"].is_null());
+    assert!(!log_text.contains("\"method\": \"session/set_mode\""));
+    for needle in [
+        "\"method\": \"session/fork\"",
+        "\"method\": \"session/resume\"",
+        "\"method\": \"session/cancel\"",
+        "\"method\": \"session/close\"",
+        "\"method\": \"session/new\"",
+    ] {
+        assert!(log_text.contains(needle), "missing {needle}:\n{log_text}");
+    }
+    let fork_line = log_text
+        .lines()
+        .find(|line| line.contains("\"method\": \"session/fork\""))
+        .expect("fork logged");
+    let fork_json: Value = serde_json::from_str(fork_line).unwrap();
+    assert_eq!(
+        fork_json["additionalDirectories"],
+        serde_json::json!([extra_repo.display().to_string()])
+    );
+
+    let auto_perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"auto_perm_results\""))
+        .expect("auto_perm_results logged");
+    let auto_perms = &serde_json::from_str::<Value>(auto_perm_line).unwrap()["auto_perm_results"];
+    assert_eq!(auto_perms["edit"]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(auto_perms["shell"]["result"]["outcome"]["optionId"], "once");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_opencode_acp_host_readonly_config_permissions_and_load_fallback() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let other = tmp.path().join("other");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+    let state_file = tmp.path().join("oc-ro-state.json");
+    let log_file = tmp.path().join("oc-ro-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "legacy_load_only": true,
+        "sessions": [
+            {"sessionId": "ses_ro", "cwd": repo.display().to_string(), "title": "RO session", "updatedAt": "2026-12-18T11:00:00.000Z"},
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_oc = write_mock_opencode_wrapper(tmp.path(), &state_file, &log_file);
+    let state_dir = tmp.path().join("state");
+    let scope = ReviewScope::direct(vec![repo, other]);
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::OpenCode,
+        mock_oc,
+        HeadlessPermissions::ReadOnly,
+        state_dir,
+    );
+
+    let first = host.attach_agent("ses_ro", &scope).unwrap().unwrap();
+    host.send_message(&first.id, "ro-perm-check").unwrap();
+    wait_for_acp_state(&host, &first.id, &AgentState::Idle);
+    host.detach_agent(&first.id);
+
+    // Without sessionCapabilities.resume, re-attaching falls back to session/load.
+    let reloaded = host.attach_agent("ses_ro", &scope).unwrap().unwrap();
+    assert_eq!(reloaded.id, first.id);
+    host.detach_agent(&reloaded.id);
+
+    assert_opencode_readonly_log(&log_file);
+}
+
+#[cfg(unix)]
+fn assert_opencode_readonly_log(log_file: &Path) {
+    let log_text = std::fs::read_to_string(log_file).unwrap();
+    let spawn_line = log_text
+        .lines()
+        .find(|line| line.contains("\"config_content\""))
+        .expect("spawn line logged");
+    let spawn_json: Value = serde_json::from_str(spawn_line).unwrap();
+    let cfg_raw = spawn_json["config_content"]
+        .as_str()
+        .expect("OPENCODE_CONFIG_CONTENT set in ReadOnly mode");
+    let cfg: Value = serde_json::from_str(cfg_raw).unwrap();
+    for tool in ["*", "edit", "write", "patch", "task", "todowrite"] {
+        assert_eq!(cfg["permission"][tool], "deny", "expected {tool} deny");
+    }
+    for tool in ["read", "glob", "grep", "webfetch", "websearch"] {
+        assert_eq!(cfg["permission"][tool], "allow", "expected {tool} allow");
+    }
+    assert_eq!(cfg["permission"]["bash"], "ask");
+    assert_eq!(cfg["permission"]["external_directory"], "ask");
+
+    assert!(log_text.contains("\"method\": \"session/load\""));
+    assert!(!log_text.contains("\"method\": \"session/resume\""));
+    assert!(!log_text.contains("\"method\": \"session/close\""));
+    assert!(!log_text.contains("\"method\": \"session/set_mode\""));
+    let load_line = log_text
+        .lines()
+        .find(|line| line.contains("\"method\": \"session/load\""))
+        .expect("load logged");
+    let load_json: Value = serde_json::from_str(load_line).unwrap();
+    assert!(load_json["additionalDirectories"].is_null());
+
+    let perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"ro_perm_results\""))
+        .expect("ro_perm_results logged");
+    let perms = &serde_json::from_str::<Value>(perm_line).unwrap()["ro_perm_results"];
+    assert_eq!(perms["read"]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(perms["search"]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(perms["fetch"]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(perms["lumiere"]["result"]["outcome"]["optionId"], "once");
+    assert_eq!(perms["think"]["result"]["outcome"]["optionId"], "reject");
+    assert_eq!(perms["edit"]["result"]["outcome"]["optionId"], "reject");
+    assert_eq!(perms["bad"]["result"]["outcome"]["optionId"], "reject");
 }
 
 fn write_codex_rollout(
@@ -4471,7 +4973,12 @@ fn test_agy_auto_mode_passes_extra_workspace_roots_to_sandbox() {
     std::fs::write(&state_file, state.to_string()).unwrap();
 
     let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
-    let host = agy_acp::AgyAcpHost::with_test_paths(mock_agy, HeadlessPermissions::Auto, state_dir);
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Agy,
+        mock_agy,
+        HeadlessPermissions::Auto,
+        state_dir,
+    );
 
     // Resolving a session via `find_agent` spawns a warm process outside the reviewed repo;
     // subsequent scoped attach must respawn it so both `repo_a` (`work_dir`) and `repo_b`

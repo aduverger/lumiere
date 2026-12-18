@@ -1,5 +1,5 @@
 //! Shared subprocess, NDJSON framing, JSON-RPC 2.0, turn-queue, and session
-//! lifecycle primitives used by headless coding-agent hosts (Pi, Claude, Codex, AGY).
+//! lifecycle primitives used by headless coding-agent hosts (Pi, Claude, Codex, `OpenCode`, AGY).
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
