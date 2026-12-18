@@ -115,11 +115,14 @@ impl RunningAgyProcess {
         is_agy_disconnected(&self.rpc, &self.shared)
     }
 
-    fn covers_dirs(&self, required: &[PathBuf]) -> bool {
-        required.iter().all(|dir| {
-            let canonical = canonical_or_self(dir);
-            self.sandbox_dirs.contains(&canonical)
-        })
+    fn covers_dirs(&self, work_dir: &Path, extra_dirs: &[PathBuf]) -> bool {
+        let work_ok =
+            !work_dir.is_dir() || self.sandbox_dirs.contains(&canonical_or_self(work_dir));
+        work_ok
+            && extra_dirs
+                .iter()
+                .filter(|dir| dir.is_dir())
+                .all(|dir| self.sandbox_dirs.contains(&canonical_or_self(dir)))
     }
 
     fn shutdown(mut self) {
@@ -369,7 +372,7 @@ impl AgyHarness {
         let dead = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(proc) = slot.as_ref() {
-                let dirs_ok = !need_sandbox_dirs || proc.covers_dirs(extra_dirs);
+                let dirs_ok = !need_sandbox_dirs || proc.covers_dirs(work_dir, extra_dirs);
                 if !proc.is_exited() && dirs_ok {
                     return Ok(WarmProcess {
                         rpc: proc.rpc.clone(),
@@ -401,10 +404,9 @@ impl AgyHarness {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if self.shutting_down.load(Ordering::SeqCst) {
                 (Err("agy host is shutting down".to_string()), Some(proc))
-            } else if let Some(existing) = slot
-                .as_ref()
-                .filter(|p| !p.is_exited() && (!need_sandbox_dirs || p.covers_dirs(extra_dirs)))
-            {
+            } else if let Some(existing) = slot.as_ref().filter(|p| {
+                !p.is_exited() && (!need_sandbox_dirs || p.covers_dirs(work_dir, extra_dirs))
+            }) {
                 (
                     Ok(WarmProcess {
                         rpc: existing.rpc.clone(),
@@ -679,15 +681,14 @@ impl HeadlessHarness for AgyHarness {
     }
 
     fn discover_sessions(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
-        let new_cwd = scope.roots.first().cloned().unwrap_or_default();
-        let extra_dirs = extra_workspace_dirs(scope, &new_cwd);
-        self.fetch_all_sessions(&new_cwd, &extra_dirs)
+        let work_dir = default_work_dir(scope);
+        let extra_dirs = extra_workspace_dirs(scope, &work_dir);
+        self.fetch_all_sessions(&work_dir, &extra_dirs)
             .unwrap_or_default()
     }
 
     fn find_session(&self, hint: &str) -> Option<DiscoveredSession> {
-        let work_dir = std::env::current_dir().unwrap_or_default();
-        let sessions = self.fetch_all_sessions(&work_dir, &[]).ok()?;
+        let sessions = self.fetch_all_sessions(Path::new(""), &[]).ok()?;
         match_session_hint(&sessions, hint).cloned()
     }
 

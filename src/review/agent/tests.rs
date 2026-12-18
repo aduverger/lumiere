@@ -4217,12 +4217,37 @@ fn test_agy_auto_mode_passes_extra_workspace_roots_to_sandbox() {
 
     let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
     let host = agy_acp::AgyAcpHost::with_test_paths(mock_agy, HeadlessPermissions::Auto, state_dir);
+
+    // Resolving a session via `find_agent` spawns a warm process outside the reviewed repo;
+    // subsequent scoped attach must respawn it so both `repo_a` (`work_dir`) and `repo_b`
+    // (`--add-dir`) are covered, and a follow-up `list_agents` with the same scope reuses it.
+    assert_eq!(
+        host.find_agent("multi-1").map(|t| t.id).as_deref(),
+        Some("multi-1")
+    );
     let scope = ReviewScope::for_workspace(vec![repo_a.clone(), repo_b.clone()], None);
+    let attached = host.attach_agent("multi-1", &scope).unwrap().unwrap();
+    host.detach_agent(&attached.id);
     let listed = host.list_agents(&scope);
     assert!(listed.iter().any(|t| t.id == "multi-1"));
     drop(host);
 
     let log_text = std::fs::read_to_string(&log_file).unwrap();
+    let spawn_pids: Vec<u64> = log_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| {
+            entry
+                .get("args")
+                .and(entry.get("pid"))
+                .and_then(Value::as_u64)
+        })
+        .collect();
+    assert_eq!(
+        spawn_pids.len(),
+        2,
+        "expected exactly 1 respawn from unscoped find_agent to scoped attach, then reuse:\n{log_text}"
+    );
     assert!(
         log_text.contains(&repo_b.display().to_string()),
         "expected extra workspace root in agy --add-dir args:\n{log_text}"
