@@ -811,6 +811,7 @@ struct FakeHeadlessHost {
     kind: KnownAgent,
     sessions: Mutex<Vec<headless::DiscoveredSession>>,
     attached: Mutex<Vec<String>>,
+    attached_cached: Mutex<Vec<Option<headless::DiscoveredSession>>>,
     detached: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, String)>>,
     fail_attach: Mutex<Option<String>>,
@@ -830,6 +831,7 @@ impl FakeHeadlessHost {
             kind,
             sessions: Mutex::new(sessions),
             attached: Mutex::new(Vec::new()),
+            attached_cached: Mutex::new(Vec::new()),
             detached: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             fail_attach: Mutex::new(None),
@@ -949,6 +951,7 @@ impl headless::HeadlessHarness for SharedHost {
         &self,
         id: &str,
         _scope: &ReviewScope,
+        cached: Option<&headless::DiscoveredSession>,
     ) -> Result<Arc<dyn headless::HeadlessSession>, String> {
         let gate = self.0.attach_gate.lock().unwrap().take();
         if let Some((entered_tx, release_rx)) = gate {
@@ -959,6 +962,7 @@ impl headless::HeadlessHarness for SharedHost {
             return Err(error);
         }
         self.0.attached.lock().unwrap().push(id.to_string());
+        self.0.attached_cached.lock().unwrap().push(cached.cloned());
         let fork_id = format!("{id}-fork");
         self.0
             .events
@@ -4503,4 +4507,128 @@ fn test_agy_auto_mode_passes_extra_workspace_roots_to_sandbox() {
         log_text.contains(&repo_b.display().to_string()),
         "expected extra workspace root in agy --add-dir args:\n{log_text}"
     );
+}
+
+#[test]
+fn test_discovered_session_cache_refreshes_stat_and_evicts_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let session_file = tmp.path().join("sess-1.jsonl");
+    std::fs::write(&session_file, "v1\n").unwrap();
+    let initial_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+
+    let fake = FakeHeadlessHost::new(
+        KnownAgent::Claude,
+        vec![headless::DiscoveredSession {
+            id: "sess-1".to_string(),
+            cwd: repo.clone(),
+            summary: "Cached summary".to_string(),
+            updated_at: Some(initial_snap.updated_at_secs()),
+            snapshot: Some(initial_snap),
+            path: Some(session_file.clone()),
+        }],
+    );
+    let host =
+        composite::CompositeHost::headless_only(vec![Box::new(SharedHost(Arc::clone(&fake)))]);
+    let scope = ReviewScope::direct(vec![repo]);
+
+    // Attaching before discovery gets a cache miss.
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    assert!(fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .is_none());
+
+    // Discovery populates the cache; modifying the file refreshes its snapshot via stat.
+    let listed = host.list_agents(&scope);
+    assert!(listed.iter().any(|t| t.id == "claude:sess-1"));
+    std::fs::write(&session_file, "v2 with more bytes\n").unwrap();
+    let updated_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+    assert_ne!(initial_snap, updated_snap);
+
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    let cached = fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .expect("cached session passed on attach");
+    assert_eq!(cached.id, "sess-1");
+    assert_eq!(cached.snapshot, Some(updated_snap));
+
+    // Removing the file evicts the stale cache entry so attach falls back cleanly.
+    std::fs::remove_file(&session_file).unwrap();
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    assert!(fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .is_none());
+}
+
+#[test]
+fn test_find_session_in_jsonl_files_prioritizes_matching_filenames() {
+    let dir = PathBuf::from("/sessions");
+    let unrelated = dir.join("rollout-2026-other.jsonl");
+    let codex_match = dir.join("rollout-2026-abc12345.jsonl");
+    let pi_match = dir.join("2026-12-13T10-00-00Z_pi987654.jsonl");
+    let exact_match = dir.join("exact9999.jsonl");
+    let custom_name = dir.join("renamed.jsonl");
+
+    assert!(headless::filename_matches_session_id(
+        &codex_match,
+        "abc12345"
+    ));
+    assert!(headless::filename_matches_session_id(&pi_match, "pi987654"));
+    assert!(headless::filename_matches_session_id(
+        &exact_match,
+        "exact9999"
+    ));
+    assert!(!headless::filename_matches_session_id(
+        &unrelated, "abc12345"
+    ));
+
+    let mut visited = Vec::new();
+    let found = headless::find_session_in_jsonl_files(
+        vec![unrelated.clone(), pi_match.clone()],
+        "pi987654",
+        |path| {
+            visited.push(path.to_path_buf());
+            if path == pi_match {
+                Some(make_discovered_session("pi987654", "Pi", "/repo", None))
+            } else {
+                Some(make_discovered_session("other", "Other", "/repo", None))
+            }
+        },
+    )
+    .expect("matched Pi session");
+    assert_eq!(found.id, "pi987654");
+    assert_eq!(visited, vec![pi_match]);
+
+    // Non-standard filenames and unique >=6-char prefixes still resolve via fallback scan.
+    let fallback = headless::find_session_in_jsonl_files(
+        vec![unrelated, custom_name.clone()],
+        "custom12",
+        |path| {
+            if path == custom_name {
+                Some(make_discovered_session(
+                    "custom123456",
+                    "Custom",
+                    "/repo",
+                    None,
+                ))
+            } else {
+                Some(make_discovered_session("other123", "Other", "/repo", None))
+            }
+        },
+    )
+    .expect("matched fallback prefix");
+    assert_eq!(fallback.id, "custom123456");
 }

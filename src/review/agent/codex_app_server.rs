@@ -27,20 +27,21 @@ use serde_json::{json, Value};
 
 #[cfg(unix)]
 use super::codex_ws::{connect_unix_websocket, UnixWsReader, UnixWsWriter};
-use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
+use super::fork_ledger::{ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 #[cfg(test)]
 use super::headless::HeadlessHost;
-#[cfg(unix)]
-use super::headless::JsonLineSink;
 use super::headless::{
-    acquire_fork_lock, collapse_whitespace, configure_headless_command, default_work_dir,
-    expand_tilde, extract_text_content, finalize_file_fork_on_detach, find_binary_on_path,
-    is_allowed_shell_wrapped_lumiere_argv, is_allowed_shell_wrapped_lumiere_command,
-    jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, read_lf_line,
-    resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
-    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
-    TurnFinishAction, TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    acquire_fork_lock, collapse_whitespace, configure_headless_command, expand_tilde,
+    extract_text_content, finalize_file_fork_on_detach, find_binary_on_path,
+    find_session_in_jsonl_files, is_allowed_shell_wrapped_lumiere_argv,
+    is_allowed_shell_wrapped_lumiere_command, jsonrpc2_method_not_found, jsonrpc2_result_response,
+    plan_file_session_attach, read_lf_line, spawn_ndjson_reader, ActiveSessionInfo,
+    DiscoveredSession, EnqueueAction, FileAttachAction, FileAttachPlan, HeadlessHarness,
+    HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink, TurnFinishAction,
+    TurnFinishOutcome, TurnQueue, SUMMARY_MAX_CHARS,
 };
+#[cfg(unix)]
+use super::headless::{default_work_dir, resolve_work_dir, JsonLineSink, NEW_SESSION_ID};
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
 const HARNESS: &str = "codex";
@@ -314,45 +315,6 @@ impl RunningCodexConnection {
     }
 }
 
-enum AttachMode {
-    New {
-        work_dir: PathBuf,
-    },
-    Fork {
-        parent_id: String,
-        work_dir: PathBuf,
-    },
-    Resume {
-        fork_id: String,
-        work_dir: PathBuf,
-        lock: ForkLock,
-    },
-}
-
-impl AttachMode {
-    fn work_dir(&self) -> &Path {
-        match self {
-            Self::New { work_dir }
-            | Self::Fork { work_dir, .. }
-            | Self::Resume { work_dir, .. } => work_dir,
-        }
-    }
-
-    fn into_lock(self) -> Option<ForkLock> {
-        match self {
-            Self::Resume { lock, .. } => Some(lock),
-            Self::New { .. } | Self::Fork { .. } => None,
-        }
-    }
-}
-
-struct AttachSpec {
-    mode: AttachMode,
-    parent_id: Option<String>,
-    parent_snapshot: Option<SessionSnapshot>,
-    summary: String,
-}
-
 struct CodexOwnedResources {
     connection: RunningCodexConnection,
     fork_lock: Option<ForkLock>,
@@ -598,69 +560,9 @@ impl CodexHarness {
         let mut files = Vec::new();
         collect_jsonl_files(&codex_home.join("sessions"), 0, &mut files);
 
-        let (preferred, rest): (Vec<_>, Vec<_>) = files
-            .into_iter()
-            .partition(|path| filename_matches_session_id(path, hint));
-        let mut sessions = Vec::new();
-        let mut seen_ids = HashSet::new();
-        for path in preferred.into_iter().chain(rest) {
-            let Some(meta) = parse_codex_session_file(&path, &names, None, Some(hint)) else {
-                continue;
-            };
-            if meta.id == hint {
-                return Some(meta);
-            }
-            if seen_ids.insert(meta.id.clone()) {
-                sessions.push(meta);
-            }
-        }
-        match_session_hint(&sessions, hint).cloned()
-    }
-
-    fn plan_forked_attach(&self, id: &str, scope: &ReviewScope) -> Result<AttachSpec, String> {
-        if id == NEW_SESSION_ID {
-            return Ok(AttachSpec {
-                mode: AttachMode::New {
-                    work_dir: default_work_dir(scope),
-                },
-                parent_id: None,
-                parent_snapshot: None,
-                summary: "New codex session".to_string(),
-            });
-        }
-
-        let meta = self
-            .find_session_meta(id)
-            .ok_or_else(|| format!("codex session not found: {id}"))?;
-        let work_dir = resolve_work_dir(&meta.cwd, scope);
-
-        match self
-            .ledger
-            .plan_attach_session(HARNESS, &meta.id, meta.snapshot)
-        {
-            AttachPlan::ResumeFork { record, lock } => {
-                let has_parent = record.parent_id.is_some();
-                Ok(AttachSpec {
-                    mode: AttachMode::Resume {
-                        fork_id: record.fork_id,
-                        work_dir,
-                        lock,
-                    },
-                    parent_id: record.parent_id,
-                    parent_snapshot: has_parent.then_some(meta.snapshot).flatten(),
-                    summary: meta.summary,
-                })
-            }
-            AttachPlan::ForkParent => Ok(AttachSpec {
-                mode: AttachMode::Fork {
-                    parent_id: meta.id.clone(),
-                    work_dir,
-                },
-                parent_id: Some(meta.id),
-                parent_snapshot: meta.snapshot,
-                summary: meta.summary,
-            }),
-        }
+        find_session_in_jsonl_files(files, hint, |path| {
+            parse_codex_session_file(path, &names, None, Some(hint))
+        })
     }
 
     fn build_stdio_command(&self, work_dir: &Path) -> Command {
@@ -776,6 +678,7 @@ impl CodexHarness {
         &self,
         id: &str,
         scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
     ) -> Result<Option<ActiveCodexSession>, String> {
         let (method, target_thread_id, work_dir, fallback_summary) = if id == NEW_SESSION_ID {
             (
@@ -785,8 +688,9 @@ impl CodexHarness {
                 "New codex session".to_string(),
             )
         } else {
-            let meta = self
-                .find_session_meta(id)
+            let meta = cached
+                .cloned()
+                .or_else(|| self.find_session_meta(id))
                 .ok_or_else(|| format!("codex session not found: {id}"))?;
             let dir = resolve_work_dir(&meta.cwd, scope);
             ("thread/resume", Some(meta.id), dir, meta.summary)
@@ -867,11 +771,10 @@ impl CodexHarness {
 
     fn spawn_and_attach_forked(
         &self,
-        spec: AttachSpec,
+        plan: FileAttachPlan,
         scope: &ReviewScope,
     ) -> Result<ActiveCodexSession, String> {
-        let work_dir = spec.mode.work_dir().to_path_buf();
-        let mut cmd = self.build_stdio_command(&work_dir);
+        let mut cmd = self.build_stdio_command(&plan.work_dir);
         let conn =
             RunningCodexConnection::spawn_stdio(&mut cmd, self.permissions, self.ledger.clone())?;
         if let Err(err) = initialize_app_server(&conn.rpc) {
@@ -880,12 +783,14 @@ impl CodexHarness {
         }
 
         let writable_roots = self.writable_roots(scope);
-        let (method, thread_id_param) = match &spec.mode {
-            AttachMode::New { .. } => ("thread/start", None),
-            AttachMode::Fork { parent_id, .. } => ("thread/fork", Some(parent_id.as_str())),
-            AttachMode::Resume { fork_id, .. } => ("thread/resume", Some(fork_id.as_str())),
+        let (method, thread_id_param) = match &plan.action {
+            FileAttachAction::New => ("thread/start", None),
+            FileAttachAction::Fork { parent_id, .. } => ("thread/fork", Some(parent_id.as_str())),
+            FileAttachAction::Resume { record, .. } => {
+                ("thread/resume", Some(record.fork_id.as_str()))
+            }
         };
-        let params = self.thread_open_params(&work_dir, &writable_roots, thread_id_param);
+        let params = self.thread_open_params(&plan.work_dir, &writable_roots, thread_id_param);
         let response = match conn.rpc.call(method, &params, SESSION_OP_TIMEOUT) {
             Ok(resp) => resp,
             Err(err) => {
@@ -893,7 +798,7 @@ impl CodexHarness {
                 return Err(format!("codex {method} failed: {err}"));
             }
         };
-        let (fork_id, fork_path, summary) = match extract_thread_info(&response, spec.summary) {
+        let (fork_id, fork_path, summary) = match extract_thread_info(&response, plan.summary) {
             Ok(info) => info,
             Err(err) => {
                 conn.shutdown();
@@ -901,7 +806,10 @@ impl CodexHarness {
             }
         };
 
-        let existing_lock = spec.mode.into_lock();
+        let existing_lock = match plan.action {
+            FileAttachAction::Resume { lock, .. } => Some(lock),
+            FileAttachAction::New | FileAttachAction::Fork { .. } => None,
+        };
         let fork_lock = match existing_lock {
             Some(lock) => lock,
             None => match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
@@ -922,8 +830,8 @@ impl CodexHarness {
         let fork_snapshot = fork_path.as_deref().and_then(SessionSnapshot::from_path);
         let record = ForkRecord {
             harness: HARNESS.to_string(),
-            parent_id: spec.parent_id.clone(),
-            parent_snapshot: spec.parent_snapshot,
+            parent_id: plan.parent_id.clone(),
+            parent_snapshot: plan.parent_snapshot,
             fork_id: fork_id.clone(),
             fork_path: fork_path.clone(),
             fork_snapshot,
@@ -943,8 +851,8 @@ impl CodexHarness {
         Ok(ActiveCodexSession {
             info: ActiveSessionInfo {
                 id: fork_id,
-                parent_id: spec.parent_id,
-                cwd: work_dir,
+                parent_id: plan.parent_id,
+                cwd: plan.work_dir,
                 summary,
                 fork_status: ForkStatus::ResumableFork,
             },
@@ -991,15 +899,22 @@ impl HeadlessHarness for CodexHarness {
         self.find_session_meta(hint)
     }
 
-    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
+    fn attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<Arc<dyn HeadlessSession>, String> {
         #[cfg(unix)]
         if self.permissions == HeadlessPermissions::Auto {
-            if let Some(session) = self.try_attach_shared_daemon(id, scope)? {
+            if let Some(session) = self.try_attach_shared_daemon(id, scope, cached)? {
                 return Ok(Arc::new(session));
             }
         }
-        let spec = self.plan_forked_attach(id, scope)?;
-        let session = self.spawn_and_attach_forked(spec, scope)?;
+        let plan = plan_file_session_attach(HARNESS, &self.ledger, id, scope, cached, || {
+            self.find_session_meta(id)
+        })?;
+        let session = self.spawn_and_attach_forked(plan, scope)?;
         Ok(Arc::new(session))
     }
 }
@@ -1658,16 +1573,6 @@ fn load_session_index_names(index_path: &Path) -> HashMap<String, String> {
         names.insert(id.to_string(), name);
     }
     names
-}
-
-fn filename_matches_session_id(path: &Path, id: &str) -> bool {
-    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
-        return false;
-    };
-    stem == id
-        || stem
-            .strip_suffix(id)
-            .is_some_and(|prefix| prefix.ends_with('-'))
 }
 
 fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {

@@ -5,12 +5,39 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 
 use super::headless::{
-    active_session_target, find_harness_target, list_harness_targets, HeadlessHarness,
-    HeadlessSession,
+    active_session_target, find_harness_target, list_harness_targets, DiscoveredSessionCache,
+    HeadlessHarness, HeadlessSession,
 };
 use super::{AgentHost, AgentStatus, AgentTarget, AgentTargetKind, PromptMode, ReviewScope};
 
 const LIVE_PREFIX: &str = "live";
+
+struct HarnessSlot {
+    harness: Box<dyn HeadlessHarness>,
+    cache: DiscoveredSessionCache,
+}
+
+impl HarnessSlot {
+    fn new(harness: Box<dyn HeadlessHarness>) -> Self {
+        Self {
+            harness,
+            cache: DiscoveredSessionCache::new(),
+        }
+    }
+
+    fn list_targets(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
+        list_harness_targets(self.harness.as_ref(), &self.cache, scope)
+    }
+
+    fn find_target(&self, active: Option<&dyn HeadlessSession>, hint: &str) -> Option<AgentTarget> {
+        find_harness_target(self.harness.as_ref(), &self.cache, active, hint)
+    }
+
+    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
+        let cached = self.cache.get_refreshed(id);
+        self.harness.attach(id, scope, cached.as_ref())
+    }
+}
 
 struct ActiveHeadlessSlot {
     slot_idx: usize,
@@ -19,7 +46,7 @@ struct ActiveHeadlessSlot {
 
 pub(super) struct CompositeHost {
     live: Box<dyn AgentHost>,
-    harnesses: Vec<Box<dyn HeadlessHarness>>,
+    harnesses: Vec<HarnessSlot>,
     active_headless: Mutex<Option<ActiveHeadlessSlot>>,
     #[cfg(test)]
     host_name: &'static str,
@@ -31,7 +58,7 @@ impl CompositeHost {
         let host_name = live.name();
         Self {
             live,
-            harnesses,
+            harnesses: harnesses.into_iter().map(HarnessSlot::new).collect(),
             active_headless: Mutex::new(None),
             #[cfg(test)]
             host_name,
@@ -41,7 +68,7 @@ impl CompositeHost {
     pub(super) fn headless_only(harnesses: Vec<Box<dyn HeadlessHarness>>) -> Self {
         Self {
             live: Box::new(super::NoopHost),
-            harnesses,
+            harnesses: harnesses.into_iter().map(HarnessSlot::new).collect(),
             active_headless: Mutex::new(None),
             #[cfg(test)]
             host_name: "headless",
@@ -62,13 +89,11 @@ impl CompositeHost {
         target
     }
 
-    fn find_headless_slot(&self, prefix: &str) -> Option<(usize, &dyn HeadlessHarness)> {
+    fn find_headless_slot(&self, prefix: &str) -> Option<(usize, &HarnessSlot)> {
         self.harnesses
             .iter()
             .enumerate()
-            .find_map(|(idx, harness)| {
-                (harness.kind().as_str() == prefix).then_some((idx, harness.as_ref()))
-            })
+            .find(|(_, slot)| slot.harness.kind().as_str() == prefix)
     }
 
     fn active_session_for(&self, slot_idx: usize) -> Option<Arc<dyn HeadlessSession>> {
@@ -114,9 +139,9 @@ impl AgentHost for CompositeHost {
                 let harness_handles: Vec<_> = self
                     .harnesses
                     .iter()
-                    .map(|harness| {
-                        let prefix = harness.kind().as_str();
-                        let handle = s.spawn(|| list_harness_targets(harness.as_ref(), scope));
+                    .map(|slot| {
+                        let prefix = slot.harness.kind().as_str();
+                        let handle = s.spawn(|| slot.list_targets(scope));
                         (prefix, handle)
                     })
                     .collect();
@@ -169,9 +194,9 @@ impl AgentHost for CompositeHost {
                     .find_agent(inner)
                     .map(|target| Self::prefix_target(LIVE_PREFIX, target));
             }
-            if let Some((slot_idx, harness)) = self.find_headless_slot(prefix) {
+            if let Some((slot_idx, slot)) = self.find_headless_slot(prefix) {
                 let active = self.active_session_for(slot_idx);
-                if let Some(target) = find_harness_target(harness, active.as_deref(), inner) {
+                if let Some(target) = slot.find_target(active.as_deref(), inner) {
                     return Some(Self::prefix_target(prefix, target));
                 }
             }
@@ -181,12 +206,10 @@ impl AgentHost for CompositeHost {
             return Some(Self::prefix_target(LIVE_PREFIX, target));
         }
 
-        for (slot_idx, harness) in self.harnesses.iter().enumerate() {
+        for (slot_idx, slot) in self.harnesses.iter().enumerate() {
             let active = self.active_session_for(slot_idx);
-            if let Some(target) =
-                find_harness_target(harness.as_ref(), active.as_deref(), target_hint)
-            {
-                return Some(Self::prefix_target(harness.kind().as_str(), target));
+            if let Some(target) = slot.find_target(active.as_deref(), target_hint) {
+                return Some(Self::prefix_target(slot.harness.kind().as_str(), target));
             }
         }
 
@@ -198,12 +221,16 @@ impl AgentHost for CompositeHost {
         if prefix == LIVE_PREFIX {
             return self.live.inspect_agent(inner);
         }
-        let (slot_idx, harness) = self.find_headless_slot(prefix)?;
+        let (slot_idx, slot) = self.find_headless_slot(prefix)?;
         let session = self.active_session_for(slot_idx)?;
         if session.info().id != inner {
             return None;
         }
-        Some(session.current_status().into_agent_status(harness.kind()))
+        Some(
+            session
+                .current_status()
+                .into_agent_status(slot.harness.kind()),
+        )
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -233,7 +260,7 @@ impl AgentHost for CompositeHost {
             return self.live.prompt_mode(inner);
         }
         self.find_headless_slot(prefix)
-            .map_or(PromptMode::ShellCli, |(_, harness)| harness.prompt_mode())
+            .map_or(PromptMode::ShellCli, |(_, slot)| slot.harness.prompt_mode())
     }
 
     fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
@@ -247,13 +274,16 @@ impl AgentHost for CompositeHost {
                 .attach_agent(inner, scope)
                 .map(|opt| opt.map(|target| Self::prefix_target(LIVE_PREFIX, target)));
         }
-        let Some((slot_idx, harness)) = self.find_headless_slot(prefix) else {
+        let Some((slot_idx, slot)) = self.find_headless_slot(prefix) else {
             return Err(format!("unknown agent host: {prefix}"));
         };
         self.detach_active_headless();
-        let session = harness.attach(inner, scope)?;
-        let target =
-            active_session_target(harness.kind(), &session.info(), session.current_status());
+        let session = slot.attach(inner, scope)?;
+        let target = active_session_target(
+            slot.harness.kind(),
+            &session.info(),
+            session.current_status(),
+        );
         *self
             .active_headless
             .lock()
@@ -294,8 +324,8 @@ impl AgentHost for CompositeHost {
 
     fn detach_active(&self) {
         self.detach_active_headless();
-        for harness in &self.harnesses {
-            harness.shutdown();
+        for slot in &self.harnesses {
+            slot.harness.shutdown();
         }
     }
 }
