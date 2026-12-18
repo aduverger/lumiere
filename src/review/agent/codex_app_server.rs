@@ -41,7 +41,7 @@ use super::headless::{
     HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
     TurnFinishAction, TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
-use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch};
+use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
 const HARNESS: &str = "codex";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -573,8 +573,7 @@ impl CodexHarness {
         let mut sessions = Vec::new();
         let mut seen_ids = HashSet::new();
         for path in files {
-            let Some((Some(_), meta)) = parse_codex_session_file(&path, &names, Some(scope), None)
-            else {
+            let Some(meta) = parse_codex_session_file(&path, &names, Some(scope), None) else {
                 continue;
             };
             if seen_ids.insert(meta.id.clone()) {
@@ -591,7 +590,7 @@ impl CodexHarness {
                 .effective_codex_home()
                 .map(|home| load_session_index_names(&home.join("session_index.jsonl")))
                 .unwrap_or_default();
-            return parse_codex_session_file(hint_path, &names, None, None).map(|(_, meta)| meta);
+            return parse_codex_session_file(hint_path, &names, None, None);
         }
 
         let codex_home = self.effective_codex_home()?;
@@ -599,17 +598,13 @@ impl CodexHarness {
         let mut files = Vec::new();
         collect_jsonl_files(&codex_home.join("sessions"), 0, &mut files);
 
-        if let Some(matched) = find_exact_session_by_filename(&files, hint, &names) {
-            return Some(matched);
-        }
-
+        let (preferred, rest): (Vec<_>, Vec<_>) = files
+            .into_iter()
+            .partition(|path| filename_matches_session_id(path, hint));
         let mut sessions = Vec::new();
         let mut seen_ids = HashSet::new();
-        for path in files {
-            if filename_matches_session_id(&path, hint) {
-                continue;
-            }
-            let Some((_, meta)) = parse_codex_session_file(&path, &names, None, Some(hint)) else {
+        for path in preferred.into_iter().chain(rest) {
+            let Some(meta) = parse_codex_session_file(&path, &names, None, Some(hint)) else {
                 continue;
             };
             if meta.id == hint {
@@ -1675,24 +1670,6 @@ fn filename_matches_session_id(path: &Path, id: &str) -> bool {
             .is_some_and(|prefix| prefix.ends_with('-'))
 }
 
-fn find_exact_session_by_filename(
-    files: &[PathBuf],
-    id: &str,
-    names: &HashMap<String, String>,
-) -> Option<DiscoveredSession> {
-    for path in files {
-        if !filename_matches_session_id(path, id) {
-            continue;
-        }
-        if let Some((_, meta)) = parse_codex_session_file(path, names, None, Some(id)) {
-            if meta.id == id {
-                return Some(meta);
-            }
-        }
-    }
-    None
-}
-
 fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_SCAN_DEPTH {
         return;
@@ -1720,7 +1697,7 @@ fn parse_codex_session_file(
     index_names: &HashMap<String, String>,
     scope: Option<&ReviewScope>,
     id_hint: Option<&str>,
-) -> Option<(Option<ScopeMatch>, DiscoveredSession)> {
+) -> Option<DiscoveredSession> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let snapshot = SessionSnapshot::from_metadata(&metadata);
@@ -1731,7 +1708,6 @@ fn parse_codex_session_file(
     let mut scanned = 0usize;
     let mut id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
-    let mut scope_match: Option<ScopeMatch> = None;
     let mut event_user_message: Option<String> = None;
     let mut response_user_message: Option<String> = None;
 
@@ -1771,7 +1747,7 @@ fn parse_codex_session_file(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)?;
                 if let Some(review_scope) = scope {
-                    scope_match = Some(review_scope.match_cwd(&parsed_cwd)?);
+                    review_scope.match_cwd(&parsed_cwd)?;
                 }
                 let indexed = index_names.contains_key(&parsed_id);
                 id = Some(parsed_id);
@@ -1806,17 +1782,14 @@ fn parse_codex_session_file(
         .or(response_user_message)
         .unwrap_or_else(|| "(empty session)".to_string());
 
-    Some((
-        scope_match,
-        DiscoveredSession {
-            id,
-            cwd,
-            summary,
-            updated_at,
-            snapshot,
-            path: Some(path.to_path_buf()),
-        },
-    ))
+    Some(DiscoveredSession {
+        id,
+        cwd,
+        summary,
+        updated_at,
+        snapshot,
+        path: Some(path.to_path_buf()),
+    })
 }
 
 fn is_subagent_session_meta(meta: &Value) -> bool {
