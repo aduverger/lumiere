@@ -107,25 +107,28 @@ impl AgentHost for CompositeHost {
     }
 
     fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        let (live_targets, per_harness) = thread::scope(|s| {
-            let live_handle = s.spawn(|| self.live.list_agents(scope));
-            let harness_handles: Vec<_> = self
-                .harnesses
-                .iter()
-                .map(|harness| {
-                    let prefix = harness.kind().as_str();
-                    let handle = s.spawn(|| list_harness_targets(harness.as_ref(), scope));
-                    (prefix, handle)
-                })
-                .collect();
+        let (live_targets, per_harness) = if self.harnesses.is_empty() {
+            (self.live.list_agents(scope), Vec::new())
+        } else {
+            thread::scope(|s| {
+                let harness_handles: Vec<_> = self
+                    .harnesses
+                    .iter()
+                    .map(|harness| {
+                        let prefix = harness.kind().as_str();
+                        let handle = s.spawn(|| list_harness_targets(harness.as_ref(), scope));
+                        (prefix, handle)
+                    })
+                    .collect();
 
-            let live_targets = live_handle.join().unwrap_or_default();
-            let per_harness: Vec<_> = harness_handles
-                .into_iter()
-                .map(|(prefix, handle)| (prefix, handle.join().unwrap_or_default()))
-                .collect();
-            (live_targets, per_harness)
-        });
+                let live_targets = self.live.list_agents(scope);
+                let per_harness: Vec<_> = harness_handles
+                    .into_iter()
+                    .map(|(prefix, handle)| (prefix, handle.join().unwrap_or_default()))
+                    .collect();
+                (live_targets, per_harness)
+            })
+        };
 
         let mut targets: Vec<AgentTarget> = live_targets
             .into_iter()
