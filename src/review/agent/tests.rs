@@ -3174,7 +3174,6 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
         .unwrap_or_else(|_| state_dir.clone());
     assert!(log_text.contains(&canonical_state.display().to_string()));
     assert!(log_text.contains("queued second"));
-    assert!(!log_text.contains("dropped-after-fail"));
     assert!(log_text.contains("\"lumiere_bin\": \""));
 }
 

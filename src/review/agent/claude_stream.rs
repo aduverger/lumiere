@@ -66,6 +66,7 @@ struct IndexEntry {
 #[derive(Clone, Debug)]
 struct ForkIdentity {
     fork_id: String,
+    cwd: PathBuf,
     fork_path: Option<PathBuf>,
 }
 
@@ -594,16 +595,7 @@ impl ClaudeStreamHost {
 
     fn teardown_session(&self, session: ActiveClaudeSession) {
         let identity = session.process.shutdown();
-        let resolved_path = identity
-            .fork_path
-            .as_deref()
-            .filter(|path| path.is_file())
-            .map(Path::to_path_buf)
-            .or_else(|| {
-                self.projects_root().and_then(|root| {
-                    find_existing_session_file(&root, &session.cwd, &identity.fork_id)
-                })
-            });
+        let resolved_path = resolve_fork_path(self.projects_root().as_deref(), &identity);
 
         if let Some(path) = resolved_path {
             if let Some(snapshot) = SessionSnapshot::from_path(&path) {
@@ -634,6 +626,7 @@ impl ClaudeStreamHost {
         } = spec;
         let identity = ForkIdentity {
             fork_id: fork_id.clone(),
+            cwd: work_dir.clone(),
             fork_path: fork_path.clone(),
         };
 
@@ -1089,13 +1082,22 @@ fn handle_system_record(ctx: &ReaderContext, record: &Value) {
         .fork_identity
         .lock()
         .unwrap_or_else(PoisonError::into_inner);
+    let init_cwd = Path::new(cwd);
+    identity.cwd = init_cwd.to_path_buf();
     let sid = record
         .get("session_id")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .unwrap_or(identity.fork_id.as_str());
-    let candidate = session_file_for_cwd(root, Path::new(cwd), sid);
-    identity.fork_path = Some(candidate);
+    let candidate = find_existing_session_file(root, init_cwd, sid)
+        .unwrap_or_else(|| session_file_for_cwd(root, init_cwd, sid));
+    let keep_existing = identity
+        .fork_path
+        .as_deref()
+        .is_some_and(|existing| existing.is_file() && !candidate.is_file());
+    if !keep_existing {
+        identity.fork_path = Some(candidate);
+    }
 }
 
 fn handle_result_record(ctx: &ReaderContext, record: &Value) {
@@ -1179,15 +1181,33 @@ fn extract_result_error(record: &Value) -> Option<String> {
         .map(ToString::to_string)
 }
 
+fn resolve_fork_path(projects_root: Option<&Path>, identity: &ForkIdentity) -> Option<PathBuf> {
+    identity
+        .fork_path
+        .as_deref()
+        .filter(|path| path.is_file())
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            projects_root
+                .and_then(|root| find_existing_session_file(root, &identity.cwd, &identity.fork_id))
+        })
+}
+
 fn refresh_fork_snapshot(ctx: &ReaderContext) {
     let identity = ctx
         .fork_identity
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    let Some(fork_path) = identity.fork_path else {
+    let Some(fork_path) = resolve_fork_path(ctx.projects_root.as_deref(), &identity) else {
         return;
     };
+    if identity.fork_path.as_deref() != Some(fork_path.as_path()) {
+        ctx.fork_identity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .fork_path = Some(fork_path.clone());
+    }
     if let Some(snapshot) = SessionSnapshot::from_path(&fork_path) {
         let _ = ctx.ledger.update_fork_snapshot_with_path(
             HARNESS,
