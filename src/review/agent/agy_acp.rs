@@ -1,158 +1,59 @@
 //! Forked headless Antigravity (`agy`) agent host driven over `agy acp` stdio JSON-RPC 2.0.
 
-use std::collections::{HashMap, HashSet, VecDeque};
-use std::io::BufReader;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::fork_ledger::{
-    AttachPlan, ForkLedger, ForkLock, ForkRecord, LedgerSnapshot, SessionSnapshot,
-};
+use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
+#[cfg(test)]
+use super::headless::HeadlessHost;
 use super::headless::{
-    collapse_whitespace, exit_error_message, find_binary_on_path,
-    is_allowed_lumiere_thread_command, parse_rfc3339_millis, read_lf_line, shutdown_child,
-    write_json_line, StderrBuffer, StderrCollector, SHUTDOWN_GRACE,
+    acquire_fork_lock, collapse_whitespace, configure_headless_command, default_work_dir,
+    extra_workspace_dirs, find_binary_on_path, is_allowed_lumiere_thread_command,
+    jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, parse_rfc3339_millis,
+    resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
+    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, StdioSink, TurnFinishAction,
+    TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
-use super::{
-    rank_targets, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
-    HeadlessPermissions, KnownAgent, ReviewScope, SessionTargetInfo,
-};
+use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
 const HARNESS: &str = "agy";
-const NEW_SESSION_ID: &str = "new";
 const ACP_PROTOCOL_VERSION: u64 = 1;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const DETACH_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LIST_PAGES: usize = 20;
-const SUMMARY_MAX_CHARS: usize = 80;
 
-#[derive(Clone, Debug)]
-struct AgySessionMeta {
-    id: String,
-    cwd: PathBuf,
-    summary: String,
-    updated_at: Option<u64>,
-    snapshot: Option<SessionSnapshot>,
-}
+#[cfg(test)]
+pub(super) type AgyAcpHost = HeadlessHost<AgyHarness>;
 
 struct AgySessionShared {
-    state: AgentState,
-    exited: bool,
-    detaching: bool,
+    turn: TurnQueue,
     in_flight_prompt_id: Option<u64>,
-    queued_prompts: VecDeque<String>,
-    pending_rpc: HashMap<u64, Sender<Result<Value, String>>>,
     pending_snapshot_refreshes: HashSet<u64>,
-    cancel_waiter: Option<Sender<()>>,
 }
 
 impl AgySessionShared {
     fn new() -> Self {
         Self {
-            state: AgentState::Idle,
-            exited: false,
-            detaching: false,
+            turn: TurnQueue::new(),
             in_flight_prompt_id: None,
-            queued_prompts: VecDeque::new(),
-            pending_rpc: HashMap::new(),
             pending_snapshot_refreshes: HashSet::new(),
-            cancel_waiter: None,
         }
     }
 }
 
 #[derive(Clone)]
-struct RpcHandle {
-    stdin: Arc<Mutex<Option<ChildStdin>>>,
-    shared: Arc<Mutex<AgySessionShared>>,
-    stderr: StderrBuffer,
-    next_req_id: Arc<AtomicU64>,
-}
-
-impl RpcHandle {
-    fn call(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-
-        let (tx, rx) = mpsc::channel();
-        {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.exited {
-                return Err(exit_error_message(HARNESS, &self.stderr));
-            }
-            guard.pending_rpc.insert(req_id, tx);
-        }
-
-        if let Err(err) = write_json_line(&self.stdin, &line, HARNESS, &self.stderr) {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.pending_rpc.remove(&req_id);
-            guard.exited = true;
-            if !guard.detaching {
-                guard.state = AgentState::Error;
-            }
-            return Err(err);
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                self.shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .pending_rpc
-                    .remove(&req_id);
-                Err(format!("agy did not respond to {method} in time"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err(exit_error_message(HARNESS, &self.stderr))
-            }
-        }
-    }
-
-    fn notify(&self, method: &str, params: &Value) -> Result<(), String> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-        write_json_line(&self.stdin, &line, HARNESS, &self.stderr)
-    }
-
-    fn current_state(&self) -> AgentState {
-        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.exited {
-            AgentState::Error
-        } else {
-            shared.state.clone()
-        }
-    }
-
-    fn is_exited(&self) -> bool {
-        self.shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .exited
-    }
-}
-
 struct ReaderContext {
-    rpc: RpcHandle,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<AgySessionShared>>,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     active_session_id: Arc<Mutex<Option<String>>>,
@@ -160,11 +61,12 @@ struct ReaderContext {
 }
 
 struct RunningAgyProcess {
-    child: Child,
-    rpc: RpcHandle,
-    stderr: StderrCollector,
+    child: PipedChild,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<AgySessionShared>>,
     reader_handle: Option<thread::JoinHandle<()>>,
     active_session_id: Arc<Mutex<Option<String>>>,
+    sandbox_dirs: HashSet<PathBuf>,
 }
 
 impl RunningAgyProcess {
@@ -172,96 +74,218 @@ impl RunningAgyProcess {
         cmd: &mut Command,
         permissions: HeadlessPermissions,
         ledger: ForkLedger,
+        sandbox_dirs: HashSet<PathBuf>,
     ) -> Result<Self, String> {
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("cannot start agy: {err}"))?;
-        let Some(stdin) = child.stdin.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("agy started without stdin pipe".to_string());
-        };
-        let Some(stdout) = child.stdout.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("agy started without stdout pipe".to_string());
-        };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("agy started without stderr pipe".to_string());
-        };
-
-        let stderr = StderrCollector::spawn(stderr_pipe);
-        let rpc = RpcHandle {
-            stdin: Arc::new(Mutex::new(Some(stdin))),
-            shared: Arc::new(Mutex::new(AgySessionShared::new())),
-            stderr: stderr.buffer(),
-            next_req_id: Arc::new(AtomicU64::new(1)),
-        };
+        let (child, stdout) = PipedChild::spawn(cmd, HARNESS)?;
+        let sink = Arc::new(StdioSink::new(
+            HARNESS,
+            child.stdin(),
+            child.stderr_buffer(),
+        ));
+        let rpc = JsonRpc2Client::new(HARNESS, sink);
+        let shared = Arc::new(Mutex::new(AgySessionShared::new()));
         let active_session_id = Arc::new(Mutex::new(None));
         let lumiere_exe = std::env::current_exe().ok();
-        let reader_handle = spawn_stdout_reader(
+
+        let ctx = ReaderContext {
+            rpc: rpc.clone(),
+            shared: Arc::clone(&shared),
+            permissions,
+            ledger,
+            active_session_id: Arc::clone(&active_session_id),
+            lumiere_exe,
+        };
+        let eof_ctx = ctx.clone();
+        let reader_handle = spawn_ndjson_reader(
             stdout,
-            ReaderContext {
-                rpc: rpc.clone(),
-                permissions,
-                ledger,
-                active_session_id: Arc::clone(&active_session_id),
-                lumiere_exe,
-            },
+            move |record| handle_stdout_record(&ctx, record),
+            move || handle_stdout_eof(&eof_ctx),
         );
         Ok(Self {
             child,
             rpc,
-            stderr,
+            shared,
             reader_handle: Some(reader_handle),
             active_session_id,
+            sandbox_dirs,
         })
     }
 
     fn is_exited(&self) -> bool {
-        self.rpc.is_exited()
+        self.rpc.is_closed()
+            || self
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .turn
+                .exited
+    }
+
+    fn covers_dirs(&self, required: &[PathBuf]) -> bool {
+        required.iter().all(|dir| {
+            let canonical = canonical_or_self(dir);
+            self.sandbox_dirs.contains(&canonical)
+        })
     }
 
     fn shutdown(mut self) {
         {
-            let mut shared = self
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            shared.detaching = true;
-            shared.queued_prompts.clear();
-            shared.pending_snapshot_refreshes.clear();
-            for (_, tx) in shared.pending_rpc.drain() {
-                let _ = tx.send(Err("agy session detached".to_string()));
-            }
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.turn.detaching = true;
+            guard.turn.queued_prompts.clear();
+            guard.pending_snapshot_refreshes.clear();
         }
-        self.rpc
-            .stdin
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        shutdown_child(&mut self.child, SHUTDOWN_GRACE);
-        if let Some(handle) = self.reader_handle.take() {
-            let _ = handle.join();
-        }
-        self.stderr.join();
+        self.rpc.close_with_error("agy session detached");
+        self.child.shutdown(self.reader_handle.take());
     }
 }
 
 struct WarmProcess {
-    rpc: RpcHandle,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<AgySessionShared>>,
     active_session_id: Arc<Mutex<Option<String>>>,
     reused: bool,
 }
 
+impl WarmProcess {
+    fn is_exited(&self) -> bool {
+        self.rpc.is_closed()
+            || self
+                .shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .turn
+                .exited
+    }
+}
+
 struct ActiveAgySession {
-    fork_id: String,
-    parent_id: Option<String>,
-    cwd: PathBuf,
-    summary: String,
-    rpc: RpcHandle,
+    info: ActiveSessionInfo,
+    ledger: ForkLedger,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<AgySessionShared>>,
     active_session_id: Arc<Mutex<Option<String>>>,
-    fork_lock: ForkLock,
+    process_slot: Arc<Mutex<Option<RunningAgyProcess>>>,
+    fork_lock: Mutex<Option<ForkLock>>,
+}
+
+impl Drop for ActiveAgySession {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+impl HeadlessSession for ActiveAgySession {
+    fn info(&self) -> ActiveSessionInfo {
+        self.info.clone()
+    }
+
+    fn current_state(&self) -> AgentState {
+        if self.rpc.is_closed() {
+            return AgentState::Error;
+        }
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .turn
+            .current_state()
+    }
+
+    fn send_message(&self, message: &str) -> Result<(), String> {
+        let prompt_req_id = {
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.rpc.is_closed() {
+                drop(guard);
+                return Err(self.rpc.disconnect_error());
+            }
+            match guard.turn.enqueue_or_start(message) {
+                Ok(EnqueueAction::Queued) => return Ok(()),
+                Ok(EnqueueAction::StartNow) => {
+                    let req_id = self.rpc.next_id();
+                    guard.in_flight_prompt_id = Some(req_id);
+                    req_id
+                }
+                Err(()) => {
+                    drop(guard);
+                    return Err(self.rpc.disconnect_error());
+                }
+            }
+        };
+
+        if let Err(err) = write_prompt_request(&self.rpc, prompt_req_id, &self.info.id, message) {
+            {
+                let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.in_flight_prompt_id == Some(prompt_req_id) {
+                    guard.in_flight_prompt_id = None;
+                }
+                guard.turn.on_start_write_failed(true);
+            }
+            self.rpc.close_with_error(&err);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    fn detach(&self) {
+        let fork_lock = self
+            .fork_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(fork_lock) = fork_lock else {
+            return;
+        };
+
+        *self
+            .active_session_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
+
+        let cancel_rx = {
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending_snapshot_refreshes.clear();
+            let has_in_flight = guard.in_flight_prompt_id.is_some();
+            guard.turn.begin_detach(has_in_flight)
+        };
+        if let Some(rx) = cancel_rx {
+            let _ = self
+                .rpc
+                .notify("session/cancel", &json!({ "sessionId": self.info.id }));
+            let _ = rx.recv_timeout(DETACH_SNAPSHOT_TIMEOUT);
+        }
+
+        let stuck_or_exited = {
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.turn.detaching = false;
+            guard.turn.interrupt_waiter = None;
+            let unhealthy =
+                guard.turn.exited || self.rpc.is_closed() || guard.in_flight_prompt_id.is_some();
+            if !unhealthy {
+                guard.turn.state = AgentState::Idle;
+            }
+            unhealthy
+        };
+
+        if !stuck_or_exited {
+            match fetch_single_snapshot(&self.rpc, &self.info.id, DETACH_SNAPSHOT_TIMEOUT) {
+                Ok(Some(snapshot)) => {
+                    let _ = self
+                        .ledger
+                        .update_fork_snapshot(HARNESS, &self.info.id, snapshot);
+                }
+                Ok(None) if self.info.parent_id.is_none() => {
+                    let _ = self.ledger.remove_record(HARNESS, &self.info.id);
+                }
+                Err(_) if self.rpc.is_closed() => {
+                    reset_process_if_same(&self.process_slot, &self.rpc);
+                }
+                _ => {}
+            }
+        } else {
+            reset_process_if_same(&self.process_slot, &self.rpc);
+        }
+        drop(fork_lock);
+    }
 }
 
 struct OpenedSession {
@@ -274,16 +298,26 @@ struct OpenedSession {
     fork_lock: ForkLock,
 }
 
-pub(super) struct AgyAcpHost {
+pub(super) struct AgyHarness {
     binary: PathBuf,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     shutting_down: AtomicBool,
-    process: Mutex<Option<RunningAgyProcess>>,
-    active: Mutex<Option<ActiveAgySession>>,
+    process: Arc<Mutex<Option<RunningAgyProcess>>>,
 }
 
+#[cfg(test)]
 impl AgyAcpHost {
+    pub(super) fn with_test_paths(
+        binary: PathBuf,
+        permissions: HeadlessPermissions,
+        state_dir: PathBuf,
+    ) -> Self {
+        Self::new(AgyHarness::with_test_paths(binary, permissions, state_dir))
+    }
+}
+
+impl AgyHarness {
     pub(super) fn detect(permissions: HeadlessPermissions) -> Option<Self> {
         let binary = find_binary_on_path(HARNESS)?;
         let ledger = ForkLedger::default_ledger()?;
@@ -292,8 +326,7 @@ impl AgyAcpHost {
             permissions,
             ledger,
             shutting_down: AtomicBool::new(false),
-            process: Mutex::new(None),
-            active: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
         })
     }
 
@@ -308,43 +341,52 @@ impl AgyAcpHost {
             permissions,
             ledger: ForkLedger::in_state_dir(state_dir),
             shutting_down: AtomicBool::new(false),
-            process: Mutex::new(None),
-            active: Mutex::new(None),
+            process: Arc::new(Mutex::new(None)),
         }
     }
 
-    fn build_command(&self, work_dir: &Path) -> Command {
+    fn build_command(
+        &self,
+        work_dir: &Path,
+        extra_dirs: &[PathBuf],
+    ) -> (Command, HashSet<PathBuf>) {
         let mut cmd = Command::new(&self.binary);
         cmd.arg("acp");
+        let mut sandbox_dirs = HashSet::new();
         if self.permissions == HeadlessPermissions::Auto {
             let state_dir = self.ledger.state_dir();
             let _ = std::fs::create_dir_all(state_dir);
             cmd.arg("--sandbox").arg("--add-dir").arg(state_dir);
-        }
-        if std::env::var_os("LUMIERE_BIN").is_none() {
-            if let Ok(exe) = std::env::current_exe() {
-                cmd.env("LUMIERE_BIN", exe);
+            if work_dir.is_dir() {
+                sandbox_dirs.insert(canonical_or_self(work_dir));
+            }
+            for extra in extra_dirs {
+                if extra.is_dir() && sandbox_dirs.insert(canonical_or_self(extra)) {
+                    cmd.arg("--add-dir").arg(extra);
+                }
             }
         }
-        if work_dir.is_dir() {
-            cmd.current_dir(work_dir);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        cmd
+        configure_headless_command(&mut cmd, Some(work_dir));
+        (cmd, sandbox_dirs)
     }
 
-    fn ensure_process(&self, work_dir: &Path) -> Result<WarmProcess, String> {
+    fn ensure_process(
+        &self,
+        work_dir: &Path,
+        extra_dirs: &[PathBuf],
+    ) -> Result<WarmProcess, String> {
         if self.shutting_down.load(Ordering::SeqCst) {
             return Err("agy host is shutting down".to_string());
         }
+        let need_sandbox_dirs = self.permissions == HeadlessPermissions::Auto;
         let dead = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(proc) = slot.as_ref() {
-                if !proc.is_exited() {
+                let dirs_ok = !need_sandbox_dirs || proc.covers_dirs(extra_dirs);
+                if !proc.is_exited() && dirs_ok {
                     return Ok(WarmProcess {
                         rpc: proc.rpc.clone(),
+                        shared: Arc::clone(&proc.shared),
                         active_session_id: Arc::clone(&proc.active_session_id),
                         reused: true,
                     });
@@ -356,8 +398,13 @@ impl AgyAcpHost {
             dead.shutdown();
         }
 
-        let mut cmd = self.build_command(work_dir);
-        let proc = RunningAgyProcess::spawn(&mut cmd, self.permissions, self.ledger.clone())?;
+        let (mut cmd, sandbox_dirs) = self.build_command(work_dir, extra_dirs);
+        let proc = RunningAgyProcess::spawn(
+            &mut cmd,
+            self.permissions,
+            self.ledger.clone(),
+            sandbox_dirs,
+        )?;
         if let Err(err) = initialize_acp(&proc.rpc) {
             proc.shutdown();
             return Err(format!("agy failed to initialize: {err}"));
@@ -367,10 +414,14 @@ impl AgyAcpHost {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if self.shutting_down.load(Ordering::SeqCst) {
                 (Err("agy host is shutting down".to_string()), Some(proc))
-            } else if let Some(existing) = slot.as_ref().filter(|p| !p.is_exited()) {
+            } else if let Some(existing) = slot
+                .as_ref()
+                .filter(|p| !p.is_exited() && (!need_sandbox_dirs || p.covers_dirs(extra_dirs)))
+            {
                 (
                     Ok(WarmProcess {
                         rpc: existing.rpc.clone(),
+                        shared: Arc::clone(&existing.shared),
                         active_session_id: Arc::clone(&existing.active_session_id),
                         reused: true,
                     }),
@@ -379,6 +430,7 @@ impl AgyAcpHost {
             } else {
                 let warm = WarmProcess {
                     rpc: proc.rpc.clone(),
+                    shared: Arc::clone(&proc.shared),
                     active_session_id: Arc::clone(&proc.active_session_id),
                     reused: false,
                 };
@@ -392,23 +444,6 @@ impl AgyAcpHost {
         result
     }
 
-    fn reset_process_if_same(&self, rpc: &RpcHandle) {
-        let to_stop = {
-            let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
-            if slot
-                .as_ref()
-                .is_some_and(|proc| Arc::ptr_eq(&proc.rpc.shared, &rpc.shared))
-            {
-                slot.take()
-            } else {
-                None
-            }
-        };
-        if let Some(proc) = to_stop {
-            proc.shutdown();
-        }
-    }
-
     fn shutdown_process(&self) {
         let to_stop = self
             .process
@@ -420,22 +455,26 @@ impl AgyAcpHost {
         }
     }
 
-    fn fetch_all_sessions(&self, work_dir: &Path) -> Result<Vec<AgySessionMeta>, String> {
-        let warm = self.ensure_process(work_dir)?;
+    fn fetch_all_sessions(
+        &self,
+        work_dir: &Path,
+        extra_dirs: &[PathBuf],
+    ) -> Result<Vec<DiscoveredSession>, String> {
+        let warm = self.ensure_process(work_dir, extra_dirs)?;
         match fetch_session_list(&warm.rpc, LIST_TIMEOUT) {
             Ok(sessions) => Ok(sessions),
-            Err(_) if warm.reused && warm.rpc.is_exited() => {
-                self.reset_process_if_same(&warm.rpc);
-                let fresh = self.ensure_process(work_dir)?;
+            Err(_) if warm.reused && warm.is_exited() => {
+                reset_process_if_same(&self.process, &warm.rpc);
+                let fresh = self.ensure_process(work_dir, extra_dirs)?;
                 let result = fetch_session_list(&fresh.rpc, LIST_TIMEOUT);
-                if result.is_err() && fresh.rpc.is_exited() {
-                    self.reset_process_if_same(&fresh.rpc);
+                if result.is_err() && fresh.is_exited() {
+                    reset_process_if_same(&self.process, &fresh.rpc);
                 }
                 result
             }
             Err(err) => {
-                if warm.rpc.is_exited() {
-                    self.reset_process_if_same(&warm.rpc);
+                if warm.is_exited() {
+                    reset_process_if_same(&self.process, &warm.rpc);
                 }
                 Err(err)
             }
@@ -444,7 +483,7 @@ impl AgyAcpHost {
 
     fn open_new_session(
         &self,
-        rpc: &RpcHandle,
+        rpc: &JsonRpc2Client,
         work_dir: PathBuf,
     ) -> Result<OpenedSession, String> {
         let response = rpc
@@ -459,7 +498,7 @@ impl AgyAcpHost {
             .map_err(|err| format!("agy session/new failed: {err}"))?;
         let fork_id = extract_session_id(&response, "session/new")?;
         maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
-        let fork_lock = self.acquire_fork_lock(&fork_id)?;
+        let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
         let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
             .ok()
             .flatten();
@@ -476,20 +515,16 @@ impl AgyAcpHost {
 
     fn open_existing_session(
         &self,
-        rpc: &RpcHandle,
+        rpc: &JsonRpc2Client,
         id: &str,
-        default_work_dir: PathBuf,
+        scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
         let sessions = fetch_session_list(rpc, LIST_TIMEOUT)?;
         let meta = match_session_hint(&sessions, id)
             .cloned()
             .ok_or_else(|| format!("agy session not found: {id}"))?;
         let snapshots = snapshots_by_id(&sessions);
-        let work_dir = if meta.cwd.is_dir() {
-            meta.cwd.clone()
-        } else {
-            default_work_dir
-        };
+        let work_dir = resolve_work_dir(&meta.cwd, scope);
 
         match self
             .ledger
@@ -538,7 +573,7 @@ impl AgyAcpHost {
                     .map_err(|err| format!("agy session/fork failed: {err}"))?;
                 let fork_id = extract_session_id(&response, "session/fork")?;
                 maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
-                let fork_lock = self.acquire_fork_lock(&fork_id)?;
+                let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
                 let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
                     .ok()
                     .flatten();
@@ -555,47 +590,35 @@ impl AgyAcpHost {
         }
     }
 
-    fn acquire_fork_lock(&self, fork_id: &str) -> Result<ForkLock, String> {
-        match self.ledger.try_lock_fork(HARNESS, fork_id)? {
-            Some(lock) => Ok(lock),
-            None => Err(format!(
-                "agy session {fork_id} is locked by another Lumiere"
-            )),
-        }
-    }
-
     fn open_session(
         &self,
-        rpc: &RpcHandle,
+        rpc: &JsonRpc2Client,
         id: &str,
-        default_work_dir: PathBuf,
+        scope: &ReviewScope,
+        default_dir: PathBuf,
     ) -> Result<OpenedSession, String> {
         if id == NEW_SESSION_ID {
-            self.open_new_session(rpc, default_work_dir)
+            self.open_new_session(rpc, default_dir)
         } else {
-            self.open_existing_session(rpc, id, default_work_dir)
+            self.open_existing_session(rpc, id, scope)
         }
     }
 
     fn spawn_and_attach(&self, id: &str, scope: &ReviewScope) -> Result<ActiveAgySession, String> {
-        let default_work_dir = scope
-            .roots
-            .first()
-            .cloned()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."));
+        let default_dir = default_work_dir(scope);
+        let extra_dirs = extra_workspace_dirs(scope, &default_dir);
 
-        let mut warm = self.ensure_process(&default_work_dir)?;
-        let opened = match self.open_session(&warm.rpc, id, default_work_dir.clone()) {
+        let mut warm = self.ensure_process(&default_dir, &extra_dirs)?;
+        let opened = match self.open_session(&warm.rpc, id, scope, default_dir.clone()) {
             Ok(opened) => opened,
-            Err(_) if warm.reused && warm.rpc.is_exited() => {
-                self.reset_process_if_same(&warm.rpc);
-                warm = self.ensure_process(&default_work_dir)?;
-                self.open_session(&warm.rpc, id, default_work_dir)?
+            Err(_) if warm.reused && warm.is_exited() => {
+                reset_process_if_same(&self.process, &warm.rpc);
+                warm = self.ensure_process(&default_dir, &extra_dirs)?;
+                self.open_session(&warm.rpc, id, scope, default_dir)?
             }
             Err(err) => {
-                if warm.rpc.is_exited() {
-                    self.reset_process_if_same(&warm.rpc);
+                if warm.is_exited() {
+                    reset_process_if_same(&self.process, &warm.rpc);
                 }
                 return Err(err);
             }
@@ -603,18 +626,15 @@ impl AgyAcpHost {
 
         let WarmProcess {
             rpc,
+            shared,
             active_session_id,
             ..
         } = warm;
 
         {
-            let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.detaching = false;
-            guard.queued_prompts.clear();
+            let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.turn.reset_for_reuse();
             guard.pending_snapshot_refreshes.clear();
-            if !guard.exited {
-                guard.state = AgentState::Idle;
-            }
         }
         *active_session_id
             .lock()
@@ -639,244 +659,84 @@ impl AgyAcpHost {
         }
 
         Ok(ActiveAgySession {
-            fork_id: opened.fork_id,
-            parent_id: opened.parent_id,
-            cwd: opened.work_dir,
-            summary: opened.summary,
+            info: ActiveSessionInfo {
+                id: opened.fork_id,
+                parent_id: opened.parent_id,
+                cwd: opened.work_dir,
+                summary: opened.summary,
+                fork_status: ForkStatus::ResumableFork,
+            },
+            ledger: self.ledger.clone(),
             rpc,
+            shared,
             active_session_id,
-            fork_lock: opened.fork_lock,
+            process_slot: Arc::clone(&self.process),
+            fork_lock: Mutex::new(Some(opened.fork_lock)),
         })
     }
+}
 
-    fn detach_active_session(&self) {
-        let session = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(session) = session {
-            self.teardown_session(session);
-        }
+impl Drop for AgyHarness {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+impl HeadlessHarness for AgyHarness {
+    fn kind(&self) -> KnownAgent {
+        KnownAgent::Agy
     }
 
-    fn teardown_session(&self, session: ActiveAgySession) {
-        *session
-            .active_session_id
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = None;
-
-        let cancel_rx = {
-            let mut guard = session
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.detaching = true;
-            guard.queued_prompts.clear();
-            guard.pending_snapshot_refreshes.clear();
-            if !guard.exited && guard.in_flight_prompt_id.is_some() {
-                let (tx, rx) = mpsc::channel();
-                guard.cancel_waiter = Some(tx);
-                Some(rx)
-            } else {
-                None
-            }
-        };
-        if let Some(rx) = cancel_rx {
-            let _ = session
-                .rpc
-                .notify("session/cancel", &json!({ "sessionId": session.fork_id }));
-            let _ = rx.recv_timeout(DETACH_SNAPSHOT_TIMEOUT);
-        }
-
-        let stuck_or_exited = {
-            let mut guard = session
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.detaching = false;
-            guard.cancel_waiter = None;
-            let unhealthy = guard.exited || guard.in_flight_prompt_id.is_some();
-            if !unhealthy {
-                guard.state = AgentState::Idle;
-            }
-            unhealthy
-        };
-
-        if !stuck_or_exited {
-            match fetch_single_snapshot(&session.rpc, &session.fork_id, DETACH_SNAPSHOT_TIMEOUT) {
-                Ok(Some(snapshot)) => {
-                    let _ = self
-                        .ledger
-                        .update_fork_snapshot(HARNESS, &session.fork_id, snapshot);
-                }
-                Ok(None) if session.parent_id.is_none() => {
-                    let _ = self.ledger.remove_record(HARNESS, &session.fork_id);
-                }
-                Err(_) if session.rpc.is_exited() => {
-                    self.reset_process_if_same(&session.rpc);
-                }
-                _ => {}
-            }
-        } else {
-            self.reset_process_if_same(&session.rpc);
-        }
-        drop(session.fork_lock);
+    fn ledger(&self) -> Option<&ForkLedger> {
+        Some(&self.ledger)
     }
-    fn shutdown_host(&self) {
+
+    fn discover_sessions(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
+        let new_cwd = scope.roots.first().cloned().unwrap_or_default();
+        let extra_dirs = extra_workspace_dirs(scope, &new_cwd);
+        self.fetch_all_sessions(&new_cwd, &extra_dirs)
+            .unwrap_or_default()
+    }
+
+    fn find_session(&self, hint: &str) -> Option<DiscoveredSession> {
+        let work_dir = std::env::current_dir().unwrap_or_default();
+        let sessions = self.fetch_all_sessions(&work_dir, &[]).ok()?;
+        match_session_hint(&sessions, hint).cloned()
+    }
+
+    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
+        let session = self.spawn_and_attach(id, scope)?;
+        Ok(Arc::new(session))
+    }
+
+    fn shutdown(&self) {
         self.shutting_down.store(true, Ordering::SeqCst);
-        self.detach_active_session();
         self.shutdown_process();
     }
 }
 
-impl Drop for AgyAcpHost {
-    fn drop(&mut self) {
-        self.shutdown_host();
-    }
+fn canonical_or_self(path: &Path) -> PathBuf {
+    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-impl AgentHost for AgyAcpHost {
-    #[cfg(test)]
-    fn name(&self) -> &'static str {
-        HARNESS
-    }
-
-    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        let new_cwd = scope.roots.first().cloned().unwrap_or_default();
-        let sessions = self.fetch_all_sessions(&new_cwd).unwrap_or_default();
-        let ledger = self.ledger.snapshot();
-        let snapshots = snapshots_by_id(&sessions);
-        let scoped: Vec<_> = sessions
-            .iter()
-            .filter_map(|meta| Some((scope.match_cwd(&meta.cwd)?, meta)))
-            .collect();
-        let visible_ids: HashSet<&str> = scoped.iter().map(|(_, m)| m.id.as_str()).collect();
-
-        let ranked = rank_targets(scoped.iter().filter_map(|(tier, meta)| {
-            if ledger.is_owned_child_fork(HARNESS, &meta.id, meta.snapshot, &visible_ids) {
-                return None;
-            }
-            Some((
-                (*tier, meta.updated_at.unwrap_or(0)),
-                session_target_from_meta(meta, &ledger, &snapshots),
-            ))
-        }));
-
-        let mut targets = Vec::with_capacity(ranked.len() + 1);
-        targets.push(new_agy_session_target(new_cwd));
-        targets.extend(ranked);
-        targets
-    }
-
-    fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
-        if target_hint == NEW_SESSION_ID {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            return Some(new_agy_session_target(cwd));
-        }
-
+fn reset_process_if_same(slot: &Mutex<Option<RunningAgyProcess>>, rpc: &JsonRpc2Client) {
+    let to_stop = {
+        let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard
+            .as_ref()
+            .is_some_and(|proc| proc.rpc.same_connection(rpc))
         {
-            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(session) = active.as_ref() {
-                if session.fork_id == target_hint
-                    || session.parent_id.as_deref() == Some(target_hint)
-                {
-                    return Some(active_session_target(session));
-                }
-            }
+            guard.take()
+        } else {
+            None
         }
-
-        let work_dir = std::env::current_dir().unwrap_or_default();
-        let sessions = self.fetch_all_sessions(&work_dir).ok()?;
-        let meta = match_session_hint(&sessions, target_hint)?;
-        let snapshots = snapshots_by_id(&sessions);
-        let ledger = self.ledger.snapshot();
-        Some(session_target_from_meta(meta, &ledger, &snapshots))
-    }
-
-    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        let session = active.as_ref()?;
-        if session.fork_id != id {
-            return None;
-        }
-        Some(AgentStatus::known(
-            KnownAgent::Agy,
-            session.rpc.current_state(),
-        ))
-    }
-
-    fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        let (rpc, session_id) = {
-            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(session) = active.as_ref().filter(|s| s.fork_id == id) else {
-                return Err("agy session is not attached".to_string());
-            };
-            (session.rpc.clone(), session.fork_id.clone())
-        };
-
-        let prompt_req_id = {
-            let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.exited {
-                return Err(exit_error_message(HARNESS, &rpc.stderr));
-            }
-            if guard.in_flight_prompt_id.is_some() {
-                guard.queued_prompts.push_back(message.to_string());
-                guard.state = AgentState::Working;
-                return Ok(());
-            }
-            let req_id = rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
-            guard.in_flight_prompt_id = Some(req_id);
-            guard.state = AgentState::Working;
-            req_id
-        };
-
-        if let Err(err) = write_prompt_request(&rpc, prompt_req_id, &session_id, message) {
-            let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.in_flight_prompt_id == Some(prompt_req_id) {
-                guard.in_flight_prompt_id = None;
-                guard.state = if guard.exited {
-                    AgentState::Error
-                } else {
-                    AgentState::Idle
-                };
-            }
-            return Err(err);
-        }
-        Ok(())
-    }
-
-    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
-        self.detach_active_session();
-        let session = self.spawn_and_attach(id, scope)?;
-        let target = active_session_target(&session);
-        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
-        Ok(Some(target))
-    }
-
-    fn detach_agent(&self, id: &str) {
-        let to_stop = {
-            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if active.as_ref().is_some_and(|session| session.fork_id == id) {
-                active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(session) = to_stop {
-            self.teardown_session(session);
-        }
-    }
-
-    fn detach_active(&self) -> bool {
-        self.shutdown_host();
-        true
+    };
+    if let Some(proc) = to_stop {
+        proc.shutdown();
     }
 }
 
-fn initialize_acp(rpc: &RpcHandle) -> Result<(), String> {
+fn initialize_acp(rpc: &JsonRpc2Client) -> Result<(), String> {
     rpc.call(
         "initialize",
         &json!({
@@ -892,7 +752,10 @@ fn initialize_acp(rpc: &RpcHandle) -> Result<(), String> {
     Ok(())
 }
 
-fn fetch_session_list(rpc: &RpcHandle, timeout: Duration) -> Result<Vec<AgySessionMeta>, String> {
+fn fetch_session_list(
+    rpc: &JsonRpc2Client,
+    timeout: Duration,
+) -> Result<Vec<DiscoveredSession>, String> {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
     let mut seen_cursors = HashSet::new();
@@ -921,7 +784,7 @@ fn fetch_session_list(rpc: &RpcHandle, timeout: Duration) -> Result<Vec<AgySessi
 fn append_session_page(
     result: &Value,
     seen_ids: &mut HashSet<String>,
-    all: &mut Vec<AgySessionMeta>,
+    all: &mut Vec<DiscoveredSession>,
 ) {
     let Some(items) = result.get("sessions").and_then(Value::as_array) else {
         return;
@@ -934,7 +797,7 @@ fn append_session_page(
 }
 
 fn fetch_single_snapshot(
-    rpc: &RpcHandle,
+    rpc: &JsonRpc2Client,
     session_id: &str,
     timeout: Duration,
 ) -> Result<Option<SessionSnapshot>, String> {
@@ -945,7 +808,7 @@ fn fetch_single_snapshot(
         .and_then(|s| s.snapshot))
 }
 
-fn parse_session_entry(entry: &Value) -> Option<AgySessionMeta> {
+fn parse_session_entry(entry: &Value) -> Option<DiscoveredSession> {
     let id = entry
         .get("sessionId")
         .and_then(Value::as_str)
@@ -968,39 +831,21 @@ fn parse_session_entry(entry: &Value) -> Option<AgySessionMeta> {
         .and_then(parse_rfc3339_millis);
     let updated_at = updated_ms.map(|ms| ms / 1_000);
     let snapshot = updated_ms.map(SessionSnapshot::from_millis);
-    Some(AgySessionMeta {
+    Some(DiscoveredSession {
         id,
         cwd,
         summary: title,
         updated_at,
         snapshot,
+        path: None,
     })
 }
 
-fn snapshots_by_id(sessions: &[AgySessionMeta]) -> HashMap<&str, SessionSnapshot> {
+fn snapshots_by_id(sessions: &[DiscoveredSession]) -> HashMap<&str, SessionSnapshot> {
     sessions
         .iter()
         .filter_map(|session| Some((session.id.as_str(), session.snapshot?)))
         .collect()
-}
-
-fn match_session_hint<'a>(
-    sessions: &'a [AgySessionMeta],
-    hint: &str,
-) -> Option<&'a AgySessionMeta> {
-    if let Some(exact) = sessions.iter().find(|meta| meta.id == hint) {
-        return Some(exact);
-    }
-    if hint.len() < 6 {
-        return None;
-    }
-    let mut matches = sessions.iter().filter(|meta| meta.id.starts_with(hint));
-    let first = matches.next()?;
-    if matches.next().is_some() {
-        None
-    } else {
-        Some(first)
-    }
 }
 
 fn extract_session_id(result: &Value, method: &str) -> Result<String, String> {
@@ -1013,7 +858,7 @@ fn extract_session_id(result: &Value, method: &str) -> Result<String, String> {
 }
 
 fn maybe_set_session_mode(
-    rpc: &RpcHandle,
+    rpc: &JsonRpc2Client,
     permissions: HeadlessPermissions,
     session_id: &str,
     session_response: &Value,
@@ -1051,7 +896,7 @@ fn maybe_set_session_mode(
 }
 
 fn write_prompt_request(
-    rpc: &RpcHandle,
+    rpc: &JsonRpc2Client,
     req_id: u64,
     session_id: &str,
     message: &str,
@@ -1070,109 +915,21 @@ fn write_prompt_request(
             ],
         },
     });
-    let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-    write_json_line(&rpc.stdin, &line, HARNESS, &rpc.stderr)
+    rpc.write_value(&payload)
 }
 
-fn new_agy_session_target(cwd: PathBuf) -> AgentTarget {
-    AgentTarget {
-        id: NEW_SESSION_ID.to_string(),
-        location: "+ New agy session".to_string(),
-        cwd,
-        status: AgentStatus::known(KnownAgent::Agy, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: "+ New agy session".to_string(),
-            updated_at: None,
-            is_new: true,
-            fork_status: ForkStatus::None,
-            parent_id: None,
-        }),
+fn handle_stdout_eof(ctx: &ReaderContext) {
+    let waiter = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.in_flight_prompt_id = None;
+        guard.pending_snapshot_refreshes.clear();
+        guard.turn.on_eof()
+    };
+    if let Some(tx) = waiter {
+        let _ = tx.send(());
     }
-}
-
-fn session_target_from_meta(
-    meta: &AgySessionMeta,
-    ledger: &LedgerSnapshot,
-    snapshots_by_id: &HashMap<&str, SessionSnapshot>,
-) -> AgentTarget {
-    let (fork_status, _) =
-        ledger.classify_parent_with(HARNESS, &meta.id, meta.snapshot, |record| {
-            snapshots_by_id.get(record.fork_id.as_str()).copied()
-        });
-    AgentTarget {
-        id: meta.id.clone(),
-        location: meta.summary.clone(),
-        cwd: meta.cwd.clone(),
-        status: AgentStatus::known(KnownAgent::Agy, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: meta.summary.clone(),
-            updated_at: meta.updated_at,
-            is_new: false,
-            fork_status,
-            parent_id: None,
-        }),
-    }
-}
-
-fn active_session_target(session: &ActiveAgySession) -> AgentTarget {
-    AgentTarget {
-        id: session.fork_id.clone(),
-        location: session.summary.clone(),
-        cwd: session.cwd.clone(),
-        status: AgentStatus::known(KnownAgent::Agy, session.rpc.current_state()),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: session.summary.clone(),
-            updated_at: None,
-            is_new: false,
-            fork_status: ForkStatus::ResumableFork,
-            parent_id: session.parent_id.clone(),
-        }),
-    }
-}
-
-fn spawn_stdout_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        while let Ok(Some(line)) = read_lf_line(&mut reader, &mut buf) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(record) = serde_json::from_str::<Value>(&line) {
-                handle_stdout_record(&ctx, &record);
-            }
-        }
-
-        {
-            let mut guard = ctx
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.exited = true;
-            guard.in_flight_prompt_id = None;
-            guard.queued_prompts.clear();
-            guard.pending_snapshot_refreshes.clear();
-            if let Some(tx) = guard.cancel_waiter.take() {
-                let _ = tx.send(());
-            }
-            if !guard.detaching {
-                guard.state = AgentState::Error;
-            }
-        }
-        let error_msg = exit_error_message(HARNESS, &ctx.rpc.stderr);
-        let pending: Vec<_> = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .pending_rpc
-            .drain()
-            .collect();
-        for (_, tx) in pending {
-            let _ = tx.send(Err(error_msg.clone()));
-        }
-    })
+    let error_msg = ctx.rpc.disconnect_error();
+    ctx.rpc.close_with_error(&error_msg);
 }
 
 fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
@@ -1181,9 +938,8 @@ fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
 
     match (has_method, has_id) {
         (Some(method), true) => handle_agent_request(ctx, method, record),
-        (Some(_method), false) => {}
         (None, true) => handle_rpc_response(ctx, record),
-        (None, false) => {}
+        _ => {}
     }
 }
 
@@ -1197,24 +953,11 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
             record.get("params"),
             ctx.lumiere_exe.as_deref(),
         );
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": { "outcome": outcome },
-        })
+        jsonrpc2_result_response(id, &json!({ "outcome": outcome }))
     } else {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32601,
-                "message": format!("unsupported client method: {method}"),
-            },
-        })
+        jsonrpc2_method_not_found(id, method)
     };
-    if let Ok(line) = serde_json::to_string(&response) {
-        let _ = write_json_line(&ctx.rpc.stdin, &line, HARNESS, &ctx.rpc.stderr);
-    }
+    let _ = ctx.rpc.write_value(&response);
 }
 
 fn decide_permission_outcome(
@@ -1322,43 +1065,27 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
         return;
     };
 
-    let (rpc_sender, is_prompt, is_snapshot_refresh) = {
-        let mut guard = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let sender = guard.pending_rpc.remove(&req_id);
-        let prompt = guard.in_flight_prompt_id == Some(req_id);
-        let snapshot = guard.pending_snapshot_refreshes.remove(&req_id);
-        (sender, prompt, snapshot)
-    };
-
-    if let Some(tx) = rpc_sender {
-        let _ = tx.send(extract_rpc_result(record));
+    if let Some(tx) = ctx.rpc.take_waiter(req_id) {
+        let _ = tx.send(ctx.rpc.extract_result(record));
         return;
     }
+
+    let (is_prompt, is_snapshot_refresh) = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let prompt = guard.in_flight_prompt_id == Some(req_id);
+        let snapshot = guard.pending_snapshot_refreshes.remove(&req_id);
+        (prompt, snapshot)
+    };
+
     if is_prompt {
-        handle_prompt_response(ctx, req_id, &extract_rpc_result(record));
+        handle_prompt_response(ctx, req_id, &ctx.rpc.extract_result(record));
         return;
     }
     if is_snapshot_refresh {
-        if let Ok(result) = extract_rpc_result(record) {
+        if let Ok(result) = ctx.rpc.extract_result(record) {
             apply_async_snapshot_refresh(ctx, &result);
         }
     }
-}
-
-fn extract_rpc_result(record: &Value) -> Result<Value, String> {
-    if let Some(error) = record.get("error").filter(|v| !v.is_null()) {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("agy RPC error")
-            .to_string();
-        return Err(message);
-    }
-    Ok(record.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Value, String>) {
@@ -1380,38 +1107,22 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
 
-    let next_action = {
-        let mut guard = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+    let (waiter, next_action) = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.in_flight_prompt_id != Some(req_id) {
             return;
         }
-        if guard.exited || guard.detaching {
-            guard.in_flight_prompt_id = None;
-            if !guard.exited {
-                guard.state = AgentState::Idle;
-            }
-            if let Some(tx) = guard.cancel_waiter.take() {
-                let _ = tx.send(());
-            }
-            return;
-        }
-        match outcome {
-            Err(_) => {
-                guard.in_flight_prompt_id = None;
-                guard.queued_prompts.clear();
-                guard.state = AgentState::Error;
-                NextAction::None
-            }
-            Ok(_) => {
-                if let (Some(next_msg), Some(sid)) = (guard.queued_prompts.pop_front(), session_id)
-                {
-                    let next_id = ctx.rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
+        let turn_outcome = if outcome.is_ok() {
+            TurnFinishOutcome::Succeeded
+        } else {
+            TurnFinishOutcome::Failed
+        };
+        let (waiter, action) = guard.turn.on_turn_finished(turn_outcome);
+        let next = match action {
+            TurnFinishAction::DispatchNext(next_msg) => {
+                if let Some(sid) = session_id {
+                    let next_id = ctx.rpc.next_id();
                     guard.in_flight_prompt_id = Some(next_id);
-                    guard.state = AgentState::Working;
                     NextAction::Dispatch {
                         next_id,
                         session_id: sid,
@@ -1419,14 +1130,28 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
                     }
                 } else {
                     guard.in_flight_prompt_id = None;
-                    guard.state = AgentState::Idle;
-                    let refresh_id = ctx.rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
-                    guard.pending_snapshot_refreshes.insert(refresh_id);
-                    NextAction::RefreshSnapshot { refresh_id }
+                    guard.turn.in_flight = false;
+                    guard.turn.state = AgentState::Idle;
+                    NextAction::None
                 }
             }
-        }
+            TurnFinishAction::BecameIdle => {
+                guard.in_flight_prompt_id = None;
+                let refresh_id = ctx.rpc.next_id();
+                guard.pending_snapshot_refreshes.insert(refresh_id);
+                NextAction::RefreshSnapshot { refresh_id }
+            }
+            TurnFinishAction::Stopped => {
+                guard.in_flight_prompt_id = None;
+                NextAction::None
+            }
+        };
+        (waiter, next)
     };
+
+    if let Some(tx) = waiter {
+        let _ = tx.send(());
+    }
 
     match next_action {
         NextAction::None => {}
@@ -1435,16 +1160,15 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
             session_id,
             message,
         } => {
-            if write_prompt_request(&ctx.rpc, next_id, &session_id, &message).is_err() {
-                let mut guard = ctx
-                    .rpc
-                    .shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if guard.in_flight_prompt_id == Some(next_id) {
-                    guard.in_flight_prompt_id = None;
-                    guard.state = AgentState::Error;
+            if let Err(err) = write_prompt_request(&ctx.rpc, next_id, &session_id, &message) {
+                {
+                    let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                    if guard.in_flight_prompt_id == Some(next_id) {
+                        guard.in_flight_prompt_id = None;
+                    }
+                    guard.turn.on_start_write_failed(true);
                 }
+                ctx.rpc.close_with_error(&err);
             }
         }
         NextAction::RefreshSnapshot { refresh_id } => {
@@ -1460,11 +1184,8 @@ fn request_async_snapshot_refresh(ctx: &ReaderContext, refresh_id: u64) {
         "method": "session/list",
         "params": {},
     });
-    let sent = serde_json::to_string(&payload)
-        .is_ok_and(|line| write_json_line(&ctx.rpc.stdin, &line, HARNESS, &ctx.rpc.stderr).is_ok());
-    if !sent {
-        ctx.rpc
-            .shared
+    if ctx.rpc.write_value(&payload).is_err() {
+        ctx.shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pending_snapshot_refreshes
