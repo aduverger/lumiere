@@ -41,7 +41,7 @@ use super::headless::{
     HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
     TurnFinishAction, TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
-use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch};
+use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
 const HARNESS: &str = "codex";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -562,11 +562,7 @@ impl CodexHarness {
         })
     }
 
-    fn scan_sessions(
-        &self,
-        scope: Option<&ReviewScope>,
-        id_hint: Option<&str>,
-    ) -> Vec<(Option<ScopeMatch>, DiscoveredSession)> {
+    fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
         let Some(codex_home) = self.effective_codex_home() else {
             return Vec::new();
         };
@@ -577,11 +573,11 @@ impl CodexHarness {
         let mut sessions = Vec::new();
         let mut seen_ids = HashSet::new();
         for path in files {
-            let Some((tier, meta)) = parse_codex_session_file(&path, &names, scope, id_hint) else {
+            let Some(meta) = parse_codex_session_file(&path, &names, Some(scope), None) else {
                 continue;
             };
             if seen_ids.insert(meta.id.clone()) {
-                sessions.push((tier, meta));
+                sessions.push(meta);
             }
         }
         sessions
@@ -594,14 +590,30 @@ impl CodexHarness {
                 .effective_codex_home()
                 .map(|home| load_session_index_names(&home.join("session_index.jsonl")))
                 .unwrap_or_default();
-            return parse_codex_session_file(hint_path, &names, None, None).map(|(_, meta)| meta);
+            return parse_codex_session_file(hint_path, &names, None, None);
         }
 
-        let sessions: Vec<DiscoveredSession> = self
-            .scan_sessions(None, Some(hint))
+        let codex_home = self.effective_codex_home()?;
+        let names = load_session_index_names(&codex_home.join("session_index.jsonl"));
+        let mut files = Vec::new();
+        collect_jsonl_files(&codex_home.join("sessions"), 0, &mut files);
+
+        let (preferred, rest): (Vec<_>, Vec<_>) = files
             .into_iter()
-            .map(|(_, meta)| meta)
-            .collect();
+            .partition(|path| filename_matches_session_id(path, hint));
+        let mut sessions = Vec::new();
+        let mut seen_ids = HashSet::new();
+        for path in preferred.into_iter().chain(rest) {
+            let Some(meta) = parse_codex_session_file(&path, &names, None, Some(hint)) else {
+                continue;
+            };
+            if meta.id == hint {
+                return Some(meta);
+            }
+            if seen_ids.insert(meta.id.clone()) {
+                sessions.push(meta);
+            }
+        }
         match_session_hint(&sessions, hint).cloned()
     }
 
@@ -827,6 +839,7 @@ impl CodexHarness {
             fork_path: fork_path.clone(),
             turn_sandbox_policy,
         });
+        prewarm_models_cache(&conn.rpc);
 
         let rpc = conn.rpc.clone();
         let shared = Arc::clone(&conn.shared);
@@ -922,6 +935,7 @@ impl CodexHarness {
             drop(fork_lock);
             return Err(err);
         }
+        prewarm_models_cache(&conn.rpc);
 
         let rpc = conn.rpc.clone();
         let shared = Arc::clone(&conn.shared);
@@ -970,10 +984,7 @@ impl HeadlessHarness for CodexHarness {
     }
 
     fn discover_sessions(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
-        self.scan_sessions(Some(scope), None)
-            .into_iter()
-            .filter_map(|(tier, meta)| tier.map(|_| meta))
-            .collect()
+        self.scan_sessions_for_scope(scope)
     }
 
     fn find_session(&self, hint: &str) -> Option<DiscoveredSession> {
@@ -1005,6 +1016,16 @@ fn initialize_app_server(rpc: &JsonRpc2Client) -> Result<(), String> {
         INIT_TIMEOUT,
     )?;
     rpc.notify("initialized", &json!({}))
+}
+
+fn prewarm_models_cache(rpc: &JsonRpc2Client) {
+    let payload = json!({
+        "jsonrpc": "2.0",
+        "id": rpc.next_id(),
+        "method": "model/list",
+        "params": {},
+    });
+    let _ = rpc.write_value(&payload);
 }
 
 fn turn_start_params(thread_id: &str, message: &str, sandbox_policy: Option<&Value>) -> Value {
@@ -1639,6 +1660,16 @@ fn load_session_index_names(index_path: &Path) -> HashMap<String, String> {
     names
 }
 
+fn filename_matches_session_id(path: &Path, id: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    stem == id
+        || stem
+            .strip_suffix(id)
+            .is_some_and(|prefix| prefix.ends_with('-'))
+}
+
 fn collect_jsonl_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
     if depth > MAX_SCAN_DEPTH {
         return;
@@ -1666,7 +1697,7 @@ fn parse_codex_session_file(
     index_names: &HashMap<String, String>,
     scope: Option<&ReviewScope>,
     id_hint: Option<&str>,
-) -> Option<(Option<ScopeMatch>, DiscoveredSession)> {
+) -> Option<DiscoveredSession> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let snapshot = SessionSnapshot::from_metadata(&metadata);
@@ -1677,7 +1708,6 @@ fn parse_codex_session_file(
     let mut scanned = 0usize;
     let mut id: Option<String> = None;
     let mut cwd: Option<PathBuf> = None;
-    let mut scope_match: Option<ScopeMatch> = None;
     let mut event_user_message: Option<String> = None;
     let mut response_user_message: Option<String> = None;
 
@@ -1717,7 +1747,7 @@ fn parse_codex_session_file(
                     .filter(|s| !s.is_empty())
                     .map(PathBuf::from)?;
                 if let Some(review_scope) = scope {
-                    scope_match = Some(review_scope.match_cwd(&parsed_cwd)?);
+                    review_scope.match_cwd(&parsed_cwd)?;
                 }
                 let indexed = index_names.contains_key(&parsed_id);
                 id = Some(parsed_id);
@@ -1752,17 +1782,14 @@ fn parse_codex_session_file(
         .or(response_user_message)
         .unwrap_or_else(|| "(empty session)".to_string());
 
-    Some((
-        scope_match,
-        DiscoveredSession {
-            id,
-            cwd,
-            summary,
-            updated_at,
-            snapshot,
-            path: Some(path.to_path_buf()),
-        },
-    ))
+    Some(DiscoveredSession {
+        id,
+        cwd,
+        summary,
+        updated_at,
+        snapshot,
+        path: Some(path.to_path_buf()),
+    })
 }
 
 fn is_subagent_session_meta(meta: &Value) -> bool {

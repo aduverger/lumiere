@@ -2989,6 +2989,53 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
     );
 }
 
+#[test]
+fn test_codex_find_agent_filename_fast_path_and_fallbacks() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let codex_home = tmp.path().join("codex-home");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    write_codex_rollout(
+        &codex_home.join("sessions"),
+        "2026/12/15",
+        "019c0000-parent-0001",
+        &repo,
+        "\"cli\"",
+        &["{\"type\":\"event_msg\",\"payload\":{\"type\":\"user_message\",\"message\":\"Exact rollout\"}}"],
+    );
+    let custom_dir = codex_home.join("sessions/2026/12/16");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    std::fs::write(
+        custom_dir.join("custom-name.jsonl"),
+        format!(
+            "{{\"timestamp\":\"2026-12-16T00:02:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"019c0000-custom-0001\",\"cwd\":\"{}\",\"source\":\"cli\"}}}}\n\
+             {{\"type\":\"event_msg\",\"payload\":{{\"type\":\"user_message\",\"message\":\"Custom file\"}}}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+
+    let host = codex_app_server::CodexAppServerHost::with_test_paths(
+        PathBuf::from("/nonexistent/codex"),
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(codex_home),
+    );
+    assert_eq!(
+        host.find_agent("019c0000-parent-0001").unwrap().id,
+        "019c0000-parent-0001"
+    );
+    assert_eq!(
+        host.find_agent("019c0000-parent").unwrap().id,
+        "019c0000-parent-0001"
+    );
+    assert_eq!(
+        host.find_agent("019c0000-custom-0001").unwrap().id,
+        "019c0000-custom-0001"
+    );
+}
+
 #[cfg(unix)]
 const MOCK_CODEX_SCRIPT: &str = r#"#!/usr/bin/env python3
 import json, os, sys, threading
@@ -3200,6 +3247,9 @@ for raw in sys.stdin:
             args=(params["threadId"], tid, text, hold_ev),
             daemon=True,
         ).start()
+    elif method == "model/list":
+        log_event({"method": "model/list"})
+        emit({"id": req_id, "result": {"data": []}})
     elif method == "turn/interrupt":
         tid = params.get("turnId")
         log_event({"method": "turn/interrupt", "params": params})
@@ -3314,6 +3364,7 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
     assert!(log_text.contains("\"method\": \"thread/fork\""));
     assert!(log_text.contains("\"method\": \"thread/resume\""));
     assert!(log_text.contains("\"method\": \"thread/start\""));
+    assert!(log_text.contains("\"method\": \"model/list\""));
     assert!(log_text.contains("\"method\": \"turn/interrupt\""));
     assert!(log_text.contains("\"sandbox\": \"workspace-write\""));
     assert!(log_text.contains("\"approvalPolicy\": \"never\""));
@@ -3709,6 +3760,7 @@ fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe(
             && m["params"].get("approvalPolicy").is_none()
     }));
     assert!(!msgs.iter().any(|m| m["method"] == "thread/fork"));
+    assert!(msgs.iter().any(|m| m["method"] == "model/list"));
     assert!(msgs.iter().any(|m| m["method"] == "thread/unsubscribe"));
     assert!(!msgs.iter().any(|m| m["method"] == "turn/interrupt"));
     // Never hijack approval requests 9001 or 9003 (TUI's turn, with or without turnId),
@@ -3998,7 +4050,12 @@ def log_event(obj):
     with open(log_file, "a") as f:
         f.write(json.dumps(obj) + "\n")
 
-log_event({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN"), "cwd": cwd})
+log_event({
+    "args": args,
+    "lumiere_bin": os.environ.get("LUMIERE_BIN"),
+    "disable_nonessential": os.environ.get("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"),
+    "cwd": cwd,
+})
 
 out_lock = threading.Lock()
 def emit(obj):
@@ -4229,6 +4286,45 @@ fn assert_claude_auto_log(log_file: &Path, extra_repo: &Path) {
     ] {
         assert!(log_text.contains(needle), "missing {needle}:\n{log_text}");
     }
+    let spawn_records: Vec<Value> = log_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter(|entry| entry.get("args").is_some())
+        .collect();
+    let expected_fork_env = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        .ok()
+        .map_or(Value::Null, Value::String);
+    let fork_spawns: Vec<&Value> = spawn_records
+        .iter()
+        .filter(|entry| {
+            entry["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--resume"))
+        })
+        .collect();
+    assert!(
+        fork_spawns.len() >= 2,
+        "expected both initial fork and fork-resume spawns"
+    );
+    for entry in fork_spawns {
+        assert_eq!(
+            entry["disable_nonessential"], expected_fork_env,
+            "forked and resumed-fork Claude sessions must keep parent prompt-cache parity"
+        );
+    }
+    let new_spawn = spawn_records
+        .iter()
+        .find(|entry| {
+            entry["args"].as_array().is_some_and(|args| {
+                !args
+                    .iter()
+                    .any(|arg| arg == "--resume" || arg == "--fork-session")
+            })
+        })
+        .expect("new session spawn logged");
+    let expected_new_env = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
+        .unwrap_or_else(|_| "1".to_string());
+    assert_eq!(new_spawn["disable_nonessential"], expected_new_env);
     assert!(!log_text.contains("bypassPermissions"));
     assert!(log_text.contains(&extra_repo.display().to_string()));
     assert!(!log_text.contains("dropped-after-fail"));
