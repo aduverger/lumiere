@@ -3915,7 +3915,9 @@ def run_turn(text):
         log_event({"perm_results": results})
     if "auto-perm-check" in text:
         results = {
-            "edit": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/repo/a.rs"}}),
+            "lumiere_reply": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread reply t1 --repo '/repo' --author claude --body 'ok'"}}),
+            "escalated_bash": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /tmp/unrelated"}}),
+            "escalated_edit": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/etc/hosts"}}),
             "ask_user": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": []}}),
             "exit_plan": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {}}),
         }
@@ -4029,7 +4031,7 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
     host.send_message(&fork_id, "queued second").unwrap();
     wait_for_claude_state(&host, &fork_id, AgentState::Idle);
 
-    // 3. Auto mode permission check denies AskUserQuestion / ExitPlanMode and allows Edit.
+    // 3. Auto mode allows lumiere thread replies if escalated, but denies classifier-escalated actions and interactive prompts.
     host.send_message(&fork_id, "auto-perm-check").unwrap();
     wait_for_claude_state(&host, &fork_id, AgentState::Idle);
 
@@ -4060,7 +4062,8 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
 
     let log_text = std::fs::read_to_string(claude_cfg.join("claude-log.jsonl")).unwrap();
     assert!(log_text.contains("\"--fork-session\""));
-    assert!(log_text.contains("\"--permission-mode\", \"bypassPermissions\""));
+    assert!(log_text.contains("\"--permission-mode\", \"auto\""));
+    assert!(!log_text.contains("bypassPermissions"));
     assert!(log_text.contains("\"--permission-prompt-tool\", \"stdio\""));
     assert!(log_text.contains("\"--add-dir\""));
     assert!(log_text.contains(&extra_repo.display().to_string()));
@@ -4074,7 +4077,9 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
         .find(|line| line.contains("\"auto_perm_results\""))
         .expect("auto_perm_results logged");
     let auto_perms = &serde_json::from_str::<Value>(auto_perm_line).unwrap()["auto_perm_results"];
-    assert_eq!(auto_perms["edit"]["response"]["behavior"], "allow");
+    assert_eq!(auto_perms["lumiere_reply"]["response"]["behavior"], "allow");
+    assert_eq!(auto_perms["escalated_bash"]["response"]["behavior"], "deny");
+    assert_eq!(auto_perms["escalated_edit"]["response"]["behavior"], "deny");
     assert_eq!(auto_perms["ask_user"]["response"]["behavior"], "deny");
     assert_eq!(auto_perms["exit_plan"]["response"]["behavior"], "deny");
 }
@@ -4119,6 +4124,7 @@ fn test_claude_stream_readonly_permissions_and_startup_crash() {
     assert!(log_text.contains("\"--strict-mcp-config\""));
     assert!(log_text.contains("\"--allowedTools\", \"Read,Grep,Glob\""));
     assert!(log_text.contains("{\\\"permissions\\\":{\\\"ask\\\":[\\\"Bash\\\"]}}"));
+    assert!(!log_text.contains("\"--permission-mode\", \"auto\""));
     assert!(!log_text.contains("bypassPermissions"));
 
     let perm_line = log_text

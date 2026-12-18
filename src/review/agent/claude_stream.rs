@@ -545,7 +545,7 @@ impl ClaudeStreamHost {
 
         match self.permissions {
             HeadlessPermissions::Auto => {
-                cmd.args(["--permission-mode", "bypassPermissions"]);
+                cmd.args(["--permission-mode", "auto"]);
             }
             HeadlessPermissions::ReadOnly => {
                 cmd.args([
@@ -1021,23 +1021,21 @@ fn evaluate_tool_permission(ctx: &ReaderContext, request: &Value) -> Value {
         .unwrap_or_else(|| json!({}));
 
     match ctx.permissions {
-        HeadlessPermissions::Auto => {
-            if matches!(tool_name, "AskUserQuestion" | "ExitPlanMode") {
-                deny_decision(
-                    "Headless session cannot prompt interactively; proceed directly and reply via lumiere thread reply.",
-                )
-            } else {
+        HeadlessPermissions::Auto => match tool_name {
+            "Bash" if is_allowed_lumiere_bash(&input, ctx.lumiere_exe.as_deref()) => {
                 allow_decision(&input)
             }
-        }
+            "AskUserQuestion" | "ExitPlanMode" => deny_decision(
+                "Headless session cannot prompt interactively; proceed directly and reply via lumiere thread reply.",
+            ),
+            _ => deny_decision(
+                "Headless session cannot approve actions escalated by Claude Code auto mode.",
+            ),
+        },
         HeadlessPermissions::ReadOnly => match tool_name {
             "Read" | "Grep" | "Glob" => allow_decision(&input),
             "Bash" => {
-                let command = input
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default();
-                if is_allowed_lumiere_thread_command(command, ctx.lumiere_exe.as_deref()) {
+                if is_allowed_lumiere_bash(&input, ctx.lumiere_exe.as_deref()) {
                     allow_decision(&input)
                 } else {
                     deny_decision(
@@ -1048,6 +1046,14 @@ fn evaluate_tool_permission(ctx: &ReaderContext, request: &Value) -> Value {
             _ => deny_decision("Tool is disabled in read-only headless mode."),
         },
     }
+}
+
+fn is_allowed_lumiere_bash(input: &Value, lumiere_exe: Option<&Path>) -> bool {
+    let command = input
+        .get("command")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    is_allowed_lumiere_thread_command(command, lumiere_exe)
 }
 
 fn allow_decision(updated_input: &Value) -> Value {
