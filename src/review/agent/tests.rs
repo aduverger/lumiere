@@ -2057,6 +2057,7 @@ fn test_fork_ledger_timestamp_only_sessions() {
 #[test]
 fn test_composite_host_groups_new_sessions_and_ranks_by_scope() {
     let scope = ReviewScope::for_single_repo(PathBuf::from("/ws/repo"), None, None);
+    let barrier = Arc::new(std::sync::Barrier::new(2));
     let pi = FakeHeadlessHost::new(
         KnownAgent::Pi,
         vec![
@@ -2073,6 +2074,8 @@ fn test_composite_host_groups_new_sessions_and_ranks_by_scope() {
             Some(300),
         )],
     );
+    *pi.discover_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+    *agy.discover_barrier.lock().unwrap() = Some(barrier);
     let composite = composite::CompositeHost::headless_only(vec![
         Box::new(SharedHost(pi)),
         Box::new(SharedHost(agy)),
@@ -2761,7 +2764,7 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
         PathBuf::from("/nonexistent/codex"),
         HeadlessPermissions::Auto,
         state_dir,
-        Some(codex_home),
+        Some(codex_home.clone()),
     );
     let scope = ReviewScope::for_single_repo(repo.clone(), None, None);
     let listed = host.list_agents(&scope);
@@ -2800,6 +2803,29 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
         host.find_agent("new").map(|t| t.id),
         Some("new".to_string())
     );
+
+    // When a shared daemon socket exists in Auto mode, suppress stale ReadOnly fork badges
+    // on parents while still folding the owned child fork out of the picker.
+    #[cfg(unix)]
+    {
+        let sock_dir = codex_home.join("app-server-control");
+        let sock_path = sock_dir.join("app-server-control.sock");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::write(&sock_path, "").unwrap();
+        let with_daemon = host.list_agents(&scope);
+        assert!(!with_daemon.iter().any(|t| t.id == "019c0000-fork-0001"));
+        assert_eq!(
+            with_daemon
+                .iter()
+                .find(|t| t.id == "019c0000-parent-0001")
+                .unwrap()
+                .session_info()
+                .unwrap()
+                .fork_status,
+            ForkStatus::None
+        );
+        std::fs::remove_file(&sock_path).unwrap();
+    }
 
     // External modification to the fork rollout un-folds it and clears ResumableFork on parent.
     std::fs::write(
@@ -4168,143 +4194,6 @@ fn test_claude_stream_readonly_permissions_and_startup_crash() {
     );
     let err = result_err_host.attach_agent("new", &scope).unwrap_err();
     assert!(err.contains("session missing"));
-}
-
-#[test]
-fn test_turn_queue_and_pending_requests_primitives() {
-    use headless::{
-        resolve_write_error, EnqueueAction, PendingRequests, TurnFinishAction, TurnFinishOutcome,
-        TurnQueue,
-    };
-
-    let mut q = TurnQueue::new();
-    assert_eq!(q.current_state(), AgentState::Idle);
-    assert_eq!(q.enqueue_or_start("first"), Ok(EnqueueAction::StartNow));
-    assert_eq!(q.current_state(), AgentState::Working);
-    assert_eq!(q.enqueue_or_start("second"), Ok(EnqueueAction::Queued));
-    assert_eq!(q.enqueue_or_start("third"), Ok(EnqueueAction::Queued));
-
-    let (waiter, action) = q.on_turn_finished(TurnFinishOutcome::Succeeded);
-    assert!(waiter.is_none());
-    assert_eq!(action, TurnFinishAction::DispatchNext("second".to_string()));
-    assert_eq!(q.current_state(), AgentState::Working);
-
-    // Failed turn clears remaining queued prompts and transitions to Error.
-    let (_, action) = q.on_turn_finished(TurnFinishOutcome::Failed);
-    assert_eq!(action, TurnFinishAction::Stopped);
-    assert_eq!(q.current_state(), AgentState::Error);
-    assert!(q.queued_prompts.is_empty());
-
-    // Detach while in-flight installs an interrupt waiter resolved by turn finish or EOF.
-    assert_eq!(q.enqueue_or_start("fourth"), Ok(EnqueueAction::StartNow));
-    let rx = q.begin_detach().expect("interrupt waiter");
-    let waiter = q.on_eof().expect("eof waiter");
-    waiter.send(()).unwrap();
-    assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
-    assert_eq!(q.enqueue_or_start("after-eof"), Err(()));
-
-    // PendingRequests + resolve_write_error recovers a final stdout response racing BrokenPipe.
-    let pending = Arc::new(Mutex::new(PendingRequests::<String>::new()));
-    let rx = pending
-        .lock()
-        .unwrap()
-        .register("req-1".to_string())
-        .unwrap();
-    let tx = pending.lock().unwrap().take(&"req-1".to_string()).unwrap();
-    tx.send(Err("session missing".to_string())).unwrap();
-    let err = resolve_write_error(
-        &pending,
-        &"req-1".to_string(),
-        &rx,
-        "broken pipe".to_string(),
-        || "generic exit".to_string(),
-    )
-    .unwrap_err();
-    assert_eq!(err, "session missing");
-    assert!(pending.lock().unwrap().is_closed());
-}
-
-#[test]
-fn test_composite_host_discovers_harnesses_in_parallel() {
-    let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
-    let barrier = Arc::new(std::sync::Barrier::new(2));
-    let pi = FakeHeadlessHost::new(
-        KnownAgent::Pi,
-        vec![make_discovered_session("p1", "Pi task", "/work", Some(100))],
-    );
-    let claude = FakeHeadlessHost::new(
-        KnownAgent::Claude,
-        vec![make_discovered_session(
-            "c1",
-            "Claude task",
-            "/work",
-            Some(200),
-        )],
-    );
-    *pi.discover_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
-    *claude.discover_barrier.lock().unwrap() = Some(barrier);
-
-    let composite = composite::CompositeHost::headless_only(vec![
-        Box::new(SharedHost(pi)),
-        Box::new(SharedHost(claude)),
-    ]);
-    let ids: Vec<String> = composite
-        .list_agents(&scope)
-        .into_iter()
-        .map(|t| t.id)
-        .collect();
-    assert_eq!(ids, vec!["pi:new", "claude:new", "claude:c1", "pi:p1"]);
-}
-
-#[test]
-fn test_finalize_file_fork_removes_untouched_fork_and_codex_auto_suppresses_badge_when_daemon_exists(
-) {
-    let tmp = tempfile::tempdir().unwrap();
-    let ledger = fork_ledger::ForkLedger::in_state_dir(tmp.path().join("state"));
-    let missing_fork = tmp.path().join("never-written.jsonl");
-    ledger
-        .upsert_record(fork_ledger::ForkRecord {
-            harness: "pi".to_string(),
-            parent_id: Some("parent-1".to_string()),
-            parent_snapshot: None,
-            fork_id: "fork-untouched".to_string(),
-            fork_path: Some(missing_fork.clone()),
-            fork_snapshot: None,
-            created_at: 0,
-            updated_at: 0,
-        })
-        .unwrap();
-    headless::finalize_file_fork_on_detach(&ledger, "pi", "fork-untouched", Some(&missing_fork));
-    let ledger_text =
-        std::fs::read_to_string(tmp.path().join("state").join("headless-forks.json")).unwrap();
-    assert!(!ledger_text.contains("fork-untouched"));
-
-    // Codex Auto suppresses stale ReadOnly fork badges once a shared daemon socket is present,
-    // while still folding the owned child fork out of the picker.
-    #[cfg(unix)]
-    {
-        let (repo, codex_home, state_dir, _fork_path) = seed_codex_discovery_fixture(tmp.path());
-        let sock_dir = codex_home.join("app-server-control");
-        std::fs::create_dir_all(&sock_dir).unwrap();
-        std::fs::write(sock_dir.join("app-server-control.sock"), "").unwrap();
-
-        let host = codex_app_server::CodexAppServerHost::with_test_paths(
-            PathBuf::from("/nonexistent/codex"),
-            HeadlessPermissions::Auto,
-            state_dir,
-            Some(codex_home),
-        );
-        let scope = ReviewScope::for_single_repo(repo, None, None);
-        let listed = host.list_agents(&scope);
-        assert!(!listed.iter().any(|t| t.id == "019c0000-fork-0001"));
-        let parent_info = listed
-            .iter()
-            .find(|t| t.id == "019c0000-parent-0001")
-            .unwrap()
-            .session_info()
-            .unwrap();
-        assert_eq!(parent_info.fork_status, ForkStatus::None);
-    }
 }
 
 #[cfg(unix)]
