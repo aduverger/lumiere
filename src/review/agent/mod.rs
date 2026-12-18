@@ -169,14 +169,10 @@ impl AgentStatus {
     }
 }
 
-fn format_agent_error_notice(status: &AgentStatus) -> String {
-    let app = status.app.as_str();
-    let Some(error) = &status.error else {
-        return format!("{app} stopped with an error");
-    };
-    let detail = headless::collapse_whitespace(error.detail(), ERROR_NOTICE_MAX_CHARS);
+fn format_error_detail(app: &str, raw_detail: &str, fatal: bool) -> String {
+    let detail = headless::collapse_whitespace(raw_detail, ERROR_NOTICE_MAX_CHARS);
     if detail.is_empty() {
-        return if error.is_fatal() {
+        return if fatal {
             format!("{app} stopped with an error")
         } else {
             format!("{app} turn failed")
@@ -194,6 +190,14 @@ fn format_agent_error_notice(status: &AgentStatus) -> String {
     } else {
         format!("{app} error: {detail}")
     }
+}
+
+fn format_agent_error_notice(status: &AgentStatus) -> String {
+    let app = status.app.as_str();
+    let Some(error) = &status.error else {
+        return format!("{app} stopped with an error");
+    };
+    format_error_detail(app, error.detail(), error.is_fatal())
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -973,6 +977,7 @@ pub struct AgentLink {
     session_op_in_flight: Arc<AtomicBool>,
     shutting_down: Arc<AtomicBool>,
     pending_attach_generation: Option<u64>,
+    refresh_generation: u64,
     searched: bool,
     user_selected: bool,
     refreshed_at: Instant,
@@ -1025,6 +1030,7 @@ impl AgentLink {
             session_op_in_flight,
             shutting_down,
             pending_attach_generation: None,
+            refresh_generation: 0,
             searched: false,
             user_selected: false,
             refreshed_at: Instant::now(),
@@ -1092,6 +1098,7 @@ impl AgentLink {
                     self.begin_session_attach(target);
                 }
                 other => {
+                    self.refresh_generation = self.refresh_generation.wrapping_add(1);
                     self.target = other;
                 }
             }
@@ -1165,6 +1172,7 @@ impl AgentLink {
             }
             other => {
                 self.selection_generation.fetch_add(1, Ordering::SeqCst);
+                self.refresh_generation = self.refresh_generation.wrapping_add(1);
                 self.pending_attach_generation = None;
                 if had_session {
                     self.request_detach_active();
@@ -1182,6 +1190,7 @@ impl AgentLink {
     fn begin_session_attach(&mut self, mut target: AgentTarget) {
         let id = target.id.clone();
         let generation = self.selection_generation.fetch_add(1, Ordering::SeqCst) + 1;
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
         target.status.state = AgentState::Starting;
         target.status.error = None;
         self.pending_attach_generation = Some(generation);
@@ -1219,6 +1228,7 @@ impl AgentLink {
             return;
         }
         self.pending_attach_generation = None;
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
         self.refreshed_at = Instant::now();
         update.status_changed = true;
         match result {
@@ -1274,9 +1284,15 @@ impl AgentLink {
                     update.status_changed = true;
                     update.candidates_changed = true;
                 }
-                AgentResponse::Refreshed { id, status } => {
+                AgentResponse::Refreshed {
+                    id,
+                    generation,
+                    status,
+                } => {
                     self.refreshes_in_flight = self.refreshes_in_flight.saturating_sub(1);
-                    self.apply_refresh_update(&id, status, &mut update);
+                    if generation == self.refresh_generation {
+                        self.apply_refresh_update(&id, status, &mut update);
+                    }
                 }
                 AgentResponse::Candidates(candidates) => {
                     self.apply_candidates(candidates);
@@ -1309,7 +1325,10 @@ impl AgentLink {
         }
         if let Some(id) = self.attached_id().map(str::to_string) {
             if let Some(worker) = &self.worker {
-                worker.request(AgentRequest::Refresh { id });
+                worker.request(AgentRequest::Refresh {
+                    id,
+                    generation: self.refresh_generation,
+                });
                 self.refreshes_in_flight += 1;
             }
         }
@@ -1324,6 +1343,7 @@ impl AgentLink {
             return;
         };
         let status = self.host.inspect_agent(&id);
+        self.refresh_generation = self.refresh_generation.wrapping_add(1);
         let _ = self.apply_refresh(&id, status);
     }
 
@@ -1429,10 +1449,16 @@ impl AgentLink {
         if let Err(err) = self.host.send_message(&target_id, &message) {
             if was_session {
                 self.refresh();
+                let fatal = self
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| target.status.is_fatal_error());
+                return Err(format_error_detail(&agent, &err, fatal));
             }
             return Err(err);
         }
         if was_session {
+            self.refresh_generation = self.refresh_generation.wrapping_add(1);
             if let Some(target) = &mut self.target {
                 target.status.state = AgentState::Working;
                 target.status.error = None;
@@ -1450,6 +1476,7 @@ enum AgentRequest {
     },
     Refresh {
         id: String,
+        generation: u64,
     },
     FindCandidates {
         scope: ReviewScope,
@@ -1466,6 +1493,7 @@ enum AgentResponse {
     Attached(Vec<AgentTarget>),
     Refreshed {
         id: String,
+        generation: u64,
         status: Option<AgentStatus>,
     },
     Candidates(Vec<AgentTarget>),
@@ -1553,9 +1581,13 @@ fn handle_worker_request(
         AgentRequest::Attach { target, scope } => Some(AgentResponse::Attached(
             discover_initial_candidates(host, target.as_deref(), &scope),
         )),
-        AgentRequest::Refresh { id } => {
+        AgentRequest::Refresh { id, generation } => {
             let status = host.inspect_agent(&id);
-            Some(AgentResponse::Refreshed { id, status })
+            Some(AgentResponse::Refreshed {
+                id,
+                generation,
+                status,
+            })
         }
         AgentRequest::FindCandidates { scope } => {
             Some(AgentResponse::Candidates(host.list_agents(&scope)))

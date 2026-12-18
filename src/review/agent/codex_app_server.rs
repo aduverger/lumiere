@@ -1356,14 +1356,48 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str);
             if status_type == Some("systemError") {
-                let detail = extract_codex_error(status_obj)
-                    .or_else(|| extract_codex_error(params))
-                    .unwrap_or_else(|| "codex system error".to_string());
-                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.turn.set_recoverable_error(detail);
+                handle_system_error_status(ctx, status_obj, params);
             }
         }
         _ => {}
+    }
+}
+
+fn handle_system_error_status(
+    ctx: &ReaderContext,
+    status_obj: Option<&Value>,
+    params: Option<&Value>,
+) {
+    let extracted = extract_codex_error(status_obj).or_else(|| extract_codex_error(params));
+    let waiter = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.turn.exited || guard.turn.detaching {
+            return;
+        }
+        if guard.turn.in_flight {
+            if let Some(tid) = guard.active_turn_id.take() {
+                guard.lumiere_turn_ids.remove(&tid);
+            }
+            let detail = extracted
+                .or_else(|| guard.last_turn_error.take())
+                .unwrap_or_else(|| "codex system error".to_string());
+            guard
+                .turn
+                .on_turn_finished(TurnFinishOutcome::Failed(detail))
+                .0
+        } else if extracted.is_some()
+            || guard.turn.state != AgentState::Error
+            || guard.turn.error.is_none()
+        {
+            let detail = extracted.unwrap_or_else(|| "codex system error".to_string());
+            guard.turn.set_recoverable_error(detail);
+            None
+        } else {
+            None
+        }
+    };
+    if let Some(tx) = waiter {
+        let _ = tx.send(());
     }
 }
 
@@ -1501,11 +1535,17 @@ fn finalize_turn_completion(
         guard.active_turn_id = None;
         let last_err = guard.last_turn_error.take();
         let outcome = match status {
-            "failed" => TurnFinishOutcome::Failed(
-                error_detail
+            "failed" => {
+                let detail = error_detail
                     .or(last_err)
-                    .unwrap_or_else(|| "codex turn failed".to_string()),
-            ),
+                    .or_else(|| {
+                        (guard.turn.state == AgentState::Error)
+                            .then(|| guard.turn.error.as_ref().map(|e| e.detail().to_string()))
+                            .flatten()
+                    })
+                    .unwrap_or_else(|| "codex turn failed".to_string());
+                TurnFinishOutcome::Failed(detail)
+            }
             "completed" => TurnFinishOutcome::Succeeded,
             _ => TurnFinishOutcome::Interrupted,
         };

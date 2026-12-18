@@ -814,8 +814,10 @@ struct FakeHeadlessHost {
     detached: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, String)>>,
     fail_attach: Mutex<Option<String>>,
+    fail_send: Mutex<Option<String>>,
     active_state: Mutex<AgentState>,
     active_error: Mutex<Option<AgentError>>,
+    state_on_send: Mutex<Option<AgentState>>,
     events: Mutex<Vec<String>>,
     attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     detach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -831,8 +833,10 @@ impl FakeHeadlessHost {
             detached: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             fail_attach: Mutex::new(None),
+            fail_send: Mutex::new(None),
             active_state: Mutex::new(AgentState::Idle),
             active_error: Mutex::new(None),
+            state_on_send: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             attach_gate: Mutex::new(None),
             detach_gate: Mutex::new(None),
@@ -875,11 +879,18 @@ impl headless::HeadlessSession for FakeHeadlessSession {
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
+        if let Some(error) = self.host.fail_send.lock().unwrap().take() {
+            return Err(error);
+        }
         self.host
             .sent
             .lock()
             .unwrap()
             .push((self.info.id.clone(), message.to_string()));
+        if let Some(next_state) = self.host.state_on_send.lock().unwrap().take() {
+            *self.host.active_state.lock().unwrap() = next_state;
+            *self.host.active_error.lock().unwrap() = None;
+        }
         Ok(())
     }
 
@@ -1198,15 +1209,46 @@ fn test_agent_link_surfaces_async_error_notices_and_allows_recoverable_retries()
     }
     assert_eq!(link.refreshes_in_flight, 0);
 
-    // Retrying send_comments succeeds on a recoverable error and clears local error state so
-    // even an immediate repeat of the exact same failure surfaces a fresh notice.
-    link.send_comments("you: retry please", false).unwrap();
+    // Stale pre-send Refresh response carrying the old error must not revert Working or
+    // clobber the send confirmation after a recoverable retry succeeds.
+    link.schedule_refresh();
+    thread::sleep(Duration::from_millis(30));
+    *pi.state_on_send.lock().unwrap() = Some(AgentState::Working);
+    link.send_comments("you: retry cleanly", false).unwrap();
     assert_eq!(link.label(), "pi working");
-    assert_eq!(pi.sent.lock().unwrap().len(), 1);
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while link.refreshes_in_flight > 0 && Instant::now() < drain_deadline {
+        let u = link.poll();
+        assert!(
+            u.notice.is_none(),
+            "stale error notice leaked: {:?}",
+            u.notice
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(link.refreshes_in_flight, 0);
+    assert_eq!(link.label(), "pi working");
+
+    // Retrying again when the retried turn immediately fails with the same error re-notifies.
+    *pi.active_state.lock().unwrap() = AgentState::Error;
+    *pi.active_error.lock().unwrap() = Some(AgentError::Recoverable("rate limit\nhit".into()));
     let repeat_update = poll_link_until(&mut link, |_, u| u.notice.is_some());
     assert_eq!(
         repeat_update.notice.as_deref(),
         Some("pi error: rate limit hit")
+    );
+    link.send_comments("you: retry fails again", false).unwrap();
+    let second_repeat = poll_link_until(&mut link, |_, u| u.notice.is_some());
+    assert_eq!(
+        second_repeat.notice.as_deref(),
+        Some("pi error: rate limit hit")
+    );
+
+    // Synchronous headless send errors are collapsed to single-line footer format too.
+    *pi.fail_send.lock().unwrap() = Some("bad prompt\nextra line".into());
+    assert_eq!(
+        link.send_comments("you: bad", false).unwrap_err(),
+        "pi error: bad prompt extra line"
     );
 
     // 2. Fatal process crash surfaces the exit detail (without double prefix) and blocks sends.
@@ -2999,6 +3041,11 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
         os._exit(1)
     if "fail-turn" in text:
         emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "failed", "error": {"message": "model overloaded"}}}})
+        emit({"method": "thread/status/changed", "params": {"threadId": thread_id, "status": {"type": "systemError"}}})
+        return
+    if "system-error-mid-turn" in text:
+        emit({"method": "error", "params": {"threadId": thread_id, "willRetry": False, "error": {"message": "context limit"}}})
+        emit({"method": "thread/status/changed", "params": {"threadId": thread_id, "status": {"type": "systemError"}}})
         return
     if "perm-check" in text:
         r_cmd_ok = server_call("item/commandExecution/requestApproval", {
@@ -3236,9 +3283,13 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
         .unwrap();
     assert_eq!(resumed.id, "codex-fork-1");
 
-    // 4. Failed turn surfaces recoverable error detail and allows retry; unexpected exit is fatal.
+    // 4. Failed turn + trailing systemError preserves specific error detail and allows retry;
+    //    mid-turn systemError clears in_flight so retry still dispatches turn/start; exit is fatal.
     host.send_message("codex-fork-1", "fail-turn").unwrap();
     assert_recoverable_error_and_retry(&host, "codex-fork-1", "model overloaded");
+    host.send_message("codex-fork-1", "system-error-mid-turn")
+        .unwrap();
+    assert_recoverable_error_and_retry(&host, "codex-fork-1", "context limit");
 
     host.send_message("codex-fork-1", "crash-now").unwrap();
     let crash_status = wait_for_codex_state(&host, "codex-fork-1", &AgentState::Error);

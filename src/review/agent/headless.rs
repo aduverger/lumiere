@@ -1058,7 +1058,7 @@ impl TurnQueue {
     }
 
     pub fn set_recoverable_error(&mut self, detail: String) {
-        if !self.exited && !self.detaching {
+        if !self.exited && !self.detaching && !self.in_flight {
             self.state = AgentState::Error;
             self.error = Some(AgentError::Recoverable(detail));
         }
