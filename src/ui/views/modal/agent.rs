@@ -116,11 +116,10 @@ impl AgentPickerState {
         };
         state.rebuild_filtered_rows(None);
         if attached_is_session {
-            if let Some(pos) = state.filtered_rows.iter().position(|row| match row {
-                SessionRow::Session(idx) => {
-                    state.is_attached_session_row(&state.session_targets[*idx])
-                }
-                SessionRow::Detach | SessionRow::NewSession(_) => false,
+            if let Some(pos) = state.filtered_rows.iter().position(|row| {
+                state
+                    .session_row_target(*row)
+                    .is_some_and(|target| state.is_attached_session_row(target))
             }) {
                 state.session_selected = pos;
             }
@@ -246,15 +245,11 @@ impl AgentPickerState {
             rows.extend(ranked_new.into_iter().map(SessionRow::NewSession));
         }
 
-        if let Some(id) = preserve_id {
-            if let Some(pos) = rows
-                .iter()
+        if let Some(pos) = preserve_id.and_then(|id| {
+            rows.iter()
                 .position(|row| self.session_row_target(*row).is_some_and(|t| t.id == id))
-            {
-                self.session_selected = pos;
-            } else if self.session_selected >= rows.len() {
-                self.session_selected = rows.len().saturating_sub(1);
-            }
+        }) {
+            self.session_selected = pos;
         } else if self.session_selected >= rows.len() {
             self.session_selected = rows.len().saturating_sub(1);
         }
@@ -315,37 +310,6 @@ impl AgentPickerState {
         }
     }
 
-    fn handle_list_tab_nav(
-        &mut self,
-        key: KeyEvent,
-        ctrl: bool,
-        alt: bool,
-        selected: &mut usize,
-        len: usize,
-    ) -> Option<ModalResult> {
-        if ctrl || alt {
-            return None;
-        }
-        match key.code {
-            KeyCode::Char('q') => return Some(ModalResult::Dismissed),
-            KeyCode::Left | KeyCode::Char('h') => self.active_tab = self.active_tab.prev(),
-            KeyCode::Right | KeyCode::Char('l') => self.active_tab = self.active_tab.next(),
-            KeyCode::Char('1') => self.active_tab = AgentPickerTab::Live,
-            KeyCode::Char('2') => self.active_tab = AgentPickerTab::Sessions,
-            KeyCode::Char('3') => self.active_tab = AgentPickerTab::New,
-            KeyCode::Down | KeyCode::Char('j') if len > 0 => {
-                *selected = step_index(*selected, 1, len);
-            }
-            KeyCode::Up | KeyCode::Char('k') if len > 0 => {
-                *selected = step_index(*selected, -1, len);
-            }
-            KeyCode::Home | KeyCode::Char('g') => *selected = 0,
-            KeyCode::End | KeyCode::Char('G') => *selected = len.saturating_sub(1),
-            _ => {}
-        }
-        None
-    }
-
     fn handle_live_input(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Option<ModalResult> {
         if key.code == KeyCode::Enter {
             let target = self
@@ -355,10 +319,14 @@ impl AgentPickerState {
             return Some(ModalResult::AgentSelect { target });
         }
         let len = self.live_targets.len() + 1;
-        let mut selected = self.live_selected;
-        let result = self.handle_list_tab_nav(key, ctrl, alt, &mut selected, len);
-        self.live_selected = selected;
-        result
+        handle_list_tab_nav(
+            &mut self.active_tab,
+            &mut self.live_selected,
+            len,
+            key,
+            ctrl,
+            alt,
+        )
     }
 
     fn handle_new_input(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Option<ModalResult> {
@@ -369,10 +337,14 @@ impl AgentPickerState {
             });
         }
         let len = self.new_targets.len();
-        let mut selected = self.new_selected;
-        let result = self.handle_list_tab_nav(key, ctrl, alt, &mut selected, len);
-        self.new_selected = selected;
-        result
+        handle_list_tab_nav(
+            &mut self.active_tab,
+            &mut self.new_selected,
+            len,
+            key,
+            ctrl,
+            alt,
+        )
     }
 
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
@@ -401,15 +373,12 @@ impl AgentPickerState {
                 }
                 None
             }
-            KeyCode::Enter => match self.filtered_rows.get(self.session_selected)? {
-                SessionRow::Detach => Some(ModalResult::AgentSelect { target: None }),
-                SessionRow::Session(idx) => Some(ModalResult::AgentSelect {
-                    target: self.session_targets.get(*idx).cloned(),
-                }),
-                SessionRow::NewSession(idx) => Some(ModalResult::AgentSelect {
-                    target: self.new_targets.get(*idx).cloned(),
-                }),
-            },
+            KeyCode::Enter => {
+                let row = *self.filtered_rows.get(self.session_selected)?;
+                Some(ModalResult::AgentSelect {
+                    target: self.session_row_target(row).cloned(),
+                })
+            }
             KeyCode::Backspace if alt => {
                 self.edit_query(erase_word_backward);
                 None
@@ -475,14 +444,7 @@ impl AgentPickerState {
             return;
         }
         let total_rows = self.live_targets.len() + 1;
-        let scroll_offset = self
-            .live_selected
-            .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = if total_rows > visible_count {
-            area.width.saturating_sub(2) as usize
-        } else {
-            area.width as usize
-        };
+        let (scroll_offset, row_width) = list_viewport(self.live_selected, total_rows, area);
 
         let items: Vec<ListItem> = (0..total_rows)
             .skip(scroll_offset)
@@ -546,14 +508,7 @@ impl AgentPickerState {
             return;
         }
         let total_rows = self.new_targets.len();
-        let scroll_offset = self
-            .new_selected
-            .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = if total_rows > visible_count {
-            area.width.saturating_sub(2) as usize
-        } else {
-            area.width as usize
-        };
+        let (scroll_offset, row_width) = list_viewport(self.new_selected, total_rows, area);
 
         let items: Vec<ListItem> = self
             .new_targets
@@ -592,14 +547,8 @@ impl AgentPickerState {
             return;
         }
 
-        let scroll_offset = self
-            .session_selected
-            .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = if self.filtered_rows.len() > visible_count {
-            list_area.width.saturating_sub(2) as usize
-        } else {
-            list_area.width as usize
-        };
+        let (scroll_offset, row_width) =
+            list_viewport(self.session_selected, self.filtered_rows.len(), list_area);
         let now = current_unix_seconds();
 
         let items: Vec<ListItem> = self
@@ -675,6 +624,48 @@ fn partition_targets(candidates: &[AgentTarget]) -> PartitionedTargets {
         sessions,
         new_sessions,
     }
+}
+
+fn handle_list_tab_nav(
+    active_tab: &mut AgentPickerTab,
+    selected: &mut usize,
+    len: usize,
+    key: KeyEvent,
+    ctrl: bool,
+    alt: bool,
+) -> Option<ModalResult> {
+    if ctrl || alt {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('q') => return Some(ModalResult::Dismissed),
+        KeyCode::Left | KeyCode::Char('h') => *active_tab = active_tab.prev(),
+        KeyCode::Right | KeyCode::Char('l') => *active_tab = active_tab.next(),
+        KeyCode::Char('1') => *active_tab = AgentPickerTab::Live,
+        KeyCode::Char('2') => *active_tab = AgentPickerTab::Sessions,
+        KeyCode::Char('3') => *active_tab = AgentPickerTab::New,
+        KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+            *selected = step_index(*selected, 1, len);
+        }
+        KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+            *selected = step_index(*selected, -1, len);
+        }
+        KeyCode::Home | KeyCode::Char('g') => *selected = 0,
+        KeyCode::End | KeyCode::Char('G') => *selected = len.saturating_sub(1),
+        _ => {}
+    }
+    None
+}
+
+fn list_viewport(selected: usize, total_rows: usize, area: Rect) -> (usize, usize) {
+    let visible_count = area.height as usize;
+    let scroll_offset = selected.saturating_sub(visible_count.saturating_sub(1));
+    let row_width = if total_rows > visible_count {
+        area.width.saturating_sub(2) as usize
+    } else {
+        area.width as usize
+    };
+    (scroll_offset, row_width)
 }
 
 fn step_index(current: usize, delta: isize, len: usize) -> usize {
