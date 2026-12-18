@@ -27,7 +27,7 @@ for _, block in ipairs(blocks) do
       return ok and answer or nil
     end
     panes[#panes + 1] =
-      { block = block.block_id, process = ask("process"), status = ask("program_status") }
+      { session = session, block = block.block_id, process = ask("process"), status = ask("program_status") }
   end
 end
 return panes
@@ -46,6 +46,7 @@ struct RexStatusRecord {
 }
 
 struct RexPane {
+    session: String,
     block: String,
     cwd: PathBuf,
     foreground_pid: Option<u64>,
@@ -55,7 +56,7 @@ struct RexPane {
 trait RexTransport: Send + Sync {
     fn sessions(&self) -> Vec<RexSession>;
     fn terminal_panes(&self, session: &str) -> Vec<RexPane>;
-    fn terminal_pane(&self, session: &str, block: &str) -> Option<RexPane>;
+    fn terminal_pane(&self, session: Option<&str>, block: &str) -> Option<RexPane>;
     fn submit_message(&self, session: &str, block: &str, message: &str) -> Result<(), String>;
 }
 
@@ -77,12 +78,24 @@ impl RexCli {
         run_cli_json(&mut command, "rex")
     }
 
-    fn panes(session: &str, only_block: Option<&str>) -> Vec<RexPane> {
-        let mut args = vec!["do", "-s", session];
+    fn panes_args<'a>(session: Option<&'a str>, only_block: Option<&'a str>) -> Vec<&'a str> {
+        let mut args = vec!["do"];
+        // Rex 1.0+ no longer sets REX_SESSION; passing a full `block:<uuid>` ID to `-s`
+        // resolves its owning session even when REX_BLOCK points at a different session.
+        let session_arg =
+            session.or_else(|| only_block.filter(|block| block.starts_with("block:")));
+        if let Some(session_arg) = session_arg {
+            args.extend(["-s", session_arg]);
+        }
         if let Some(block) = only_block {
             args.extend(["-b", block, "--args", r#"{"only_block":true}"#]);
         }
         args.extend(["-e", PANES_SCRIPT]);
+        args
+    }
+
+    fn panes(session: Option<&str>, only_block: Option<&str>) -> Vec<RexPane> {
+        let args = Self::panes_args(session, only_block);
         Self::json(&args)
             .map(|panes| panes_from(&panes))
             .unwrap_or_default()
@@ -111,10 +124,10 @@ impl RexTransport for RexCli {
     }
 
     fn terminal_panes(&self, session: &str) -> Vec<RexPane> {
-        Self::panes(session, None)
+        Self::panes(Some(session), None)
     }
 
-    fn terminal_pane(&self, session: &str, block: &str) -> Option<RexPane> {
+    fn terminal_pane(&self, session: Option<&str>, block: &str) -> Option<RexPane> {
         Self::panes(session, Some(block)).into_iter().next()
     }
 
@@ -143,6 +156,7 @@ fn panes_from(panes: &Value) -> Vec<RexPane> {
         };
         let records = pane["status"]["records"].as_array();
         RexPane {
+            session: json_str(pane, "session"),
             block: json_str(pane, "block"),
             cwd: PathBuf::from(cwd),
             foreground_pid: foreground["pid"].as_u64(),
@@ -187,10 +201,18 @@ fn running_agent(pane: &RexPane) -> Option<(String, AgentStatus)> {
 
 fn to_target(session: &RexSession, pane: RexPane) -> Option<(String, AgentTarget)> {
     let (updated_at, status) = running_agent(&pane)?;
+    let session_id = if pane.session.is_empty() {
+        session.id.as_str()
+    } else {
+        pane.session.as_str()
+    };
+    if session_id.is_empty() {
+        return None;
+    }
     Some((
         updated_at,
         AgentTarget::live(
-            SessionScope::Named(session.id.clone()).encode(&pane.block),
+            SessionScope::Named(session_id.to_string()).encode(&pane.block),
             session.label.clone(),
             pane.cwd,
             status,
@@ -251,24 +273,27 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
         let (scope, block) = SessionScope::decode(target_hint);
-        let session_id = match scope {
-            SessionScope::Named(session) => session,
-            SessionScope::Current => self.current_session.resolve()?,
+        if block.is_empty() {
+            return None;
+        }
+        let session_hint = match scope {
+            SessionScope::Named(session) => Some(session),
+            SessionScope::Current => self.current_session.resolve(),
         };
-        let session = RexSession {
-            id: session_id.clone(),
+        let fallback_session = RexSession {
+            id: session_hint.clone().unwrap_or_default(),
             label: String::new(),
         };
         self.transport
-            .terminal_pane(&session_id, block)
-            .and_then(|pane| to_target(&session, pane))
+            .terminal_pane(session_hint.as_deref(), block)
+            .and_then(|pane| to_target(&fallback_session, pane))
             .map(|(_, target)| target)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
         let (session, block) = decode_rex_target(id)?;
         self.transport
-            .terminal_pane(&session, block)
+            .terminal_pane(Some(&session), block)
             .as_ref()
             .and_then(running_agent)
             .map(|(_, status)| status)
@@ -325,6 +350,7 @@ mod tests {
             owner_pid: Some(AGENT_PID),
         };
         RexPane {
+            session: pane.session.to_string(),
             block: pane.block.to_string(),
             cwd: PathBuf::from(pane.cwd),
             foreground_pid: Some(pane.foreground_pid),
@@ -359,12 +385,14 @@ mod tests {
                 .collect()
         }
 
-        fn terminal_pane(&self, session: &str, block: &str) -> Option<RexPane> {
+        fn terminal_pane(&self, session: Option<&str>, block: &str) -> Option<RexPane> {
             self.panes
                 .lock()
                 .unwrap()
                 .iter()
-                .find(|pane| pane.session == session && pane.block == block)
+                .find(|pane| {
+                    pane.block == block && session.is_none_or(|expected| pane.session == expected)
+                })
                 .map(described)
         }
 
@@ -571,13 +599,69 @@ mod tests {
 
         let mut no_session_link = AgentLink::new(make_host(None), PathBuf::from("/work"));
         no_session_link.attach(Some("given"), &roots());
-        assert_eq!(no_session_link.attached_id(), None);
+        assert_eq!(
+            no_session_link.attached_id().and_then(decode_rex_target),
+            Some(("s1".to_string(), "given"))
+        );
+
+        let mut missing_link = AgentLink::new(make_host(None), PathBuf::from("/work"));
+        missing_link.attach(Some("missing"), &roots());
+        assert_eq!(missing_link.attached_id(), None);
+    }
+
+    #[test]
+    fn test_panes_args_resolves_session_from_full_block_id_without_rex_session() {
+        assert_eq!(
+            RexCli::panes_args(Some("session:s1"), None),
+            vec!["do", "-s", "session:s1", "-e", PANES_SCRIPT]
+        );
+        assert_eq!(
+            RexCli::panes_args(Some("session:s1"), Some("block:b1")),
+            vec![
+                "do",
+                "-s",
+                "session:s1",
+                "-b",
+                "block:b1",
+                "--args",
+                r#"{"only_block":true}"#,
+                "-e",
+                PANES_SCRIPT,
+            ]
+        );
+        assert_eq!(
+            RexCli::panes_args(None, Some("block:b1")),
+            vec![
+                "do",
+                "-s",
+                "block:b1",
+                "-b",
+                "block:b1",
+                "--args",
+                r#"{"only_block":true}"#,
+                "-e",
+                PANES_SCRIPT,
+            ]
+        );
+        assert_eq!(
+            RexCli::panes_args(None, Some("my-pane")),
+            vec![
+                "do",
+                "-b",
+                "my-pane",
+                "--args",
+                r#"{"only_block":true}"#,
+                "-e",
+                PANES_SCRIPT,
+            ]
+        );
     }
 
     #[test]
     fn test_panes_are_read_from_what_rex_returns() {
         let panes = serde_json::json!([
             {
+                "session": "session:s1",
                 "block": "block:agent",
                 "process": {
                     "child": { "pid": 1, "argv0": "zsh", "cwd": "/work" },
@@ -589,6 +673,7 @@ mod tests {
                 } ] }
             },
             {
+                "session": "session:s1",
                 "block": "block:wrapped",
                 "process": {
                     "child": { "pid": 1, "argv0": "zsh", "cwd": "/work" },
@@ -600,6 +685,7 @@ mod tests {
 
         let panes = panes_from(&panes);
         assert_eq!(panes.len(), 2);
+        assert_eq!(panes[0].session, "session:s1");
         assert_eq!(panes[0].cwd, PathBuf::from("/work/api"));
         let (updated_at, agent) = running_agent(&panes[0]).unwrap();
         assert_eq!(updated_at, "2026-11-23T16:18:13Z");
