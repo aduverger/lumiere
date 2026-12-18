@@ -4291,21 +4291,27 @@ fn assert_claude_auto_log(log_file: &Path, extra_repo: &Path) {
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .filter(|entry| entry.get("args").is_some())
         .collect();
-    let fork_spawn = spawn_records
-        .iter()
-        .find(|entry| {
-            entry["args"]
-                .as_array()
-                .is_some_and(|args| args.iter().any(|arg| arg == "--fork-session"))
-        })
-        .expect("fork spawn logged");
     let expected_fork_env = std::env::var("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC")
         .ok()
         .map_or(Value::Null, Value::String);
-    assert_eq!(
-        fork_spawn["disable_nonessential"], expected_fork_env,
-        "forked Claude sessions must keep parent prompt-cache parity"
+    let fork_spawns: Vec<&Value> = spawn_records
+        .iter()
+        .filter(|entry| {
+            entry["args"]
+                .as_array()
+                .is_some_and(|args| args.iter().any(|arg| arg == "--resume"))
+        })
+        .collect();
+    assert!(
+        fork_spawns.len() >= 2,
+        "expected both initial fork and fork-resume spawns"
     );
+    for entry in fork_spawns {
+        assert_eq!(
+            entry["disable_nonessential"], expected_fork_env,
+            "forked and resumed-fork Claude sessions must keep parent prompt-cache parity"
+        );
+    }
     let new_spawn = spawn_records
         .iter()
         .find(|entry| {
