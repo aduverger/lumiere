@@ -286,61 +286,17 @@ struct ActiveClaudeSession {
 }
 
 enum SpawnMode {
-    New {
-        fork_id: String,
-        work_dir: PathBuf,
-        fork_path: Option<PathBuf>,
-        lock: ForkLock,
-    },
-    Fork {
-        parent_id: String,
-        fork_id: String,
-        work_dir: PathBuf,
-        fork_path: Option<PathBuf>,
-        lock: ForkLock,
-    },
-    Resume {
-        fork_id: String,
-        work_dir: PathBuf,
-        fork_path: Option<PathBuf>,
-        lock: ForkLock,
-    },
-}
-
-impl SpawnMode {
-    fn fork_id(&self) -> &str {
-        match self {
-            Self::New { fork_id, .. }
-            | Self::Fork { fork_id, .. }
-            | Self::Resume { fork_id, .. } => fork_id,
-        }
-    }
-
-    fn work_dir(&self) -> &Path {
-        match self {
-            Self::New { work_dir, .. }
-            | Self::Fork { work_dir, .. }
-            | Self::Resume { work_dir, .. } => work_dir,
-        }
-    }
-
-    fn fork_path(&self) -> Option<&Path> {
-        match self {
-            Self::New { fork_path, .. }
-            | Self::Fork { fork_path, .. }
-            | Self::Resume { fork_path, .. } => fork_path.as_deref(),
-        }
-    }
-
-    fn into_lock(self) -> ForkLock {
-        match self {
-            Self::New { lock, .. } | Self::Fork { lock, .. } | Self::Resume { lock, .. } => lock,
-        }
-    }
+    New,
+    Fork { parent_id: String },
+    Resume,
 }
 
 struct AttachSpec {
     mode: SpawnMode,
+    fork_id: String,
+    work_dir: PathBuf,
+    fork_path: Option<PathBuf>,
+    fork_lock: ForkLock,
     parent_id: Option<String>,
     parent_snapshot: Option<SessionSnapshot>,
     summary: String,
@@ -467,16 +423,15 @@ impl ClaudeStreamHost {
 
         if id == NEW_SESSION_ID {
             let fork_id = generate_uuid_v4();
-            let lock = self.acquire_new_fork_lock(&fork_id)?;
+            let fork_lock = self.acquire_new_fork_lock(&fork_id)?;
             let fork_path = self.expected_session_path(&default_work_dir, &fork_id);
             let extra_dirs = extra_workspace_dirs(scope, &default_work_dir);
             return Ok(AttachSpec {
-                mode: SpawnMode::New {
-                    fork_id,
-                    work_dir: default_work_dir,
-                    fork_path,
-                    lock,
-                },
+                mode: SpawnMode::New,
+                fork_id,
+                work_dir: default_work_dir,
+                fork_path,
+                fork_lock,
                 parent_id: None,
                 parent_snapshot: None,
                 summary: "New claude session".to_string(),
@@ -504,12 +459,11 @@ impl ClaudeStreamHost {
                     .fork_path
                     .or_else(|| self.expected_session_path(&work_dir, &record.fork_id));
                 Ok(AttachSpec {
-                    mode: SpawnMode::Resume {
-                        fork_id: record.fork_id,
-                        work_dir,
-                        fork_path,
-                        lock,
-                    },
+                    mode: SpawnMode::Resume,
+                    fork_id: record.fork_id,
+                    work_dir,
+                    fork_path,
+                    fork_lock: lock,
                     parent_id: record.parent_id,
                     parent_snapshot: has_parent.then_some(meta.snapshot).flatten(),
                     summary: meta.summary,
@@ -518,16 +472,16 @@ impl ClaudeStreamHost {
             }
             AttachPlan::ForkParent => {
                 let fork_id = generate_uuid_v4();
-                let lock = self.acquire_new_fork_lock(&fork_id)?;
+                let fork_lock = self.acquire_new_fork_lock(&fork_id)?;
                 let fork_path = self.expected_session_path(&work_dir, &fork_id);
                 Ok(AttachSpec {
                     mode: SpawnMode::Fork {
                         parent_id: meta.id.clone(),
-                        fork_id,
-                        work_dir,
-                        fork_path,
-                        lock,
                     },
+                    fork_id,
+                    work_dir,
+                    fork_path,
+                    fork_lock,
                     parent_id: Some(meta.id),
                     parent_snapshot: meta.snapshot,
                     summary: meta.summary,
@@ -560,22 +514,20 @@ impl ClaudeStreamHost {
         ]);
 
         match &spec.mode {
-            SpawnMode::New { fork_id, .. } => {
-                cmd.args(["--session-id", fork_id]);
+            SpawnMode::New => {
+                cmd.args(["--session-id", &spec.fork_id]);
             }
-            SpawnMode::Fork {
-                parent_id, fork_id, ..
-            } => {
+            SpawnMode::Fork { parent_id } => {
                 cmd.args([
                     "--resume",
                     parent_id,
                     "--fork-session",
                     "--session-id",
-                    fork_id,
+                    &spec.fork_id,
                 ]);
             }
-            SpawnMode::Resume { fork_id, .. } => {
-                cmd.args(["--resume", fork_id]);
+            SpawnMode::Resume => {
+                cmd.args(["--resume", &spec.fork_id]);
             }
         }
 
@@ -611,7 +563,7 @@ impl ClaudeStreamHost {
             }
         }
 
-        cmd.current_dir(spec.mode.work_dir())
+        cmd.current_dir(&spec.work_dir)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -656,14 +608,20 @@ impl ClaudeStreamHost {
 
     fn spawn_and_handshake(&self, spec: AttachSpec) -> Result<ActiveClaudeSession, String> {
         let mut cmd = self.build_command(&spec);
-        let fork_id = spec.mode.fork_id().to_string();
-        let work_dir = spec.mode.work_dir().to_path_buf();
-        let fork_path = spec.mode.fork_path().map(Path::to_path_buf);
+        let AttachSpec {
+            fork_id,
+            work_dir,
+            fork_path,
+            fork_lock,
+            parent_id,
+            parent_snapshot,
+            summary,
+            ..
+        } = spec;
         let identity = ForkIdentity {
             fork_id: fork_id.clone(),
             fork_path: fork_path.clone(),
         };
-        let fork_lock = spec.mode.into_lock();
 
         let proc = RunningClaudeProcess::spawn(
             &mut cmd,
@@ -681,8 +639,8 @@ impl ClaudeStreamHost {
         let fork_snapshot = fork_path.as_deref().and_then(SessionSnapshot::from_path);
         let record = ForkRecord {
             harness: HARNESS.to_string(),
-            parent_id: spec.parent_id.clone(),
-            parent_snapshot: spec.parent_snapshot,
+            parent_id: parent_id.clone(),
+            parent_snapshot,
             fork_id: fork_id.clone(),
             fork_path,
             fork_snapshot,
@@ -697,9 +655,9 @@ impl ClaudeStreamHost {
 
         Ok(ActiveClaudeSession {
             fork_id,
-            parent_id: spec.parent_id,
+            parent_id,
             cwd: work_dir,
-            summary: spec.summary,
+            summary,
             process: proc,
             fork_lock,
         })
@@ -1252,18 +1210,19 @@ fn find_existing_session_file(
 }
 
 fn extra_workspace_dirs(scope: &ReviewScope, work_dir: &Path) -> Vec<PathBuf> {
-    let work_canonical = work_dir
-        .canonicalize()
-        .unwrap_or_else(|_| work_dir.to_path_buf());
+    let mut seen = HashSet::new();
+    seen.insert(
+        work_dir
+            .canonicalize()
+            .unwrap_or_else(|_| work_dir.to_path_buf()),
+    );
     let mut extras = Vec::new();
     for root in &scope.roots {
-        let root_canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
-        if root_canonical != work_canonical
-            && root.is_dir()
-            && !extras.iter().any(|existing: &PathBuf| {
-                existing.canonicalize().unwrap_or_else(|_| existing.clone()) == root_canonical
-            })
-        {
+        if !root.is_dir() {
+            continue;
+        }
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if seen.insert(canonical) {
             extras.push(root.clone());
         }
     }
