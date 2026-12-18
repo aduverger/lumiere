@@ -25,15 +25,25 @@ const SESSIONS_CHROME_ROWS: u16 = 6;
 pub enum AgentPickerTab {
     Live,
     Sessions,
+    New,
 }
 
 impl AgentPickerTab {
-    const ALL: [Self; 2] = [Self::Live, Self::Sessions];
+    const ALL: [Self; 3] = [Self::Live, Self::Sessions, Self::New];
 
-    const fn toggle(self) -> Self {
+    const fn next(self) -> Self {
         match self {
             Self::Live => Self::Sessions,
+            Self::Sessions => Self::New,
+            Self::New => Self::Live,
+        }
+    }
+
+    const fn prev(self) -> Self {
+        match self {
+            Self::Live => Self::New,
             Self::Sessions => Self::Live,
+            Self::New => Self::Sessions,
         }
     }
 }
@@ -42,16 +52,19 @@ impl AgentPickerTab {
 enum SessionRow {
     Detach,
     Session(usize),
+    NewSession(usize),
 }
 
 pub struct AgentPickerState {
     pub active_tab: AgentPickerTab,
     live_targets: Vec<AgentTarget>,
     session_targets: Vec<AgentTarget>,
+    new_targets: Vec<AgentTarget>,
     filtered_rows: Vec<SessionRow>,
     query: String,
     live_selected: usize,
     session_selected: usize,
+    new_selected: usize,
     attached_id: Option<String>,
     attached_parent_id: Option<String>,
     attached_is_session: bool,
@@ -59,19 +72,28 @@ pub struct AgentPickerState {
 
 impl AgentPickerState {
     pub fn new(candidates: &[AgentTarget], attached: Option<&AgentTarget>) -> Self {
-        let (live_targets, session_targets) = partition_targets(candidates);
+        let PartitionedTargets {
+            live: live_targets,
+            sessions: session_targets,
+            new_sessions: new_targets,
+        } = partition_targets(candidates);
         let attached_id = attached.map(|target| target.id.clone());
         let attached_parent_id = attached
             .and_then(AgentTarget::session_info)
             .and_then(|info| info.parent_id.clone());
         let attached_is_session = attached.is_some_and(AgentTarget::is_session);
 
-        let active_tab =
-            if attached_is_session || (live_targets.is_empty() && !session_targets.is_empty()) {
-                AgentPickerTab::Sessions
-            } else {
-                AgentPickerTab::Live
-            };
+        let active_tab = if attached_is_session {
+            AgentPickerTab::Sessions
+        } else if !live_targets.is_empty() {
+            AgentPickerTab::Live
+        } else if !session_targets.is_empty() {
+            AgentPickerTab::Sessions
+        } else if !new_targets.is_empty() {
+            AgentPickerTab::New
+        } else {
+            AgentPickerTab::Live
+        };
 
         let live_selected = attached_id
             .as_deref()
@@ -82,21 +104,22 @@ impl AgentPickerState {
             active_tab,
             live_targets,
             session_targets,
+            new_targets,
             filtered_rows: Vec::new(),
             query: String::new(),
             live_selected,
             session_selected: 0,
+            new_selected: 0,
             attached_id,
             attached_parent_id,
             attached_is_session,
         };
         state.rebuild_filtered_rows(None);
         if attached_is_session {
-            if let Some(pos) = state.filtered_rows.iter().position(|row| match row {
-                SessionRow::Session(idx) => {
-                    state.is_attached_session_row(&state.session_targets[*idx])
-                }
-                SessionRow::Detach => false,
+            if let Some(pos) = state.filtered_rows.iter().position(|row| {
+                state
+                    .session_row_target(*row)
+                    .is_some_and(|target| state.is_attached_session_row(target))
             }) {
                 state.session_selected = pos;
             }
@@ -109,6 +132,14 @@ impl AgentPickerState {
             || self.attached_parent_id.as_deref() == Some(target.id.as_str())
     }
 
+    fn session_row_target(&self, row: SessionRow) -> Option<&AgentTarget> {
+        match row {
+            SessionRow::Detach => None,
+            SessionRow::Session(idx) => self.session_targets.get(idx),
+            SessionRow::NewSession(idx) => self.new_targets.get(idx),
+        }
+    }
+
     pub fn update_candidates(
         &mut self,
         candidates: &[AgentTarget],
@@ -119,19 +150,24 @@ impl AgentPickerState {
             .checked_sub(1)
             .and_then(|idx| self.live_targets.get(idx))
             .map(|target| target.id.clone());
-        let highlighted_session_id =
-            self.filtered_rows
-                .get(self.session_selected)
-                .and_then(|row| match row {
-                    SessionRow::Detach => None,
-                    SessionRow::Session(idx) => {
-                        self.session_targets.get(*idx).map(|t| t.id.clone())
-                    }
-                });
+        let highlighted_session_id = self
+            .filtered_rows
+            .get(self.session_selected)
+            .and_then(|row| self.session_row_target(*row))
+            .map(|target| target.id.clone());
+        let highlighted_new_id = self
+            .new_targets
+            .get(self.new_selected)
+            .map(|target| target.id.clone());
 
-        let (live_targets, session_targets) = partition_targets(candidates);
-        self.live_targets = live_targets;
-        self.session_targets = session_targets;
+        let PartitionedTargets {
+            live,
+            sessions,
+            new_sessions,
+        } = partition_targets(candidates);
+        self.live_targets = live;
+        self.session_targets = sessions;
+        self.new_targets = new_sessions;
         self.attached_id = attached.map(|target| target.id.clone());
         self.attached_parent_id = attached
             .and_then(AgentTarget::session_info)
@@ -147,6 +183,13 @@ impl AgentPickerState {
             None if self.live_selected == 0 => 0,
             None => self.default_live_selected(),
         };
+        self.new_selected = highlighted_new_id
+            .as_deref()
+            .and_then(|id| self.new_targets.iter().position(|target| target.id == id))
+            .unwrap_or_else(|| {
+                self.new_selected
+                    .min(self.new_targets.len().saturating_sub(1))
+            });
 
         self.rebuild_filtered_rows(highlighted_session_id.as_deref());
     }
@@ -162,10 +205,13 @@ impl AgentPickerState {
         let width = MODAL_MAX_WIDTH.min(area.width.saturating_sub(4));
         let live_rows = (self.live_targets.len() + 1).clamp(3, MAX_VISIBLE_ROWS) as u16;
         let session_rows = self.filtered_rows.len().clamp(3, MAX_VISIBLE_ROWS) as u16;
+        let new_rows = self.new_targets.len().clamp(3, MAX_VISIBLE_ROWS) as u16;
         let live_height = live_rows + LIVE_CHROME_ROWS + 2;
         let sessions_height = session_rows + SESSIONS_CHROME_ROWS + 2;
+        let new_height = new_rows + LIVE_CHROME_ROWS + 2;
         let height = live_height
             .max(sessions_height)
+            .max(new_height)
             .min(area.height * 80 / 100)
             .max(10)
             .min(area.height);
@@ -190,17 +236,20 @@ impl AgentPickerState {
                 visit(&target.id);
             });
             rows.extend(ranked.into_iter().map(SessionRow::Session));
+            let ranked_new = fuzzy_filter_multi(&self.new_targets, trimmed, |target, visit| {
+                visit(&target.status.app);
+                if let Some(info) = target.session_info() {
+                    visit(&info.summary);
+                }
+            });
+            rows.extend(ranked_new.into_iter().map(SessionRow::NewSession));
         }
 
-        if let Some(id) = preserve_id {
-            if let Some(pos) = rows.iter().position(|row| match row {
-                SessionRow::Session(idx) => self.session_targets[*idx].id == id,
-                SessionRow::Detach => false,
-            }) {
-                self.session_selected = pos;
-            } else if self.session_selected >= rows.len() {
-                self.session_selected = rows.len().saturating_sub(1);
-            }
+        if let Some(pos) = preserve_id.and_then(|id| {
+            rows.iter()
+                .position(|row| self.session_row_target(*row).is_some_and(|t| t.id == id))
+        }) {
+            self.session_selected = pos;
         } else if self.session_selected >= rows.len() {
             self.session_selected = rows.len().saturating_sub(1);
         }
@@ -227,6 +276,14 @@ impl AgentPickerState {
                 self.session_selected = step_index(self.session_selected, delta, len);
                 true
             }
+            AgentPickerTab::New => {
+                let len = self.new_targets.len();
+                if len == 0 {
+                    return false;
+                }
+                self.new_selected = step_index(self.new_selected, delta, len);
+                true
+            }
         }
     }
 
@@ -237,58 +294,57 @@ impl AgentPickerState {
         if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && ctrl) {
             return Some(ModalResult::Dismissed);
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
-            self.active_tab = self.active_tab.toggle();
+        if key.code == KeyCode::Tab {
+            self.active_tab = self.active_tab.next();
+            return None;
+        }
+        if key.code == KeyCode::BackTab {
+            self.active_tab = self.active_tab.prev();
             return None;
         }
 
         match self.active_tab {
             AgentPickerTab::Live => self.handle_live_input(key, ctrl, alt),
             AgentPickerTab::Sessions => self.handle_sessions_input(key, ctrl, alt),
+            AgentPickerTab::New => self.handle_new_input(key, ctrl, alt),
         }
     }
 
     fn handle_live_input(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Option<ModalResult> {
-        let len = self.live_targets.len() + 1;
-        match key.code {
-            KeyCode::Char('q') if !ctrl && !alt => Some(ModalResult::Dismissed),
-            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if !ctrl && !alt => {
-                self.active_tab = self.active_tab.toggle();
-                None
-            }
-            KeyCode::Char('1') if !ctrl && !alt => {
-                self.active_tab = AgentPickerTab::Live;
-                None
-            }
-            KeyCode::Char('2') if !ctrl && !alt => {
-                self.active_tab = AgentPickerTab::Sessions;
-                None
-            }
-            KeyCode::Down | KeyCode::Char('j') if !ctrl && !alt => {
-                self.live_selected = step_index(self.live_selected, 1, len);
-                None
-            }
-            KeyCode::Up | KeyCode::Char('k') if !ctrl && !alt => {
-                self.live_selected = step_index(self.live_selected, -1, len);
-                None
-            }
-            KeyCode::Home | KeyCode::Char('g') if !ctrl && !alt => {
-                self.live_selected = 0;
-                None
-            }
-            KeyCode::End | KeyCode::Char('G') if !ctrl && !alt => {
-                self.live_selected = len.saturating_sub(1);
-                None
-            }
-            KeyCode::Enter => {
-                let target = self
-                    .live_selected
-                    .checked_sub(1)
-                    .and_then(|idx| self.live_targets.get(idx).cloned());
-                Some(ModalResult::AgentSelect { target })
-            }
-            _ => None,
+        if key.code == KeyCode::Enter {
+            let target = self
+                .live_selected
+                .checked_sub(1)
+                .and_then(|idx| self.live_targets.get(idx).cloned());
+            return Some(ModalResult::AgentSelect { target });
         }
+        let len = self.live_targets.len() + 1;
+        handle_list_tab_nav(
+            &mut self.active_tab,
+            &mut self.live_selected,
+            len,
+            key,
+            ctrl,
+            alt,
+        )
+    }
+
+    fn handle_new_input(&mut self, key: KeyEvent, ctrl: bool, alt: bool) -> Option<ModalResult> {
+        if key.code == KeyCode::Enter {
+            let target = self.new_targets.get(self.new_selected).cloned()?;
+            return Some(ModalResult::AgentSelect {
+                target: Some(target),
+            });
+        }
+        let len = self.new_targets.len();
+        handle_list_tab_nav(
+            &mut self.active_tab,
+            &mut self.new_selected,
+            len,
+            key,
+            ctrl,
+            alt,
+        )
     }
 
     fn edit_query(&mut self, edit: impl FnOnce(&mut String)) {
@@ -317,12 +373,12 @@ impl AgentPickerState {
                 }
                 None
             }
-            KeyCode::Enter => match self.filtered_rows.get(self.session_selected)? {
-                SessionRow::Detach => Some(ModalResult::AgentSelect { target: None }),
-                SessionRow::Session(idx) => Some(ModalResult::AgentSelect {
-                    target: self.session_targets.get(*idx).cloned(),
-                }),
-            },
+            KeyCode::Enter => {
+                let row = *self.filtered_rows.get(self.session_selected)?;
+                Some(ModalResult::AgentSelect {
+                    target: self.session_row_target(row).cloned(),
+                })
+            }
             KeyCode::Backspace if alt => {
                 self.edit_query(erase_word_backward);
                 None
@@ -365,6 +421,7 @@ impl AgentPickerState {
                 AgentPickerTab::Sessions => {
                     Cow::Owned(format!("Sessions ({})", self.session_targets.len()))
                 }
+                AgentPickerTab::New => Cow::Borrowed("+ New"),
             };
             TabBadge {
                 label,
@@ -377,6 +434,7 @@ impl AgentPickerState {
         match self.active_tab {
             AgentPickerTab::Live => self.render_live_tab(frame, body_area, t),
             AgentPickerTab::Sessions => self.render_sessions_tab(frame, body_area, t),
+            AgentPickerTab::New => self.render_new_tab(frame, body_area, t),
         }
     }
 
@@ -386,14 +444,7 @@ impl AgentPickerState {
             return;
         }
         let total_rows = self.live_targets.len() + 1;
-        let scroll_offset = self
-            .live_selected
-            .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = if total_rows > visible_count {
-            area.width.saturating_sub(2) as usize
-        } else {
-            area.width as usize
-        };
+        let (scroll_offset, row_width) = list_viewport(self.live_selected, total_rows, area);
 
         let items: Vec<ListItem> = (0..total_rows)
             .skip(scroll_offset)
@@ -441,14 +492,51 @@ impl AgentPickerState {
         self.render_sessions_list(frame, chunks[2], t);
     }
 
+    fn render_new_tab(&self, frame: &mut Frame, area: Rect, t: &Theme) {
+        let visible_count = area.height as usize;
+        if visible_count == 0 {
+            return;
+        }
+        if self.new_targets.is_empty() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(
+                    "No supported headless agent harnesses found on PATH.",
+                    Style::default().fg(t.ui.text_muted),
+                )),
+                area,
+            );
+            return;
+        }
+        let total_rows = self.new_targets.len();
+        let (scroll_offset, row_width) = list_viewport(self.new_selected, total_rows, area);
+
+        let items: Vec<ListItem> = self
+            .new_targets
+            .iter()
+            .enumerate()
+            .skip(scroll_offset)
+            .take(visible_count)
+            .map(|(row_idx, target)| {
+                render_new_session_row(target, row_idx == self.new_selected, row_width, t)
+            })
+            .collect();
+
+        frame.render_widget(List::new(items), area);
+        render_vertical_scrollbar(frame, area, total_rows, visible_count, scroll_offset, t);
+    }
+
     fn render_sessions_list(&self, frame: &mut Frame, list_area: Rect, t: &Theme) {
         let visible_count = list_area.height as usize;
         if visible_count == 0 {
             return;
         }
         if self.filtered_rows.is_empty() {
-            let empty = if self.session_targets.is_empty() {
-                "No local headless sessions found for this repository."
+            let empty = if self.session_targets.is_empty() && self.query.trim().is_empty() {
+                if self.new_targets.is_empty() {
+                    "No local headless sessions found for this repository."
+                } else {
+                    "No sessions for this repository yet — press Tab to start a new one."
+                }
             } else {
                 "No sessions match filter."
             };
@@ -459,14 +547,8 @@ impl AgentPickerState {
             return;
         }
 
-        let scroll_offset = self
-            .session_selected
-            .saturating_sub(visible_count.saturating_sub(1));
-        let row_width = if self.filtered_rows.len() > visible_count {
-            list_area.width.saturating_sub(2) as usize
-        } else {
-            list_area.width as usize
-        };
+        let (scroll_offset, row_width) =
+            list_viewport(self.session_selected, self.filtered_rows.len(), list_area);
         let now = current_unix_seconds();
 
         let items: Vec<ListItem> = self
@@ -508,21 +590,82 @@ impl AgentPickerState {
                 let is_active = self.is_attached_session_row(target);
                 render_session_row(target, is_active, is_selected, row_width, now, t)
             }
+            SessionRow::NewSession(idx) => {
+                let target = &self.new_targets[idx];
+                render_session_row(target, false, is_selected, row_width, now, t)
+            }
         }
     }
 }
 
-fn partition_targets(candidates: &[AgentTarget]) -> (Vec<AgentTarget>, Vec<AgentTarget>) {
+struct PartitionedTargets {
+    live: Vec<AgentTarget>,
+    sessions: Vec<AgentTarget>,
+    new_sessions: Vec<AgentTarget>,
+}
+
+fn partition_targets(candidates: &[AgentTarget]) -> PartitionedTargets {
     let mut live = Vec::new();
     let mut sessions = Vec::new();
+    let mut new_sessions = Vec::new();
     for target in candidates {
-        if target.is_session() {
-            sessions.push(target.clone());
+        if let Some(info) = target.session_info() {
+            if info.is_new {
+                new_sessions.push(target.clone());
+            } else {
+                sessions.push(target.clone());
+            }
         } else {
             live.push(target.clone());
         }
     }
-    (live, sessions)
+    PartitionedTargets {
+        live,
+        sessions,
+        new_sessions,
+    }
+}
+
+fn handle_list_tab_nav(
+    active_tab: &mut AgentPickerTab,
+    selected: &mut usize,
+    len: usize,
+    key: KeyEvent,
+    ctrl: bool,
+    alt: bool,
+) -> Option<ModalResult> {
+    if ctrl || alt {
+        return None;
+    }
+    match key.code {
+        KeyCode::Char('q') => return Some(ModalResult::Dismissed),
+        KeyCode::Left | KeyCode::Char('h') => *active_tab = active_tab.prev(),
+        KeyCode::Right | KeyCode::Char('l') => *active_tab = active_tab.next(),
+        KeyCode::Char('1') => *active_tab = AgentPickerTab::Live,
+        KeyCode::Char('2') => *active_tab = AgentPickerTab::Sessions,
+        KeyCode::Char('3') => *active_tab = AgentPickerTab::New,
+        KeyCode::Down | KeyCode::Char('j') if len > 0 => {
+            *selected = step_index(*selected, 1, len);
+        }
+        KeyCode::Up | KeyCode::Char('k') if len > 0 => {
+            *selected = step_index(*selected, -1, len);
+        }
+        KeyCode::Home | KeyCode::Char('g') => *selected = 0,
+        KeyCode::End | KeyCode::Char('G') => *selected = len.saturating_sub(1),
+        _ => {}
+    }
+    None
+}
+
+fn list_viewport(selected: usize, total_rows: usize, area: Rect) -> (usize, usize) {
+    let visible_count = area.height as usize;
+    let scroll_offset = selected.saturating_sub(visible_count.saturating_sub(1));
+    let row_width = if total_rows > visible_count {
+        area.width.saturating_sub(2) as usize
+    } else {
+        area.width as usize
+    };
+    (scroll_offset, row_width)
 }
 
 fn step_index(current: usize, delta: isize, len: usize) -> usize {
@@ -576,6 +719,35 @@ fn session_detail_label(target: &AgentTarget, now: u64) -> String {
         parts.push(format_relative_age(now, updated_at));
     }
     parts.join(" · ")
+}
+
+fn render_new_session_row(
+    target: &AgentTarget,
+    is_selected: bool,
+    row_width: usize,
+    t: &Theme,
+) -> ListItem<'static> {
+    let bg = if is_selected {
+        t.ui.selection_bg
+    } else {
+        t.ui.bg
+    };
+    let app = &target.status.app;
+    let prefix = "  + ";
+    let prefix_w = str_width(prefix);
+    let name = truncate_with_ellipsis(app, row_width.saturating_sub(prefix_w));
+    let used = prefix_w + str_width(&name);
+    let pad = row_width.saturating_sub(used);
+    let prefix_style = if is_selected {
+        Style::default().fg(t.ui.accent).bg(bg)
+    } else {
+        Style::default().fg(t.ui.text_muted).bg(bg)
+    };
+    ListItem::new(Line::from(vec![
+        Span::styled(prefix, prefix_style),
+        Span::styled(name, Style::default().fg(t.agent_color(app)).bg(bg).bold()),
+        Span::styled(" ".repeat(pad), Style::default().bg(bg)),
+    ]))
 }
 
 fn render_session_row(

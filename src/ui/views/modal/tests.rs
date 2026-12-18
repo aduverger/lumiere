@@ -1059,3 +1059,178 @@ fn test_agent_picker_highlights_parent_row_for_attached_fork() {
     assert!(rendered.contains("● pi  Refactor query planner"));
     assert!(rendered.contains("none (detach)"));
 }
+
+fn new_harness_target(harness: &str) -> AgentTarget {
+    use std::path::PathBuf;
+
+    use crate::review::agent::{
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
+    };
+
+    AgentTarget {
+        id: format!("{harness}:new"),
+        location: format!("+ New {harness} session"),
+        cwd: PathBuf::from("/work"),
+        status: AgentStatus::new(harness, AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: format!("+ New {harness} session"),
+            updated_at: None,
+            is_new: true,
+            fork_status: ForkStatus::None,
+            parent_id: None,
+        }),
+    }
+}
+
+fn type_modal_query(modal: &mut Modal, text: &str) {
+    for ch in text.chars() {
+        assert!(modal
+            .handle_input(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                24,
+                &[],
+            )
+            .is_none());
+    }
+}
+
+fn select_modal_agent_id(modal: &mut Modal) -> Option<String> {
+    match modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]) {
+        Some(ModalResult::AgentSelect { target }) => target.map(|t| t.id),
+        _ => None,
+    }
+}
+
+#[test]
+fn test_agent_picker_new_tab_separates_harnesses_and_filters_on_query() {
+    use std::path::PathBuf;
+
+    use crate::review::agent::{
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
+    };
+    use crate::ui::views::modal::agent::AgentPickerTab;
+
+    let existing = AgentTarget {
+        id: "pi:s1".to_string(),
+        location: "Refactor query planner".to_string(),
+        cwd: PathBuf::from("/work"),
+        status: AgentStatus::new("pi", AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: "Refactor query planner".to_string(),
+            updated_at: Some(1_700_000_000),
+            is_new: false,
+            fork_status: ForkStatus::None,
+            parent_id: None,
+        }),
+    };
+    let mut modal = Modal::agent_picker(
+        &[
+            new_harness_target("pi"),
+            new_harness_target("claude"),
+            new_harness_target("opencode"),
+            existing,
+        ],
+        None,
+    );
+    assert!(matches!(
+        modal.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions
+    ));
+    let sessions_view = drawn_with_editor(&mut modal, &[], None, 92, 18);
+    assert!(sessions_view.contains("Sessions (1)"));
+    assert!(sessions_view.contains("+ New"));
+    assert!(sessions_view.contains("Refactor query planner"));
+    assert!(!sessions_view.contains("+ New pi session"));
+    assert!(!sessions_view.contains("+ New opencode session"));
+
+    modal.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 24, &[]);
+    assert!(matches!(
+        modal.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::New
+    ));
+    let new_view = drawn_with_editor(&mut modal, &[], None, 92, 18);
+    assert!(new_view.contains("+ pi"));
+    assert!(new_view.contains("+ claude"));
+    assert!(new_view.contains("+ opencode"));
+
+    modal.handle_input(
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        24,
+        &[],
+    );
+    assert_eq!(
+        select_modal_agent_id(&mut modal).as_deref(),
+        Some("claude:new")
+    );
+
+    modal.handle_input(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24, &[]);
+    type_modal_query(&mut modal, "pi");
+    assert_eq!(select_modal_agent_id(&mut modal).as_deref(), Some("pi:s1"));
+
+    modal.handle_input(
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        24,
+        &[],
+    );
+    type_modal_query(&mut modal, "opencode");
+    let filtered_view = drawn_with_editor(&mut modal, &[], None, 92, 18);
+    assert!(filtered_view.contains("+ New opencode session"));
+    assert_eq!(
+        select_modal_agent_id(&mut modal).as_deref(),
+        Some("opencode:new")
+    );
+}
+
+#[test]
+fn test_agent_picker_new_tab_defaults_and_empty_states() {
+    use crate::ui::views::modal::agent::AgentPickerTab;
+
+    let mut fresh_repo = Modal::agent_picker(
+        &[new_harness_target("pi"), new_harness_target("opencode")],
+        None,
+    );
+    assert!(matches!(
+        fresh_repo.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::New
+    ));
+    fresh_repo.handle_input(
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        24,
+        &[],
+    );
+    fresh_repo.update_agent_picker(
+        &[
+            new_harness_target("claude"),
+            new_harness_target("pi"),
+            new_harness_target("opencode"),
+        ],
+        None,
+    );
+    assert!(matches!(
+        fresh_repo.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
+        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "opencode:new"
+    ));
+    fresh_repo.handle_input(
+        KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
+        24,
+        &[],
+    );
+    let empty_sessions = drawn_with_editor(&mut fresh_repo, &[], None, 92, 18);
+    assert!(empty_sessions.contains("press Tab to start a new one"));
+
+    let mut no_harnesses = Modal::agent_picker(&[], None);
+    no_harnesses.handle_input(
+        KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE),
+        24,
+        &[],
+    );
+    assert!(matches!(
+        no_harnesses.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::New
+    ));
+    assert!(no_harnesses
+        .handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[])
+        .is_none());
+    let empty_new = drawn_with_editor(&mut no_harnesses, &[], None, 92, 18);
+    assert!(empty_new.contains("No supported headless agent harnesses found"));
+}
