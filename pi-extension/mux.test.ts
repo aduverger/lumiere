@@ -24,7 +24,7 @@ const MUX_ENV_KEYS = [
 ] as const;
 
 async function withEnv(
-	overrides: Partial<Record<(typeof MUX_ENV_KEYS)[number], string | undefined>>,
+	overrides: Partial<Record<(typeof MUX_ENV_KEYS)[number], string>>,
 	fn: () => Promise<void>,
 ): Promise<void> {
 	const saved = new Map<string, string | undefined>();
@@ -33,9 +33,7 @@ async function withEnv(
 		delete process.env[key];
 	}
 	for (const [key, value] of Object.entries(overrides)) {
-		if (value === undefined) {
-			delete process.env[key];
-		} else {
+		if (value !== undefined) {
 			process.env[key] = value;
 		}
 	}
@@ -52,15 +50,11 @@ async function withEnv(
 	}
 }
 
-function makeFakePi(onExec?: (command: string, args: string[]) => { code: number; stdout?: string; stderr?: string }) {
+function makeFakePi() {
 	const calls: Array<{ command: string; args: string[] }> = [];
 	const pi = {
 		async exec(command: string, args: string[]) {
 			calls.push({ command, args });
-			if (onExec) {
-				const res = onExec(command, args);
-				return { code: res.code, stdout: res.stdout ?? "", stderr: res.stderr ?? "", killed: false };
-			}
 			return { code: 0, stdout: "", stderr: "", killed: false };
 		},
 	} as unknown as ExtensionAPI;

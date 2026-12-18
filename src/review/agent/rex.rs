@@ -280,14 +280,14 @@ impl<T: RexTransport> AgentHost for RexHost<T> {
             SessionScope::Named(session) => Some(session),
             SessionScope::Current => self.current_session.resolve(),
         };
+        let pane = self
+            .transport
+            .terminal_pane(session_hint.as_deref(), block)?;
         let fallback_session = RexSession {
-            id: session_hint.clone().unwrap_or_default(),
+            id: session_hint.unwrap_or_default(),
             label: String::new(),
         };
-        self.transport
-            .terminal_pane(session_hint.as_deref(), block)
-            .and_then(|pane| to_target(&fallback_session, pane))
-            .map(|(_, target)| target)
+        to_target(&fallback_session, pane).map(|(_, target)| target)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
