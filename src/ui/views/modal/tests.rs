@@ -1082,6 +1082,25 @@ fn new_harness_target(harness: &str) -> AgentTarget {
     }
 }
 
+fn type_modal_query(modal: &mut Modal, text: &str) {
+    for ch in text.chars() {
+        assert!(modal
+            .handle_input(
+                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
+                24,
+                &[],
+            )
+            .is_none());
+    }
+}
+
+fn select_modal_agent_id(modal: &mut Modal) -> Option<String> {
+    match modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]) {
+        Some(ModalResult::AgentSelect { target }) => target.map(|t| t.id),
+        _ => None,
+    }
+}
+
 #[test]
 fn test_agent_picker_new_tab_separates_harnesses_and_filters_on_query() {
     use std::path::PathBuf;
@@ -1139,27 +1158,27 @@ fn test_agent_picker_new_tab_separates_harnesses_and_filters_on_query() {
         24,
         &[],
     );
-    assert!(matches!(
-        modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
-        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "claude:new"
-    ));
+    assert_eq!(
+        select_modal_agent_id(&mut modal).as_deref(),
+        Some("claude:new")
+    );
 
     modal.handle_input(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 24, &[]);
-    for ch in "opencode".chars() {
-        assert!(modal
-            .handle_input(
-                KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE),
-                24,
-                &[]
-            )
-            .is_none());
-    }
+    type_modal_query(&mut modal, "pi");
+    assert_eq!(select_modal_agent_id(&mut modal).as_deref(), Some("pi:s1"));
+
+    modal.handle_input(
+        KeyEvent::new(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        24,
+        &[],
+    );
+    type_modal_query(&mut modal, "opencode");
     let filtered_view = drawn_with_editor(&mut modal, &[], None, 92, 18);
     assert!(filtered_view.contains("+ New opencode session"));
-    assert!(matches!(
-        modal.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
-        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "opencode:new"
-    ));
+    assert_eq!(
+        select_modal_agent_id(&mut modal).as_deref(),
+        Some("opencode:new")
+    );
 }
 
 #[test]
@@ -1173,6 +1192,23 @@ fn test_agent_picker_new_tab_defaults_and_empty_states() {
     assert!(matches!(
         fresh_repo.content,
         ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::New
+    ));
+    fresh_repo.handle_input(
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        24,
+        &[],
+    );
+    fresh_repo.update_agent_picker(
+        &[
+            new_harness_target("claude"),
+            new_harness_target("pi"),
+            new_harness_target("opencode"),
+        ],
+        None,
+    );
+    assert!(matches!(
+        fresh_repo.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
+        Some(ModalResult::AgentSelect { target: Some(ref target) }) if target.id == "opencode:new"
     ));
     fresh_repo.handle_input(
         KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE),
