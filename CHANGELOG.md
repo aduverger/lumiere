@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0](https://github.com/aduverger/lumiere/compare/v0.3.2...v0.4.0) - 2026-12-18
+
+### Added
+
+- *(agent)* add headless Codex app-server host ([#175](https://github.com/aduverger/lumiere/pull/175))
+- *(agent)* add opt-in forked headless Antigravity (AGY) ACP host ([#170](https://github.com/aduverger/lumiere/pull/170))
+- *(agent)* add ForkLedger and forked headless Pi RPC host ([#169](https://github.com/aduverger/lumiere/pull/169))
+- add headless agent plumbing and two-tab agent picker ([#168](https://github.com/aduverger/lumiere/pull/168))
+
+### Fixed
+
+- *(rex)* detect Rex 1.0+ terminals and resolve targets without REX_SESSION ([#176](https://github.com/aduverger/lumiere/pull/176))
+
+### Other
+
+- *(deps)* bump jj-lib from 0.47.1 to 0.48.0 ([#171](https://github.com/aduverger/lumiere/pull/171))
+
 ## [0.3.2](https://github.com/aduverger/lumiere/compare/v0.3.1...v0.3.2) - 2026-12-13
 
 ### Other
