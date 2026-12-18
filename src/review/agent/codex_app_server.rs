@@ -806,19 +806,17 @@ impl CodexHarness {
             }
         };
 
-        let existing_lock = match plan.action {
-            FileAttachAction::Resume { lock, .. } => Some(lock),
-            FileAttachAction::New | FileAttachAction::Fork { .. } => None,
-        };
-        let fork_lock = match existing_lock {
-            Some(lock) => lock,
-            None => match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
-                Ok(lock) => lock,
-                Err(err) => {
-                    conn.shutdown();
-                    return Err(err);
+        let fork_lock = match plan.action {
+            FileAttachAction::Resume { lock, .. } => lock,
+            FileAttachAction::New | FileAttachAction::Fork { .. } => {
+                match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        conn.shutdown();
+                        return Err(err);
+                    }
                 }
-            },
+            }
         };
 
         *conn.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(SessionIdentity {

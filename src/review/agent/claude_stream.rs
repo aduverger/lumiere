@@ -469,33 +469,21 @@ impl ClaudeHarness {
         let extra_dirs = extra_workspace_dirs(scope, &work_dir);
 
         let (mode, fork_id, fork_path, fork_lock) = match action {
-            FileAttachAction::New => {
-                let fork_id = generate_uuid_v4();
-                let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
-                let fork_path = self.expected_session_path(&work_dir, &fork_id);
-                (SpawnMode::New, fork_id, fork_path, fork_lock)
-            }
-            FileAttachAction::Fork {
-                parent_id: fork_parent_id,
-                ..
-            } => {
-                let fork_id = generate_uuid_v4();
-                let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
-                let fork_path = self.expected_session_path(&work_dir, &fork_id);
-                (
-                    SpawnMode::Fork {
-                        parent_id: fork_parent_id,
-                    },
-                    fork_id,
-                    fork_path,
-                    fork_lock,
-                )
-            }
             FileAttachAction::Resume { record, lock } => {
                 let fork_path = record
                     .fork_path
                     .or_else(|| self.expected_session_path(&work_dir, &record.fork_id));
                 (SpawnMode::Resume, record.fork_id, fork_path, lock)
+            }
+            FileAttachAction::New | FileAttachAction::Fork { .. } => {
+                let fork_id = generate_uuid_v4();
+                let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
+                let fork_path = self.expected_session_path(&work_dir, &fork_id);
+                let mode = match action {
+                    FileAttachAction::Fork { parent_id, .. } => SpawnMode::Fork { parent_id },
+                    _ => SpawnMode::New,
+                };
+                (mode, fork_id, fork_path, fork_lock)
             }
         };
 

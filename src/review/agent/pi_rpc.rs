@@ -428,22 +428,12 @@ impl PiHarness {
         }
 
         if let Some(scope) = scope {
-            let files: Vec<PathBuf> = self
-                .session_dirs_for_scope(scope)
-                .into_iter()
-                .flat_map(|dir| list_jsonl_files(&dir))
-                .collect();
-            if let Some(meta) = find_session_in_jsonl_files(files, hint, parse_pi_session_file) {
+            if let Some(meta) = find_session_in_dirs(self.session_dirs_for_scope(scope), hint) {
                 return Some(meta);
             }
         }
 
-        let files: Vec<PathBuf> = self
-            .all_session_dirs()
-            .into_iter()
-            .flat_map(|dir| list_jsonl_files(&dir))
-            .collect();
-        find_session_in_jsonl_files(files, hint, parse_pi_session_file)
+        find_session_in_dirs(self.all_session_dirs(), hint)
     }
 
     fn all_session_dirs(&self) -> Vec<PathBuf> {
@@ -498,10 +488,6 @@ impl PiHarness {
 
     fn spawn_and_handshake(&self, plan: FileAttachPlan) -> Result<ActivePiSession, String> {
         let mut cmd = self.build_command(&plan.action, &plan.work_dir)?;
-        let existing_lock = match plan.action {
-            FileAttachAction::Resume { lock, .. } => Some(lock),
-            FileAttachAction::New | FileAttachAction::Fork { .. } => None,
-        };
 
         let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
         let (fork_id, fork_path, summary) = match fetch_initial_state(&proc, plan.summary) {
@@ -512,15 +498,17 @@ impl PiHarness {
             }
         };
 
-        let fork_lock = match existing_lock {
-            Some(lock) => lock,
-            None => match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
-                Ok(lock) => lock,
-                Err(err) => {
-                    proc.shutdown();
-                    return Err(err);
+        let fork_lock = match plan.action {
+            FileAttachAction::Resume { lock, .. } => lock,
+            FileAttachAction::New | FileAttachAction::Fork { .. } => {
+                match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        proc.shutdown();
+                        return Err(err);
+                    }
                 }
-            },
+            }
         };
 
         *proc
@@ -886,6 +874,14 @@ fn collect_encoded_root(
         }
     }
     exact_names.insert(encoded);
+}
+
+fn find_session_in_dirs(dirs: Vec<PathBuf>, hint: &str) -> Option<DiscoveredSession> {
+    let files: Vec<PathBuf> = dirs
+        .into_iter()
+        .flat_map(|dir| list_jsonl_files(&dir))
+        .collect();
+    find_session_in_jsonl_files(files, hint, parse_pi_session_file)
 }
 
 fn list_jsonl_files(dir: &Path) -> Vec<PathBuf> {
