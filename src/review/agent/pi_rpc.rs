@@ -11,16 +11,17 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
+use super::fork_ledger::{ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 #[cfg(test)]
 use super::headless::HeadlessHost;
 use super::headless::{
     acquire_fork_lock, await_pending_response, collapse_whitespace, configure_headless_command,
-    default_work_dir, exit_error_message, expand_tilde, extract_text_content, fail_pending_waiters,
-    finalize_file_fork_on_detach, find_binary_on_path, resolve_work_dir, resolve_write_error,
-    scan_jsonl_head_and_tail, scan_matching_subdirs, spawn_ndjson_reader, write_json_line,
-    ActiveSessionInfo, DiscoveredSession, HeadlessHarness, HeadlessSession, PendingRequests,
-    PipedChild, SessionStatus, StderrBuffer, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    exit_error_message, expand_tilde, extract_text_content, fail_pending_waiters,
+    finalize_file_fork_on_detach, find_binary_on_path, find_session_in_jsonl_files,
+    plan_file_session_attach, resolve_write_error, scan_jsonl_head_and_tail, scan_matching_subdirs,
+    spawn_ndjson_reader, write_json_line, ActiveSessionInfo, DiscoveredSession, FileAttachAction,
+    FileAttachPlan, HeadlessHarness, HeadlessSession, PendingRequests, PipedChild, SessionStatus,
+    StderrBuffer, SUMMARY_MAX_CHARS,
 };
 use super::{
     AgentError, AgentState, ForkStatus, HeadlessPermissions, KnownAgent, PromptMode, ReviewScope,
@@ -303,45 +304,6 @@ impl HeadlessSession for ActivePiSession {
     }
 }
 
-enum SpawnMode {
-    New {
-        work_dir: PathBuf,
-    },
-    Fork {
-        parent_path: PathBuf,
-        work_dir: PathBuf,
-    },
-    Resume {
-        fork_path_or_id: String,
-        work_dir: PathBuf,
-        lock: ForkLock,
-    },
-}
-
-impl SpawnMode {
-    fn work_dir(&self) -> &Path {
-        match self {
-            Self::New { work_dir }
-            | Self::Fork { work_dir, .. }
-            | Self::Resume { work_dir, .. } => work_dir,
-        }
-    }
-
-    fn into_lock(self) -> Option<ForkLock> {
-        match self {
-            Self::Resume { lock, .. } => Some(lock),
-            Self::New { .. } | Self::Fork { .. } => None,
-        }
-    }
-}
-
-struct AttachSpec {
-    mode: SpawnMode,
-    parent_id: Option<String>,
-    parent_snapshot: Option<SessionSnapshot>,
-    summary: String,
-}
-
 pub(super) struct PiHarness {
     binary: PathBuf,
     permissions: HeadlessPermissions,
@@ -426,18 +388,20 @@ impl PiHarness {
         self.effective_agent_dir().map(|dir| dir.join("sessions"))
     }
 
-    fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
-        let dirs = if let Some(custom_dir) = self.effective_session_dir() {
+    fn session_dirs_for_scope(&self, scope: &ReviewScope) -> Vec<PathBuf> {
+        if let Some(custom_dir) = self.effective_session_dir() {
             vec![custom_dir]
         } else if let Some(root) = self.sessions_root() {
             matching_session_dirs(&root, scope)
         } else {
-            return Vec::new();
-        };
+            Vec::new()
+        }
+    }
 
+    fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
         let mut found = Vec::new();
         let mut seen_ids = HashSet::new();
-        for dir in dirs {
+        for dir in self.session_dirs_for_scope(scope) {
             for path in list_jsonl_files(&dir) {
                 let Some(meta) = parse_pi_session_file(&path) else {
                     continue;
@@ -464,34 +428,12 @@ impl PiHarness {
         }
 
         if let Some(scope) = scope {
-            if let Some(meta) = self
-                .scan_sessions_for_scope(scope)
-                .into_iter()
-                .find(|meta| meta.id == hint)
-            {
+            if let Some(meta) = find_session_in_dirs(self.session_dirs_for_scope(scope), hint) {
                 return Some(meta);
             }
         }
 
-        let mut prefix_matches = Vec::new();
-        for dir in self.all_session_dirs() {
-            for path in list_jsonl_files(&dir) {
-                let Some(meta) = parse_pi_session_file(&path) else {
-                    continue;
-                };
-                if meta.id == hint {
-                    return Some(meta);
-                }
-                if hint.len() >= 6 && meta.id.starts_with(hint) {
-                    prefix_matches.push(meta);
-                }
-            }
-        }
-        if prefix_matches.len() == 1 {
-            prefix_matches.pop()
-        } else {
-            None
-        }
+        find_session_in_dirs(self.all_session_dirs(), hint)
     }
 
     fn all_session_dirs(&self) -> Vec<PathBuf> {
@@ -504,62 +446,7 @@ impl PiHarness {
         scan_matching_subdirs(&root, |_| true)
     }
 
-    fn plan_attach(&self, id: &str, scope: &ReviewScope) -> Result<AttachSpec, String> {
-        if id == NEW_SESSION_ID {
-            return Ok(AttachSpec {
-                mode: SpawnMode::New {
-                    work_dir: default_work_dir(scope),
-                },
-                parent_id: None,
-                parent_snapshot: None,
-                summary: "New pi session".to_string(),
-            });
-        }
-
-        let meta = self
-            .find_session_meta(id, Some(scope))
-            .ok_or_else(|| format!("pi session not found: {id}"))?;
-        let work_dir = resolve_work_dir(&meta.cwd, scope);
-
-        match self
-            .ledger
-            .plan_attach_session(HARNESS, &meta.id, meta.snapshot)
-        {
-            AttachPlan::ResumeFork { record, lock } => {
-                let fork_path_or_id = record
-                    .fork_path
-                    .as_ref()
-                    .map_or_else(|| record.fork_id.clone(), |p| p.display().to_string());
-                let has_parent = record.parent_id.is_some();
-                Ok(AttachSpec {
-                    mode: SpawnMode::Resume {
-                        fork_path_or_id,
-                        work_dir,
-                        lock,
-                    },
-                    parent_id: record.parent_id,
-                    parent_snapshot: has_parent.then_some(meta.snapshot).flatten(),
-                    summary: meta.summary,
-                })
-            }
-            AttachPlan::ForkParent => {
-                let parent_path = meta
-                    .path
-                    .ok_or_else(|| format!("pi session path unavailable: {id}"))?;
-                Ok(AttachSpec {
-                    mode: SpawnMode::Fork {
-                        parent_path,
-                        work_dir,
-                    },
-                    parent_id: Some(meta.id),
-                    parent_snapshot: meta.snapshot,
-                    summary: meta.summary,
-                })
-            }
-        }
-    }
-
-    fn build_command(&self, mode: &SpawnMode) -> Result<Command, String> {
+    fn build_command(&self, action: &FileAttachAction, work_dir: &Path) -> Result<Command, String> {
         let mut cmd = Command::new(&self.binary);
         cmd.args(["--mode", "rpc"]);
 
@@ -570,24 +457,24 @@ impl PiHarness {
             cmd.env("PI_CODING_AGENT_DIR", agent_dir);
         }
 
-        let work_dir = match mode {
-            SpawnMode::New { work_dir } => work_dir,
-            SpawnMode::Fork {
+        match action {
+            FileAttachAction::New => {}
+            FileAttachAction::Fork {
+                parent_id,
                 parent_path,
-                work_dir,
             } => {
+                let parent_path = parent_path
+                    .as_deref()
+                    .ok_or_else(|| format!("pi session path unavailable: {parent_id}"))?;
                 cmd.arg("--fork").arg(parent_path);
-                work_dir
             }
-            SpawnMode::Resume {
-                fork_path_or_id,
-                work_dir,
-                ..
-            } => {
-                cmd.arg("--session").arg(fork_path_or_id);
-                work_dir
+            FileAttachAction::Resume { record, .. } => {
+                match &record.fork_path {
+                    Some(path) => cmd.arg("--session").arg(path),
+                    None => cmd.arg("--session").arg(&record.fork_id),
+                };
             }
-        };
+        }
 
         if self.permissions == HeadlessPermissions::ReadOnly {
             let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
@@ -599,13 +486,11 @@ impl PiHarness {
         Ok(cmd)
     }
 
-    fn spawn_and_handshake(&self, spec: AttachSpec) -> Result<ActivePiSession, String> {
-        let mut cmd = self.build_command(&spec.mode)?;
-        let work_dir = spec.mode.work_dir().to_path_buf();
-        let existing_lock = spec.mode.into_lock();
+    fn spawn_and_handshake(&self, plan: FileAttachPlan) -> Result<ActivePiSession, String> {
+        let mut cmd = self.build_command(&plan.action, &plan.work_dir)?;
 
         let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
-        let (fork_id, fork_path, summary) = match fetch_initial_state(&proc, spec.summary) {
+        let (fork_id, fork_path, summary) = match fetch_initial_state(&proc, plan.summary) {
             Ok(info) => info,
             Err(err) => {
                 proc.shutdown();
@@ -613,15 +498,17 @@ impl PiHarness {
             }
         };
 
-        let fork_lock = match existing_lock {
-            Some(lock) => lock,
-            None => match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
-                Ok(lock) => lock,
-                Err(err) => {
-                    proc.shutdown();
-                    return Err(err);
+        let fork_lock = match plan.action {
+            FileAttachAction::Resume { lock, .. } => lock,
+            FileAttachAction::New | FileAttachAction::Fork { .. } => {
+                match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        proc.shutdown();
+                        return Err(err);
+                    }
                 }
-            },
+            }
         };
 
         *proc
@@ -635,8 +522,8 @@ impl PiHarness {
         let fork_snapshot = fork_path.as_deref().and_then(SessionSnapshot::from_path);
         let record = ForkRecord {
             harness: HARNESS.to_string(),
-            parent_id: spec.parent_id.clone(),
-            parent_snapshot: spec.parent_snapshot,
+            parent_id: plan.parent_id.clone(),
+            parent_snapshot: plan.parent_snapshot,
             fork_id: fork_id.clone(),
             fork_path: fork_path.clone(),
             fork_snapshot,
@@ -657,8 +544,8 @@ impl PiHarness {
         Ok(ActivePiSession {
             info: ActiveSessionInfo {
                 id: fork_id,
-                parent_id: spec.parent_id,
-                cwd: work_dir,
+                parent_id: plan.parent_id,
+                cwd: plan.work_dir,
                 summary,
                 fork_status: ForkStatus::ResumableFork,
             },
@@ -702,9 +589,16 @@ impl HeadlessHarness for PiHarness {
         self.find_session_meta(hint, None)
     }
 
-    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
-        let spec = self.plan_attach(id, scope)?;
-        let session = self.spawn_and_handshake(spec)?;
+    fn attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<Arc<dyn HeadlessSession>, String> {
+        let plan = plan_file_session_attach(HARNESS, &self.ledger, id, scope, cached, || {
+            self.find_session_meta(id, Some(scope))
+        })?;
+        let session = self.spawn_and_handshake(plan)?;
         Ok(Arc::new(session))
     }
 }
@@ -980,6 +874,14 @@ fn collect_encoded_root(
         }
     }
     exact_names.insert(encoded);
+}
+
+fn find_session_in_dirs(dirs: Vec<PathBuf>, hint: &str) -> Option<DiscoveredSession> {
+    let files: Vec<PathBuf> = dirs
+        .into_iter()
+        .flat_map(|dir| list_jsonl_files(&dir))
+        .collect();
+    find_session_in_jsonl_files(files, hint, parse_pi_session_file)
 }
 
 fn list_jsonl_files(dir: &Path) -> Vec<PathBuf> {

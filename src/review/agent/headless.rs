@@ -16,7 +16,9 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use super::fork_ledger::{ForkLedger, ForkLock, LedgerSnapshot, SessionSnapshot};
+use super::fork_ledger::{
+    AttachPlan, ForkLedger, ForkLock, ForkRecord, LedgerSnapshot, SessionSnapshot,
+};
 #[cfg(test)]
 use super::AgentHost;
 use super::{
@@ -1311,6 +1313,159 @@ pub(super) fn match_session_hint<'a>(
     }
 }
 
+fn filename_matches_session_id(path: &Path, id: &str) -> bool {
+    let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    stem == id
+        || stem
+            .strip_suffix(id)
+            .is_some_and(|prefix| prefix.ends_with('-') || prefix.ends_with('_'))
+}
+
+pub(super) fn find_session_in_jsonl_files(
+    files: Vec<PathBuf>,
+    hint: &str,
+    mut parse: impl FnMut(&Path) -> Option<DiscoveredSession>,
+) -> Option<DiscoveredSession> {
+    let (preferred, rest): (Vec<_>, Vec<_>) = files
+        .into_iter()
+        .partition(|path| filename_matches_session_id(path, hint));
+    let mut sessions = Vec::new();
+    let mut seen_ids = HashSet::new();
+    for path in preferred.into_iter().chain(rest) {
+        let Some(meta) = parse(&path) else {
+            continue;
+        };
+        if meta.id == hint {
+            return Some(meta);
+        }
+        if seen_ids.insert(meta.id.clone()) {
+            sessions.push(meta);
+        }
+    }
+    match_session_hint(&sessions, hint).cloned()
+}
+
+/// Per-harness cache of recently discovered sessions so `attach` avoids re-scanning disk.
+/// File-backed entries (`path: Some(...)`) refresh their snapshot with a single `stat`.
+pub(super) struct DiscoveredSessionCache {
+    by_id: Mutex<HashMap<String, DiscoveredSession>>,
+}
+
+impl DiscoveredSessionCache {
+    pub fn new() -> Self {
+        Self {
+            by_id: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn remember_all(&self, sessions: &[DiscoveredSession]) {
+        let mut guard = self.by_id.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.clear();
+        for session in sessions {
+            guard.insert(session.id.clone(), session.clone());
+        }
+    }
+
+    pub fn remember(&self, session: &DiscoveredSession) {
+        self.by_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session.id.clone(), session.clone());
+    }
+
+    pub fn get_refreshed(&self, id: &str) -> Option<DiscoveredSession> {
+        let mut session = self
+            .by_id
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(id)
+            .cloned()?;
+        if let Some(path) = &session.path {
+            let Some(fresh) = SessionSnapshot::from_path(path) else {
+                self.by_id
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(id);
+                return None;
+            };
+            session.snapshot = Some(fresh);
+            session.updated_at = Some(fresh.updated_at_secs());
+        }
+        Some(session)
+    }
+}
+
+pub(super) enum FileAttachAction {
+    New,
+    Fork {
+        parent_id: String,
+        parent_path: Option<PathBuf>,
+    },
+    Resume {
+        record: ForkRecord,
+        lock: ForkLock,
+    },
+}
+
+pub(super) struct FileAttachPlan {
+    pub action: FileAttachAction,
+    pub work_dir: PathBuf,
+    pub parent_id: Option<String>,
+    pub parent_snapshot: Option<SessionSnapshot>,
+    pub summary: String,
+}
+
+pub(super) fn plan_file_session_attach(
+    harness: &str,
+    ledger: &ForkLedger,
+    id: &str,
+    scope: &ReviewScope,
+    cached: Option<&DiscoveredSession>,
+    find_session: impl FnOnce() -> Option<DiscoveredSession>,
+) -> Result<FileAttachPlan, String> {
+    if id == NEW_SESSION_ID {
+        return Ok(FileAttachPlan {
+            action: FileAttachAction::New,
+            work_dir: default_work_dir(scope),
+            parent_id: None,
+            parent_snapshot: None,
+            summary: format!("New {harness} session"),
+        });
+    }
+
+    let meta = cached
+        .cloned()
+        .or_else(find_session)
+        .ok_or_else(|| format!("{harness} session not found: {id}"))?;
+    let work_dir = resolve_work_dir(&meta.cwd, scope);
+
+    match ledger.plan_attach_session(harness, &meta.id, meta.snapshot) {
+        AttachPlan::ResumeFork { record, lock } => {
+            let parent_id = record.parent_id.clone();
+            let parent_snapshot = parent_id.is_some().then_some(meta.snapshot).flatten();
+            Ok(FileAttachPlan {
+                action: FileAttachAction::Resume { record, lock },
+                work_dir,
+                parent_id,
+                parent_snapshot,
+                summary: meta.summary,
+            })
+        }
+        AttachPlan::ForkParent => Ok(FileAttachPlan {
+            action: FileAttachAction::Fork {
+                parent_id: meta.id.clone(),
+                parent_path: meta.path,
+            },
+            work_dir,
+            parent_id: Some(meta.id),
+            parent_snapshot: meta.snapshot,
+            summary: meta.summary,
+        }),
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct ActiveSessionInfo {
     pub id: String,
@@ -1363,7 +1518,12 @@ pub(super) trait HeadlessHarness: Send + Sync {
 
     fn find_session(&self, hint: &str) -> Option<DiscoveredSession>;
 
-    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String>;
+    fn attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<Arc<dyn HeadlessSession>, String>;
 
     fn shutdown(&self) {}
 }
@@ -1451,11 +1611,13 @@ fn classify_fork_status(
 
 pub(super) fn list_harness_targets(
     harness: &dyn HeadlessHarness,
+    cache: &DiscoveredSessionCache,
     scope: &ReviewScope,
 ) -> Vec<AgentTarget> {
     let kind = harness.kind();
     let harness_name = kind.as_str();
     let discovered = harness.discover_sessions(scope);
+    cache.remember_all(&discovered);
     let ledger = harness.ledger().map(ForkLedger::snapshot);
     let snapshots_by_id: HashMap<&str, SessionSnapshot> = discovered
         .iter()
@@ -1494,6 +1656,7 @@ pub(super) fn list_harness_targets(
 
 pub(super) fn find_harness_target(
     harness: &dyn HeadlessHarness,
+    cache: &DiscoveredSessionCache,
     active: Option<&dyn HeadlessSession>,
     hint: &str,
 ) -> Option<AgentTarget> {
@@ -1511,6 +1674,7 @@ pub(super) fn find_harness_target(
     }
 
     let meta = harness.find_session(hint)?;
+    cache.remember(&meta);
     let ledger = harness.ledger().map(ForkLedger::snapshot);
     let fork_status = if harness.uses_fork_ledger_badges() {
         classify_fork_status(ledger.as_ref(), kind.as_str(), &meta, &HashMap::new())
@@ -1524,6 +1688,7 @@ pub(super) fn find_harness_target(
 #[cfg(test)]
 pub(super) struct HeadlessHost<H: HeadlessHarness> {
     harness: H,
+    cache: DiscoveredSessionCache,
     active: Mutex<Option<Arc<dyn HeadlessSession>>>,
 }
 
@@ -1532,6 +1697,7 @@ impl<H: HeadlessHarness> HeadlessHost<H> {
     pub fn new(harness: H) -> Self {
         Self {
             harness,
+            cache: DiscoveredSessionCache::new(),
             active: Mutex::new(None),
         }
     }
@@ -1563,7 +1729,7 @@ impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
     }
 
     fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        list_harness_targets(&self.harness, scope)
+        list_harness_targets(&self.harness, &self.cache, scope)
     }
 
     fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
@@ -1572,7 +1738,7 @@ impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .clone();
-        find_harness_target(&self.harness, active.as_deref(), target_hint)
+        find_harness_target(&self.harness, &self.cache, active.as_deref(), target_hint)
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
@@ -1611,7 +1777,8 @@ impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
 
     fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
         self.detach_active_session();
-        let session = self.harness.attach(id, scope)?;
+        let cached = self.cache.get_refreshed(id);
+        let session = self.harness.attach(id, scope, cached.as_ref())?;
         let target = active_session_target(
             self.harness.kind(),
             &session.info(),

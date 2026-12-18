@@ -486,14 +486,11 @@ impl AgyHarness {
         let fork_id = extract_session_id(&response, "session/new")?;
         maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
         let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
-        let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
-            .ok()
-            .flatten();
         Ok(OpenedSession {
             fork_id,
             parent_id: None,
             parent_snapshot: None,
-            fork_snapshot,
+            fork_snapshot: None,
             work_dir,
             summary: "New agy session".to_string(),
             fork_lock,
@@ -561,14 +558,11 @@ impl AgyHarness {
                 let fork_id = extract_session_id(&response, "session/fork")?;
                 maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
                 let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
-                let fork_snapshot = fetch_single_snapshot(rpc, &fork_id, DETACH_SNAPSHOT_TIMEOUT)
-                    .ok()
-                    .flatten();
                 Ok(OpenedSession {
                     fork_id,
                     parent_id: Some(meta.id),
                     parent_snapshot: meta.snapshot,
-                    fork_snapshot,
+                    fork_snapshot: None,
                     work_dir,
                     summary: meta.summary,
                     fork_lock,
@@ -644,6 +638,15 @@ impl AgyHarness {
             drop(opened.fork_lock);
             return Err(err);
         }
+        if opened.fork_snapshot.is_none() {
+            let refresh_id = rpc.next_id();
+            shared
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_snapshot_refreshes
+                .insert(refresh_id);
+            request_async_snapshot_refresh(&rpc, &shared, refresh_id);
+        }
 
         Ok(ActiveAgySession {
             info: ActiveSessionInfo {
@@ -690,7 +693,12 @@ impl HeadlessHarness for AgyHarness {
         match_session_hint(&sessions, hint).cloned()
     }
 
-    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
+    fn attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        _cached: Option<&DiscoveredSession>,
+    ) -> Result<Arc<dyn HeadlessSession>, String> {
         let session = self.spawn_and_attach(id, scope)?;
         Ok(Arc::new(session))
     }
@@ -1166,20 +1174,24 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
             }
         }
         NextAction::RefreshSnapshot { refresh_id } => {
-            request_async_snapshot_refresh(ctx, refresh_id);
+            request_async_snapshot_refresh(&ctx.rpc, &ctx.shared, refresh_id);
         }
     }
 }
 
-fn request_async_snapshot_refresh(ctx: &ReaderContext, refresh_id: u64) {
+fn request_async_snapshot_refresh(
+    rpc: &JsonRpc2Client,
+    shared: &Mutex<AgySessionShared>,
+    refresh_id: u64,
+) {
     let payload = json!({
         "jsonrpc": "2.0",
         "id": refresh_id,
         "method": "session/list",
         "params": {},
     });
-    if ctx.rpc.write_value(&payload).is_err() {
-        ctx.shared
+    if rpc.write_value(&payload).is_err() {
+        shared
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .pending_snapshot_refreshes

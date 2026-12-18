@@ -811,6 +811,7 @@ struct FakeHeadlessHost {
     kind: KnownAgent,
     sessions: Mutex<Vec<headless::DiscoveredSession>>,
     attached: Mutex<Vec<String>>,
+    attached_cached: Mutex<Vec<Option<headless::DiscoveredSession>>>,
     detached: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, String)>>,
     fail_attach: Mutex<Option<String>>,
@@ -830,6 +831,7 @@ impl FakeHeadlessHost {
             kind,
             sessions: Mutex::new(sessions),
             attached: Mutex::new(Vec::new()),
+            attached_cached: Mutex::new(Vec::new()),
             detached: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             fail_attach: Mutex::new(None),
@@ -949,6 +951,7 @@ impl headless::HeadlessHarness for SharedHost {
         &self,
         id: &str,
         _scope: &ReviewScope,
+        cached: Option<&headless::DiscoveredSession>,
     ) -> Result<Arc<dyn headless::HeadlessSession>, String> {
         let gate = self.0.attach_gate.lock().unwrap().take();
         if let Some((entered_tx, release_rx)) = gate {
@@ -959,6 +962,7 @@ impl headless::HeadlessHarness for SharedHost {
             return Err(error);
         }
         self.0.attached.lock().unwrap().push(id.to_string());
+        self.0.attached_cached.lock().unwrap().push(cached.cloned());
         let fork_id = format!("{id}-fork");
         self.0
             .events
@@ -4503,4 +4507,125 @@ fn test_agy_auto_mode_passes_extra_workspace_roots_to_sandbox() {
         log_text.contains(&repo_b.display().to_string()),
         "expected extra workspace root in agy --add-dir args:\n{log_text}"
     );
+}
+
+#[test]
+fn test_discovered_session_cache_refreshes_stat_and_evicts_missing() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let session_file = tmp.path().join("sess-1.jsonl");
+    std::fs::write(&session_file, "v1\n").unwrap();
+    let initial_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+
+    let fake = FakeHeadlessHost::new(
+        KnownAgent::Claude,
+        vec![headless::DiscoveredSession {
+            id: "sess-1".to_string(),
+            cwd: repo.clone(),
+            summary: "Cached summary".to_string(),
+            updated_at: Some(initial_snap.updated_at_secs()),
+            snapshot: Some(initial_snap),
+            path: Some(session_file.clone()),
+        }],
+    );
+    let host =
+        composite::CompositeHost::headless_only(vec![Box::new(SharedHost(Arc::clone(&fake)))]);
+    let scope = ReviewScope::direct(vec![repo]);
+
+    // Attaching before discovery gets a cache miss.
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    assert!(fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .is_none());
+
+    // Discovery populates the cache; modifying the file refreshes its snapshot via stat.
+    let listed = host.list_agents(&scope);
+    assert!(listed.iter().any(|t| t.id == "claude:sess-1"));
+    std::fs::write(&session_file, "v2 with more bytes\n").unwrap();
+    let updated_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+    assert_ne!(initial_snap, updated_snap);
+
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    let cached = fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .expect("cached session passed on attach");
+    assert_eq!(cached.id, "sess-1");
+    assert_eq!(cached.snapshot, Some(updated_snap));
+
+    // Removing the file evicts the stale cache entry so attach falls back cleanly.
+    std::fs::remove_file(&session_file).unwrap();
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    assert!(fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .is_none());
+
+    // Detaching, recreating the file, and discovering via `find_agent` also warms the cache.
+    host.detach_active();
+    std::fs::write(&session_file, "v3\n").unwrap();
+    let recreated_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+    assert!(host.find_agent("claude:sess-1").is_some());
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    let cached_via_find = fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .expect("find_agent should populate attach cache");
+    assert_eq!(cached_via_find.snapshot, Some(recreated_snap));
+}
+
+#[test]
+fn test_find_session_in_jsonl_files_prioritizes_matching_filenames() {
+    let dir = PathBuf::from("/sessions");
+    let unrelated = dir.join("rollout-2026-other.jsonl");
+    let codex_match = dir.join("rollout-2026-abc12345.jsonl");
+    let pi_match = dir.join("2026-12-13T10-00-00Z_pi987654.jsonl");
+    let custom_name = dir.join("renamed.jsonl");
+
+    // Matching Codex (`-<id>`) and Pi (`_<id>`) filenames short-circuit before scanning other files.
+    for (matched_path, id) in [(&codex_match, "abc12345"), (&pi_match, "pi987654")] {
+        let mut visited = Vec::new();
+        let found = headless::find_session_in_jsonl_files(
+            vec![unrelated.clone(), matched_path.clone()],
+            id,
+            |path| {
+                visited.push(path.to_path_buf());
+                let session_id = if path == matched_path { id } else { "other" };
+                Some(make_discovered_session(session_id, "Match", "/repo", None))
+            },
+        )
+        .expect("matched session by filename");
+        assert_eq!(found.id, id);
+        assert_eq!(visited, vec![matched_path.clone()]);
+    }
+
+    // Non-standard filenames and unique >=6-char prefixes still resolve via fallback scan.
+    let fallback = headless::find_session_in_jsonl_files(
+        vec![unrelated, custom_name.clone()],
+        "custom12",
+        |path| {
+            let session_id = if path == custom_name {
+                "custom123456"
+            } else {
+                "other123"
+            };
+            Some(make_discovered_session(session_id, "Custom", "/repo", None))
+        },
+    )
+    .expect("matched fallback prefix");
+    assert_eq!(fallback.id, "custom123456");
 }

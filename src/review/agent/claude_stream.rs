@@ -15,18 +15,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
+use super::fork_ledger::{ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 #[cfg(test)]
 use super::headless::HeadlessHost;
 use super::headless::{
     acquire_fork_lock, await_pending_response, collapse_whitespace, configure_headless_command,
-    default_work_dir, exit_error_message, expand_tilde, extra_workspace_dirs, extract_text_content,
+    exit_error_message, expand_tilde, extra_workspace_dirs, extract_text_content,
     fail_pending_waiters, finalize_file_fork_on_detach, find_binary_on_path,
-    is_allowed_lumiere_thread_command, resolve_work_dir, resolve_write_error,
+    is_allowed_lumiere_thread_command, plan_file_session_attach, resolve_write_error,
     scan_jsonl_head_and_tail, scan_matching_subdirs, spawn_ndjson_reader, write_json_line,
-    ActiveSessionInfo, DiscoveredSession, EnqueueAction, HeadlessHarness, HeadlessSession,
-    PendingRequests, PipedChild, SessionStatus, StderrBuffer, TurnFinishAction, TurnFinishOutcome,
-    TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    ActiveSessionInfo, DiscoveredSession, EnqueueAction, FileAttachAction, FileAttachPlan,
+    HeadlessHarness, HeadlessSession, PendingRequests, PipedChild, SessionStatus, StderrBuffer,
+    TurnFinishAction, TurnFinishOutcome, TurnQueue, SUMMARY_MAX_CHARS,
 };
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
@@ -451,72 +451,53 @@ impl ClaudeHarness {
         find_session_in_dirs(&all_dirs, hint)
     }
 
-    fn plan_attach(&self, id: &str, scope: &ReviewScope) -> Result<AttachSpec, String> {
-        if id == NEW_SESSION_ID {
-            let work_dir = default_work_dir(scope);
-            let fork_id = generate_uuid_v4();
-            let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
-            let fork_path = self.expected_session_path(&work_dir, &fork_id);
-            let extra_dirs = extra_workspace_dirs(scope, &work_dir);
-            return Ok(AttachSpec {
-                mode: SpawnMode::New,
-                fork_id,
-                work_dir,
-                fork_path,
-                fork_lock,
-                parent_id: None,
-                parent_snapshot: None,
-                summary: "New claude session".to_string(),
-                extra_dirs,
-            });
-        }
-
-        let meta = self
-            .find_session_meta(id, Some(scope))
-            .ok_or_else(|| format!("claude session not found: {id}"))?;
-        let work_dir = resolve_work_dir(&meta.cwd, scope);
+    fn plan_attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<AttachSpec, String> {
+        let FileAttachPlan {
+            action,
+            work_dir,
+            parent_id,
+            parent_snapshot,
+            summary,
+        } = plan_file_session_attach(HARNESS, &self.ledger, id, scope, cached, || {
+            self.find_session_meta(id, Some(scope))
+        })?;
         let extra_dirs = extra_workspace_dirs(scope, &work_dir);
 
-        match self
-            .ledger
-            .plan_attach_session(HARNESS, &meta.id, meta.snapshot)
-        {
-            AttachPlan::ResumeFork { record, lock } => {
-                let has_parent = record.parent_id.is_some();
+        let (mode, fork_id, fork_path, fork_lock) = match action {
+            FileAttachAction::Resume { record, lock } => {
                 let fork_path = record
                     .fork_path
                     .or_else(|| self.expected_session_path(&work_dir, &record.fork_id));
-                Ok(AttachSpec {
-                    mode: SpawnMode::Resume,
-                    fork_id: record.fork_id,
-                    work_dir,
-                    fork_path,
-                    fork_lock: lock,
-                    parent_id: record.parent_id,
-                    parent_snapshot: has_parent.then_some(meta.snapshot).flatten(),
-                    summary: meta.summary,
-                    extra_dirs,
-                })
+                (SpawnMode::Resume, record.fork_id, fork_path, lock)
             }
-            AttachPlan::ForkParent => {
+            FileAttachAction::New | FileAttachAction::Fork { .. } => {
                 let fork_id = generate_uuid_v4();
                 let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
                 let fork_path = self.expected_session_path(&work_dir, &fork_id);
-                Ok(AttachSpec {
-                    mode: SpawnMode::Fork {
-                        parent_id: meta.id.clone(),
-                    },
-                    fork_id,
-                    work_dir,
-                    fork_path,
-                    fork_lock,
-                    parent_id: Some(meta.id),
-                    parent_snapshot: meta.snapshot,
-                    summary: meta.summary,
-                    extra_dirs,
-                })
+                let mode = match action {
+                    FileAttachAction::Fork { parent_id, .. } => SpawnMode::Fork { parent_id },
+                    _ => SpawnMode::New,
+                };
+                (mode, fork_id, fork_path, fork_lock)
             }
-        }
+        };
+
+        Ok(AttachSpec {
+            mode,
+            fork_id,
+            work_dir,
+            fork_path,
+            fork_lock,
+            parent_id,
+            parent_snapshot,
+            summary,
+            extra_dirs,
+        })
     }
 
     fn build_command(&self, spec: &AttachSpec) -> Command {
@@ -677,8 +658,13 @@ impl HeadlessHarness for ClaudeHarness {
         self.find_session_meta(hint, None)
     }
 
-    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
-        let spec = self.plan_attach(id, scope)?;
+    fn attach(
+        &self,
+        id: &str,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<Arc<dyn HeadlessSession>, String> {
+        let spec = self.plan_attach(id, scope, cached)?;
         let session = self.spawn_and_handshake(spec)?;
         Ok(Arc::new(session))
     }
