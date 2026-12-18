@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.1](https://github.com/aduverger/lumiere/compare/v0.4.0...v0.4.1) - 2026-12-18
+
+### Added
+
+- *(agent)* add forked headless Claude Code host ([#177](https://github.com/aduverger/lumiere/pull/177))
+
 ## [0.4.0](https://github.com/aduverger/lumiere/compare/v0.3.2...v0.4.0) - 2026-12-18
 
 ### Added
