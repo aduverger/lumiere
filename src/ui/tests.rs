@@ -8,7 +8,9 @@ use ratatui::buffer::Cell;
 use tempfile::TempDir;
 
 use super::*;
-use crate::review::agent::{AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope};
+use crate::review::agent::{
+    AgentError, AgentHost, AgentState, AgentStatus, AgentTarget, ReviewScope,
+};
 use crate::review::AnnotationTarget;
 use crate::ui::views::{ConfirmAction, PickerKind, QuitPickerMode};
 use crate::vcs::test_utils::git;
@@ -3074,6 +3076,22 @@ fn test_workspace_switch_to_stale_parked_repo_reloads_before_sync_and_stats() {
 struct HeadlessStubHost {
     root: PathBuf,
     state: std::sync::Mutex<AgentState>,
+    error: std::sync::Mutex<Option<AgentError>>,
+}
+
+impl HeadlessStubHost {
+    fn new(root: PathBuf, state: AgentState) -> Self {
+        Self {
+            root,
+            state: std::sync::Mutex::new(state),
+            error: std::sync::Mutex::new(None),
+        }
+    }
+
+    fn current_status(&self) -> AgentStatus {
+        AgentStatus::new("pi", self.state.lock().unwrap().clone())
+            .with_error(self.error.lock().unwrap().clone())
+    }
 }
 
 impl AgentHost for HeadlessStubHost {
@@ -3090,7 +3108,7 @@ impl AgentHost for HeadlessStubHost {
     }
 
     fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        (id == "pi:s1-fork").then(|| AgentStatus::new("pi", self.state.lock().unwrap().clone()))
+        (id == "pi:s1-fork").then(|| self.current_status())
     }
 
     fn send_message(&self, _id: &str, _message: &str) -> Result<(), String> {
@@ -3104,7 +3122,7 @@ impl AgentHost for HeadlessStubHost {
             id: "pi:s1-fork".to_string(),
             location: "Forked".to_string(),
             cwd: self.root.clone(),
-            status: AgentStatus::new("pi", self.state.lock().unwrap().clone()),
+            status: self.current_status(),
             kind: AgentTargetKind::Session(SessionTargetInfo {
                 summary: "Forked".to_string(),
                 updated_at: None,
@@ -3140,10 +3158,10 @@ fn attach_stub_headless_session(app: &mut App<'_>, root: &Path) {
 #[test]
 fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments() {
     let (dir, backend) = init_repo_with_diff();
-    let host = Arc::new(HeadlessStubHost {
-        root: dir.path().to_path_buf(),
-        state: std::sync::Mutex::new(AgentState::Working),
-    });
+    let host = Arc::new(HeadlessStubHost::new(
+        dir.path().to_path_buf(),
+        AgentState::Working,
+    ));
     let mut app = test_app(&backend, host.clone(), dir.path());
     let screen = Rect::new(0, 0, 120, 30);
 
@@ -3217,4 +3235,72 @@ fn test_quit_guard_protects_working_headless_agent_and_queued_session_comments()
     ));
     assert!(!app.send_annotations_on_exit);
     assert_eq!(app.queued_total(), 1);
+}
+
+fn wait_for_app_notice(app: &mut App<'_>, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        app.poll_background_updates();
+        if app.notice.as_ref().map(|(msg, _)| msg.as_str()) == Some(expected) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some(expected)
+    );
+}
+
+#[test]
+fn test_headless_async_error_surfaces_notice_without_modal_and_allows_recoverable_retry() {
+    let (dir, backend) = init_repo_with_diff();
+    let host = Arc::new(HeadlessStubHost::new(
+        dir.path().to_path_buf(),
+        AgentState::Idle,
+    ));
+    let mut app = test_app(&backend, host.clone(), dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+
+    attach_stub_headless_session(&mut app, dir.path());
+    app.notice = None;
+
+    // 1. Recoverable async turn error surfaces a footer notice without interrupting via modal.
+    *host.state.lock().unwrap() = AgentState::Error;
+    *host.error.lock().unwrap() = Some(AgentError::Recoverable("rate limit hit".to_string()));
+    wait_for_app_notice(&mut app, "pi error: rate limit hit");
+    assert!(app.active_modal.is_none());
+
+    // Pressing `s` retries cleanly while recoverable and marks the queued comment sent.
+    app.state.add_thread_with_state(
+        "a.rs".to_string(),
+        AnnotationTarget::File,
+        "retry this".to_string(),
+        crate::review::CommentState::Queued,
+    );
+    app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen);
+    assert_eq!(app.queued_total(), 0);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("sent 1 comment to the agent")
+    );
+
+    // 2. Fatal process exit surfaces its crash detail in a notice and keeps retries queued.
+    *host.state.lock().unwrap() = AgentState::Error;
+    *host.error.lock().unwrap() = Some(AgentError::Fatal("pi exited: segfault".to_string()));
+    wait_for_app_notice(&mut app, "pi exited: segfault");
+    assert!(app.active_modal.is_none());
+
+    app.state.add_thread_with_state(
+        "a.rs".to_string(),
+        AnnotationTarget::File,
+        "after crash".to_string(),
+        crate::review::CommentState::Queued,
+    );
+    app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen);
+    assert_eq!(app.queued_total(), 1);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("pi exited: segfault: still queued")
+    );
 }

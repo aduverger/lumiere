@@ -20,8 +20,8 @@ use super::fork_ledger::{ForkLedger, ForkLock, LedgerSnapshot, SessionSnapshot};
 #[cfg(test)]
 use super::AgentHost;
 use super::{
-    rank_targets, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, KnownAgent,
-    PromptMode, ReviewScope,
+    rank_targets, AgentError, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
+    KnownAgent, PromptMode, ReviewScope,
 };
 
 pub(super) const NEW_SESSION_ID: &str = "new";
@@ -663,6 +663,7 @@ pub(super) fn spawn_ndjson_reader(
 pub(super) struct PendingRequests<K: Eq + Hash> {
     map: HashMap<K, Sender<Result<Value, String>>>,
     closed: bool,
+    close_error: Option<String>,
 }
 
 impl<K: Eq + Hash> PendingRequests<K> {
@@ -670,11 +671,16 @@ impl<K: Eq + Hash> PendingRequests<K> {
         Self {
             map: HashMap::new(),
             closed: false,
+            close_error: None,
         }
     }
 
     pub fn is_closed(&self) -> bool {
         self.closed
+    }
+
+    pub fn close_error(&self) -> Option<&str> {
+        self.close_error.as_deref()
     }
 
     pub fn register(&mut self, key: K) -> Option<Receiver<Result<Value, String>>> {
@@ -701,6 +707,16 @@ impl<K: Eq + Hash> PendingRequests<K> {
     pub fn close_and_drain(&mut self) -> Vec<Sender<Result<Value, String>>> {
         self.closed = true;
         self.map.drain().map(|(_, tx)| tx).collect()
+    }
+
+    pub fn close_and_drain_with_error(
+        &mut self,
+        error: &str,
+    ) -> Vec<Sender<Result<Value, String>>> {
+        if self.close_error.is_none() && !error.is_empty() {
+            self.close_error = Some(error.to_string());
+        }
+        self.close_and_drain()
     }
 }
 
@@ -835,6 +851,14 @@ impl JsonRpc2Client {
             .is_closed()
     }
 
+    pub fn close_error(&self) -> Option<String> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close_error()
+            .map(ToString::to_string)
+    }
+
     pub fn same_connection(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.pending, &other.pending)
     }
@@ -910,7 +934,7 @@ impl JsonRpc2Client {
             .pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .close_and_drain();
+            .close_and_drain_with_error(error);
         fail_pending_waiters(waiters, error);
     }
 
@@ -956,10 +980,10 @@ pub(super) enum EnqueueAction {
     Queued,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TurnFinishOutcome {
     Succeeded,
-    Failed,
+    Failed(String),
     Interrupted,
 }
 
@@ -974,6 +998,7 @@ pub(super) enum TurnFinishAction {
 /// harnesses that serialize one active turn at a time (AGY, Codex, Claude).
 pub(super) struct TurnQueue {
     pub state: AgentState,
+    pub error: Option<AgentError>,
     pub exited: bool,
     pub detaching: bool,
     pub in_flight: bool,
@@ -985,6 +1010,7 @@ impl TurnQueue {
     pub fn new() -> Self {
         Self {
             state: AgentState::Idle,
+            error: None,
             exited: false,
             detaching: false,
             in_flight: false,
@@ -993,11 +1019,48 @@ impl TurnQueue {
         }
     }
 
-    pub fn current_state(&self) -> AgentState {
+    pub fn current_status(&self) -> SessionStatus {
         if self.exited {
-            AgentState::Error
+            let error = self
+                .error
+                .as_ref()
+                .map(|err| AgentError::Fatal(err.detail().to_string()));
+            SessionStatus {
+                state: AgentState::Error,
+                error,
+            }
         } else {
-            self.state.clone()
+            SessionStatus {
+                state: self.state.clone(),
+                error: (self.state == AgentState::Error)
+                    .then(|| self.error.clone())
+                    .flatten(),
+            }
+        }
+    }
+
+    pub fn current_status_with_rpc(&self, rpc: &JsonRpc2Client, harness: &str) -> SessionStatus {
+        if self.exited || rpc.is_closed() {
+            let detail = self
+                .error
+                .as_ref()
+                .map(|err| err.detail().to_string())
+                .filter(|detail| !detail.is_empty())
+                .or_else(|| rpc.close_error())
+                .unwrap_or_else(|| format!("{harness} connection closed"));
+            SessionStatus {
+                state: AgentState::Error,
+                error: Some(AgentError::Fatal(detail)),
+            }
+        } else {
+            self.current_status()
+        }
+    }
+
+    pub fn set_recoverable_error(&mut self, detail: String) {
+        if !self.exited && !self.detaching && !self.in_flight {
+            self.state = AgentState::Error;
+            self.error = Some(AgentError::Recoverable(detail));
         }
     }
 
@@ -1005,6 +1068,7 @@ impl TurnQueue {
         if self.exited {
             return Err(());
         }
+        self.error = None;
         if self.in_flight {
             self.queued_prompts.push_back(message.to_string());
             self.state = AgentState::Working;
@@ -1016,7 +1080,7 @@ impl TurnQueue {
         }
     }
 
-    pub fn on_start_write_failed(&mut self, mark_exited: bool) {
+    pub fn on_start_write_failed(&mut self, mark_exited: bool, detail: &str) {
         self.in_flight = false;
         self.queued_prompts.clear();
         if mark_exited {
@@ -1025,9 +1089,13 @@ impl TurnQueue {
         if self.exited {
             if !self.detaching {
                 self.state = AgentState::Error;
+                if !detail.is_empty() {
+                    self.error = Some(AgentError::Fatal(detail.to_string()));
+                }
             }
         } else {
             self.state = AgentState::Idle;
+            self.error = None;
         }
     }
 
@@ -1037,6 +1105,7 @@ impl TurnQueue {
     ) -> (Option<Sender<()>>, TurnFinishAction) {
         let waiter = self.interrupt_waiter.take();
         if !self.exited && !self.detaching && outcome == TurnFinishOutcome::Succeeded {
+            self.error = None;
             if let Some(next) = self.queued_prompts.pop_front() {
                 self.in_flight = true;
                 self.state = AgentState::Working;
@@ -1050,11 +1119,16 @@ impl TurnQueue {
         self.in_flight = false;
         self.queued_prompts.clear();
         if !self.exited {
-            self.state = if !self.detaching && outcome == TurnFinishOutcome::Failed {
-                AgentState::Error
-            } else {
-                AgentState::Idle
-            };
+            match (!self.detaching, outcome) {
+                (true, TurnFinishOutcome::Failed(detail)) => {
+                    self.state = AgentState::Error;
+                    self.error = Some(AgentError::Recoverable(detail));
+                }
+                _ => {
+                    self.state = AgentState::Idle;
+                    self.error = None;
+                }
+            }
         }
         (waiter, TurnFinishAction::Stopped)
     }
@@ -1071,12 +1145,13 @@ impl TurnQueue {
         }
     }
 
-    pub fn on_eof(&mut self) -> Option<Sender<()>> {
+    pub fn on_eof(&mut self, detail: String) -> Option<Sender<()>> {
         self.exited = true;
         self.in_flight = false;
         self.queued_prompts.clear();
         if !self.detaching {
             self.state = AgentState::Error;
+            self.error = Some(AgentError::Fatal(detail));
         }
         self.interrupt_waiter.take()
     }
@@ -1087,6 +1162,7 @@ impl TurnQueue {
         self.interrupt_waiter = None;
         if !self.exited {
             self.state = AgentState::Idle;
+            self.error = None;
         }
     }
 }
@@ -1244,13 +1320,25 @@ pub(super) struct ActiveSessionInfo {
     pub fork_status: ForkStatus,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct SessionStatus {
+    pub state: AgentState,
+    pub error: Option<AgentError>,
+}
+
+impl SessionStatus {
+    pub fn into_agent_status(self, kind: KnownAgent) -> AgentStatus {
+        AgentStatus::known(kind, self.state).with_error(self.error)
+    }
+}
+
 /// Owned active headless session managed by `CompositeHost` or `HeadlessHost`.
 ///
 /// Implementations must make `detach(&self)` idempotent (taking teardown-owned resources
 /// once) so concurrent `send_message` calls never block behind the host's active-session lock.
 pub(super) trait HeadlessSession: Send + Sync {
     fn info(&self) -> ActiveSessionInfo;
-    fn current_state(&self) -> AgentState;
+    fn current_status(&self) -> SessionStatus;
     fn send_message(&self, message: &str) -> Result<(), String>;
     fn detach(&self);
 }
@@ -1320,13 +1408,13 @@ pub(super) fn session_target(
 pub(super) fn active_session_target(
     kind: KnownAgent,
     info: &ActiveSessionInfo,
-    state: AgentState,
+    status: SessionStatus,
 ) -> AgentTarget {
     AgentTarget {
         id: info.id.clone(),
         location: info.summary.clone(),
         cwd: info.cwd.clone(),
-        status: AgentStatus::known(kind, state),
+        status: status.into_agent_status(kind),
         kind: AgentTargetKind::Session(super::SessionTargetInfo {
             summary: info.summary.clone(),
             updated_at: None,
@@ -1418,7 +1506,7 @@ pub(super) fn find_harness_target(
     if let Some(session) = active {
         let info = session.info();
         if info.id == hint || info.parent_id.as_deref() == Some(hint) {
-            return Some(active_session_target(kind, &info, session.current_state()));
+            return Some(active_session_target(kind, &info, session.current_status()));
         }
     }
 
@@ -1496,10 +1584,11 @@ impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
         if active.info().id != id {
             return None;
         }
-        Some(AgentStatus::known(
-            self.harness.kind(),
-            active.current_state(),
-        ))
+        Some(
+            active
+                .current_status()
+                .into_agent_status(self.harness.kind()),
+        )
     }
 
     fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
@@ -1526,7 +1615,7 @@ impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
         let target = active_session_target(
             self.harness.kind(),
             &session.info(),
-            session.current_state(),
+            session.current_status(),
         );
         *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
         Ok(Some(target))

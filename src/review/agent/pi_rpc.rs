@@ -20,9 +20,11 @@ use super::headless::{
     finalize_file_fork_on_detach, find_binary_on_path, resolve_work_dir, resolve_write_error,
     scan_jsonl_head_and_tail, scan_matching_subdirs, spawn_ndjson_reader, write_json_line,
     ActiveSessionInfo, DiscoveredSession, HeadlessHarness, HeadlessSession, PendingRequests,
-    PipedChild, StderrBuffer, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
+    PipedChild, SessionStatus, StderrBuffer, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
-use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, PromptMode, ReviewScope};
+use super::{
+    AgentError, AgentState, ForkStatus, HeadlessPermissions, KnownAgent, PromptMode, ReviewScope,
+};
 
 const HARNESS: &str = "pi";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -104,6 +106,7 @@ pub(super) type PiRpcHost = HeadlessHost<PiHarness>;
 
 struct PiSessionShared {
     state: AgentState,
+    error: Option<AgentError>,
     exited: bool,
     detaching: bool,
     settled_seq: u64,
@@ -113,6 +116,7 @@ impl PiSessionShared {
     fn new() -> Self {
         Self {
             state: AgentState::Idle,
+            error: None,
             exited: false,
             detaching: false,
             settled_seq: 0,
@@ -225,12 +229,20 @@ impl HeadlessSession for ActivePiSession {
         self.info.clone()
     }
 
-    fn current_state(&self) -> AgentState {
+    fn current_status(&self) -> SessionStatus {
         let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if shared.exited {
-            AgentState::Error
+            SessionStatus {
+                state: AgentState::Error,
+                error: shared.error.clone(),
+            }
         } else {
-            shared.state.clone()
+            SessionStatus {
+                state: shared.state.clone(),
+                error: (shared.state == AgentState::Error)
+                    .then(|| shared.error.clone())
+                    .flatten(),
+            }
         }
     }
 
@@ -265,6 +277,7 @@ impl HeadlessSession for ActivePiSession {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.exited && guard.settled_seq == seq_before {
                 guard.state = AgentState::Working;
+                guard.error = None;
             }
         }
         Ok(())
@@ -775,6 +788,7 @@ fn send_rpc_command(
         state_guard.exited = true;
         if !state_guard.detaching {
             state_guard.state = AgentState::Error;
+            state_guard.error = Some(AgentError::Fatal(err.clone()));
         }
         drop(state_guard);
         return resolve_write_error(pending, &req_id, &rx, err, || {
@@ -799,6 +813,7 @@ fn handle_stdout_eof(ctx: &ReaderContext) {
         guard.exited = true;
         if !guard.detaching {
             guard.state = AgentState::Error;
+            guard.error = Some(AgentError::Fatal(error_msg.clone()));
         }
     }
     let waiters = ctx
@@ -820,6 +835,7 @@ fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
             let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.exited {
                 guard.state = AgentState::Working;
+                guard.error = None;
             }
         }
         "agent_settled" => {
@@ -827,6 +843,7 @@ fn handle_stdout_record(ctx: &ReaderContext, record: &Value) {
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if !guard.exited {
                     guard.state = AgentState::Idle;
+                    guard.error = None;
                     guard.settled_seq = guard.settled_seq.wrapping_add(1);
                 }
             }

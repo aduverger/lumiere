@@ -814,7 +814,10 @@ struct FakeHeadlessHost {
     detached: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, String)>>,
     fail_attach: Mutex<Option<String>>,
+    fail_send: Mutex<Option<String>>,
     active_state: Mutex<AgentState>,
+    active_error: Mutex<Option<AgentError>>,
+    state_on_send: Mutex<Option<AgentState>>,
     events: Mutex<Vec<String>>,
     attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     detach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
@@ -830,7 +833,10 @@ impl FakeHeadlessHost {
             detached: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
             fail_attach: Mutex::new(None),
+            fail_send: Mutex::new(None),
             active_state: Mutex::new(AgentState::Idle),
+            active_error: Mutex::new(None),
+            state_on_send: Mutex::new(None),
             events: Mutex::new(Vec::new()),
             attach_gate: Mutex::new(None),
             detach_gate: Mutex::new(None),
@@ -866,16 +872,25 @@ impl headless::HeadlessSession for FakeHeadlessSession {
         self.info.clone()
     }
 
-    fn current_state(&self) -> AgentState {
-        self.host.active_state.lock().unwrap().clone()
+    fn current_status(&self) -> headless::SessionStatus {
+        let state = self.host.active_state.lock().unwrap().clone();
+        let error = self.host.active_error.lock().unwrap().clone();
+        headless::SessionStatus { state, error }
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
+        if let Some(error) = self.host.fail_send.lock().unwrap().take() {
+            return Err(error);
+        }
         self.host
             .sent
             .lock()
             .unwrap()
             .push((self.info.id.clone(), message.to_string()));
+        if let Some(next_state) = self.host.state_on_send.lock().unwrap().take() {
+            *self.host.active_state.lock().unwrap() = next_state;
+            *self.host.active_error.lock().unwrap() = None;
+        }
         Ok(())
     }
 
@@ -1149,6 +1164,104 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         Some("pi:s1".to_string()),
     );
     poll_link_until(&mut explicit, |l, _| l.attached_id() == Some("pi:s1-fork"));
+}
+
+#[test]
+fn test_agent_link_surfaces_async_error_notices_and_allows_recoverable_retries() {
+    let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
+    let pi = FakeHeadlessHost::new(
+        KnownAgent::Pi,
+        vec![make_discovered_session(
+            "s1",
+            "Refactor auth",
+            "/work",
+            None,
+        )],
+    );
+    let host: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            SharedHost(pi.clone()),
+        )]));
+
+    let mut link = AgentLink::connect(host, scope, PathBuf::from("/work"), Some("pi:s1".into()));
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:s1-fork"));
+
+    // 1. Recoverable async turn error surfaces notice on poll without blocking retries.
+    *pi.active_state.lock().unwrap() = AgentState::Error;
+    *pi.active_error.lock().unwrap() = Some(AgentError::Recoverable("rate limit\nhit".into()));
+    let err_update = poll_link_until(&mut link, |_, u| u.notice.is_some());
+    assert_eq!(
+        err_update.notice.as_deref(),
+        Some("pi error: rate limit hit")
+    );
+    assert!(err_update.error.is_none());
+    assert_eq!(link.label(), "pi error");
+
+    // Repeated refresh round-trip while unchanged does not re-emit the notice.
+    thread::sleep(HEADLESS_REFRESH_INTERVAL + Duration::from_millis(40));
+    let scheduled = link.poll();
+    assert!(scheduled.notice.is_none());
+    let settled_deadline = Instant::now() + Duration::from_secs(2);
+    while link.refreshes_in_flight > 0 && Instant::now() < settled_deadline {
+        let quiet = link.poll();
+        assert!(quiet.notice.is_none());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(link.refreshes_in_flight, 0);
+
+    // Stale pre-send Refresh response carrying the old error must not revert Working or
+    // clobber the send confirmation after a recoverable retry succeeds.
+    link.schedule_refresh();
+    thread::sleep(Duration::from_millis(30));
+    *pi.state_on_send.lock().unwrap() = Some(AgentState::Working);
+    link.send_comments("you: retry cleanly", false).unwrap();
+    assert_eq!(link.label(), "pi working");
+    let drain_deadline = Instant::now() + Duration::from_secs(2);
+    while link.refreshes_in_flight > 0 && Instant::now() < drain_deadline {
+        let u = link.poll();
+        assert!(
+            u.notice.is_none(),
+            "stale error notice leaked: {:?}",
+            u.notice
+        );
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(link.refreshes_in_flight, 0);
+    assert_eq!(link.label(), "pi working");
+
+    // Retrying again when the retried turn immediately fails with the same error re-notifies.
+    *pi.active_state.lock().unwrap() = AgentState::Error;
+    *pi.active_error.lock().unwrap() = Some(AgentError::Recoverable("rate limit\nhit".into()));
+    let repeat_update = poll_link_until(&mut link, |_, u| u.notice.is_some());
+    assert_eq!(
+        repeat_update.notice.as_deref(),
+        Some("pi error: rate limit hit")
+    );
+    link.send_comments("you: retry fails again", false).unwrap();
+    let second_repeat = poll_link_until(&mut link, |_, u| u.notice.is_some());
+    assert_eq!(
+        second_repeat.notice.as_deref(),
+        Some("pi error: rate limit hit")
+    );
+
+    // Synchronous headless send errors are collapsed to single-line footer format too.
+    *pi.fail_send.lock().unwrap() = Some("bad prompt\nextra line".into());
+    assert_eq!(
+        link.send_comments("you: bad", false).unwrap_err(),
+        "pi error: bad prompt extra line"
+    );
+
+    // 2. Fatal process crash surfaces the exit detail (without double prefix) and blocks sends.
+    *pi.active_error.lock().unwrap() = Some(AgentError::Fatal("pi exited: OOM\nstack line".into()));
+    let crash_update = poll_link_until(&mut link, |_, u| u.notice.is_some());
+    assert_eq!(
+        crash_update.notice.as_deref(),
+        Some("pi exited: OOM stack line")
+    );
+    assert_eq!(
+        link.send_comments("you: after crash", false).unwrap_err(),
+        "pi exited: OOM stack line"
+    );
 }
 
 #[test]
@@ -1737,16 +1850,34 @@ fn write_mock_pi_script(dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn wait_for_pi_state(host: &pi_rpc::PiRpcHost, id: &str, expected: AgentState) {
-    let want = Some(AgentStatus::known(KnownAgent::Pi, expected));
-    let deadline = Instant::now() + Duration::from_secs(2);
+fn wait_for_host_state(host: &dyn AgentHost, id: &str, expected: &AgentState) -> AgentStatus {
+    let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
-        if host.inspect_agent(id) == want {
-            return;
+        if let Some(status) = host.inspect_agent(id) {
+            if &status.state == expected {
+                return status;
+            }
         }
         thread::sleep(Duration::from_millis(10));
     }
-    assert_eq!(host.inspect_agent(id), want);
+    let actual = host.inspect_agent(id);
+    assert_eq!(actual.as_ref().map(|s| &s.state), Some(expected));
+    actual.unwrap()
+}
+
+#[cfg(unix)]
+fn assert_recoverable_error_and_retry(host: &dyn AgentHost, id: &str, expected_detail: &str) {
+    let err_status = wait_for_host_state(host, id, &AgentState::Error);
+    assert!(!err_status.is_fatal_error());
+    assert_eq!(err_status.error_detail(), Some(expected_detail));
+    host.send_message(id, "retry-after-fail").unwrap();
+    let recovered = wait_for_host_state(host, id, &AgentState::Idle);
+    assert!(recovered.error.is_none());
+}
+
+#[cfg(unix)]
+fn wait_for_pi_state(host: &pi_rpc::PiRpcHost, id: &str, expected: &AgentState) -> AgentStatus {
+    wait_for_host_state(host, id, expected)
 }
 
 #[cfg(unix)]
@@ -1793,11 +1924,11 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
 
     // 2. Prompt 1 triggers agent_start + extension_ui_request -> auto-cancelled without deadlock.
     host.send_message("fork-1", "trigger-ui").unwrap();
-    wait_for_pi_state(&host, "fork-1", AgentState::Working);
+    wait_for_pi_state(&host, "fork-1", &AgentState::Working);
 
     // 3. Prompt 2 while Working sends streamingBehavior=followUp and settles back to Idle.
     host.send_message("fork-1", "settle-now").unwrap();
-    wait_for_pi_state(&host, "fork-1", AgentState::Idle);
+    wait_for_pi_state(&host, "fork-1", &AgentState::Idle);
 
     // 4. Detach cleanly, then re-attach parent-1 -> resumes fork-1 via `--session` (no new fork).
     host.detach_agent("fork-1");
@@ -1805,9 +1936,13 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
     let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "fork-1");
 
-    // 5. Unexpected child exit surfaces AgentState::Error and stderr tail on subsequent send.
+    // 5. Unexpected child exit surfaces fatal AgentState::Error + stderr detail.
     host.send_message("fork-1", "crash-now").unwrap();
-    wait_for_pi_state(&host, "fork-1", AgentState::Error);
+    let crash_status = wait_for_pi_state(&host, "fork-1", &AgentState::Error);
+    assert!(crash_status.is_fatal_error());
+    assert!(crash_status
+        .error_detail()
+        .is_some_and(|detail| detail.contains("provider fatal error")));
     let crash_err = host.send_message("fork-1", "after-crash").unwrap_err();
     assert!(crash_err.contains("provider fatal error"));
 
@@ -2350,16 +2485,8 @@ fn write_mock_agy_wrapper(dir: &Path, state_file: &Path, log_file: &Path) -> Pat
 }
 
 #[cfg(unix)]
-fn wait_for_agy_state(host: &agy_acp::AgyAcpHost, id: &str, expected: AgentState) {
-    let want = Some(AgentStatus::known(KnownAgent::Agy, expected));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if host.inspect_agent(id) == want {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(host.inspect_agent(id), want);
+fn wait_for_agy_state(host: &agy_acp::AgyAcpHost, id: &str, expected: &AgentState) -> AgentStatus {
+    wait_for_host_state(host, id, expected)
 }
 
 #[cfg(unix)]
@@ -2422,7 +2549,7 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
 
     // 3. Message 1 holds Working; message 2 queues client-side; detach sends session/cancel.
     host.send_message("agy-fork-1", "hold-turn").unwrap();
-    wait_for_agy_state(&host, "agy-fork-1", AgentState::Working);
+    wait_for_agy_state(&host, "agy-fork-1", &AgentState::Working);
     host.send_message("agy-fork-1", "queued-followup").unwrap();
     host.detach_agent("agy-fork-1");
     assert_eq!(host.inspect_agent("agy-fork-1"), None);
@@ -2431,16 +2558,22 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
     let resumed = host.attach_agent("parent-1", &scope).unwrap().unwrap();
     assert_eq!(resumed.id, "agy-fork-1");
     host.send_message("agy-fork-1", "auto-perm-check").unwrap();
-    wait_for_agy_state(&host, "agy-fork-1", AgentState::Idle);
+    wait_for_agy_state(&host, "agy-fork-1", &AgentState::Idle);
 
-    // 5. RPC error transitions to AgentState::Error; attaching "new" resets cleanly on warm proc.
+    // 5. RPC error surfaces recoverable error detail and allows retry without re-attaching;
+    // attaching "new" resets cleanly on the warm process.
     host.send_message("agy-fork-1", "error-turn").unwrap();
-    wait_for_agy_state(&host, "agy-fork-1", AgentState::Error);
+    assert_recoverable_error_and_retry(&host, "agy-fork-1", "quota exceeded");
     let created = host.attach_agent("new", &scope).unwrap().unwrap();
     assert_eq!(created.id, "agy-new-1");
     host.detach_agent("agy-new-1");
 
-    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert_agy_auto_log(&log_file, &state_dir);
+}
+
+#[cfg(unix)]
+fn assert_agy_auto_log(log_file: &Path, state_dir: &Path) {
+    let log_text = std::fs::read_to_string(log_file).unwrap();
     let spawn_count = log_text
         .lines()
         .filter(|line| line.contains("\"args\":"))
@@ -2449,16 +2582,20 @@ fn test_agy_acp_host_discovery_fork_reuse_followup_and_cancel() {
         spawn_count, 1,
         "expected single warm agy acp reuse:\n{log_text}"
     );
-    assert!(log_text.contains("\"method\": \"session/fork\""));
-    assert!(log_text.contains("\"method\": \"session/resume\""));
-    assert!(log_text.contains("\"method\": \"session/cancel\""));
-    assert!(log_text.contains("\"method\": \"session/new\""));
-    assert!(log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"auto\""));
-    assert!(log_text.contains("--sandbox"));
-    assert!(log_text.contains("--add-dir"));
+    for needle in [
+        "\"method\": \"session/fork\"",
+        "\"method\": \"session/resume\"",
+        "\"method\": \"session/cancel\"",
+        "\"method\": \"session/new\"",
+        "\"method\": \"session/set_mode\", \"modeId\": \"auto\"",
+        "--sandbox",
+        "--add-dir",
+        "\"lumiere_bin\": \"",
+    ] {
+        assert!(log_text.contains(needle), "missing {needle}:\n{log_text}");
+    }
     assert!(log_text.contains(&state_dir.display().to_string()));
     assert!(!log_text.contains("--dangerously-skip-permissions"));
-    assert!(log_text.contains("\"lumiere_bin\": \""));
 
     let auto_perm_line = log_text
         .lines()
@@ -2509,11 +2646,12 @@ fn test_agy_acp_host_readonly_permissions_followup_and_startup_crash() {
     host.send_message(&attached.id, "perm-check").unwrap();
     host.send_message(&attached.id, "queued-after-perm")
         .unwrap();
-    wait_for_agy_state(&host, &attached.id, AgentState::Idle);
+    wait_for_agy_state(&host, &attached.id, &AgentState::Idle);
 
     // Mid-session crash transitions to Error and transparently respawns on next list/attach.
     host.send_message(&attached.id, "crash-process").unwrap();
-    wait_for_agy_state(&host, &attached.id, AgentState::Error);
+    let crash_status = wait_for_agy_state(&host, &attached.id, &AgentState::Error);
+    assert!(crash_status.is_fatal_error());
     host.detach_agent(&attached.id);
     assert!(host.list_agents(&scope).iter().any(|t| t.id == "parent-ro"));
 
@@ -2902,7 +3040,12 @@ def run_turn(thread_id, turn_id, text, hold_ev=None):
         sys.stderr.flush()
         os._exit(1)
     if "fail-turn" in text:
-        emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "failed"}}})
+        emit({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {"id": turn_id, "status": "failed", "error": {"message": "model overloaded"}}}})
+        emit({"method": "thread/status/changed", "params": {"threadId": thread_id, "status": {"type": "systemError"}}})
+        return
+    if "system-error-mid-turn" in text:
+        emit({"method": "error", "params": {"threadId": thread_id, "willRetry": False, "error": {"message": "context limit"}}})
+        emit({"method": "thread/status/changed", "params": {"threadId": thread_id, "status": {"type": "systemError"}}})
         return
     if "perm-check" in text:
         r_cmd_ok = server_call("item/commandExecution/requestApproval", {
@@ -3080,17 +3223,9 @@ fn write_mock_codex_script(dir: &Path) -> PathBuf {
 fn wait_for_codex_state(
     host: &codex_app_server::CodexAppServerHost,
     id: &str,
-    expected: AgentState,
-) {
-    let want = Some(AgentStatus::known(KnownAgent::Codex, expected));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if host.inspect_agent(id) == want {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(host.inspect_agent(id), want);
+    expected: &AgentState,
+) -> AgentStatus {
+    wait_for_host_state(host, id, expected)
 }
 
 #[cfg(unix)]
@@ -3134,11 +3269,11 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
     host.send_message("codex-fork-1", "hold-release first")
         .unwrap();
     host.send_message("codex-fork-1", "queued second").unwrap();
-    wait_for_codex_state(&host, "codex-fork-1", AgentState::Idle);
+    wait_for_codex_state(&host, "codex-fork-1", &AgentState::Idle);
 
     // 3. Interrupt active turn cleanly on detach, then re-attach parent-codex-1 -> resumes codex-fork-1.
     host.send_message("codex-fork-1", "wait-interrupt").unwrap();
-    wait_for_codex_state(&host, "codex-fork-1", AgentState::Working);
+    wait_for_codex_state(&host, "codex-fork-1", &AgentState::Working);
     host.detach_agent("codex-fork-1");
     assert_eq!(host.inspect_agent("codex-fork-1"), None);
 
@@ -3148,11 +3283,20 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
         .unwrap();
     assert_eq!(resumed.id, "codex-fork-1");
 
-    // 4. Failed turn transitions to Error; unexpected exit surfaces stderr tail.
+    // 4. Failed turn + trailing systemError preserves specific error detail and allows retry;
+    //    mid-turn systemError clears in_flight so retry still dispatches turn/start; exit is fatal.
     host.send_message("codex-fork-1", "fail-turn").unwrap();
-    wait_for_codex_state(&host, "codex-fork-1", AgentState::Error);
+    assert_recoverable_error_and_retry(&host, "codex-fork-1", "model overloaded");
+    host.send_message("codex-fork-1", "system-error-mid-turn")
+        .unwrap();
+    assert_recoverable_error_and_retry(&host, "codex-fork-1", "context limit");
+
     host.send_message("codex-fork-1", "crash-now").unwrap();
-    wait_for_codex_state(&host, "codex-fork-1", AgentState::Error);
+    let crash_status = wait_for_codex_state(&host, "codex-fork-1", &AgentState::Error);
+    assert!(crash_status.is_fatal_error());
+    assert!(crash_status
+        .error_detail()
+        .is_some_and(|detail| detail.contains("codex backend disconnected")));
     let err = host
         .send_message("codex-fork-1", "after-crash")
         .unwrap_err();
@@ -3214,7 +3358,7 @@ fn test_codex_app_server_readonly_approvals_and_startup_crash() {
         .unwrap()
         .unwrap();
     host.send_message(&attached.id, "perm-check").unwrap();
-    wait_for_codex_state(&host, &attached.id, AgentState::Idle);
+    wait_for_codex_state(&host, &attached.id, &AgentState::Idle);
     host.detach_agent(&attached.id);
 
     let log_text = std::fs::read_to_string(codex_home.join("codex-log.jsonl")).unwrap();
@@ -3544,11 +3688,11 @@ fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe(
 
     // 2. External TUI turn puts Lumiere into Working; sending a comment queues until TUI turn ends,
     //    then dispatches turn/start with merged writableRoots preserving networkAccess=true.
-    wait_for_codex_state(&host, "parent-shared-1", AgentState::Working);
+    wait_for_codex_state(&host, "parent-shared-1", &AgentState::Working);
     host.send_message("parent-shared-1", "review comment")
         .unwrap();
     daemon.complete_tui_tx.send(()).unwrap();
-    wait_for_codex_state(&host, "parent-shared-1", AgentState::Idle);
+    wait_for_codex_state(&host, "parent-shared-1", &AgentState::Idle);
 
     // 3. Detach sends thread/unsubscribe (and never turn/interrupt for TUI turns).
     host.detach_agent("parent-shared-1");
@@ -3981,16 +4125,12 @@ fn write_mock_claude_script(dir: &Path) -> PathBuf {
 }
 
 #[cfg(unix)]
-fn wait_for_claude_state(host: &claude_stream::ClaudeStreamHost, id: &str, expected: AgentState) {
-    let want = Some(AgentStatus::known(KnownAgent::Claude, expected));
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline {
-        if host.inspect_agent(id) == want {
-            return;
-        }
-        thread::sleep(Duration::from_millis(10));
-    }
-    assert_eq!(host.inspect_agent(id), want);
+fn wait_for_claude_state(
+    host: &claude_stream::ClaudeStreamHost,
+    id: &str,
+    expected: &AgentState,
+) -> AgentStatus {
+    wait_for_host_state(host, id, expected)
 }
 
 #[cfg(unix)]
@@ -4035,27 +4175,33 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
     // 2. Prompt 1 holds briefly; prompt 2 queues FIFO and runs after turn 1 finishes.
     host.send_message(&fork_id, "hold-release first").unwrap();
     host.send_message(&fork_id, "queued second").unwrap();
-    wait_for_claude_state(&host, &fork_id, AgentState::Idle);
+    wait_for_claude_state(&host, &fork_id, &AgentState::Idle);
 
     // 3. Auto mode allows lumiere thread replies if escalated, but denies classifier-escalated actions and interactive prompts.
     host.send_message(&fork_id, "auto-perm-check").unwrap();
-    wait_for_claude_state(&host, &fork_id, AgentState::Idle);
+    wait_for_claude_state(&host, &fork_id, &AgentState::Idle);
 
     // 4. Active turn interrupts cleanly on detach; re-attaching parent resumes the same fork.
     host.send_message(&fork_id, "wait-interrupt").unwrap();
-    wait_for_claude_state(&host, &fork_id, AgentState::Working);
+    wait_for_claude_state(&host, &fork_id, &AgentState::Working);
     host.detach_agent(&fork_id);
     assert_eq!(host.inspect_agent(&fork_id), None);
 
     let resumed = host.attach_agent(parent_id, &scope).unwrap().unwrap();
     assert_eq!(resumed.id, fork_id);
 
-    // 5. Failed turn clears queued follow-ups and transitions to Error; unexpected exit surfaces stderr tail.
+    // 5. Failed turn clears queued follow-ups and surfaces recoverable error detail; retry
+    // succeeds without re-attaching; unexpected exit is fatal with stderr tail.
     host.send_message(&fork_id, "fail-turn").unwrap();
     host.send_message(&fork_id, "dropped-after-fail").unwrap();
-    wait_for_claude_state(&host, &fork_id, AgentState::Error);
+    assert_recoverable_error_and_retry(&host, &fork_id, "rate limit hit");
+
     host.send_message(&fork_id, "crash-now").unwrap();
-    wait_for_claude_state(&host, &fork_id, AgentState::Error);
+    let crash_status = wait_for_claude_state(&host, &fork_id, &AgentState::Error);
+    assert!(crash_status.is_fatal_error());
+    assert!(crash_status
+        .error_detail()
+        .is_some_and(|detail| detail.contains("claude api disconnected")));
     let err = host.send_message(&fork_id, "after-crash").unwrap_err();
     assert!(err.contains("claude api disconnected"));
 
@@ -4066,17 +4212,26 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
     let ledger_text = std::fs::read_to_string(state_dir.join("headless-forks.json")).unwrap();
     assert!(!ledger_text.contains(&created_id));
 
-    let log_text = std::fs::read_to_string(claude_cfg.join("claude-log.jsonl")).unwrap();
-    assert!(log_text.contains("\"--fork-session\""));
-    assert!(log_text.contains("\"--permission-mode\", \"auto\""));
+    assert_claude_auto_log(&claude_cfg.join("claude-log.jsonl"), &extra_repo);
+}
+
+#[cfg(unix)]
+fn assert_claude_auto_log(log_file: &Path, extra_repo: &Path) {
+    let log_text = std::fs::read_to_string(log_file).unwrap();
+    for needle in [
+        "\"--fork-session\"",
+        "\"--permission-mode\", \"auto\"",
+        "\"--permission-prompt-tool\", \"stdio\"",
+        "\"--add-dir\"",
+        "\"control\": \"interrupt\"",
+        "queued second",
+        "\"lumiere_bin\": \"",
+    ] {
+        assert!(log_text.contains(needle), "missing {needle}:\n{log_text}");
+    }
     assert!(!log_text.contains("bypassPermissions"));
-    assert!(log_text.contains("\"--permission-prompt-tool\", \"stdio\""));
-    assert!(log_text.contains("\"--add-dir\""));
     assert!(log_text.contains(&extra_repo.display().to_string()));
-    assert!(log_text.contains("\"control\": \"interrupt\""));
-    assert!(log_text.contains("queued second"));
     assert!(!log_text.contains("dropped-after-fail"));
-    assert!(log_text.contains("\"lumiere_bin\": \""));
 
     let auto_perm_line = log_text
         .lines()
@@ -4120,7 +4275,7 @@ fn test_claude_stream_readonly_permissions_and_startup_crash() {
 
     let attached = host.attach_agent(parent_id, &scope).unwrap().unwrap();
     host.send_message(&attached.id, "perm-check").unwrap();
-    wait_for_claude_state(&host, &attached.id, AgentState::Idle);
+    wait_for_claude_state(&host, &attached.id, &AgentState::Idle);
     host.detach_agent(&attached.id);
 
     let log_text = std::fs::read_to_string(claude_cfg.join("claude-log.jsonl")).unwrap();
