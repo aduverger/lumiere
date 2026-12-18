@@ -3587,3 +3587,605 @@ fn test_codex_shared_daemon_direct_resume_multiclient_isolation_and_unsubscribe(
         .any(|r| r.as_str() == Some(canonical_state.as_str())));
     assert!(turn_start["params"].get("approvalPolicy").is_none());
 }
+
+fn write_claude_session(
+    projects_root: &Path,
+    cwd: &Path,
+    id: &str,
+    extra_lines: &[&str],
+) -> PathBuf {
+    let encoded = claude_stream::encode_claude_cwd(cwd);
+    let dir = projects_root.join(encoded);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("{id}.jsonl"));
+    let mut body = String::new();
+    for line in extra_lines {
+        body.push_str(line);
+        body.push('\n');
+    }
+    std::fs::write(&path, body).unwrap();
+    path
+}
+
+fn claude_user_line(cwd: &Path, content: &Value, is_sidechain: bool) -> String {
+    serde_json::json!({
+        "type": "user",
+        "isSidechain": is_sidechain,
+        "cwd": cwd.display().to_string(),
+        "message": { "role": "user", "content": content },
+    })
+    .to_string()
+}
+
+fn seed_claude_discovery_fixture(tmp: &Path) -> (PathBuf, PathBuf, PathBuf, PathBuf) {
+    let ws = tmp.join("workspace");
+    let repo = ws.join("my_repo.v2");
+    let sub = repo.join("crates/app");
+    let other = ws.join("other");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::create_dir_all(&other).unwrap();
+
+    let claude_cfg = tmp.join("claude-cfg");
+    let projects = claude_cfg.join("projects");
+
+    let parent_lines = [
+        claude_user_line(
+            &repo,
+            &Value::String("<local-command-caveat>ignored</local-command-caveat>".into()),
+            false,
+        ),
+        claude_user_line(
+            &repo,
+            &serde_json::json!([{"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]),
+            false,
+        ),
+        claude_user_line(
+            &repo,
+            &Value::String("Refactor  Claude\nstreaming".into()),
+            false,
+        ),
+    ];
+    let parent_refs: Vec<&str> = parent_lines.iter().map(String::as_str).collect();
+    let parent_path = write_claude_session(
+        &projects,
+        &repo,
+        "11111111-1111-4111-8111-111111111111",
+        &parent_refs,
+    );
+    let fork_line = claude_user_line(&repo, &Value::String("Forked review".into()), false);
+    let fork_path = write_claude_session(
+        &projects,
+        &repo,
+        "22222222-2222-4222-8222-222222222222",
+        &[&fork_line],
+    );
+    let subagent_line = claude_user_line(&repo, &Value::String("Subagent prompt".into()), false);
+    write_claude_session(&projects, &repo, "agent-subagent-1", &[&subagent_line]);
+    let sidechain_line = claude_user_line(&repo, &Value::String("Sidechain only".into()), true);
+    write_claude_session(
+        &projects,
+        &repo,
+        "33333333-3333-4333-8333-333333333333",
+        &[&sidechain_line],
+    );
+    let sub_line = claude_user_line(&sub, &Value::String("Initial prompt".into()), false);
+    write_claude_session(
+        &projects,
+        &sub,
+        "44444444-4444-4444-8444-444444444444",
+        &[
+            &sub_line,
+            r#"{"type":"custom-title","customTitle":"Custom  tail\ntitle","sessionId":"44444444-4444-4444-8444-444444444444"}"#,
+        ],
+    );
+    let ws_line = claude_user_line(&ws, &Value::String("Workspace question".into()), false);
+    write_claude_session(
+        &projects,
+        &ws,
+        "55555555-5555-4555-8555-555555555555",
+        &[&ws_line],
+    );
+    let other_line = claude_user_line(&other, &Value::String("Other repo".into()), false);
+    write_claude_session(
+        &projects,
+        &other,
+        "66666666-6666-4666-8666-666666666666",
+        &[&other_line],
+    );
+    let idx_sc_line = claude_user_line(&sub, &Value::String("Indexed sidechain".into()), false);
+    write_claude_session(
+        &projects,
+        &sub,
+        "77777777-7777-4777-8777-777777777777",
+        &[&idx_sc_line],
+    );
+    write_claude_sub_index(&projects, &sub);
+
+    let state_dir = tmp.join("state");
+    fork_ledger::ForkLedger::in_state_dir(state_dir.clone())
+        .upsert_record(fork_ledger::ForkRecord {
+            harness: "claude".to_string(),
+            parent_id: Some("11111111-1111-4111-8111-111111111111".to_string()),
+            parent_snapshot: fork_ledger::SessionSnapshot::from_path(&parent_path),
+            fork_id: "22222222-2222-4222-8222-222222222222".to_string(),
+            fork_path: Some(fork_path.clone()),
+            fork_snapshot: fork_ledger::SessionSnapshot::from_path(&fork_path),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    (repo, claude_cfg, state_dir, fork_path)
+}
+
+fn write_claude_sub_index(projects_root: &Path, sub: &Path) {
+    let sub_index = projects_root
+        .join(claude_stream::encode_claude_cwd(sub))
+        .join("sessions-index.json");
+    std::fs::write(
+        &sub_index,
+        serde_json::json!({
+            "version": 1,
+            "entries": [
+                {
+                    "sessionId": "44444444-4444-4444-8444-444444444444",
+                    "customTitle": "Stale index title",
+                    "projectPath": sub.display().to_string(),
+                    "isSidechain": false
+                },
+                {
+                    "sessionId": "77777777-7777-4777-8777-777777777777",
+                    "summary": "Hidden",
+                    "projectPath": sub.display().to_string(),
+                    "isSidechain": true
+                }
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+}
+
+#[test]
+fn test_claude_session_discovery_index_titles_sidechain_filter_and_folding() {
+    assert_eq!(
+        claude_stream::encode_claude_cwd(Path::new("/tmp/my_proj.v2 with space")),
+        "-tmp-my-proj-v2-with-space"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let (repo, claude_cfg, state_dir, fork_path) = seed_claude_discovery_fixture(tmp.path());
+
+    let host = claude_stream::ClaudeStreamHost::with_test_paths(
+        PathBuf::from("/nonexistent/claude"),
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(claude_cfg),
+    );
+    let scope = ReviewScope::for_single_repo(repo.clone(), None, None);
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+
+    assert_eq!(ids[0], "new");
+    assert!(listed[0].session_info().unwrap().is_new);
+    assert!(!ids.contains(&"22222222-2222-4222-8222-222222222222"));
+    assert!(!ids.contains(&"agent-subagent-1"));
+    assert!(!ids.contains(&"33333333-3333-4333-8333-333333333333"));
+    assert!(!ids.contains(&"66666666-6666-4666-8666-666666666666"));
+    assert!(!ids.contains(&"77777777-7777-4777-8777-777777777777"));
+    assert_eq!(ids.len(), 4);
+    assert_eq!(*ids.last().unwrap(), "55555555-5555-4555-8555-555555555555");
+
+    let parent_info = listed
+        .iter()
+        .find(|t| t.id == "11111111-1111-4111-8111-111111111111")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(parent_info.summary, "Refactor Claude streaming");
+    assert_eq!(parent_info.fork_status, ForkStatus::ResumableFork);
+
+    let titled_info = listed
+        .iter()
+        .find(|t| t.id == "44444444-4444-4444-8444-444444444444")
+        .unwrap()
+        .session_info()
+        .unwrap();
+    assert_eq!(titled_info.summary, "Custom tail title");
+
+    assert_eq!(
+        host.find_agent("44444444").map(|t| t.id),
+        Some("44444444-4444-4444-8444-444444444444".to_string())
+    );
+    assert_eq!(
+        host.find_agent("new").map(|t| t.id),
+        Some("new".to_string())
+    );
+
+    // External modification to the fork file un-folds it and clears ResumableFork on parent.
+    let edited_line = claude_user_line(&repo, &Value::String("Edited externally".into()), false);
+    std::fs::write(&fork_path, format!("{edited_line}\n")).unwrap();
+    let after_edit = host.list_agents(&scope);
+    assert!(after_edit
+        .iter()
+        .any(|t| t.id == "22222222-2222-4222-8222-222222222222"));
+    assert_eq!(
+        after_edit
+            .iter()
+            .find(|t| t.id == "11111111-1111-4111-8111-111111111111")
+            .unwrap()
+            .session_info()
+            .unwrap()
+            .fork_status,
+        ForkStatus::None
+    );
+}
+
+#[cfg(unix)]
+const MOCK_CLAUDE_SCRIPT: &str = r#"#!/usr/bin/env python3
+import json, os, sys, threading
+
+cfg = os.environ["CLAUDE_CONFIG_DIR"]
+log_file = os.path.join(cfg, "claude-log.jsonl")
+cwd = os.getcwd()
+encoded = "".join(c if c.isalnum() else "-" for c in cwd)
+proj_dir = os.path.join(cfg, "projects", encoded)
+
+args = sys.argv[1:]
+session_id = None
+resume_id = None
+fork_session = "--fork-session" in args
+for i, arg in enumerate(args):
+    if arg == "--session-id" and i + 1 < len(args):
+        session_id = args[i + 1]
+    elif arg == "--resume" and i + 1 < len(args):
+        resume_id = args[i + 1]
+
+active_sid = session_id or resume_id or "00000000-0000-4000-8000-000000000001"
+
+def log_event(obj):
+    os.makedirs(cfg, exist_ok=True)
+    with open(log_file, "a") as f:
+        f.write(json.dumps(obj) + "\n")
+
+log_event({"args": args, "lumiere_bin": os.environ.get("LUMIERE_BIN"), "cwd": cwd})
+
+out_lock = threading.Lock()
+def emit(obj):
+    with out_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+pending_ctrl = {}
+ctrl_seq = [100]
+active_hold = [None]
+sent_init = [False]
+
+def send_ctrl_req(req):
+    ctrl_seq[0] += 1
+    rid = f"srv-{ctrl_seq[0]}"
+    ev = threading.Event()
+    holder = {}
+    pending_ctrl[rid] = (ev, holder)
+    emit({"type": "control_request", "request_id": rid, "request": req})
+    ev.wait(timeout=5)
+    return holder.get("response")
+
+def persist_turn(text):
+    os.makedirs(proj_dir, exist_ok=True)
+    fpath = os.path.join(proj_dir, f"{active_sid}.jsonl")
+    with open(fpath, "a") as f:
+        f.write(json.dumps({
+            "type": "user",
+            "isSidechain": False,
+            "cwd": cwd,
+            "sessionId": active_sid,
+            "message": {"role": "user", "content": text},
+        }) + "\n")
+
+def run_turn(text):
+    log_event({"turn": {"session_id": active_sid, "text": text}})
+    if not sent_init[0]:
+        sent_init[0] = True
+        emit({"type": "system", "subtype": "init", "session_id": active_sid, "cwd": cwd})
+    emit({"type": "assistant", "session_id": active_sid, "message": {"role": "assistant", "content": []}})
+    if "crash-now" in text:
+        sys.stderr.write("claude api disconnected\n")
+        sys.stderr.flush()
+        os._exit(1)
+    if "fail-turn" in text:
+        threading.Event().wait(timeout=0.15)
+        persist_turn(text)
+        emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": active_sid, "errors": ["rate limit hit"]})
+        return
+    if "perm-check" in text:
+        results = {
+            "read": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Read", "input": {"file_path": "/repo/src/lib.rs"}}),
+            "grep": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Grep", "input": {"pattern": "foo"}}),
+            "glob": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Glob", "input": {"pattern": "**/*.rs"}}),
+            "bash_reply": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread reply t1 --repo '/repo' --author claude --body 'ok'"}}),
+            "bash_show": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread show t1 --repo '/repo'"}}),
+            "bash_semi": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread reply t1 --body 'ok'; rm -rf /"}}),
+            "bash_and": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread reply t1 --body 'ok' && id"}}),
+            "bash_git": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "git status"}}),
+            "edit": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/repo/a.rs"}}),
+            "ask_user": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": []}}),
+            "unknown_ctrl": send_ctrl_req({"subtype": "future_callback"}),
+        }
+        log_event({"perm_results": results})
+    if "auto-perm-check" in text:
+        results = {
+            "lumiere_reply": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "lumiere thread reply t1 --repo '/repo' --author claude --body 'ok'"}}),
+            "escalated_bash": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "rm -rf /tmp/unrelated"}}),
+            "escalated_edit": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "Edit", "input": {"file_path": "/etc/hosts"}}),
+            "ask_user": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "AskUserQuestion", "input": {"questions": []}}),
+            "exit_plan": send_ctrl_req({"subtype": "can_use_tool", "tool_name": "ExitPlanMode", "input": {}}),
+        }
+        log_event({"auto_perm_results": results})
+    if "wait-interrupt" in text:
+        ev = threading.Event()
+        active_hold[0] = ev
+        interrupted = ev.wait(timeout=5)
+        persist_turn(text)
+        emit({"type": "result", "subtype": "error_during_execution" if interrupted else "success", "is_error": interrupted, "session_id": active_sid})
+        return
+    if "hold-release" in text:
+        threading.Event().wait(timeout=0.15)
+    persist_turn(text)
+    emit({"type": "result", "subtype": "success", "is_error": False, "session_id": active_sid})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mtype = msg.get("type")
+    if mtype == "control_response":
+        resp = msg.get("response") or {}
+        rid = resp.get("request_id")
+        entry = pending_ctrl.pop(rid, None)
+        if entry:
+            ev, holder = entry
+            holder["response"] = resp
+            ev.set()
+    elif mtype == "control_request":
+        rid = msg.get("request_id")
+        sub = (msg.get("request") or {}).get("subtype")
+        if sub == "initialize":
+            emit({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {"pid": os.getpid()}}})
+        elif sub == "interrupt":
+            log_event({"control": "interrupt"})
+            ev = active_hold[0]
+            if ev is not None:
+                ev.set()
+            emit({"type": "control_response", "response": {"subtype": "success", "request_id": rid, "response": {}}})
+    elif mtype == "user":
+        content = (msg.get("message") or {}).get("content", "")
+        threading.Thread(target=run_turn, args=(content,), daemon=True).start()
+"#;
+
+#[cfg(unix)]
+fn write_mock_claude_script(dir: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let script = dir.join("mock-claude");
+    std::fs::write(&script, MOCK_CLAUDE_SCRIPT).unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    script
+}
+
+#[cfg(unix)]
+fn wait_for_claude_state(host: &claude_stream::ClaudeStreamHost, id: &str, expected: AgentState) {
+    let want = Some(AgentStatus::known(KnownAgent::Claude, expected));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while Instant::now() < deadline {
+        if host.inspect_agent(id) == want {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(host.inspect_agent(id), want);
+}
+
+#[cfg(unix)]
+#[test]
+fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let extra_repo = tmp.path().join("extra-repo");
+    let claude_cfg = tmp.path().join("claude-cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(&extra_repo).unwrap();
+    let parent_id = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    write_claude_session(
+        &claude_cfg.join("projects"),
+        &repo,
+        parent_id,
+        &[&format!(
+            "{{\"type\":\"user\",\"isSidechain\":false,\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"Audit auth\"}}}}",
+            repo.display()
+        )],
+    );
+
+    let mock_claude = write_mock_claude_script(tmp.path());
+    let scope = ReviewScope::for_workspace(vec![repo.clone(), extra_repo.clone()], None);
+    let host = claude_stream::ClaudeStreamHost::with_test_paths(
+        mock_claude,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(claude_cfg.clone()),
+    );
+
+    // 1. First attach forks parent into a new UUID and passes Auto + --add-dir flags.
+    let first = host.attach_agent(parent_id, &scope).unwrap().unwrap();
+    assert_ne!(first.id, parent_id);
+    assert_eq!(
+        first.session_info().unwrap().parent_id.as_deref(),
+        Some(parent_id)
+    );
+    let fork_id = first.id.clone();
+
+    // 2. Prompt 1 holds briefly; prompt 2 queues FIFO and runs after turn 1 finishes.
+    host.send_message(&fork_id, "hold-release first").unwrap();
+    host.send_message(&fork_id, "queued second").unwrap();
+    wait_for_claude_state(&host, &fork_id, AgentState::Idle);
+
+    // 3. Auto mode allows lumiere thread replies if escalated, but denies classifier-escalated actions and interactive prompts.
+    host.send_message(&fork_id, "auto-perm-check").unwrap();
+    wait_for_claude_state(&host, &fork_id, AgentState::Idle);
+
+    // 4. Active turn interrupts cleanly on detach; re-attaching parent resumes the same fork.
+    host.send_message(&fork_id, "wait-interrupt").unwrap();
+    wait_for_claude_state(&host, &fork_id, AgentState::Working);
+    host.detach_agent(&fork_id);
+    assert_eq!(host.inspect_agent(&fork_id), None);
+
+    let resumed = host.attach_agent(parent_id, &scope).unwrap().unwrap();
+    assert_eq!(resumed.id, fork_id);
+
+    // 5. Failed turn clears queued follow-ups and transitions to Error; unexpected exit surfaces stderr tail.
+    host.send_message(&fork_id, "fail-turn").unwrap();
+    host.send_message(&fork_id, "dropped-after-fail").unwrap();
+    wait_for_claude_state(&host, &fork_id, AgentState::Error);
+    host.send_message(&fork_id, "crash-now").unwrap();
+    wait_for_claude_state(&host, &fork_id, AgentState::Error);
+    let err = host.send_message(&fork_id, "after-crash").unwrap_err();
+    assert!(err.contains("claude api disconnected"));
+
+    // 6. "+ New claude session" detached without messages drops its unused ledger entry.
+    let created = host.attach_agent("new", &scope).unwrap().unwrap();
+    let created_id = created.id.clone();
+    host.detach_agent(&created_id);
+    let ledger_text = std::fs::read_to_string(state_dir.join("headless-forks.json")).unwrap();
+    assert!(!ledger_text.contains(&created_id));
+
+    let log_text = std::fs::read_to_string(claude_cfg.join("claude-log.jsonl")).unwrap();
+    assert!(log_text.contains("\"--fork-session\""));
+    assert!(log_text.contains("\"--permission-mode\", \"auto\""));
+    assert!(!log_text.contains("bypassPermissions"));
+    assert!(log_text.contains("\"--permission-prompt-tool\", \"stdio\""));
+    assert!(log_text.contains("\"--add-dir\""));
+    assert!(log_text.contains(&extra_repo.display().to_string()));
+    assert!(log_text.contains("\"control\": \"interrupt\""));
+    assert!(log_text.contains("queued second"));
+    assert!(!log_text.contains("dropped-after-fail"));
+    assert!(log_text.contains("\"lumiere_bin\": \""));
+
+    let auto_perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"auto_perm_results\""))
+        .expect("auto_perm_results logged");
+    let auto_perms = &serde_json::from_str::<Value>(auto_perm_line).unwrap()["auto_perm_results"];
+    assert_eq!(auto_perms["lumiere_reply"]["response"]["behavior"], "allow");
+    assert_eq!(auto_perms["escalated_bash"]["response"]["behavior"], "deny");
+    assert_eq!(auto_perms["escalated_edit"]["response"]["behavior"], "deny");
+    assert_eq!(auto_perms["ask_user"]["response"]["behavior"], "deny");
+    assert_eq!(auto_perms["exit_plan"]["response"]["behavior"], "deny");
+}
+
+#[cfg(unix)]
+#[test]
+fn test_claude_stream_readonly_permissions_and_startup_crash() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    let claude_cfg = tmp.path().join("claude-cfg");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo).unwrap();
+    let parent_id = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
+    write_claude_session(
+        &claude_cfg.join("projects"),
+        &repo,
+        parent_id,
+        &[&format!(
+            "{{\"type\":\"user\",\"isSidechain\":false,\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"RO check\"}}}}",
+            repo.display()
+        )],
+    );
+
+    let mock_claude = write_mock_claude_script(tmp.path());
+    let scope = ReviewScope::direct(vec![repo]);
+    let host = claude_stream::ClaudeStreamHost::with_test_paths(
+        mock_claude,
+        HeadlessPermissions::ReadOnly,
+        state_dir.clone(),
+        Some(claude_cfg.clone()),
+    );
+
+    let attached = host.attach_agent(parent_id, &scope).unwrap().unwrap();
+    host.send_message(&attached.id, "perm-check").unwrap();
+    wait_for_claude_state(&host, &attached.id, AgentState::Idle);
+    host.detach_agent(&attached.id);
+
+    let log_text = std::fs::read_to_string(claude_cfg.join("claude-log.jsonl")).unwrap();
+    assert!(log_text.contains("\"--permission-mode\", \"default\""));
+    assert!(log_text.contains("\"--permission-prompt-tool\", \"stdio\""));
+    assert!(log_text.contains("\"--tools\", \"Read,Grep,Glob,Bash\""));
+    assert!(log_text.contains("\"--strict-mcp-config\""));
+    assert!(log_text.contains("\"--allowedTools\", \"Read,Grep,Glob\""));
+    assert!(log_text.contains("{\\\"permissions\\\":{\\\"ask\\\":[\\\"Bash\\\"]}}"));
+    assert!(!log_text.contains("\"--permission-mode\", \"auto\""));
+    assert!(!log_text.contains("bypassPermissions"));
+
+    let perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"perm_results\""))
+        .expect("perm_results logged");
+    let perms = &serde_json::from_str::<Value>(perm_line).unwrap()["perm_results"];
+    assert_eq!(perms["read"]["response"]["behavior"], "allow");
+    assert_eq!(
+        perms["read"]["response"]["updatedInput"]["file_path"],
+        "/repo/src/lib.rs"
+    );
+    assert_eq!(perms["grep"]["response"]["behavior"], "allow");
+    assert_eq!(perms["glob"]["response"]["behavior"], "allow");
+    assert_eq!(perms["bash_reply"]["response"]["behavior"], "allow");
+    assert_eq!(perms["bash_show"]["response"]["behavior"], "allow");
+    assert_eq!(perms["bash_semi"]["response"]["behavior"], "deny");
+    assert_eq!(perms["bash_and"]["response"]["behavior"], "deny");
+    assert_eq!(perms["bash_git"]["response"]["behavior"], "deny");
+    assert_eq!(perms["edit"]["response"]["behavior"], "deny");
+    assert_eq!(perms["ask_user"]["response"]["behavior"], "deny");
+    assert_eq!(perms["unknown_ctrl"]["subtype"], "error");
+
+    // Startup crash with stderr surfaces stderr diagnostic; result-only exit surfaces result error.
+    let crash_bin = tmp.path().join("crash-claude");
+    std::fs::write(
+        &crash_bin,
+        "#!/bin/sh\necho 'claude login required' >&2\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &crash_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let crash_host = claude_stream::ClaudeStreamHost::with_test_paths(
+        crash_bin,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(claude_cfg.clone()),
+    );
+    let err = crash_host.attach_agent("new", &scope).unwrap_err();
+    assert!(err.contains("claude login required"));
+
+    let result_err_bin = tmp.path().join("result-err-claude");
+    std::fs::write(
+        &result_err_bin,
+        "#!/bin/sh\necho '{\"type\":\"result\",\"subtype\":\"error_during_execution\",\"is_error\":true,\"errors\":[\"session missing\"]}'\nexit 1\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(
+        &result_err_bin,
+        std::os::unix::fs::PermissionsExt::from_mode(0o755),
+    )
+    .unwrap();
+    let result_err_host = claude_stream::ClaudeStreamHost::with_test_paths(
+        result_err_bin,
+        HeadlessPermissions::Auto,
+        state_dir,
+        Some(claude_cfg),
+    );
+    let err = result_err_host.attach_agent("new", &scope).unwrap_err();
+    assert!(err.contains("session missing"));
+}
