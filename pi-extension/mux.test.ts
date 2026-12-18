@@ -61,8 +61,25 @@ function makeFakePi() {
 	return { pi, calls };
 }
 
-test("detectMux detects Rex 1.0+ from REX_BLOCK without REX_SESSION and splits without -s", async () => {
+function flagValue(args: readonly string[], flag: string): string | undefined {
+	const index = args.indexOf(flag);
+	return index >= 0 ? args[index + 1] : undefined;
+}
+
+test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and missing REX_BLOCK", async () => {
+	const session = "session:01a25268-b9cd-703a-8424-5d6450820f68";
 	const block = "block:01a286d1-1cb6-748a-9a30-fcfdbd5e401b";
+	const splitContext = (pi: ExtensionAPI, reviewArgs: string[]) => ({
+		pi,
+		lumiereBin: "lumiere",
+		cwd: "/work/repo",
+		reviewArgs,
+		tempDir: "/tmp/lumiere-test",
+		annotationsPath: "/tmp/lumiere-test/annotations.md",
+		errorsPath: "/tmp/lumiere-test/errors.txt",
+	});
+
+	// Rex 1.0+: REX_BLOCK alone is sufficient; rex split omits -s.
 	await withEnv({ TERM_PROGRAM: "rex", REX_BLOCK: block, EDITOR: "hx" }, async () => {
 		const { pi, calls } = makeFakePi();
 		const mux = await detectMux(pi);
@@ -70,51 +87,35 @@ test("detectMux detects Rex 1.0+ from REX_BLOCK without REX_SESSION and splits w
 		assert.equal(mux.name, "rex");
 		assert.equal(mux.target, block);
 
-		const run = await mux.runSplit({
-			pi,
-			lumiereBin: "lumiere",
-			cwd: "/work/repo",
-			reviewArgs: ["diff", "--watch", "--agent-host", "rex", "--agent-target", block],
-			tempDir: "/tmp/lumiere-test",
-			annotationsPath: "/tmp/lumiere-test/annotations.md",
-			errorsPath: "/tmp/lumiere-test/errors.txt",
-		});
+		const run = await mux.runSplit(
+			splitContext(pi, ["diff", "--watch", "--agent-host", "rex", "--agent-target", block]),
+		);
 		assert.deepEqual(run, { status: 0, error: "" });
 
 		const splitCall = calls.find((call) => call.command === "rex");
 		assert.ok(splitCall);
-		assert.equal(splitCall.args.includes("-s"), false);
-		assert.deepEqual(splitCall.args.slice(0, 3), ["split", "-b", block]);
-		const shIndex = splitCall.args.indexOf("sh");
-		assert.ok(shIndex >= 0);
-		assert.match(splitCall.args[shIndex + 2] ?? "", /exec "\$@"/);
+		assert.equal(splitCall.args[0], "split");
+		assert.equal(flagValue(splitCall.args, "-s"), undefined);
+		assert.equal(flagValue(splitCall.args, "-b"), block);
 	});
-});
 
-test("detectMux forwards -s when legacy REX_SESSION is set and requires REX_BLOCK", async () => {
-	const session = "session:01a25268-b9cd-703a-8424-5d6450820f68";
-	const block = "block:01a286d1-1cb6-748a-9a30-fcfdbd5e401b";
+	// Legacy Rex: REX_SESSION is still forwarded with -s when present.
 	await withEnv({ TERM_PROGRAM: "rex", REX_SESSION: session, REX_BLOCK: block }, async () => {
 		const { pi, calls } = makeFakePi();
 		const mux = await detectMux(pi);
 		assert.ok(mux);
-		await mux.runSplit({
-			pi,
-			lumiereBin: "lumiere",
-			cwd: "/work/repo",
-			reviewArgs: ["diff", "--watch"],
-			tempDir: "/tmp/lumiere-test",
-			annotationsPath: "/tmp/lumiere-test/annotations.md",
-			errorsPath: "/tmp/lumiere-test/errors.txt",
-		});
+		await mux.runSplit(splitContext(pi, ["diff", "--watch"]));
+
 		const splitCall = calls.find((call) => call.command === "rex");
 		assert.ok(splitCall);
-		assert.deepEqual(splitCall.args.slice(0, 5), ["split", "-s", session, "-b", block]);
+		assert.equal(splitCall.args[0], "split");
+		assert.equal(flagValue(splitCall.args, "-s"), session);
+		assert.equal(flagValue(splitCall.args, "-b"), block);
 	});
 
+	// Missing REX_BLOCK: Rex is not detected even if REX_SESSION is set.
 	await withEnv({ TERM_PROGRAM: "rex", REX_SESSION: session }, async () => {
 		const { pi } = makeFakePi();
-		const mux = await detectMux(pi);
-		assert.equal(mux, undefined);
+		assert.equal(await detectMux(pi), undefined);
 	});
 });

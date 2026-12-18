@@ -607,6 +607,20 @@ mod tests {
         let mut missing_link = AgentLink::new(make_host(None), PathBuf::from("/work"));
         missing_link.attach(Some("missing"), &roots());
         assert_eq!(missing_link.attached_id(), None);
+
+        let sessionless_host = Arc::new(RexHost::with_transport(
+            FakeTransport::with(vec![pane(
+                "",
+                "orphaned",
+                "pi",
+                "/work",
+                "2026-11-18T10:00:00Z",
+            )]),
+            None,
+        ));
+        let mut sessionless_link = AgentLink::new(sessionless_host, PathBuf::from("/work"));
+        sessionless_link.attach(Some("orphaned"), &roots());
+        assert_eq!(sessionless_link.attached_id(), None);
     }
 
     #[test]
