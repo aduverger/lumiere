@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2](https://github.com/aduverger/lumiere/compare/v0.4.1...v0.4.2) - 2026-12-18
+
+### Added
+
+- *(agent)* surface headless error details and allow recoverable retries ([#181](https://github.com/aduverger/lumiere/pull/181))
+
+### Other
+
+- *(agent)* unify headless harness lifecycle and shared primitives ([#179](https://github.com/aduverger/lumiere/pull/179))
+
 ## [0.4.1](https://github.com/aduverger/lumiere/compare/v0.4.0...v0.4.1) - 2026-12-18
 
 ### Added
