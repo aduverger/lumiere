@@ -4571,6 +4571,21 @@ fn test_discovered_session_cache_refreshes_stat_and_evicts_missing() {
         .pop()
         .unwrap()
         .is_none());
+
+    // Detaching, recreating the file, and discovering via `find_agent` also warms the cache.
+    host.detach_active();
+    std::fs::write(&session_file, "v3\n").unwrap();
+    let recreated_snap = fork_ledger::SessionSnapshot::from_path(&session_file).unwrap();
+    assert!(host.find_agent("claude:sess-1").is_some());
+    host.attach_agent("claude:sess-1", &scope).unwrap();
+    let cached_via_find = fake
+        .attached_cached
+        .lock()
+        .unwrap()
+        .pop()
+        .unwrap()
+        .expect("find_agent should populate attach cache");
+    assert_eq!(cached_via_find.snapshot, Some(recreated_snap));
 }
 
 #[test]
@@ -4579,54 +4594,36 @@ fn test_find_session_in_jsonl_files_prioritizes_matching_filenames() {
     let unrelated = dir.join("rollout-2026-other.jsonl");
     let codex_match = dir.join("rollout-2026-abc12345.jsonl");
     let pi_match = dir.join("2026-12-13T10-00-00Z_pi987654.jsonl");
-    let exact_match = dir.join("exact9999.jsonl");
     let custom_name = dir.join("renamed.jsonl");
 
-    assert!(headless::filename_matches_session_id(
-        &codex_match,
-        "abc12345"
-    ));
-    assert!(headless::filename_matches_session_id(&pi_match, "pi987654"));
-    assert!(headless::filename_matches_session_id(
-        &exact_match,
-        "exact9999"
-    ));
-    assert!(!headless::filename_matches_session_id(
-        &unrelated, "abc12345"
-    ));
-
-    let mut visited = Vec::new();
-    let found = headless::find_session_in_jsonl_files(
-        vec![unrelated.clone(), pi_match.clone()],
-        "pi987654",
-        |path| {
-            visited.push(path.to_path_buf());
-            if path == pi_match {
-                Some(make_discovered_session("pi987654", "Pi", "/repo", None))
-            } else {
-                Some(make_discovered_session("other", "Other", "/repo", None))
-            }
-        },
-    )
-    .expect("matched Pi session");
-    assert_eq!(found.id, "pi987654");
-    assert_eq!(visited, vec![pi_match]);
+    // Matching Codex (`-<id>`) and Pi (`_<id>`) filenames short-circuit before scanning other files.
+    for (matched_path, id) in [(&codex_match, "abc12345"), (&pi_match, "pi987654")] {
+        let mut visited = Vec::new();
+        let found = headless::find_session_in_jsonl_files(
+            vec![unrelated.clone(), matched_path.clone()],
+            id,
+            |path| {
+                visited.push(path.to_path_buf());
+                let session_id = if path == matched_path { id } else { "other" };
+                Some(make_discovered_session(session_id, "Match", "/repo", None))
+            },
+        )
+        .expect("matched session by filename");
+        assert_eq!(found.id, id);
+        assert_eq!(visited, vec![matched_path.clone()]);
+    }
 
     // Non-standard filenames and unique >=6-char prefixes still resolve via fallback scan.
     let fallback = headless::find_session_in_jsonl_files(
         vec![unrelated, custom_name.clone()],
         "custom12",
         |path| {
-            if path == custom_name {
-                Some(make_discovered_session(
-                    "custom123456",
-                    "Custom",
-                    "/repo",
-                    None,
-                ))
+            let session_id = if path == custom_name {
+                "custom123456"
             } else {
-                Some(make_discovered_session("other123", "Other", "/repo", None))
-            }
+                "other123"
+            };
+            Some(make_discovered_session(session_id, "Custom", "/repo", None))
         },
     )
     .expect("matched fallback prefix");

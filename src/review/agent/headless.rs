@@ -1313,7 +1313,7 @@ pub(super) fn match_session_hint<'a>(
     }
 }
 
-pub(super) fn filename_matches_session_id(path: &Path, id: &str) -> bool {
+fn filename_matches_session_id(path: &Path, id: &str) -> bool {
     let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
         return false;
     };
