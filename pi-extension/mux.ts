@@ -21,7 +21,7 @@ const LIVENESS_CHECK_EVERY_POLLS = 7;
  * Rex drops the zoom when the pane closes. A failed zoom leaves the split as it is.
  */
 const ZOOM_THEN_REDIRECT_OUTPUT_TO_FIRST_ARGS =
-	'rex zoom --on > /dev/null 2>&1; out="$0"; err="$1"; shift; "$@" > "$out" 2> "$err"';
+	'rex zoom --on > /dev/null 2>&1; out="$0"; err="$1"; shift; exec "$@" > "$out" 2> "$err"';
 
 export type ReviewRun = { status: number | null; error?: string };
 
@@ -152,7 +152,7 @@ function parseJsonError(stdout: string, stderr: string): string {
 
 async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	const { REX_SESSION: session, REX_BLOCK: block } = process.env;
-	if (!session || !block || !(await isOnPath(pi, "rex"))) return undefined;
+	if (!block || !(await isOnPath(pi, "rex"))) return undefined;
 	return {
 		name: "rex",
 		target: block,
@@ -162,8 +162,7 @@ async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 			const editor = process.env.EDITOR;
 			const result = await execPi.exec("rex", [
 				"split",
-				"-s",
-				session,
+				...(session ? ["-s", session] : []),
 				"-b",
 				block,
 				`--split=${REX_SPLIT_DIRECTION}`,
