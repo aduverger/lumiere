@@ -1,4 +1,5 @@
-//! Forked headless Antigravity (`agy`) agent host driven over `agy acp` stdio JSON-RPC 2.0.
+//! Forked headless Agent Client Protocol (ACP v1) hosts driven over stdio
+//! JSON-RPC 2.0 (`agy acp` and `opencode acp`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -23,7 +24,6 @@ use super::headless::{
 };
 use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope};
 
-const HARNESS: &str = "agy";
 const ACP_PROTOCOL_VERSION: u64 = 1;
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const LIST_TIMEOUT: Duration = Duration::from_secs(10);
@@ -31,16 +31,117 @@ const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const DETACH_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
 const MAX_LIST_PAGES: usize = 20;
 
-#[cfg(test)]
-pub(super) type AgyAcpHost = HeadlessHost<AgyHarness>;
+/// Read-only permission override passed to `opencode acp` via `OPENCODE_CONFIG_CONTENT`.
+/// Uses the `"permission"` key so both `OpenCode` v1 (native) and v2 (auto-migrated to
+/// `"permissions"` with `bash` -> `shell` and `task` -> `subagent`) enforce the policy.
+const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","read":"allow","glob":"allow","grep":"allow","webfetch":"allow","websearch":"allow","bash":"ask","external_directory":"ask"}}"#;
 
-struct AgySessionShared {
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum AcpBackend {
+    Agy,
+    OpenCode,
+}
+
+impl AcpBackend {
+    const fn kind(self) -> KnownAgent {
+        match self {
+            Self::Agy => KnownAgent::Agy,
+            Self::OpenCode => KnownAgent::OpenCode,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        self.kind().as_str()
+    }
+
+    const fn needs_sandbox_dirs(self, permissions: HeadlessPermissions) -> bool {
+        matches!((self, permissions), (Self::Agy, HeadlessPermissions::Auto))
+    }
+
+    const fn uses_session_mode(self) -> bool {
+        matches!(self, Self::Agy)
+    }
+
+    fn build_command(
+        self,
+        binary: &Path,
+        permissions: HeadlessPermissions,
+        state_dir: &Path,
+        work_dir: &Path,
+        extra_dirs: &[PathBuf],
+    ) -> (Command, HashSet<PathBuf>) {
+        let mut cmd = Command::new(binary);
+        cmd.arg("acp");
+        let mut sandbox_dirs = HashSet::new();
+        match (self, permissions) {
+            (Self::Agy, HeadlessPermissions::Auto) => {
+                let _ = std::fs::create_dir_all(state_dir);
+                cmd.arg("--sandbox").arg("--add-dir").arg(state_dir);
+                if work_dir.is_dir() {
+                    sandbox_dirs.insert(canonical_or_self(work_dir));
+                }
+                for extra in extra_dirs {
+                    if extra.is_dir() && sandbox_dirs.insert(canonical_or_self(extra)) {
+                        cmd.arg("--add-dir").arg(extra);
+                    }
+                }
+            }
+            (Self::OpenCode, HeadlessPermissions::ReadOnly) => {
+                cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG);
+            }
+            (Self::Agy, HeadlessPermissions::ReadOnly)
+            | (Self::OpenCode, HeadlessPermissions::Auto) => {}
+        }
+        configure_headless_command(&mut cmd, Some(work_dir));
+        (cmd, sandbox_dirs)
+    }
+
+    fn skip_discovered_entry(self, entry: &Value) -> bool {
+        matches!(self, Self::OpenCode)
+            && entry
+                .get("_meta")
+                .and_then(|meta| meta.get("opencode/child-session"))
+                .is_some()
+    }
+
+    fn allow_permission(
+        self,
+        permissions: HeadlessPermissions,
+        tool_call: Option<&Value>,
+        lumiere_exe: Option<&Path>,
+    ) -> bool {
+        match (self, permissions) {
+            (Self::Agy, HeadlessPermissions::Auto) => {
+                tool_call.is_none_or(|tc| is_auto_sandbox_tool_call(tc, lumiere_exe))
+            }
+            (Self::Agy, HeadlessPermissions::ReadOnly) => {
+                tool_call.is_some_and(|tc| is_readonly_tool_call(tc, lumiere_exe, true))
+            }
+            (Self::OpenCode, HeadlessPermissions::Auto) => true,
+            (Self::OpenCode, HeadlessPermissions::ReadOnly) => {
+                tool_call.is_some_and(|tc| is_readonly_tool_call(tc, lumiere_exe, false))
+            }
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default)]
+struct AcpCapabilities {
+    supports_resume: bool,
+    supports_close: bool,
+    supports_additional_directories: bool,
+}
+
+#[cfg(test)]
+pub(super) type AcpHost = HeadlessHost<AcpHarness>;
+
+struct AcpSessionShared {
     turn: TurnQueue,
     in_flight_prompt_id: Option<u64>,
     pending_snapshot_refreshes: HashSet<u64>,
 }
 
-impl AgySessionShared {
+impl AcpSessionShared {
     fn new() -> Self {
         Self {
             turn: TurnQueue::new(),
@@ -52,42 +153,44 @@ impl AgySessionShared {
 
 #[derive(Clone)]
 struct ReaderContext {
+    backend: AcpBackend,
     rpc: JsonRpc2Client,
-    shared: Arc<Mutex<AgySessionShared>>,
+    shared: Arc<Mutex<AcpSessionShared>>,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     active_session_id: Arc<Mutex<Option<String>>>,
     lumiere_exe: Option<PathBuf>,
 }
 
-struct RunningAgyProcess {
+struct RunningAcpProcess {
+    backend: AcpBackend,
     child: PipedChild,
     rpc: JsonRpc2Client,
-    shared: Arc<Mutex<AgySessionShared>>,
+    shared: Arc<Mutex<AcpSessionShared>>,
     reader_handle: Option<thread::JoinHandle<()>>,
     active_session_id: Arc<Mutex<Option<String>>>,
     sandbox_dirs: HashSet<PathBuf>,
+    capabilities: AcpCapabilities,
 }
 
-impl RunningAgyProcess {
+impl RunningAcpProcess {
     fn spawn(
+        backend: AcpBackend,
         cmd: &mut Command,
         permissions: HeadlessPermissions,
         ledger: ForkLedger,
         sandbox_dirs: HashSet<PathBuf>,
     ) -> Result<Self, String> {
-        let (child, stdout) = PipedChild::spawn(cmd, HARNESS)?;
-        let sink = Arc::new(StdioSink::new(
-            HARNESS,
-            child.stdin(),
-            child.stderr_buffer(),
-        ));
-        let rpc = JsonRpc2Client::new(HARNESS, sink);
-        let shared = Arc::new(Mutex::new(AgySessionShared::new()));
+        let label = backend.name();
+        let (child, stdout) = PipedChild::spawn(cmd, label)?;
+        let sink = Arc::new(StdioSink::new(label, child.stdin(), child.stderr_buffer()));
+        let rpc = JsonRpc2Client::new(label, sink);
+        let shared = Arc::new(Mutex::new(AcpSessionShared::new()));
         let active_session_id = Arc::new(Mutex::new(None));
         let lumiere_exe = std::env::current_exe().ok();
 
         let ctx = ReaderContext {
+            backend,
             rpc: rpc.clone(),
             shared: Arc::clone(&shared),
             permissions,
@@ -102,17 +205,19 @@ impl RunningAgyProcess {
             move || handle_stdout_eof(&eof_ctx),
         );
         Ok(Self {
+            backend,
             child,
             rpc,
             shared,
             reader_handle: Some(reader_handle),
             active_session_id,
             sandbox_dirs,
+            capabilities: AcpCapabilities::default(),
         })
     }
 
     fn is_exited(&self) -> bool {
-        is_agy_disconnected(&self.rpc, &self.shared)
+        is_acp_disconnected(&self.rpc, &self.shared)
     }
 
     fn covers_dirs(&self, work_dir: &Path, extra_dirs: &[PathBuf]) -> bool {
@@ -132,41 +237,55 @@ impl RunningAgyProcess {
             guard.turn.queued_prompts.clear();
             guard.pending_snapshot_refreshes.clear();
         }
-        self.rpc.close_with_error("agy session detached");
+        self.rpc
+            .close_with_error(&format!("{} session detached", self.backend.name()));
         self.child.shutdown(self.reader_handle.take());
     }
 }
 
 struct WarmProcess {
     rpc: JsonRpc2Client,
-    shared: Arc<Mutex<AgySessionShared>>,
+    shared: Arc<Mutex<AcpSessionShared>>,
     active_session_id: Arc<Mutex<Option<String>>>,
+    capabilities: AcpCapabilities,
     reused: bool,
 }
 
 impl WarmProcess {
+    fn from_running(proc: &RunningAcpProcess, reused: bool) -> Self {
+        Self {
+            rpc: proc.rpc.clone(),
+            shared: Arc::clone(&proc.shared),
+            active_session_id: Arc::clone(&proc.active_session_id),
+            capabilities: proc.capabilities,
+            reused,
+        }
+    }
+
     fn is_exited(&self) -> bool {
-        is_agy_disconnected(&self.rpc, &self.shared)
+        is_acp_disconnected(&self.rpc, &self.shared)
     }
 }
 
-struct ActiveAgySession {
+struct ActiveAcpSession {
+    backend: AcpBackend,
     info: ActiveSessionInfo,
     ledger: ForkLedger,
     rpc: JsonRpc2Client,
-    shared: Arc<Mutex<AgySessionShared>>,
+    shared: Arc<Mutex<AcpSessionShared>>,
     active_session_id: Arc<Mutex<Option<String>>>,
-    process_slot: Arc<Mutex<Option<RunningAgyProcess>>>,
+    process_slot: Arc<Mutex<Option<RunningAcpProcess>>>,
     fork_lock: Mutex<Option<ForkLock>>,
+    supports_close: bool,
 }
 
-impl Drop for ActiveAgySession {
+impl Drop for ActiveAcpSession {
     fn drop(&mut self) {
         self.detach();
     }
 }
 
-impl HeadlessSession for ActiveAgySession {
+impl HeadlessSession for ActiveAcpSession {
     fn info(&self) -> ActiveSessionInfo {
         self.info.clone()
     }
@@ -176,7 +295,7 @@ impl HeadlessSession for ActiveAgySession {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turn
-            .current_status_with_rpc(&self.rpc, HARNESS)
+            .current_status_with_rpc(&self.rpc, self.backend.name())
     }
 
     fn send_message(&self, message: &str) -> Result<(), String> {
@@ -255,24 +374,47 @@ impl HeadlessSession for ActiveAgySession {
         };
 
         if !stuck_or_exited {
-            match fetch_single_snapshot(&self.rpc, &self.info.id, DETACH_SNAPSHOT_TIMEOUT) {
-                Ok(Some(snapshot)) => {
-                    let _ = self
-                        .ledger
-                        .update_fork_snapshot(HARNESS, &self.info.id, snapshot);
-                }
-                Ok(None) if self.info.parent_id.is_none() => {
-                    let _ = self.ledger.remove_record(HARNESS, &self.info.id);
-                }
-                Err(_) if self.rpc.is_closed() => {
-                    reset_process_if_same(&self.process_slot, &self.rpc);
-                }
-                _ => {}
-            }
+            self.finalize_healthy_detach();
         } else {
             reset_process_if_same(&self.process_slot, &self.rpc);
         }
         drop(fork_lock);
+    }
+}
+
+impl ActiveAcpSession {
+    fn finalize_healthy_detach(&self) {
+        if self.supports_close {
+            let _ = self.rpc.call(
+                "session/close",
+                &json!({ "sessionId": self.info.id }),
+                DETACH_SNAPSHOT_TIMEOUT,
+            );
+            if self.rpc.is_closed() {
+                reset_process_if_same(&self.process_slot, &self.rpc);
+                return;
+            }
+        }
+        let harness = self.backend.name();
+        match fetch_single_snapshot(
+            &self.rpc,
+            &self.info.id,
+            DETACH_SNAPSHOT_TIMEOUT,
+            self.backend,
+        ) {
+            Ok(Some(snapshot)) => {
+                let _ = self
+                    .ledger
+                    .update_fork_snapshot(harness, &self.info.id, snapshot);
+            }
+            Ok(None) if self.info.parent_id.is_none() => {
+                let _ = self.ledger.remove_record(harness, &self.info.id);
+            }
+            Err(_) if self.rpc.is_closed() => {
+                reset_process_if_same(&self.process_slot, &self.rpc);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -286,30 +428,38 @@ struct OpenedSession {
     fork_lock: ForkLock,
 }
 
-pub(super) struct AgyHarness {
+pub(super) struct AcpHarness {
+    backend: AcpBackend,
     binary: PathBuf,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     shutting_down: AtomicBool,
-    process: Arc<Mutex<Option<RunningAgyProcess>>>,
+    process: Arc<Mutex<Option<RunningAcpProcess>>>,
 }
 
 #[cfg(test)]
-impl AgyAcpHost {
+impl AcpHost {
     pub(super) fn with_test_paths(
+        backend: AcpBackend,
         binary: PathBuf,
         permissions: HeadlessPermissions,
         state_dir: PathBuf,
     ) -> Self {
-        Self::new(AgyHarness::with_test_paths(binary, permissions, state_dir))
+        Self::new(AcpHarness::with_test_paths(
+            backend,
+            binary,
+            permissions,
+            state_dir,
+        ))
     }
 }
 
-impl AgyHarness {
-    pub(super) fn detect(permissions: HeadlessPermissions) -> Option<Self> {
-        let binary = find_binary_on_path(HARNESS)?;
+impl AcpHarness {
+    pub(super) fn detect(backend: AcpBackend, permissions: HeadlessPermissions) -> Option<Self> {
+        let binary = find_binary_on_path(backend.name())?;
         let ledger = ForkLedger::default_ledger()?;
         Some(Self {
+            backend,
             binary,
             permissions,
             ledger,
@@ -320,11 +470,13 @@ impl AgyHarness {
 
     #[cfg(test)]
     pub(super) fn with_test_paths(
+        backend: AcpBackend,
         binary: PathBuf,
         permissions: HeadlessPermissions,
         state_dir: PathBuf,
     ) -> Self {
         Self {
+            backend,
             binary,
             permissions,
             ledger: ForkLedger::in_state_dir(state_dir),
@@ -333,51 +485,22 @@ impl AgyHarness {
         }
     }
 
-    fn build_command(
-        &self,
-        work_dir: &Path,
-        extra_dirs: &[PathBuf],
-    ) -> (Command, HashSet<PathBuf>) {
-        let mut cmd = Command::new(&self.binary);
-        cmd.arg("acp");
-        let mut sandbox_dirs = HashSet::new();
-        if self.permissions == HeadlessPermissions::Auto {
-            let state_dir = self.ledger.state_dir();
-            let _ = std::fs::create_dir_all(state_dir);
-            cmd.arg("--sandbox").arg("--add-dir").arg(state_dir);
-            if work_dir.is_dir() {
-                sandbox_dirs.insert(canonical_or_self(work_dir));
-            }
-            for extra in extra_dirs {
-                if extra.is_dir() && sandbox_dirs.insert(canonical_or_self(extra)) {
-                    cmd.arg("--add-dir").arg(extra);
-                }
-            }
-        }
-        configure_headless_command(&mut cmd, Some(work_dir));
-        (cmd, sandbox_dirs)
-    }
-
     fn ensure_process(
         &self,
         work_dir: &Path,
         extra_dirs: &[PathBuf],
     ) -> Result<WarmProcess, String> {
+        let label = self.backend.name();
         if self.shutting_down.load(Ordering::SeqCst) {
-            return Err("agy host is shutting down".to_string());
+            return Err(format!("{label} host is shutting down"));
         }
-        let need_sandbox_dirs = self.permissions == HeadlessPermissions::Auto;
+        let need_sandbox_dirs = self.backend.needs_sandbox_dirs(self.permissions);
         let dead = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(proc) = slot.as_ref() {
                 let dirs_ok = !need_sandbox_dirs || proc.covers_dirs(work_dir, extra_dirs);
                 if !proc.is_exited() && dirs_ok {
-                    return Ok(WarmProcess {
-                        rpc: proc.rpc.clone(),
-                        shared: Arc::clone(&proc.shared),
-                        active_session_id: Arc::clone(&proc.active_session_id),
-                        reused: true,
-                    });
+                    return Ok(WarmProcess::from_running(proc, true));
                 }
             }
             slot.take()
@@ -386,41 +509,38 @@ impl AgyHarness {
             dead.shutdown();
         }
 
-        let (mut cmd, sandbox_dirs) = self.build_command(work_dir, extra_dirs);
-        let proc = RunningAgyProcess::spawn(
+        let (mut cmd, sandbox_dirs) = self.backend.build_command(
+            &self.binary,
+            self.permissions,
+            self.ledger.state_dir(),
+            work_dir,
+            extra_dirs,
+        );
+        let mut proc = RunningAcpProcess::spawn(
+            self.backend,
             &mut cmd,
             self.permissions,
             self.ledger.clone(),
             sandbox_dirs,
         )?;
-        if let Err(err) = initialize_acp(&proc.rpc) {
-            proc.shutdown();
-            return Err(format!("agy failed to initialize: {err}"));
+        match initialize_acp(&proc.rpc) {
+            Ok(capabilities) => proc.capabilities = capabilities,
+            Err(err) => {
+                proc.shutdown();
+                return Err(format!("{label} failed to initialize: {err}"));
+            }
         }
 
         let (result, extra) = {
             let mut slot = self.process.lock().unwrap_or_else(PoisonError::into_inner);
             if self.shutting_down.load(Ordering::SeqCst) {
-                (Err("agy host is shutting down".to_string()), Some(proc))
+                (Err(format!("{label} host is shutting down")), Some(proc))
             } else if let Some(existing) = slot.as_ref().filter(|p| {
                 !p.is_exited() && (!need_sandbox_dirs || p.covers_dirs(work_dir, extra_dirs))
             }) {
-                (
-                    Ok(WarmProcess {
-                        rpc: existing.rpc.clone(),
-                        shared: Arc::clone(&existing.shared),
-                        active_session_id: Arc::clone(&existing.active_session_id),
-                        reused: true,
-                    }),
-                    Some(proc),
-                )
+                (Ok(WarmProcess::from_running(existing, true)), Some(proc))
             } else {
-                let warm = WarmProcess {
-                    rpc: proc.rpc.clone(),
-                    shared: Arc::clone(&proc.shared),
-                    active_session_id: Arc::clone(&proc.active_session_id),
-                    reused: false,
-                };
+                let warm = WarmProcess::from_running(&proc, false);
                 let prev = slot.replace(proc);
                 (Ok(warm), prev)
             }
@@ -448,12 +568,12 @@ impl AgyHarness {
         extra_dirs: &[PathBuf],
     ) -> Result<Vec<DiscoveredSession>, String> {
         let warm = self.ensure_process(work_dir, extra_dirs)?;
-        match fetch_session_list(&warm.rpc, LIST_TIMEOUT) {
+        match fetch_session_list(&warm.rpc, LIST_TIMEOUT, self.backend) {
             Ok(sessions) => Ok(sessions),
             Err(_) if warm.reused && warm.is_exited() => {
                 reset_process_if_same(&self.process, &warm.rpc);
                 let fresh = self.ensure_process(work_dir, extra_dirs)?;
-                let result = fetch_session_list(&fresh.rpc, LIST_TIMEOUT);
+                let result = fetch_session_list(&fresh.rpc, LIST_TIMEOUT, self.backend);
                 if result.is_err() && fresh.is_exited() {
                     reset_process_if_same(&self.process, &fresh.rpc);
                 }
@@ -471,28 +591,26 @@ impl AgyHarness {
     fn open_new_session(
         &self,
         rpc: &JsonRpc2Client,
+        capabilities: AcpCapabilities,
         work_dir: PathBuf,
+        scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
+        let harness = self.backend.name();
+        let additional = additional_directories_for(capabilities, &work_dir, scope);
+        let params = build_session_params(None, &work_dir, &additional);
         let response = rpc
-            .call(
-                "session/new",
-                &json!({
-                    "cwd": work_dir.display().to_string(),
-                    "mcpServers": [],
-                }),
-                SESSION_OP_TIMEOUT,
-            )
-            .map_err(|err| format!("agy session/new failed: {err}"))?;
-        let fork_id = extract_session_id(&response, "session/new")?;
-        maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
-        let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
+            .call("session/new", &params, SESSION_OP_TIMEOUT)
+            .map_err(|err| format!("{harness} session/new failed: {err}"))?;
+        let fork_id = extract_session_id(&response, harness, "session/new")?;
+        self.apply_session_mode(rpc, &fork_id, &response)?;
+        let fork_lock = acquire_fork_lock(&self.ledger, harness, &fork_id)?;
         Ok(OpenedSession {
             fork_id,
             parent_id: None,
             parent_snapshot: None,
             fork_snapshot: None,
             work_dir,
-            summary: "New agy session".to_string(),
+            summary: format!("New {harness} session"),
             fork_lock,
         })
     }
@@ -500,34 +618,35 @@ impl AgyHarness {
     fn open_existing_session(
         &self,
         rpc: &JsonRpc2Client,
+        capabilities: AcpCapabilities,
         id: &str,
         scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
-        let sessions = fetch_session_list(rpc, LIST_TIMEOUT)?;
+        let harness = self.backend.name();
+        let sessions = fetch_session_list(rpc, LIST_TIMEOUT, self.backend)?;
         let meta = match_session_hint(&sessions, id)
             .cloned()
-            .ok_or_else(|| format!("agy session not found: {id}"))?;
+            .ok_or_else(|| format!("{harness} session not found: {id}"))?;
         let snapshots = snapshots_by_id(&sessions);
         let work_dir = resolve_work_dir(&meta.cwd, scope);
+        let additional = additional_directories_for(capabilities, &work_dir, scope);
 
         match self
             .ledger
-            .plan_attach_session_with(HARNESS, &meta.id, meta.snapshot, |record| {
+            .plan_attach_session_with(harness, &meta.id, meta.snapshot, |record| {
                 snapshots.get(record.fork_id.as_str()).copied()
             }) {
             AttachPlan::ResumeFork { record, lock } => {
+                let method = if capabilities.supports_resume {
+                    "session/resume"
+                } else {
+                    "session/load"
+                };
+                let params = build_session_params(Some(&record.fork_id), &work_dir, &additional);
                 let response = rpc
-                    .call(
-                        "session/resume",
-                        &json!({
-                            "sessionId": record.fork_id,
-                            "cwd": work_dir.display().to_string(),
-                            "mcpServers": [],
-                        }),
-                        SESSION_OP_TIMEOUT,
-                    )
-                    .map_err(|err| format!("agy session/resume failed: {err}"))?;
-                maybe_set_session_mode(rpc, self.permissions, &record.fork_id, &response)?;
+                    .call(method, &params, SESSION_OP_TIMEOUT)
+                    .map_err(|err| format!("{harness} {method} failed: {err}"))?;
+                self.apply_session_mode(rpc, &record.fork_id, &response)?;
                 let has_parent = record.parent_id.is_some();
                 let fork_snapshot = snapshots
                     .get(record.fork_id.as_str())
@@ -544,20 +663,13 @@ impl AgyHarness {
                 })
             }
             AttachPlan::ForkParent => {
+                let params = build_session_params(Some(&meta.id), &work_dir, &additional);
                 let response = rpc
-                    .call(
-                        "session/fork",
-                        &json!({
-                            "sessionId": meta.id,
-                            "cwd": work_dir.display().to_string(),
-                            "mcpServers": [],
-                        }),
-                        SESSION_OP_TIMEOUT,
-                    )
-                    .map_err(|err| format!("agy session/fork failed: {err}"))?;
-                let fork_id = extract_session_id(&response, "session/fork")?;
-                maybe_set_session_mode(rpc, self.permissions, &fork_id, &response)?;
-                let fork_lock = acquire_fork_lock(&self.ledger, HARNESS, &fork_id)?;
+                    .call("session/fork", &params, SESSION_OP_TIMEOUT)
+                    .map_err(|err| format!("{harness} session/fork failed: {err}"))?;
+                let fork_id = extract_session_id(&response, harness, "session/fork")?;
+                self.apply_session_mode(rpc, &fork_id, &response)?;
+                let fork_lock = acquire_fork_lock(&self.ledger, harness, &fork_id)?;
                 Ok(OpenedSession {
                     fork_id,
                     parent_id: Some(meta.id),
@@ -571,31 +683,49 @@ impl AgyHarness {
         }
     }
 
-    fn open_session(
+    fn apply_session_mode(
         &self,
         rpc: &JsonRpc2Client,
+        session_id: &str,
+        session_response: &Value,
+    ) -> Result<(), String> {
+        if !self.backend.uses_session_mode() {
+            return Ok(());
+        }
+        maybe_set_session_mode(
+            rpc,
+            self.backend.name(),
+            self.permissions,
+            session_id,
+            session_response,
+        )
+    }
+
+    fn open_session(
+        &self,
+        warm: &WarmProcess,
         id: &str,
         scope: &ReviewScope,
         default_dir: PathBuf,
     ) -> Result<OpenedSession, String> {
         if id == NEW_SESSION_ID {
-            self.open_new_session(rpc, default_dir)
+            self.open_new_session(&warm.rpc, warm.capabilities, default_dir, scope)
         } else {
-            self.open_existing_session(rpc, id, scope)
+            self.open_existing_session(&warm.rpc, warm.capabilities, id, scope)
         }
     }
 
-    fn spawn_and_attach(&self, id: &str, scope: &ReviewScope) -> Result<ActiveAgySession, String> {
+    fn spawn_and_attach(&self, id: &str, scope: &ReviewScope) -> Result<ActiveAcpSession, String> {
         let default_dir = default_work_dir(scope);
         let extra_dirs = extra_workspace_dirs(scope, &default_dir);
 
         let mut warm = self.ensure_process(&default_dir, &extra_dirs)?;
-        let opened = match self.open_session(&warm.rpc, id, scope, default_dir.clone()) {
+        let opened = match self.open_session(&warm, id, scope, default_dir.clone()) {
             Ok(opened) => opened,
             Err(_) if warm.reused && warm.is_exited() => {
                 reset_process_if_same(&self.process, &warm.rpc);
                 warm = self.ensure_process(&default_dir, &extra_dirs)?;
-                self.open_session(&warm.rpc, id, scope, default_dir)?
+                self.open_session(&warm, id, scope, default_dir)?
             }
             Err(err) => {
                 if warm.is_exited() {
@@ -609,6 +739,7 @@ impl AgyHarness {
             rpc,
             shared,
             active_session_id,
+            capabilities,
             ..
         } = warm;
 
@@ -622,7 +753,7 @@ impl AgyHarness {
             .unwrap_or_else(PoisonError::into_inner) = Some(opened.fork_id.clone());
 
         let record = ForkRecord {
-            harness: HARNESS.to_string(),
+            harness: self.backend.name().to_string(),
             parent_id: opened.parent_id.clone(),
             parent_snapshot: opened.parent_snapshot,
             fork_id: opened.fork_id.clone(),
@@ -648,7 +779,8 @@ impl AgyHarness {
             request_async_snapshot_refresh(&rpc, &shared, refresh_id);
         }
 
-        Ok(ActiveAgySession {
+        Ok(ActiveAcpSession {
+            backend: self.backend,
             info: ActiveSessionInfo {
                 id: opened.fork_id,
                 parent_id: opened.parent_id,
@@ -662,19 +794,20 @@ impl AgyHarness {
             active_session_id,
             process_slot: Arc::clone(&self.process),
             fork_lock: Mutex::new(Some(opened.fork_lock)),
+            supports_close: capabilities.supports_close,
         })
     }
 }
 
-impl Drop for AgyHarness {
+impl Drop for AcpHarness {
     fn drop(&mut self) {
         self.shutdown();
     }
 }
 
-impl HeadlessHarness for AgyHarness {
+impl HeadlessHarness for AcpHarness {
     fn kind(&self) -> KnownAgent {
-        KnownAgent::Agy
+        self.backend.kind()
     }
 
     fn ledger(&self) -> Option<&ForkLedger> {
@@ -709,7 +842,7 @@ impl HeadlessHarness for AgyHarness {
     }
 }
 
-fn is_agy_disconnected(rpc: &JsonRpc2Client, shared: &Mutex<AgySessionShared>) -> bool {
+fn is_acp_disconnected(rpc: &JsonRpc2Client, shared: &Mutex<AcpSessionShared>) -> bool {
     rpc.is_closed()
         || shared
             .lock()
@@ -722,7 +855,51 @@ fn canonical_or_self(path: &Path) -> PathBuf {
     path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn reset_process_if_same(slot: &Mutex<Option<RunningAgyProcess>>, rpc: &JsonRpc2Client) {
+fn absolutize_dir(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    path.canonicalize().unwrap_or_else(|_| {
+        std::env::current_dir().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
+    })
+}
+
+fn additional_directories_for(
+    capabilities: AcpCapabilities,
+    work_dir: &Path,
+    scope: &ReviewScope,
+) -> Vec<String> {
+    if !capabilities.supports_additional_directories {
+        return Vec::new();
+    }
+    extra_workspace_dirs(scope, work_dir)
+        .into_iter()
+        .map(|dir| absolutize_dir(&dir))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.display().to_string())
+        .filter(|dir| !dir.contains(['*', '?']))
+        .collect()
+}
+
+fn build_session_params(
+    session_id: Option<&str>,
+    work_dir: &Path,
+    additional_dirs: &[String],
+) -> Value {
+    let cwd = absolutize_dir(work_dir).display().to_string();
+    let mut map = serde_json::Map::new();
+    if let Some(id) = session_id {
+        map.insert("sessionId".to_string(), json!(id));
+    }
+    map.insert("cwd".to_string(), json!(cwd));
+    map.insert("mcpServers".to_string(), json!([]));
+    if !additional_dirs.is_empty() {
+        map.insert("additionalDirectories".to_string(), json!(additional_dirs));
+    }
+    Value::Object(map)
+}
+
+fn reset_process_if_same(slot: &Mutex<Option<RunningAcpProcess>>, rpc: &JsonRpc2Client) {
     let to_stop = {
         let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
         if guard
@@ -739,8 +916,8 @@ fn reset_process_if_same(slot: &Mutex<Option<RunningAgyProcess>>, rpc: &JsonRpc2
     }
 }
 
-fn initialize_acp(rpc: &JsonRpc2Client) -> Result<(), String> {
-    rpc.call(
+fn initialize_acp(rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
+    let response = rpc.call(
         "initialize",
         &json!({
             "protocolVersion": ACP_PROTOCOL_VERSION,
@@ -752,12 +929,34 @@ fn initialize_acp(rpc: &JsonRpc2Client) -> Result<(), String> {
         }),
         INIT_TIMEOUT,
     )?;
-    Ok(())
+    Ok(parse_initialize_capabilities(&response))
+}
+
+fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
+    let agent_caps = result.get("agentCapabilities");
+    let session_caps = agent_caps.and_then(|caps| caps.get("sessionCapabilities"));
+    let load_session = agent_caps
+        .and_then(|caps| caps.get("loadSession"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let supports_resume = match session_caps {
+        Some(caps) => caps.get("resume").is_some() || !load_session,
+        None => !load_session,
+    };
+    let supports_close = session_caps.is_some_and(|caps| caps.get("close").is_some());
+    let supports_additional_directories =
+        session_caps.is_some_and(|caps| caps.get("additionalDirectories").is_some());
+    AcpCapabilities {
+        supports_resume,
+        supports_close,
+        supports_additional_directories,
+    }
 }
 
 fn fetch_session_list(
     rpc: &JsonRpc2Client,
     timeout: Duration,
+    backend: AcpBackend,
 ) -> Result<Vec<DiscoveredSession>, String> {
     let mut all = Vec::new();
     let mut seen_ids = HashSet::new();
@@ -770,7 +969,7 @@ fn fetch_session_list(
             None => json!({}),
         };
         let result = rpc.call("session/list", &params, timeout)?;
-        append_session_page(&result, &mut seen_ids, &mut all);
+        append_session_page(&result, backend, &mut seen_ids, &mut all);
         let next = result
             .get("nextCursor")
             .and_then(Value::as_str)
@@ -786,13 +985,17 @@ fn fetch_session_list(
 
 fn append_session_page(
     result: &Value,
+    backend: AcpBackend,
     seen_ids: &mut HashSet<String>,
     all: &mut Vec<DiscoveredSession>,
 ) {
     let Some(items) = result.get("sessions").and_then(Value::as_array) else {
         return;
     };
-    for meta in items.iter().filter_map(parse_session_entry) {
+    for meta in items
+        .iter()
+        .filter_map(|entry| parse_session_entry(entry, backend))
+    {
         if seen_ids.insert(meta.id.clone()) {
             all.push(meta);
         }
@@ -803,15 +1006,19 @@ fn fetch_single_snapshot(
     rpc: &JsonRpc2Client,
     session_id: &str,
     timeout: Duration,
+    backend: AcpBackend,
 ) -> Result<Option<SessionSnapshot>, String> {
-    let sessions = fetch_session_list(rpc, timeout)?;
+    let sessions = fetch_session_list(rpc, timeout, backend)?;
     Ok(sessions
         .into_iter()
         .find(|s| s.id == session_id)
         .and_then(|s| s.snapshot))
 }
 
-fn parse_session_entry(entry: &Value) -> Option<DiscoveredSession> {
+fn parse_session_entry(entry: &Value, backend: AcpBackend) -> Option<DiscoveredSession> {
+    if backend.skip_discovered_entry(entry) {
+        return None;
+    }
     let id = entry
         .get("sessionId")
         .and_then(Value::as_str)
@@ -851,17 +1058,18 @@ fn snapshots_by_id(sessions: &[DiscoveredSession]) -> HashMap<&str, SessionSnaps
         .collect()
 }
 
-fn extract_session_id(result: &Value, method: &str) -> Result<String, String> {
+fn extract_session_id(result: &Value, harness: &str, method: &str) -> Result<String, String> {
     result
         .get("sessionId")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string)
-        .ok_or_else(|| format!("agy {method} response did not include sessionId"))
+        .ok_or_else(|| format!("{harness} {method} response did not include sessionId"))
 }
 
 fn maybe_set_session_mode(
     rpc: &JsonRpc2Client,
+    harness: &str,
     permissions: HeadlessPermissions,
     session_id: &str,
     session_response: &Value,
@@ -895,7 +1103,7 @@ fn maybe_set_session_mode(
         SESSION_OP_TIMEOUT,
     )
     .map(|_| ())
-    .map_err(|err| format!("agy session/set_mode failed: {err}"))
+    .map_err(|err| format!("{harness} session/set_mode failed: {err}"))
 }
 
 fn write_prompt_request(
@@ -952,6 +1160,7 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
     };
     let response = if method == "session/request_permission" {
         let outcome = decide_permission_outcome(
+            ctx.backend,
             ctx.permissions,
             record.get("params"),
             ctx.lumiere_exe.as_deref(),
@@ -964,6 +1173,7 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
 }
 
 fn decide_permission_outcome(
+    backend: AcpBackend,
     permissions: HeadlessPermissions,
     params: Option<&Value>,
     lumiere_exe: Option<&Path>,
@@ -971,14 +1181,8 @@ fn decide_permission_outcome(
     let options = params
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array);
-    let allow = match permissions {
-        HeadlessPermissions::Auto => params
-            .and_then(|p| p.get("toolCall"))
-            .is_none_or(|tool_call| is_auto_sandbox_tool_call(tool_call, lumiere_exe)),
-        HeadlessPermissions::ReadOnly => params
-            .and_then(|p| p.get("toolCall"))
-            .is_some_and(|tool_call| is_readonly_tool_call(tool_call, lumiere_exe)),
-    };
+    let tool_call = params.and_then(|p| p.get("toolCall"));
+    let allow = backend.allow_permission(permissions, tool_call, lumiere_exe);
 
     let selected = if allow {
         pick_option_id(options, &["allow_once", "allow_always"])
@@ -1037,13 +1241,14 @@ fn requests_sandbox_bypass(tool_call: &Value) -> bool {
         .any(|key| raw_input.get(key).and_then(Value::as_bool) == Some(true))
 }
 
-fn is_readonly_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>) -> bool {
+fn is_readonly_tool_call(tool_call: &Value, lumiere_exe: Option<&Path>, allow_think: bool) -> bool {
     let kind = tool_call
         .get("kind")
         .and_then(Value::as_str)
         .unwrap_or_default();
     match kind {
-        "read" | "search" | "think" | "fetch" => true,
+        "read" | "search" | "fetch" => true,
+        "think" => allow_think,
         "execute" => extract_command_line(tool_call)
             .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe)),
         _ => false,
@@ -1181,7 +1386,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
 
 fn request_async_snapshot_refresh(
     rpc: &JsonRpc2Client,
-    shared: &Mutex<AgySessionShared>,
+    shared: &Mutex<AcpSessionShared>,
     refresh_id: u64,
 ) {
     let payload = json!({
@@ -1213,11 +1418,13 @@ fn apply_async_snapshot_refresh(ctx: &ReaderContext, result: &Value) {
     };
     let Some(snapshot) = items
         .iter()
-        .filter_map(parse_session_entry)
+        .filter_map(|entry| parse_session_entry(entry, ctx.backend))
         .find(|entry| entry.id == fork_id)
         .and_then(|entry| entry.snapshot)
     else {
         return;
     };
-    let _ = ctx.ledger.update_fork_snapshot(HARNESS, &fork_id, snapshot);
+    let _ = ctx
+        .ledger
+        .update_fork_snapshot(ctx.backend.name(), &fork_id, snapshot);
 }

@@ -1,7 +1,7 @@
 //! Host-agnostic coding agent integration: `AgentHost` abstraction, background
 //! discovery/polling, and safe message delivery behind the `AgentLink` facade.
 
-mod agy_acp;
+mod acp;
 mod claude_stream;
 mod cmux;
 mod codex_app_server;
@@ -607,8 +607,11 @@ fn build_headless_harnesses(
     if let Some(codex) = codex_app_server::CodexHarness::detect(permissions) {
         harnesses.push(Box::new(codex));
     }
+    if let Some(opencode) = acp::AcpHarness::detect(acp::AcpBackend::OpenCode, permissions) {
+        harnesses.push(Box::new(opencode));
+    }
     if headless_agy {
-        if let Some(agy) = agy_acp::AgyHarness::detect(permissions) {
+        if let Some(agy) = acp::AcpHarness::detect(acp::AcpBackend::Agy, permissions) {
             harnesses.push(Box::new(agy));
         }
     }
