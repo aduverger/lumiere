@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.3](https://github.com/aduverger/lumiere/compare/v0.4.2...v0.4.3) - 2026-12-18
+
+### Added
+
+- *(ui)* move new headless sessions into a dedicated + New picker tab ([#186](https://github.com/aduverger/lumiere/pull/186))
+- *(agent)* support forked headless OpenCode sessions via ACP ([#185](https://github.com/aduverger/lumiere/pull/185))
+
+### Other
+
+- *(agent)* cache discovered sessions and harmonize headless attach ([#184](https://github.com/aduverger/lumiere/pull/184))
+- *(agent)* reduce headless Claude and Codex attach/first-turn latency ([#182](https://github.com/aduverger/lumiere/pull/182))
+
 ## [0.4.2](https://github.com/aduverger/lumiere/compare/v0.4.1...v0.4.2) - 2026-12-18
 
 ### Added
