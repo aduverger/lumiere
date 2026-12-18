@@ -1,16 +1,33 @@
-//! Shared subprocess, NDJSON framing, and bounded JSONL scanning utilities
-//! used by headless coding-agent hosts (Pi, Claude, Codex, AGY).
+//! Shared subprocess, NDJSON framing, JSON-RPC 2.0, turn-queue, and session
+//! lifecycle primitives used by headless coding-agent hosts (Pi, Claude, Codex, AGY).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsStr;
-use std::fs::File;
+use std::fs::{self, File};
+use std::hash::Hash;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStderr, ChildStdin};
+use std::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use serde_json::{json, Value};
+
+use super::fork_ledger::{ForkLedger, ForkLock, LedgerSnapshot, SessionSnapshot};
+#[cfg(test)]
+use super::AgentHost;
+use super::{
+    rank_targets, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, KnownAgent,
+    PromptMode, ReviewScope,
+};
+
+pub(super) const NEW_SESSION_ID: &str = "new";
+pub(super) const SUMMARY_MAX_CHARS: usize = 80;
 pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_millis(1500);
+pub(super) const EXIT_READER_WAIT: Duration = Duration::from_millis(150);
 const SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const STDERR_RING_LIMIT: usize = 4096;
 const EXIT_STDERR_WAIT: Duration = Duration::from_millis(100);
@@ -40,7 +57,7 @@ pub(super) fn find_binary_in_paths(binary: &str, path_var: Option<&OsStr>) -> Op
 }
 
 fn is_executable_file(path: &Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(path) else {
+    let Ok(metadata) = fs::metadata(path) else {
         return false;
     };
     if !metadata.is_file() {
@@ -479,4 +496,1058 @@ fn is_lumiere_executable(arg0: &str, lumiere_exe: Option<&Path>) -> bool {
         (candidate.canonicalize(), expected.canonicalize()),
         (Ok(left), Ok(right)) if left == right
     )
+}
+
+/// Validates a shell command string that is either a bare `lumiere thread reply|show`
+/// invocation or wrapped in a single trusted POSIX shell (`sh|bash|zsh|dash -c|-lc ...`).
+pub(super) fn is_allowed_shell_wrapped_lumiere_command(
+    raw_command: &str,
+    lumiere_exe: Option<&Path>,
+) -> bool {
+    if !has_no_shell_metacharacters(raw_command) {
+        return false;
+    }
+    let Some(argv) = shlex::split(raw_command) else {
+        return false;
+    };
+    is_allowed_shell_wrapped_lumiere_argv(&argv, lumiere_exe)
+}
+
+pub(super) fn is_allowed_shell_wrapped_lumiere_argv(
+    argv: &[String],
+    lumiere_exe: Option<&Path>,
+) -> bool {
+    if is_allowed_lumiere_thread_argv(argv, lumiere_exe) {
+        return true;
+    }
+    if argv.len() == 3
+        && is_posix_shell_binary(&argv[0])
+        && matches!(argv[1].as_str(), "-c" | "-lc")
+    {
+        return is_allowed_lumiere_thread_command(&argv[2], lumiere_exe);
+    }
+    false
+}
+
+fn is_posix_shell_binary(arg0: &str) -> bool {
+    if !arg0.contains('/') {
+        return matches!(arg0, "sh" | "bash" | "zsh" | "dash");
+    }
+    let path = Path::new(arg0);
+    if !path.is_absolute() {
+        return false;
+    }
+    let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
+        return false;
+    }
+    if path.parent().is_some_and(|dir| {
+        matches!(
+            dir.to_str(),
+            Some(
+                "/bin"
+                    | "/usr/bin"
+                    | "/usr/local/bin"
+                    | "/opt/homebrew/bin"
+                    | "/run/current-system/sw/bin"
+            )
+        )
+    }) {
+        return true;
+    }
+    let Some(resolved) = find_binary_on_path(base) else {
+        return false;
+    };
+    matches!(
+        (path.canonicalize(), resolved.canonicalize()),
+        (Ok(left), Ok(right)) if left == right
+    )
+}
+
+pub(super) fn configure_headless_command(cmd: &mut Command, work_dir: Option<&Path>) {
+    if std::env::var_os("LUMIERE_BIN").is_none() {
+        if let Ok(exe) = std::env::current_exe() {
+            cmd.env("LUMIERE_BIN", exe);
+        }
+    }
+    if let Some(dir) = work_dir.filter(|dir| dir.is_dir()) {
+        cmd.current_dir(dir);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+}
+
+/// Manages a spawned headless child process with piped `stdin`, bounded `stderr`
+/// collection, and deterministic ordered shutdown.
+pub(super) struct PipedChild {
+    child: Child,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stderr: StderrCollector,
+}
+
+impl PipedChild {
+    pub fn spawn(cmd: &mut Command, harness: &str) -> Result<(Self, ChildStdout), String> {
+        let mut child = cmd
+            .spawn()
+            .map_err(|err| format!("cannot start {harness}: {err}"))?;
+        let Some(stdin) = child.stdin.take() else {
+            shutdown_child(&mut child, SHUTDOWN_GRACE);
+            return Err(format!("{harness} started without stdin pipe"));
+        };
+        let Some(stdout) = child.stdout.take() else {
+            shutdown_child(&mut child, SHUTDOWN_GRACE);
+            return Err(format!("{harness} started without stdout pipe"));
+        };
+        let Some(stderr_pipe) = child.stderr.take() else {
+            shutdown_child(&mut child, SHUTDOWN_GRACE);
+            return Err(format!("{harness} started without stderr pipe"));
+        };
+
+        let stderr = StderrCollector::spawn(stderr_pipe);
+        Ok((
+            Self {
+                child,
+                stdin: Arc::new(Mutex::new(Some(stdin))),
+                stderr,
+            },
+            stdout,
+        ))
+    }
+
+    pub fn stdin(&self) -> Arc<Mutex<Option<ChildStdin>>> {
+        Arc::clone(&self.stdin)
+    }
+
+    pub fn stderr_buffer(&self) -> StderrBuffer {
+        self.stderr.buffer()
+    }
+
+    pub fn shutdown(mut self, reader_handle: Option<thread::JoinHandle<()>>) {
+        self.stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        shutdown_child(&mut self.child, SHUTDOWN_GRACE);
+        if let Some(handle) = reader_handle {
+            let _ = handle.join();
+        }
+        self.stderr.join();
+    }
+}
+
+pub(super) fn spawn_ndjson_reader(
+    stdout: ChildStdout,
+    mut on_record: impl FnMut(&Value) + Send + 'static,
+    on_eof: impl FnOnce() + Send + 'static,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        while let Ok(Some(line)) = read_lf_line(&mut reader, &mut buf) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            if let Ok(record) = serde_json::from_str::<Value>(&line) {
+                on_record(&record);
+            }
+        }
+        on_eof();
+    })
+}
+
+/// Tracks in-flight request/response channels keyed by request ID, supporting
+/// fail-fast on disconnect and lock-free waiter notification.
+pub(super) struct PendingRequests<K: Eq + Hash> {
+    map: HashMap<K, Sender<Result<Value, String>>>,
+    closed: bool,
+}
+
+impl<K: Eq + Hash> PendingRequests<K> {
+    pub fn new() -> Self {
+        Self {
+            map: HashMap::new(),
+            closed: false,
+        }
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    pub fn register(&mut self, key: K) -> Option<Receiver<Result<Value, String>>> {
+        if self.closed {
+            return None;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.map.insert(key, tx);
+        Some(rx)
+    }
+
+    pub fn take(&mut self, key: &K) -> Option<Sender<Result<Value, String>>> {
+        self.map.remove(key)
+    }
+
+    pub fn remove(&mut self, key: &K) {
+        self.map.remove(key);
+    }
+
+    pub fn mark_closed(&mut self) {
+        self.closed = true;
+    }
+
+    pub fn close_and_drain(&mut self) -> Vec<Sender<Result<Value, String>>> {
+        self.closed = true;
+        self.map.drain().map(|(_, tx)| tx).collect()
+    }
+}
+
+pub(super) fn fail_pending_waiters(waiters: Vec<Sender<Result<Value, String>>>, error: &str) {
+    for tx in waiters {
+        let _ = tx.send(Err(error.to_string()));
+    }
+}
+
+/// Recovers any final response written to stdout right before a `BrokenPipe` write
+/// failure, falling back to `disconnect_err` if the stream closed or `write_err`.
+pub(super) fn resolve_write_error<K: Eq + Hash>(
+    pending: &Mutex<PendingRequests<K>>,
+    key: &K,
+    rx: &Receiver<Result<Value, String>>,
+    write_err: String,
+    disconnect_err: impl FnOnce() -> String,
+) -> Result<Value, String> {
+    let drained = rx.recv_timeout(EXIT_READER_WAIT);
+    let was_closed = {
+        let mut guard = pending.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.remove(key);
+        let closed = guard.is_closed();
+        guard.mark_closed();
+        closed
+    };
+    match drained {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(disconnect_err()),
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            if was_closed {
+                Err(disconnect_err())
+            } else {
+                Err(write_err)
+            }
+        }
+    }
+}
+
+pub(super) fn await_pending_response<K: Eq + Hash>(
+    pending: &Mutex<PendingRequests<K>>,
+    key: &K,
+    rx: &Receiver<Result<Value, String>>,
+    timeout: Duration,
+    timeout_msg: &str,
+    disconnect_err: impl FnOnce() -> String,
+) -> Result<Value, String> {
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            pending
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .remove(key);
+            Err(timeout_msg.to_string())
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(disconnect_err()),
+    }
+}
+
+pub(super) trait JsonLineSink: Send + Sync {
+    fn write_line(&self, line: &str) -> Result<(), String>;
+    fn disconnect_error(&self) -> String;
+    fn close(&self);
+}
+
+pub(super) struct StdioSink {
+    harness: &'static str,
+    stdin: Arc<Mutex<Option<ChildStdin>>>,
+    stderr: StderrBuffer,
+}
+
+impl StdioSink {
+    pub fn new(
+        harness: &'static str,
+        stdin: Arc<Mutex<Option<ChildStdin>>>,
+        stderr: StderrBuffer,
+    ) -> Self {
+        Self {
+            harness,
+            stdin,
+            stderr,
+        }
+    }
+}
+
+impl JsonLineSink for StdioSink {
+    fn write_line(&self, line: &str) -> Result<(), String> {
+        write_json_line(&self.stdin, line, self.harness, &self.stderr)
+    }
+
+    fn disconnect_error(&self) -> String {
+        exit_error_message(self.harness, &self.stderr)
+    }
+
+    fn close(&self) {
+        self.stdin
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+    }
+}
+
+/// Shared JSON-RPC 2.0 request/notification client over any line-oriented sink
+/// (piped stdio for AGY and Codex fallback; Unix WebSocket for shared Codex daemon).
+#[derive(Clone)]
+pub(super) struct JsonRpc2Client {
+    harness: &'static str,
+    sink: Arc<dyn JsonLineSink>,
+    pending: Arc<Mutex<PendingRequests<u64>>>,
+    next_req_id: Arc<AtomicU64>,
+}
+
+impl JsonRpc2Client {
+    pub fn new(harness: &'static str, sink: Arc<dyn JsonLineSink>) -> Self {
+        Self {
+            harness,
+            sink,
+            pending: Arc::new(Mutex::new(PendingRequests::new())),
+            next_req_id: Arc::new(AtomicU64::new(1)),
+        }
+    }
+
+    pub fn next_id(&self) -> u64 {
+        self.next_req_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_closed()
+    }
+
+    pub fn same_connection(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.pending, &other.pending)
+    }
+
+    pub fn disconnect_error(&self) -> String {
+        self.sink.disconnect_error()
+    }
+
+    pub fn write_value(&self, value: &Value) -> Result<(), String> {
+        let line = serde_json::to_string(value).map_err(|err| err.to_string())?;
+        self.sink.write_line(&line)
+    }
+
+    pub fn call(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
+        let req_id = self.next_id();
+        self.call_with_id(req_id, method, params, timeout)
+    }
+
+    pub fn call_with_id(
+        &self,
+        req_id: u64,
+        method: &str,
+        params: &Value,
+        timeout: Duration,
+    ) -> Result<Value, String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "method": method,
+            "params": params,
+        });
+        let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
+
+        let rx = {
+            let mut guard = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(rx) = guard.register(req_id) else {
+                drop(guard);
+                return Err(self.disconnect_error());
+            };
+            rx
+        };
+
+        if let Err(err) = self.sink.write_line(&line) {
+            return resolve_write_error(&self.pending, &req_id, &rx, err, || {
+                self.disconnect_error()
+            });
+        }
+
+        let timeout_msg = format!("{} did not respond to {method} in time", self.harness);
+        await_pending_response(&self.pending, &req_id, &rx, timeout, &timeout_msg, || {
+            self.disconnect_error()
+        })
+    }
+
+    pub fn notify(&self, method: &str, params: &Value) -> Result<(), String> {
+        let payload = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        self.write_value(&payload)
+    }
+
+    pub fn take_waiter(&self, req_id: u64) -> Option<Sender<Result<Value, String>>> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take(&req_id)
+    }
+
+    pub fn close_with_error(&self, error: &str) {
+        let waiters = self
+            .pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .close_and_drain();
+        fail_pending_waiters(waiters, error);
+    }
+
+    pub fn close_sink(&self) {
+        self.sink.close();
+    }
+
+    pub fn extract_result(&self, record: &Value) -> Result<Value, String> {
+        if let Some(error) = record.get("error").filter(|v| !v.is_null()) {
+            let fallback = format!("{} RPC error", self.harness);
+            let message = error
+                .get("message")
+                .and_then(Value::as_str)
+                .map_or(fallback, ToString::to_string);
+            return Err(message);
+        }
+        Ok(record.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+pub(super) fn jsonrpc2_result_response(id: &Value, result: &Value) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": result,
+    })
+}
+
+pub(super) fn jsonrpc2_method_not_found(id: &Value, method: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32601,
+            "message": format!("unsupported client method: {method}"),
+        },
+    })
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum EnqueueAction {
+    StartNow,
+    Queued,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub(super) enum TurnFinishOutcome {
+    Succeeded,
+    Failed,
+    Interrupted,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) enum TurnFinishAction {
+    DispatchNext(String),
+    BecameIdle,
+    Stopped,
+}
+
+/// Pure client-side turn & FIFO prompt queue state machine shared across headless
+/// harnesses that serialize one active turn at a time (AGY, Codex, Claude).
+pub(super) struct TurnQueue {
+    pub state: AgentState,
+    pub exited: bool,
+    pub detaching: bool,
+    pub in_flight: bool,
+    pub queued_prompts: VecDeque<String>,
+    pub interrupt_waiter: Option<Sender<()>>,
+}
+
+impl TurnQueue {
+    pub fn new() -> Self {
+        Self {
+            state: AgentState::Idle,
+            exited: false,
+            detaching: false,
+            in_flight: false,
+            queued_prompts: VecDeque::new(),
+            interrupt_waiter: None,
+        }
+    }
+
+    pub fn current_state(&self) -> AgentState {
+        if self.exited {
+            AgentState::Error
+        } else {
+            self.state.clone()
+        }
+    }
+
+    pub fn enqueue_or_start(&mut self, message: &str) -> Result<EnqueueAction, ()> {
+        if self.exited {
+            return Err(());
+        }
+        if self.in_flight {
+            self.queued_prompts.push_back(message.to_string());
+            self.state = AgentState::Working;
+            Ok(EnqueueAction::Queued)
+        } else {
+            self.in_flight = true;
+            self.state = AgentState::Working;
+            Ok(EnqueueAction::StartNow)
+        }
+    }
+
+    pub fn on_start_write_failed(&mut self, mark_exited: bool) {
+        self.in_flight = false;
+        self.queued_prompts.clear();
+        if mark_exited {
+            self.exited = true;
+        }
+        if self.exited {
+            if !self.detaching {
+                self.state = AgentState::Error;
+            }
+        } else {
+            self.state = AgentState::Idle;
+        }
+    }
+
+    pub fn on_turn_finished(
+        &mut self,
+        outcome: TurnFinishOutcome,
+    ) -> (Option<Sender<()>>, TurnFinishAction) {
+        let waiter = self.interrupt_waiter.take();
+        if !self.exited && !self.detaching && outcome == TurnFinishOutcome::Succeeded {
+            if let Some(next) = self.queued_prompts.pop_front() {
+                self.in_flight = true;
+                self.state = AgentState::Working;
+                return (waiter, TurnFinishAction::DispatchNext(next));
+            }
+            self.in_flight = false;
+            self.state = AgentState::Idle;
+            return (waiter, TurnFinishAction::BecameIdle);
+        }
+
+        self.in_flight = false;
+        self.queued_prompts.clear();
+        if !self.exited {
+            self.state = if !self.detaching && outcome == TurnFinishOutcome::Failed {
+                AgentState::Error
+            } else {
+                AgentState::Idle
+            };
+        }
+        (waiter, TurnFinishAction::Stopped)
+    }
+
+    pub fn begin_detach(&mut self) -> Option<Receiver<()>> {
+        self.detaching = true;
+        self.queued_prompts.clear();
+        if !self.exited && self.in_flight {
+            let (tx, rx) = mpsc::channel();
+            self.interrupt_waiter = Some(tx);
+            Some(rx)
+        } else {
+            None
+        }
+    }
+
+    pub fn on_eof(&mut self) -> Option<Sender<()>> {
+        self.exited = true;
+        self.in_flight = false;
+        self.queued_prompts.clear();
+        if !self.detaching {
+            self.state = AgentState::Error;
+        }
+        self.interrupt_waiter.take()
+    }
+
+    pub fn reset_for_reuse(&mut self) {
+        self.detaching = false;
+        self.queued_prompts.clear();
+        self.interrupt_waiter = None;
+        if !self.exited {
+            self.state = AgentState::Idle;
+        }
+    }
+}
+
+pub(super) fn default_work_dir(scope: &ReviewScope) -> PathBuf {
+    scope
+        .roots
+        .first()
+        .cloned()
+        .or_else(|| std::env::current_dir().ok())
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub(super) fn resolve_work_dir(meta_cwd: &Path, scope: &ReviewScope) -> PathBuf {
+    if meta_cwd.is_dir() {
+        meta_cwd.to_path_buf()
+    } else {
+        default_work_dir(scope)
+    }
+}
+
+pub(super) fn extra_workspace_dirs(scope: &ReviewScope, work_dir: &Path) -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    seen.insert(
+        work_dir
+            .canonicalize()
+            .unwrap_or_else(|_| work_dir.to_path_buf()),
+    );
+    let mut extras = Vec::new();
+    for root in &scope.roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let canonical = root.canonicalize().unwrap_or_else(|_| root.clone());
+        if seen.insert(canonical) {
+            extras.push(root.clone());
+        }
+    }
+    extras
+}
+
+pub(super) fn acquire_fork_lock(
+    ledger: &ForkLedger,
+    harness: &str,
+    fork_id: &str,
+) -> Result<ForkLock, String> {
+    match ledger.try_lock_fork(harness, fork_id)? {
+        Some(lock) => Ok(lock),
+        None => Err(format!(
+            "{harness} session {fork_id} is locked by another Lumiere"
+        )),
+    }
+}
+
+/// Persists the final on-disk snapshot of a file-backed fork on detach, or removes
+/// the ledger entry if no session file was ever written (empty `+ New` or untouched fork).
+pub(super) fn finalize_file_fork_on_detach(
+    ledger: &ForkLedger,
+    harness: &str,
+    fork_id: &str,
+    fork_path: Option<&Path>,
+) {
+    if let Some(path) = fork_path {
+        if let Some(snapshot) = SessionSnapshot::from_path(path) {
+            let _ = ledger.update_fork_snapshot_with_path(harness, fork_id, Some(path), snapshot);
+            return;
+        }
+    }
+    let _ = ledger.remove_record(harness, fork_id);
+}
+
+pub(super) fn scan_matching_subdirs(
+    base_dir: &Path,
+    mut predicate: impl FnMut(&str) -> bool,
+) -> Vec<PathBuf> {
+    let Ok(entries) = fs::read_dir(base_dir) else {
+        return Vec::new();
+    };
+    let mut dirs = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        if entry.file_name().to_str().is_some_and(&mut predicate) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+pub(super) fn extract_text_content(
+    content: &Value,
+    allowed_part_types: &[&str],
+    keep: impl Fn(&str) -> bool,
+) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        let trimmed = text.trim();
+        return (!trimmed.is_empty() && keep(trimmed)).then(|| trimmed.to_string());
+    }
+    let parts = content.as_array()?;
+    let joined: Vec<&str> = parts
+        .iter()
+        .filter(|part| {
+            part.get("type")
+                .and_then(Value::as_str)
+                .is_some_and(|ty| allowed_part_types.contains(&ty))
+        })
+        .filter_map(|part| part.get("text").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty() && keep(text))
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join(" "))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct DiscoveredSession {
+    pub id: String,
+    pub cwd: PathBuf,
+    pub summary: String,
+    pub updated_at: Option<u64>,
+    pub snapshot: Option<SessionSnapshot>,
+    pub path: Option<PathBuf>,
+}
+
+pub(super) fn match_session_hint<'a>(
+    sessions: &'a [DiscoveredSession],
+    hint: &str,
+) -> Option<&'a DiscoveredSession> {
+    if let Some(exact) = sessions.iter().find(|meta| meta.id == hint) {
+        return Some(exact);
+    }
+    if hint.len() < 6 {
+        return None;
+    }
+    let mut matches = sessions.iter().filter(|meta| meta.id.starts_with(hint));
+    let first = matches.next()?;
+    if matches.next().is_some() {
+        None
+    } else {
+        Some(first)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct ActiveSessionInfo {
+    pub id: String,
+    pub parent_id: Option<String>,
+    pub cwd: PathBuf,
+    pub summary: String,
+    pub fork_status: ForkStatus,
+}
+
+/// Owned active headless session managed by `CompositeHost` or `HeadlessHost`.
+///
+/// Implementations must make `detach(&self)` idempotent (taking teardown-owned resources
+/// once) so concurrent `send_message` calls never block behind the host's active-session lock.
+pub(super) trait HeadlessSession: Send + Sync {
+    fn info(&self) -> ActiveSessionInfo;
+    fn current_state(&self) -> AgentState;
+    fn send_message(&self, message: &str) -> Result<(), String>;
+    fn detach(&self);
+}
+
+/// Stateless discovery & session factory implemented by each headless harness.
+pub(super) trait HeadlessHarness: Send + Sync {
+    fn kind(&self) -> KnownAgent;
+
+    fn ledger(&self) -> Option<&ForkLedger> {
+        None
+    }
+
+    fn uses_fork_ledger_badges(&self) -> bool {
+        true
+    }
+
+    fn prompt_mode(&self) -> PromptMode {
+        PromptMode::ShellCli
+    }
+
+    fn discover_sessions(&self, scope: &ReviewScope) -> Vec<DiscoveredSession>;
+
+    fn find_session(&self, hint: &str) -> Option<DiscoveredSession>;
+
+    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String>;
+
+    fn shutdown(&self) {}
+}
+
+pub(super) fn new_session_target(kind: KnownAgent, cwd: PathBuf) -> AgentTarget {
+    let label = format!("+ New {} session", kind.as_str());
+    AgentTarget {
+        id: NEW_SESSION_ID.to_string(),
+        location: label.clone(),
+        cwd,
+        status: AgentStatus::known(kind, AgentState::Idle),
+        kind: AgentTargetKind::Session(super::SessionTargetInfo {
+            summary: label,
+            updated_at: None,
+            is_new: true,
+            fork_status: ForkStatus::None,
+            parent_id: None,
+        }),
+    }
+}
+
+pub(super) fn session_target(
+    kind: KnownAgent,
+    meta: &DiscoveredSession,
+    fork_status: ForkStatus,
+) -> AgentTarget {
+    AgentTarget {
+        id: meta.id.clone(),
+        location: meta.summary.clone(),
+        cwd: meta.cwd.clone(),
+        status: AgentStatus::known(kind, AgentState::Idle),
+        kind: AgentTargetKind::Session(super::SessionTargetInfo {
+            summary: meta.summary.clone(),
+            updated_at: meta.updated_at,
+            is_new: false,
+            fork_status,
+            parent_id: None,
+        }),
+    }
+}
+
+pub(super) fn active_session_target(
+    kind: KnownAgent,
+    info: &ActiveSessionInfo,
+    state: AgentState,
+) -> AgentTarget {
+    AgentTarget {
+        id: info.id.clone(),
+        location: info.summary.clone(),
+        cwd: info.cwd.clone(),
+        status: AgentStatus::known(kind, state),
+        kind: AgentTargetKind::Session(super::SessionTargetInfo {
+            summary: info.summary.clone(),
+            updated_at: None,
+            is_new: false,
+            fork_status: info.fork_status,
+            parent_id: info.parent_id.clone(),
+        }),
+    }
+}
+
+fn classify_fork_status(
+    ledger: Option<&LedgerSnapshot>,
+    harness_name: &str,
+    meta: &DiscoveredSession,
+    snapshots_by_id: &HashMap<&str, SessionSnapshot>,
+) -> ForkStatus {
+    let Some(ledger) = ledger else {
+        return ForkStatus::None;
+    };
+    let (status, _) =
+        ledger.classify_parent_with(harness_name, &meta.id, meta.snapshot, |record| {
+            snapshots_by_id
+                .get(record.fork_id.as_str())
+                .copied()
+                .or_else(|| {
+                    record
+                        .fork_path
+                        .as_deref()
+                        .and_then(SessionSnapshot::from_path)
+                })
+        });
+    status
+}
+
+pub(super) fn list_harness_targets(
+    harness: &dyn HeadlessHarness,
+    scope: &ReviewScope,
+) -> Vec<AgentTarget> {
+    let kind = harness.kind();
+    let harness_name = kind.as_str();
+    let discovered = harness.discover_sessions(scope);
+    let ledger = harness.ledger().map(ForkLedger::snapshot);
+    let snapshots_by_id: HashMap<&str, SessionSnapshot> = discovered
+        .iter()
+        .filter_map(|s| Some((s.id.as_str(), s.snapshot?)))
+        .collect();
+    let scoped: Vec<_> = discovered
+        .iter()
+        .filter_map(|meta| Some((scope.match_cwd(&meta.cwd)?, meta)))
+        .collect();
+    let visible_ids: HashSet<&str> = scoped.iter().map(|(_, m)| m.id.as_str()).collect();
+    let show_badges = harness.uses_fork_ledger_badges();
+
+    let ranked = rank_targets(scoped.iter().filter_map(|(tier, meta)| {
+        if let Some(snapshot) = &ledger {
+            if snapshot.is_owned_child_fork(harness_name, &meta.id, meta.snapshot, &visible_ids) {
+                return None;
+            }
+        }
+        let fork_status = if show_badges {
+            classify_fork_status(ledger.as_ref(), harness_name, meta, &snapshots_by_id)
+        } else {
+            ForkStatus::None
+        };
+        Some((
+            (*tier, meta.updated_at.unwrap_or(0)),
+            session_target(kind, meta, fork_status),
+        ))
+    }));
+
+    let new_cwd = scope.roots.first().cloned().unwrap_or_default();
+    let mut targets = Vec::with_capacity(ranked.len() + 1);
+    targets.push(new_session_target(kind, new_cwd));
+    targets.extend(ranked);
+    targets
+}
+
+pub(super) fn find_harness_target(
+    harness: &dyn HeadlessHarness,
+    active: Option<&dyn HeadlessSession>,
+    hint: &str,
+) -> Option<AgentTarget> {
+    let kind = harness.kind();
+    if hint == NEW_SESSION_ID {
+        let cwd = std::env::current_dir().unwrap_or_default();
+        return Some(new_session_target(kind, cwd));
+    }
+
+    if let Some(session) = active {
+        let info = session.info();
+        if info.id == hint || info.parent_id.as_deref() == Some(hint) {
+            return Some(active_session_target(kind, &info, session.current_state()));
+        }
+    }
+
+    let meta = harness.find_session(hint)?;
+    let ledger = harness.ledger().map(ForkLedger::snapshot);
+    let fork_status = if harness.uses_fork_ledger_badges() {
+        classify_fork_status(ledger.as_ref(), kind.as_str(), &meta, &HashMap::new())
+    } else {
+        ForkStatus::None
+    };
+    Some(session_target(kind, &meta, fork_status))
+}
+
+/// Adapts a single `HeadlessHarness` into an `AgentHost` with one owned active session slot.
+#[cfg(test)]
+pub(super) struct HeadlessHost<H: HeadlessHarness> {
+    harness: H,
+    active: Mutex<Option<Arc<dyn HeadlessSession>>>,
+}
+
+#[cfg(test)]
+impl<H: HeadlessHarness> HeadlessHost<H> {
+    pub fn new(harness: H) -> Self {
+        Self {
+            harness,
+            active: Mutex::new(None),
+        }
+    }
+
+    fn detach_active_session(&self) {
+        let session = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(session) = session {
+            session.detach();
+        }
+    }
+}
+
+#[cfg(test)]
+impl<H: HeadlessHarness> Drop for HeadlessHost<H> {
+    fn drop(&mut self) {
+        self.detach_active_session();
+        self.harness.shutdown();
+    }
+}
+
+#[cfg(test)]
+impl<H: HeadlessHarness> AgentHost for HeadlessHost<H> {
+    fn name(&self) -> &'static str {
+        self.harness.kind().as_str()
+    }
+
+    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
+        list_harness_targets(&self.harness, scope)
+    }
+
+    fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        find_harness_target(&self.harness, active.as_deref(), target_hint)
+    }
+
+    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
+        let active = self
+            .active
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()?;
+        if active.info().id != id {
+            return None;
+        }
+        Some(AgentStatus::known(
+            self.harness.kind(),
+            active.current_state(),
+        ))
+    }
+
+    fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
+        let session = {
+            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            let Some(session) = active.as_ref().filter(|s| s.info().id == id) else {
+                return Err(format!(
+                    "{} session is not attached",
+                    self.harness.kind().as_str()
+                ));
+            };
+            Arc::clone(session)
+        };
+        session.send_message(message)
+    }
+
+    fn prompt_mode(&self, _id: &str) -> PromptMode {
+        self.harness.prompt_mode()
+    }
+
+    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
+        self.detach_active_session();
+        let session = self.harness.attach(id, scope)?;
+        let target = active_session_target(
+            self.harness.kind(),
+            &session.info(),
+            session.current_state(),
+        );
+        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
+        Ok(Some(target))
+    }
+
+    fn detach_agent(&self, id: &str) {
+        let to_stop = {
+            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
+            if active.as_deref().is_some_and(|s| s.info().id == id) {
+                active.take()
+            } else {
+                None
+            }
+        };
+        if let Some(session) = to_stop {
+            session.detach();
+        }
+    }
+
+    fn detach_active(&self) {
+        self.detach_active_session();
+        self.harness.shutdown();
+    }
 }

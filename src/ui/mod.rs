@@ -419,13 +419,7 @@ impl<'a> App<'a> {
             options.headless_permissions,
             options.headless_agy,
         );
-        let agent = AgentLink::connect(
-            host,
-            review_scope,
-            review_path,
-            options.agent_target,
-            options.headless_permissions,
-        );
+        let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {

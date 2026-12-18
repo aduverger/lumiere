@@ -377,6 +377,11 @@ pub trait AgentHost: Send + Sync {
     /// Delivers a sanitized review prompt into the target and submits it.
     fn send_message(&self, id: &str, message: &str) -> Result<(), String>;
 
+    /// Selects how review prompts are formatted for `id` (shell CLI vs native Pi tools).
+    fn prompt_mode(&self, _id: &str) -> PromptMode {
+        PromptMode::ShellCli
+    }
+
     /// Attaches to (or spawns/forks) a target off the UI thread.
     /// Live multiplexer hosts need no spawn step and return `Ok(None)`.
     fn attach_agent(&self, _id: &str, _scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
@@ -386,11 +391,8 @@ pub trait AgentHost: Send + Sync {
     /// Detaches from a previously attached target (stopping any owned headless subprocess).
     fn detach_agent(&self, _id: &str) {}
 
-    /// Detaches any active owned headless session regardless of target ID.
-    /// Returns `true` when the host tracks active sessions directly.
-    fn detach_active(&self) -> bool {
-        false
-    }
+    /// Detaches any active owned headless session and shuts down any warm harness processes.
+    fn detach_active(&self) {}
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, ValueEnum, Deserialize)]
@@ -514,26 +516,26 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     None
 }
 
-fn build_headless_hosts(
+fn build_headless_harnesses(
     permissions: HeadlessPermissions,
     headless_agy: bool,
-) -> Vec<(&'static str, Box<dyn AgentHost>)> {
-    let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
-    if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
-        hosts.push(("pi", Box::new(pi)));
+) -> Vec<Box<dyn headless::HeadlessHarness>> {
+    let mut harnesses: Vec<Box<dyn headless::HeadlessHarness>> = Vec::new();
+    if let Some(pi) = pi_rpc::PiHarness::detect(permissions) {
+        harnesses.push(Box::new(pi));
     }
-    if let Some(claude) = claude_stream::ClaudeStreamHost::detect(permissions) {
-        hosts.push(("claude", Box::new(claude)));
+    if let Some(claude) = claude_stream::ClaudeHarness::detect(permissions) {
+        harnesses.push(Box::new(claude));
     }
-    if let Some(codex) = codex_app_server::CodexAppServerHost::detect(permissions) {
-        hosts.push(("codex", Box::new(codex)));
+    if let Some(codex) = codex_app_server::CodexHarness::detect(permissions) {
+        harnesses.push(Box::new(codex));
     }
     if headless_agy {
-        if let Some(agy) = agy_acp::AgyAcpHost::detect(permissions) {
-            hosts.push(("agy", Box::new(agy)));
+        if let Some(agy) = agy_acp::AgyHarness::detect(permissions) {
+            harnesses.push(Box::new(agy));
         }
     }
-    hosts
+    harnesses
 }
 
 pub fn resolve_host(
@@ -558,14 +560,14 @@ pub fn resolve_host(
         AgentHostKind::Iterm2 => Box::new(iterm2::Iterm2Host::new()),
         AgentHostKind::Headless => {
             return Arc::new(composite::CompositeHost::headless_only(
-                build_headless_hosts(permissions, headless_agy),
+                build_headless_harnesses(permissions, headless_agy),
             ));
         }
         AgentHostKind::Auto | AgentHostKind::None => return Arc::new(NoopHost),
     };
     Arc::new(composite::CompositeHost::new(
         live,
-        build_headless_hosts(permissions, headless_agy),
+        build_headless_harnesses(permissions, headless_agy),
     ))
 }
 
@@ -806,8 +808,9 @@ fn author_flag(author: Option<&str>) -> String {
     }
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum PromptMode {
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub enum PromptMode {
+    #[default]
     ShellCli,
     PiTools,
 }
@@ -892,7 +895,6 @@ pub struct AgentLink {
     target: Option<AgentTarget>,
     candidates: Vec<AgentTarget>,
     review_path: PathBuf,
-    headless_permissions: HeadlessPermissions,
     explicit_target_hint: bool,
     selection_generation: Arc<AtomicU64>,
     session_op_in_flight: Arc<AtomicBool>,
@@ -913,13 +915,7 @@ impl Drop for AgentLink {
         if let Some(worker) = &mut self.worker {
             worker.shutdown(wait_for_worker);
         }
-        if !self.host.detach_active() {
-            if let Some(target) = &self.target {
-                if target.is_session() {
-                    self.host.detach_agent(&target.id);
-                }
-            }
-        }
+        self.host.detach_active();
     }
 }
 
@@ -929,7 +925,6 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
         spawn_worker: bool,
-        headless_permissions: HeadlessPermissions,
         explicit_target_hint: bool,
     ) -> Self {
         let selection_generation = Arc::new(AtomicU64::new(0));
@@ -952,7 +947,6 @@ impl AgentLink {
             target: None,
             candidates: Vec::new(),
             review_path,
-            headless_permissions,
             explicit_target_hint,
             selection_generation,
             session_op_in_flight,
@@ -970,17 +964,9 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
         target_hint: Option<String>,
-        headless_permissions: HeadlessPermissions,
     ) -> Self {
         let explicit_target_hint = target_hint.is_some();
-        let link = Self::from_parts(
-            host,
-            scope.clone(),
-            review_path,
-            true,
-            headless_permissions,
-            explicit_target_hint,
-        );
+        let link = Self::from_parts(host, scope.clone(), review_path, true, explicit_target_hint);
         if let Some(worker) = &link.worker {
             worker.request(AgentRequest::Attach {
                 target: target_hint,
@@ -996,26 +982,12 @@ impl AgentLink {
         scope: ReviewScope,
         review_path: PathBuf,
     ) -> Self {
-        Self::from_parts(
-            host,
-            scope,
-            review_path,
-            true,
-            HeadlessPermissions::Auto,
-            false,
-        )
+        Self::from_parts(host, scope, review_path, true, false)
     }
 
     #[cfg(test)]
     fn new(host: Arc<dyn AgentHost>, review_path: PathBuf) -> Self {
-        Self::from_parts(
-            host,
-            ReviewScope::default(),
-            review_path,
-            false,
-            HeadlessPermissions::Auto,
-            false,
-        )
+        Self::from_parts(host, ReviewScope::default(), review_path, false, false)
     }
 
     #[cfg(test)]
@@ -1332,14 +1304,7 @@ impl AgentLink {
         if target.status.state.is_blocked() {
             return Err(format!("{agent} is waiting for you"));
         }
-        let prompt_mode = if target.is_session()
-            && self.headless_permissions == HeadlessPermissions::ReadOnly
-            && KnownAgent::from_name(&target.status.app) == Some(KnownAgent::Pi)
-        {
-            PromptMode::PiTools
-        } else {
-            PromptMode::ShellCli
-        };
+        let prompt_mode = self.host.prompt_mode(&target.id);
         let message = message_for_agent(
             &self.review_path,
             comments,

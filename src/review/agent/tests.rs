@@ -79,28 +79,6 @@ fn make_target(id: &str, app: &str, state: AgentState, cwd: &str) -> AgentTarget
     )
 }
 
-fn make_session_target(
-    id: &str,
-    app: &str,
-    summary: &str,
-    cwd: &str,
-    fork_status: ForkStatus,
-) -> AgentTarget {
-    AgentTarget {
-        id: id.to_string(),
-        location: summary.to_string(),
-        cwd: PathBuf::from(cwd),
-        status: AgentStatus::new(app, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: summary.to_string(),
-            updated_at: Some(1_700_000_000),
-            is_new: false,
-            fork_status,
-            parent_id: None,
-        }),
-    }
-}
-
 #[test]
 fn test_agent_state_roundtrip_and_unknown_label_omission() {
     for (raw, expected) in [
@@ -335,7 +313,6 @@ fn test_agent_link_connect_polls_attach_refresh_and_ignores_stale_target_refresh
         ReviewScope::direct(vec![PathBuf::from("/work")]),
         PathBuf::from("/work"),
         None,
-        HeadlessPermissions::Auto,
     );
 
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -831,8 +808,8 @@ fn test_review_scope_matching_and_cli_timeout() {
 }
 
 struct FakeHeadlessHost {
-    name: &'static str,
-    sessions: Mutex<Vec<AgentTarget>>,
+    kind: KnownAgent,
+    sessions: Mutex<Vec<headless::DiscoveredSession>>,
     attached: Mutex<Vec<String>>,
     detached: Mutex<Vec<String>>,
     sent: Mutex<Vec<(String, String)>>,
@@ -841,12 +818,13 @@ struct FakeHeadlessHost {
     events: Mutex<Vec<String>>,
     attach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
     detach_gate: Mutex<Option<(Sender<()>, Receiver<()>)>>,
+    discover_barrier: Mutex<Option<Arc<std::sync::Barrier>>>,
 }
 
 impl FakeHeadlessHost {
-    fn new(name: &'static str, sessions: Vec<AgentTarget>) -> Arc<Self> {
+    fn new(kind: KnownAgent, sessions: Vec<headless::DiscoveredSession>) -> Arc<Self> {
         Arc::new(Self {
-            name,
+            kind,
             sessions: Mutex::new(sessions),
             attached: Mutex::new(Vec::new()),
             detached: Mutex::new(Vec::new()),
@@ -856,59 +834,107 @@ impl FakeHeadlessHost {
             events: Mutex::new(Vec::new()),
             attach_gate: Mutex::new(None),
             detach_gate: Mutex::new(None),
+            discover_barrier: Mutex::new(None),
         })
+    }
+}
+
+fn make_discovered_session(
+    id: &str,
+    summary: &str,
+    cwd: &str,
+    updated_at: Option<u64>,
+) -> headless::DiscoveredSession {
+    headless::DiscoveredSession {
+        id: id.to_string(),
+        cwd: PathBuf::from(cwd),
+        summary: summary.to_string(),
+        updated_at,
+        snapshot: None,
+        path: None,
+    }
+}
+
+struct FakeHeadlessSession {
+    host: Arc<FakeHeadlessHost>,
+    info: headless::ActiveSessionInfo,
+    detached: Mutex<bool>,
+}
+
+impl headless::HeadlessSession for FakeHeadlessSession {
+    fn info(&self) -> headless::ActiveSessionInfo {
+        self.info.clone()
+    }
+
+    fn current_state(&self) -> AgentState {
+        self.host.active_state.lock().unwrap().clone()
+    }
+
+    fn send_message(&self, message: &str) -> Result<(), String> {
+        self.host
+            .sent
+            .lock()
+            .unwrap()
+            .push((self.info.id.clone(), message.to_string()));
+        Ok(())
+    }
+
+    fn detach(&self) {
+        let mut already = self.detached.lock().unwrap();
+        if *already {
+            return;
+        }
+        *already = true;
+        drop(already);
+
+        let gate = self.host.detach_gate.lock().unwrap().take();
+        if let Some((entered_tx, release_rx)) = gate {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        }
+        self.host
+            .detached
+            .lock()
+            .unwrap()
+            .push(self.info.id.clone());
+        self.host
+            .events
+            .lock()
+            .unwrap()
+            .push(format!("detach:{}", self.info.id));
     }
 }
 
 struct SharedHost(Arc<FakeHeadlessHost>);
 
-impl AgentHost for SharedHost {
-    fn name(&self) -> &'static str {
-        self.0.name
+impl headless::HeadlessHarness for SharedHost {
+    fn kind(&self) -> KnownAgent {
+        self.0.kind
     }
 
-    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        let targets = self.0.sessions.lock().unwrap();
-        let matched = targets
-            .iter()
-            .filter_map(|target| Some((scope.match_cwd(&target.cwd)?, target.clone())));
-        rank_targets(matched)
+    fn discover_sessions(&self, _scope: &ReviewScope) -> Vec<headless::DiscoveredSession> {
+        let barrier = self.0.discover_barrier.lock().unwrap().clone();
+        if let Some(barrier) = barrier {
+            barrier.wait();
+        }
+        self.0.sessions.lock().unwrap().clone()
     }
 
-    fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
+    fn find_session(&self, hint: &str) -> Option<headless::DiscoveredSession> {
         self.0
             .sessions
             .lock()
             .unwrap()
             .iter()
-            .find(|target| target.id == target_hint)
+            .find(|meta| meta.id == hint)
             .cloned()
     }
 
-    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let attached = self.0.attached.lock().unwrap();
-        let active = attached
-            .iter()
-            .any(|attached_id| format!("{attached_id}-fork") == id || attached_id == id);
-        if !active {
-            return None;
-        }
-        Some(AgentStatus::new(
-            self.0.name,
-            self.0.active_state.lock().unwrap().clone(),
-        ))
-    }
-
-    fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        self.0
-            .sent
-            .lock()
-            .unwrap()
-            .push((id.to_string(), message.to_string()));
-        Ok(())
-    }
-
-    fn attach_agent(&self, id: &str, _scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
+    fn attach(
+        &self,
+        id: &str,
+        _scope: &ReviewScope,
+    ) -> Result<Arc<dyn headless::HeadlessSession>, String> {
         let gate = self.0.attach_gate.lock().unwrap().take();
         if let Some((entered_tx, release_rx)) = gate {
             let _ = entered_tx.send(());
@@ -924,27 +950,17 @@ impl AgentHost for SharedHost {
             .lock()
             .unwrap()
             .push(format!("attach:{fork_id}"));
-        let mut target = make_session_target(
-            &fork_id,
-            self.0.name,
-            "Forked session",
-            "/work",
-            ForkStatus::ResumableFork,
-        );
-        if let AgentTargetKind::Session(ref mut info) = target.kind {
-            info.parent_id = Some(id.to_string());
-        }
-        Ok(Some(target))
-    }
-
-    fn detach_agent(&self, id: &str) {
-        let gate = self.0.detach_gate.lock().unwrap().take();
-        if let Some((entered_tx, release_rx)) = gate {
-            let _ = entered_tx.send(());
-            let _ = release_rx.recv_timeout(Duration::from_secs(2));
-        }
-        self.0.detached.lock().unwrap().push(id.to_string());
-        self.0.events.lock().unwrap().push(format!("detach:{id}"));
+        Ok(Arc::new(FakeHeadlessSession {
+            host: Arc::clone(&self.0),
+            info: headless::ActiveSessionInfo {
+                id: fork_id,
+                parent_id: Some(id.to_string()),
+                cwd: PathBuf::from("/work"),
+                summary: "Forked session".to_string(),
+                fork_status: ForkStatus::ResumableFork,
+            },
+            detached: Mutex::new(false),
+        }))
     }
 }
 
@@ -953,40 +969,41 @@ fn test_composite_host_prefix_routing_attach_detach_and_drop() {
     let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
     let live = FakeHost::with(vec![make_target("pane-1", "pi", AgentState::Idle, "/work")]);
     let pi = FakeHeadlessHost::new(
-        "pi",
-        vec![make_session_target(
+        KnownAgent::Pi,
+        vec![make_discovered_session(
             "s1",
-            "pi",
             "Refactor auth",
             "/work",
-            ForkStatus::ResumableFork,
+            Some(200),
         )],
     );
     let claude = FakeHeadlessHost::new(
-        "claude",
-        vec![make_session_target(
+        KnownAgent::Claude,
+        vec![make_discovered_session(
             "c1",
-            "claude",
             "Fix tests",
             "/work",
-            ForkStatus::ParentUpdated,
+            Some(100),
         )],
     );
 
     let composite = composite::CompositeHost::new(
         Box::new(FakeHostProxy(live.clone())),
         vec![
-            ("pi", Box::new(SharedHost(pi.clone()))),
-            ("claude", Box::new(SharedHost(claude.clone()))),
+            Box::new(SharedHost(pi.clone())),
+            Box::new(SharedHost(claude.clone())),
         ],
     );
 
     let all = composite.list_agents(&scope);
     let ids: Vec<&str> = all.iter().map(|t| t.id.as_str()).collect();
-    assert_eq!(ids, vec!["live:pane-1", "pi:s1", "claude:c1"]);
+    assert_eq!(
+        ids,
+        vec!["live:pane-1", "pi:new", "claude:new", "pi:s1", "claude:c1"]
+    );
     assert!(all[0].is_live());
     assert!(all[1].is_session());
-    assert!(all[2].is_session());
+    assert!(all[3].is_session());
 
     // Explicit harness prefix routes directly; bare hint prefers live, falls back to headless.
     assert_eq!(composite.find_agent("pi:s1").unwrap().id, "pi:s1");
@@ -1063,35 +1080,33 @@ fn poll_link_until(
 fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_lifecycle() {
     let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
     let pi = FakeHeadlessHost::new(
-        "pi",
-        vec![make_session_target(
+        KnownAgent::Pi,
+        vec![make_discovered_session(
             "s1",
-            "pi",
             "Refactor auth",
             "/work",
-            ForkStatus::ResumableFork,
+            None,
         )],
     );
-    let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
-        "pi",
-        Box::new(SharedHost(pi.clone())),
-    )]));
+    let host: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            SharedHost(pi.clone()),
+        )]));
 
     // Default startup never auto-spawns offline sessions.
-    let mut link = AgentLink::connect(
-        host.clone(),
-        scope.clone(),
-        PathBuf::from("/work"),
-        None,
-        HeadlessPermissions::ReadOnly,
-    );
+    let mut link = AgentLink::connect(host.clone(), scope.clone(), PathBuf::from("/work"), None);
     poll_link_until(&mut link, |_, u| u.candidates_changed);
-    assert_eq!(link.known_candidates().len(), 1);
+    assert_eq!(link.known_candidates().len(), 2);
     assert!(!link.is_attached());
     assert_eq!(link.label(), "no agent");
 
     // Selecting a session spawns off-thread, transitions Starting -> Idle, and surfaces notice.
-    let session = link.known_candidates()[0].clone();
+    let session = link
+        .known_candidates()
+        .iter()
+        .find(|t| t.id == "pi:s1")
+        .unwrap()
+        .clone();
     link.select_target(Some(session.clone()));
     assert_eq!(link.label(), "pi starting");
     assert!(link.is_working_headless());
@@ -1132,7 +1147,6 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
         scope,
         PathBuf::from("/work"),
         Some("pi:s1".to_string()),
-        HeadlessPermissions::Auto,
     );
     poll_link_until(&mut explicit, |l, _| l.attached_id() == Some("pi:s1-fork"));
 }
@@ -1141,28 +1155,26 @@ fn test_agent_link_skips_auto_attach_for_sessions_and_handles_async_session_life
 fn test_agent_link_detaches_superseded_and_pre_poll_headless_attaches() {
     let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
     let pi = FakeHeadlessHost::new(
-        "pi",
-        vec![make_session_target(
+        KnownAgent::Pi,
+        vec![make_discovered_session(
             "s1",
-            "pi",
             "Refactor auth",
             "/work",
-            ForkStatus::ResumableFork,
+            None,
         )],
     );
-    let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
-        "pi",
-        Box::new(SharedHost(pi.clone())),
-    )]));
-    let mut link = AgentLink::connect(
-        host,
-        scope,
-        PathBuf::from("/work"),
-        None,
-        HeadlessPermissions::Auto,
-    );
+    let host: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            SharedHost(pi.clone()),
+        )]));
+    let mut link = AgentLink::connect(host, scope, PathBuf::from("/work"), None);
     poll_link_until(&mut link, |_, u| u.candidates_changed);
-    let session = link.known_candidates()[0].clone();
+    let session = link
+        .known_candidates()
+        .iter()
+        .find(|t| t.id == "pi:s1")
+        .unwrap()
+        .clone();
 
     // Gen-1 attach superseded mid-spawn by None + gen-2 of the same fork detaches gen 1
     // synchronously on the worker before gen 2 attaches (never killing gen 2 afterwards).
@@ -1215,28 +1227,26 @@ fn test_agent_link_detaches_superseded_and_pre_poll_headless_attaches() {
 fn test_agent_link_drop_and_parent_id_reselect_noop() {
     let scope = ReviewScope::direct(vec![PathBuf::from("/work")]);
     let pi = FakeHeadlessHost::new(
-        "pi",
-        vec![make_session_target(
+        KnownAgent::Pi,
+        vec![make_discovered_session(
             "s1",
-            "pi",
             "Refactor auth",
             "/work",
-            ForkStatus::ResumableFork,
+            None,
         )],
     );
-    let host: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
-        "pi",
-        Box::new(SharedHost(pi.clone())),
-    )]));
-    let mut link = AgentLink::connect(
-        host.clone(),
-        scope.clone(),
-        PathBuf::from("/work"),
-        None,
-        HeadlessPermissions::Auto,
-    );
+    let host: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            SharedHost(pi.clone()),
+        )]));
+    let mut link = AgentLink::connect(host.clone(), scope.clone(), PathBuf::from("/work"), None);
     poll_link_until(&mut link, |_, u| u.candidates_changed);
-    let session = link.known_candidates()[0].clone();
+    let session = link
+        .known_candidates()
+        .iter()
+        .find(|t| t.id == "pi:s1")
+        .unwrap()
+        .clone();
 
     // Attaching parent `pi:s1` yields `pi:s1-fork` with `parent_id = Some("pi:s1")`.
     // Re-selecting `pi:s1` while attached is a no-op.
@@ -1253,13 +1263,7 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     // Dropping AgentLink while an attach is blocked mid-spawn joins the worker and detaches the
     // stale fork before Drop returns.
     pi.events.lock().unwrap().clear();
-    let mut link2 = AgentLink::connect(
-        host.clone(),
-        scope.clone(),
-        PathBuf::from("/work"),
-        None,
-        HeadlessPermissions::Auto,
-    );
+    let mut link2 = AgentLink::connect(host.clone(), scope.clone(), PathBuf::from("/work"), None);
     poll_link_until(&mut link2, |_, u| u.candidates_changed);
     let (entered_tx, entered_rx) = mpsc::channel();
     let (release_tx, release_rx) = mpsc::channel();
@@ -1281,15 +1285,14 @@ fn test_agent_link_drop_and_parent_id_reselect_noop() {
     // Dropping AgentLink while DetachActive is in flight waits for teardown to complete before
     // Drop returns (preventing premature exit before subprocess reap / snapshot persist).
     pi.events.lock().unwrap().clear();
-    let mut link3 = AgentLink::connect(
-        host,
-        scope,
-        PathBuf::from("/work"),
-        None,
-        HeadlessPermissions::Auto,
-    );
+    let mut link3 = AgentLink::connect(host, scope, PathBuf::from("/work"), None);
     poll_link_until(&mut link3, |_, u| u.candidates_changed);
-    let session3 = link3.known_candidates()[0].clone();
+    let session3 = link3
+        .known_candidates()
+        .iter()
+        .find(|t| t.id == "pi:s1")
+        .unwrap()
+        .clone();
     link3.select_target(Some(session3));
     poll_link_until(&mut link3, |l, _| l.attached_id() == Some("pi:s1-fork"));
 
@@ -1825,7 +1828,7 @@ fn test_pi_rpc_host_fork_reuse_followup_and_ui_cancel() {
 #[test]
 fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     let (tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
-    let ro_host = pi_rpc::PiRpcHost::with_test_paths(
+    let ro_harness = pi_rpc::PiHarness::with_test_paths(
         mock_pi,
         HeadlessPermissions::ReadOnly,
         state_dir.clone(),
@@ -1835,18 +1838,12 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
 
     // Works out of the box without @aduverger/pi-lumiere installed, injecting Lumiere's
     // zero-dependency read-only tool shim via `-e` and disabling bash/write/MCP tools.
-    let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
-        "pi",
-        Box::new(ro_host),
-    )]));
+    let composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            ro_harness,
+        )]));
     let repo_dir = scope.roots[0].clone();
-    let mut link = AgentLink::connect(
-        composite,
-        scope,
-        repo_dir,
-        Some("pi:parent-1".to_string()),
-        HeadlessPermissions::ReadOnly,
-    );
+    let mut link = AgentLink::connect(composite, scope, repo_dir, Some("pi:parent-1".to_string()));
     poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:fork-1"));
     link.send_comments("you: check this", true).unwrap();
     drop(link);
@@ -2060,36 +2057,28 @@ fn test_fork_ledger_timestamp_only_sessions() {
 #[test]
 fn test_composite_host_groups_new_sessions_and_ranks_by_scope() {
     let scope = ReviewScope::for_single_repo(PathBuf::from("/ws/repo"), None, None);
-    let mk = |id: &str, app: &str, cwd: &str, is_new: bool, updated_at: Option<u64>| AgentTarget {
-        id: id.to_string(),
-        location: id.to_string(),
-        cwd: PathBuf::from(cwd),
-        status: AgentStatus::new(app, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: id.to_string(),
-            updated_at,
-            is_new,
-            ..SessionTargetInfo::default()
-        }),
-    };
+    let barrier = Arc::new(std::sync::Barrier::new(2));
     let pi = FakeHeadlessHost::new(
-        "pi",
+        KnownAgent::Pi,
         vec![
-            mk("new", "pi", "/ws/repo", true, None),
-            mk("old-direct", "pi", "/ws/repo", false, Some(100)),
-            mk("ws-newer", "pi", "/ws", false, Some(500)),
+            make_discovered_session("old-direct", "old-direct", "/ws/repo", Some(100)),
+            make_discovered_session("ws-newer", "ws-newer", "/ws", Some(500)),
         ],
     );
     let agy = FakeHeadlessHost::new(
-        "agy",
-        vec![
-            mk("new", "agy", "/ws/repo", true, None),
-            mk("new-direct", "agy", "/ws/repo", false, Some(300)),
-        ],
+        KnownAgent::Agy,
+        vec![make_discovered_session(
+            "new-direct",
+            "new-direct",
+            "/ws/repo",
+            Some(300),
+        )],
     );
+    *pi.discover_barrier.lock().unwrap() = Some(Arc::clone(&barrier));
+    *agy.discover_barrier.lock().unwrap() = Some(barrier);
     let composite = composite::CompositeHost::headless_only(vec![
-        ("pi", Box::new(SharedHost(pi))),
-        ("agy", Box::new(SharedHost(agy))),
+        Box::new(SharedHost(pi)),
+        Box::new(SharedHost(agy)),
     ]);
     let ids: Vec<String> = composite
         .list_agents(&scope)
@@ -2588,22 +2577,16 @@ fn test_agy_acp_warm_shutdown_on_link_drop_and_broken_pipe_respawn() {
     let scope = ReviewScope::direct(vec![repo.clone()]);
 
     // R1: Dropping AgentLink synchronously shuts down an idle warm process even if another Arc<AgentHost> clone remains alive.
-    let agy_host = agy_acp::AgyAcpHost::with_test_paths(
+    let agy_harness = agy_acp::AgyHarness::with_test_paths(
         mock_agy.clone(),
         HeadlessPermissions::Auto,
         tmp.path().join("state-link"),
     );
-    let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(vec![(
-        "agy",
-        Box::new(agy_host),
-    )]));
-    let mut link = AgentLink::connect(
-        Arc::clone(&composite),
-        scope.clone(),
-        repo.clone(),
-        None,
-        HeadlessPermissions::Auto,
-    );
+    let composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            agy_harness,
+        )]));
+    let mut link = AgentLink::connect(Arc::clone(&composite), scope.clone(), repo.clone(), None);
     let deadline = Instant::now() + Duration::from_secs(5);
     while !link.has_searched() && Instant::now() < deadline {
         link.poll();
@@ -2781,7 +2764,7 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
         PathBuf::from("/nonexistent/codex"),
         HeadlessPermissions::Auto,
         state_dir,
-        Some(codex_home),
+        Some(codex_home.clone()),
     );
     let scope = ReviewScope::for_single_repo(repo.clone(), None, None);
     let listed = host.list_agents(&scope);
@@ -2820,6 +2803,29 @@ fn test_codex_session_discovery_index_names_subagent_filter_and_folding() {
         host.find_agent("new").map(|t| t.id),
         Some("new".to_string())
     );
+
+    // When a shared daemon socket exists in Auto mode, suppress stale ReadOnly fork badges
+    // on parents while still folding the owned child fork out of the picker.
+    #[cfg(unix)]
+    {
+        let sock_dir = codex_home.join("app-server-control");
+        let sock_path = sock_dir.join("app-server-control.sock");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        std::fs::write(&sock_path, "").unwrap();
+        let with_daemon = host.list_agents(&scope);
+        assert!(!with_daemon.iter().any(|t| t.id == "019c0000-fork-0001"));
+        assert_eq!(
+            with_daemon
+                .iter()
+                .find(|t| t.id == "019c0000-parent-0001")
+                .unwrap()
+                .session_info()
+                .unwrap()
+                .fork_status,
+            ForkStatus::None
+        );
+        std::fs::remove_file(&sock_path).unwrap();
+    }
 
     // External modification to the fork rollout un-folds it and clears ResumableFork on parent.
     std::fs::write(
@@ -4188,4 +4194,62 @@ fn test_claude_stream_readonly_permissions_and_startup_crash() {
     );
     let err = result_err_host.attach_agent("new", &scope).unwrap_err();
     assert!(err.contains("session missing"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_agy_auto_mode_passes_extra_workspace_roots_to_sandbox() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo_a = tmp.path().join("repo-a");
+    let repo_b = tmp.path().join("repo-b");
+    let state_dir = tmp.path().join("state");
+    std::fs::create_dir_all(&repo_a).unwrap();
+    std::fs::create_dir_all(&repo_b).unwrap();
+
+    let state_file = tmp.path().join("agy-multi-state.json");
+    let log_file = tmp.path().join("agy-multi-log.jsonl");
+    let state = serde_json::json!({
+        "sessions": [
+            {"sessionId": "multi-1", "cwd": repo_a.display().to_string(), "title": "Multi", "updatedAt": "2026-12-13T11:00:00Z"}
+        ]
+    });
+    std::fs::write(&state_file, state.to_string()).unwrap();
+
+    let mock_agy = write_mock_agy_wrapper(tmp.path(), &state_file, &log_file);
+    let host = agy_acp::AgyAcpHost::with_test_paths(mock_agy, HeadlessPermissions::Auto, state_dir);
+
+    // Resolving a session via `find_agent` spawns a warm process outside the reviewed repo;
+    // subsequent scoped attach must respawn it so both `repo_a` (`work_dir`) and `repo_b`
+    // (`--add-dir`) are covered, and a follow-up `list_agents` with the same scope reuses it.
+    assert_eq!(
+        host.find_agent("multi-1").map(|t| t.id).as_deref(),
+        Some("multi-1")
+    );
+    let scope = ReviewScope::for_workspace(vec![repo_a.clone(), repo_b.clone()], None);
+    let attached = host.attach_agent("multi-1", &scope).unwrap().unwrap();
+    host.detach_agent(&attached.id);
+    let listed = host.list_agents(&scope);
+    assert!(listed.iter().any(|t| t.id == "multi-1"));
+    drop(host);
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    let spawn_pids: Vec<u64> = log_text
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .filter_map(|entry| {
+            entry
+                .get("args")
+                .and(entry.get("pid"))
+                .and_then(Value::as_u64)
+        })
+        .collect();
+    assert_eq!(
+        spawn_pids.len(),
+        2,
+        "expected exactly 1 respawn from unscoped find_agent to scoped attach, then reuse:\n{log_text}"
+    );
+    assert!(
+        log_text.contains(&repo_b.display().to_string()),
+        "expected extra workspace root in agy --add-dir args:\n{log_text}"
+    );
 }

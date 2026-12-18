@@ -7,38 +7,43 @@
 //! mode (so read-only overrides never mutate a shared live thread) or when the shared
 //! daemon is unavailable.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, BufReader, Write};
+#[cfg(unix)]
+use std::io;
+use std::io::BufReader;
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Sender};
+use std::process::Command;
+#[cfg(unix)]
+use std::process::Stdio;
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
+use std::time::Duration;
 #[cfg(unix)]
 use std::time::Instant;
-use std::time::{Duration, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
 #[cfg(unix)]
 use super::codex_ws::{connect_unix_websocket, UnixWsReader, UnixWsWriter};
-use super::fork_ledger::{
-    AttachPlan, ForkLedger, ForkLock, ForkRecord, LedgerSnapshot, SessionSnapshot,
-};
+use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
+#[cfg(test)]
+use super::headless::HeadlessHost;
+#[cfg(unix)]
+use super::headless::JsonLineSink;
 use super::headless::{
-    collapse_whitespace, exit_error_message, expand_tilde, find_binary_on_path,
-    has_no_shell_metacharacters, is_allowed_lumiere_thread_argv, is_allowed_lumiere_thread_command,
-    read_lf_line, shutdown_child, StderrBuffer, StderrCollector, SHUTDOWN_GRACE,
+    acquire_fork_lock, collapse_whitespace, configure_headless_command, default_work_dir,
+    expand_tilde, extract_text_content, finalize_file_fork_on_detach, find_binary_on_path,
+    is_allowed_shell_wrapped_lumiere_argv, is_allowed_shell_wrapped_lumiere_command,
+    jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, read_lf_line,
+    resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
+    HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, StdioSink, TurnFinishAction,
+    TurnFinishOutcome, TurnQueue, NEW_SESSION_ID, SUMMARY_MAX_CHARS,
 };
-use super::{
-    rank_targets, AgentHost, AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus,
-    HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch, SessionTargetInfo,
-};
+use super::{AgentState, ForkStatus, HeadlessPermissions, KnownAgent, ReviewScope, ScopeMatch};
 
 const HARNESS: &str = "codex";
-const NEW_SESSION_ID: &str = "new";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const SESSION_OP_TIMEOUT: Duration = Duration::from_secs(15);
 const TURN_START_TIMEOUT: Duration = Duration::from_secs(10);
@@ -53,22 +58,12 @@ const DAEMON_SOCKET_WAIT: Duration = Duration::from_millis(600);
 const DAEMON_SOCKET_POLL: Duration = Duration::from_millis(30);
 const HEAD_SCAN_LIMIT: usize = 128 * 1024;
 const MAX_SCAN_DEPTH: usize = 4;
-const SUMMARY_MAX_CHARS: usize = 80;
 
-#[derive(Clone, Debug)]
-struct CodexSessionMeta {
-    id: String,
-    cwd: PathBuf,
-    summary: String,
-    updated_at: u64,
-    snapshot: Option<SessionSnapshot>,
-}
+#[cfg(test)]
+pub(super) type CodexAppServerHost = HeadlessHost<CodexHarness>;
 
 struct CodexSessionShared {
-    state: AgentState,
-    exited: bool,
-    detaching: bool,
-    turn_in_flight: bool,
+    turn: TurnQueue,
     #[cfg(unix)]
     saw_turn_notification: bool,
     active_turn_id: Option<String>,
@@ -76,18 +71,12 @@ struct CodexSessionShared {
     completed_before_ack: Option<(Option<String>, String)>,
     direct_turn_start_id: Option<u64>,
     queued_turn_start_id: Option<u64>,
-    queued_prompts: VecDeque<String>,
-    pending_rpc: HashMap<u64, Sender<Result<Value, String>>>,
-    interrupt_waiter: Option<Sender<()>>,
 }
 
 impl CodexSessionShared {
     fn new() -> Self {
         Self {
-            state: AgentState::Idle,
-            exited: false,
-            detaching: false,
-            turn_in_flight: false,
+            turn: TurnQueue::new(),
             #[cfg(unix)]
             saw_turn_notification: false,
             active_turn_id: None,
@@ -95,14 +84,11 @@ impl CodexSessionShared {
             completed_before_ack: None,
             direct_turn_start_id: None,
             queued_turn_start_id: None,
-            queued_prompts: VecDeque::new(),
-            pending_rpc: HashMap::new(),
-            interrupt_waiter: None,
         }
     }
 
     fn record_lumiere_turn_ack(&mut self, turn_id: Option<String>) {
-        if !self.turn_in_flight {
+        if !self.turn.in_flight {
             return;
         }
         if let Some(tid) = &turn_id {
@@ -117,11 +103,11 @@ impl CodexSessionShared {
         &mut self,
         shared_daemon: bool,
     ) -> Option<(String, mpsc::Receiver<()>)> {
-        self.detaching = true;
-        self.queued_prompts.clear();
+        self.turn.detaching = true;
+        self.turn.queued_prompts.clear();
         self.direct_turn_start_id = None;
         self.queued_turn_start_id = None;
-        if self.exited {
+        if self.turn.exited {
             return None;
         }
         let turn_id = self.active_turn_id.clone()?;
@@ -129,68 +115,40 @@ impl CodexSessionShared {
             return None;
         }
         let (tx, rx) = mpsc::channel();
-        self.interrupt_waiter = Some(tx);
+        self.turn.interrupt_waiter = Some(tx);
         Some((turn_id, rx))
     }
 }
 
-enum RpcWriter {
-    Stdio(ChildStdin),
-    #[cfg(unix)]
-    WebSocket(UnixWsWriter),
+#[cfg(unix)]
+struct CodexWsSink {
+    writer: Mutex<Option<UnixWsWriter>>,
 }
 
-impl RpcWriter {
-    fn write_json(&mut self, line: &str) -> io::Result<()> {
-        match self {
-            Self::Stdio(pipe) => pipe
-                .write_all(line.as_bytes())
-                .and_then(|()| pipe.write_all(b"\n"))
-                .and_then(|()| pipe.flush()),
-            #[cfg(unix)]
-            Self::WebSocket(ws) => ws.write_text(line),
+#[cfg(unix)]
+impl CodexWsSink {
+    fn new(writer: UnixWsWriter) -> Self {
+        Self {
+            writer: Mutex::new(Some(writer)),
         }
     }
 
-    #[cfg(unix)]
-    fn write_pong(&mut self, payload: &[u8]) {
-        if let Self::WebSocket(ws) = self {
+    fn write_pong(&self, payload: &[u8]) {
+        let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(ws) = guard.as_mut() {
             let _ = ws.write_pong(payload);
         }
     }
-
-    fn close(self) {
-        match self {
-            Self::Stdio(pipe) => drop(pipe),
-            #[cfg(unix)]
-            Self::WebSocket(mut ws) => ws.shutdown(),
-        }
-    }
 }
 
-#[derive(Clone)]
-struct RpcHandle {
-    writer: Arc<Mutex<Option<RpcWriter>>>,
-    shared: Arc<Mutex<CodexSessionShared>>,
-    stderr: Option<StderrBuffer>,
-    next_req_id: Arc<AtomicU64>,
-    is_shared_daemon: bool,
-}
-
-impl RpcHandle {
-    fn disconnect_error(&self) -> String {
-        match &self.stderr {
-            Some(stderr) => exit_error_message(HARNESS, stderr),
-            None => "codex daemon disconnected".to_string(),
-        }
-    }
-
+#[cfg(unix)]
+impl JsonLineSink for CodexWsSink {
     fn write_line(&self, line: &str) -> Result<(), String> {
         let mut guard = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let Some(writer) = guard.as_mut() else {
+        let Some(ws) = guard.as_mut() else {
             return Err("codex connection is closed".to_string());
         };
-        writer.write_json(line).map_err(|err| {
+        ws.write_text(line).map_err(|err| {
             if matches!(
                 err.kind(),
                 io::ErrorKind::BrokenPipe
@@ -204,85 +162,18 @@ impl RpcHandle {
         })
     }
 
-    fn call(&self, method: &str, params: &Value, timeout: Duration) -> Result<Value, String> {
-        self.call_with_hook(method, params, timeout, false)
+    fn disconnect_error(&self) -> String {
+        "codex daemon disconnected".to_string()
     }
 
-    fn call_turn_start(&self, params: &Value, timeout: Duration) -> Result<Value, String> {
-        self.call_with_hook("turn/start", params, timeout, true)
-    }
-
-    fn call_with_hook(
-        &self,
-        method: &str,
-        params: &Value,
-        timeout: Duration,
-        track_direct_turn: bool,
-    ) -> Result<Value, String> {
-        let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "id": req_id,
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-
-        let (tx, rx) = mpsc::channel();
+    fn close(&self) {
+        if let Some(mut ws) = self
+            .writer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
         {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.exited {
-                return Err(self.disconnect_error());
-            }
-            if track_direct_turn {
-                guard.direct_turn_start_id = Some(req_id);
-            }
-            guard.pending_rpc.insert(req_id, tx);
-        }
-
-        if let Err(err) = self.write_line(&line) {
-            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.pending_rpc.remove(&req_id);
-            if track_direct_turn && guard.direct_turn_start_id == Some(req_id) {
-                guard.direct_turn_start_id = None;
-            }
-            guard.exited = true;
-            if !guard.detaching {
-                guard.state = AgentState::Error;
-            }
-            return Err(err);
-        }
-
-        match rx.recv_timeout(timeout) {
-            Ok(result) => result,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.pending_rpc.remove(&req_id);
-                if track_direct_turn && guard.direct_turn_start_id == Some(req_id) {
-                    guard.direct_turn_start_id = None;
-                }
-                Err(format!("codex did not respond to {method} in time"))
-            }
-            Err(mpsc::RecvTimeoutError::Disconnected) => Err(self.disconnect_error()),
-        }
-    }
-
-    fn notify(&self, method: &str, params: &Value) -> Result<(), String> {
-        let payload = json!({
-            "jsonrpc": "2.0",
-            "method": method,
-            "params": params,
-        });
-        let line = serde_json::to_string(&payload).map_err(|err| err.to_string())?;
-        self.write_line(&line)
-    }
-
-    fn current_state(&self) -> AgentState {
-        let shared = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
-        if shared.exited {
-            AgentState::Error
-        } else {
-            shared.state.clone()
+            ws.shutdown();
         }
     }
 }
@@ -294,8 +185,11 @@ struct SessionIdentity {
     turn_sandbox_policy: Option<Value>,
 }
 
+#[derive(Clone)]
 struct ReaderContext {
-    rpc: RpcHandle,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<CodexSessionShared>>,
+    is_shared_daemon: bool,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     identity: Arc<Mutex<Option<SessionIdentity>>>,
@@ -303,17 +197,15 @@ struct ReaderContext {
 }
 
 enum ConnectionOwner {
-    Stdio {
-        child: Child,
-        stderr: StderrCollector,
-    },
+    Stdio(PipedChild),
     #[cfg(unix)]
     SharedDaemon,
 }
 
 struct RunningCodexConnection {
     owner: ConnectionOwner,
-    rpc: RpcHandle,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<CodexSessionShared>>,
     reader_handle: Option<thread::JoinHandle<()>>,
     identity: Arc<Mutex<Option<SessionIdentity>>>,
 }
@@ -324,45 +216,36 @@ impl RunningCodexConnection {
         permissions: HeadlessPermissions,
         ledger: ForkLedger,
     ) -> Result<Self, String> {
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| format!("cannot start codex: {err}"))?;
-        let Some(stdin) = child.stdin.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("codex started without stdin pipe".to_string());
-        };
-        let Some(stdout) = child.stdout.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("codex started without stdout pipe".to_string());
-        };
-        let Some(stderr_pipe) = child.stderr.take() else {
-            shutdown_child(&mut child, SHUTDOWN_GRACE);
-            return Err("codex started without stderr pipe".to_string());
-        };
-
-        let stderr = StderrCollector::spawn(stderr_pipe);
-        let rpc = RpcHandle {
-            writer: Arc::new(Mutex::new(Some(RpcWriter::Stdio(stdin)))),
-            shared: Arc::new(Mutex::new(CodexSessionShared::new())),
-            stderr: Some(stderr.buffer()),
-            next_req_id: Arc::new(AtomicU64::new(1)),
-            is_shared_daemon: false,
-        };
+        let (child, stdout) = PipedChild::spawn(cmd, HARNESS)?;
+        let sink = Arc::new(StdioSink::new(
+            HARNESS,
+            child.stdin(),
+            child.stderr_buffer(),
+        ));
+        let rpc = JsonRpc2Client::new(HARNESS, sink);
+        let shared = Arc::new(Mutex::new(CodexSessionShared::new()));
         let identity = Arc::new(Mutex::new(None));
         let lumiere_exe = std::env::current_exe().ok();
-        let reader_handle = spawn_stdio_reader(
+
+        let ctx = ReaderContext {
+            rpc: rpc.clone(),
+            shared: Arc::clone(&shared),
+            is_shared_daemon: false,
+            permissions,
+            ledger,
+            identity: Arc::clone(&identity),
+            lumiere_exe,
+        };
+        let eof_ctx = ctx.clone();
+        let reader_handle = spawn_ndjson_reader(
             stdout,
-            ReaderContext {
-                rpc: rpc.clone(),
-                permissions,
-                ledger,
-                identity: Arc::clone(&identity),
-                lumiere_exe,
-            },
+            move |record| handle_incoming_record(&ctx, record),
+            move || finish_reader(&eof_ctx),
         );
         Ok(Self {
-            owner: ConnectionOwner::Stdio { child, stderr },
+            owner: ConnectionOwner::Stdio(child),
             rpc,
+            shared,
             reader_handle: Some(reader_handle),
             identity,
         })
@@ -375,19 +258,18 @@ impl RunningCodexConnection {
         permissions: HeadlessPermissions,
         ledger: ForkLedger,
     ) -> Self {
-        let rpc = RpcHandle {
-            writer: Arc::new(Mutex::new(Some(RpcWriter::WebSocket(ws_writer)))),
-            shared: Arc::new(Mutex::new(CodexSessionShared::new())),
-            stderr: None,
-            next_req_id: Arc::new(AtomicU64::new(1)),
-            is_shared_daemon: true,
-        };
+        let ws_sink = Arc::new(CodexWsSink::new(ws_writer));
+        let rpc = JsonRpc2Client::new(HARNESS, Arc::clone(&ws_sink) as Arc<dyn JsonLineSink>);
+        let shared = Arc::new(Mutex::new(CodexSessionShared::new()));
         let identity = Arc::new(Mutex::new(None));
         let lumiere_exe = std::env::current_exe().ok();
         let reader_handle = spawn_ws_reader(
             ws_reader,
+            ws_sink,
             ReaderContext {
                 rpc: rpc.clone(),
+                shared: Arc::clone(&shared),
+                is_shared_daemon: true,
                 permissions,
                 ledger,
                 identity: Arc::clone(&identity),
@@ -397,6 +279,7 @@ impl RunningCodexConnection {
         Self {
             owner: ConnectionOwner::SharedDaemon,
             rpc,
+            shared,
             reader_handle: Some(reader_handle),
             identity,
         }
@@ -404,38 +287,15 @@ impl RunningCodexConnection {
 
     fn shutdown(mut self) {
         {
-            let mut shared = self
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            shared.detaching = true;
-            shared.queued_prompts.clear();
-            shared.queued_turn_start_id = None;
-            for (_, tx) in shared.pending_rpc.drain() {
-                let _ = tx.send(Err("codex session detached".to_string()));
-            }
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.turn.detaching = true;
+            guard.turn.queued_prompts.clear();
+            guard.queued_turn_start_id = None;
         }
-        if let Some(writer) = self
-            .rpc
-            .writer
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take()
-        {
-            writer.close();
-        }
+        self.rpc.close_with_error("codex session detached");
+        self.rpc.close_sink();
         match self.owner {
-            ConnectionOwner::Stdio {
-                mut child,
-                mut stderr,
-            } => {
-                shutdown_child(&mut child, SHUTDOWN_GRACE);
-                if let Some(handle) = self.reader_handle.take() {
-                    let _ = handle.join();
-                }
-                stderr.join();
-            }
+            ConnectionOwner::Stdio(child) => child.shutdown(self.reader_handle.take()),
             #[cfg(unix)]
             ConnectionOwner::SharedDaemon => {
                 if let Some(handle) = self.reader_handle.take() {
@@ -485,26 +345,172 @@ struct AttachSpec {
     summary: String,
 }
 
-struct ActiveCodexSession {
-    thread_id: String,
-    parent_id: Option<String>,
-    fork_path: Option<PathBuf>,
-    cwd: PathBuf,
-    summary: String,
-    shared_daemon: bool,
+struct CodexOwnedResources {
     connection: RunningCodexConnection,
     fork_lock: Option<ForkLock>,
 }
 
-pub(super) struct CodexAppServerHost {
+struct ActiveCodexSession {
+    info: ActiveSessionInfo,
+    fork_path: Option<PathBuf>,
+    shared_daemon: bool,
+    ledger: ForkLedger,
+    rpc: JsonRpc2Client,
+    shared: Arc<Mutex<CodexSessionShared>>,
+    identity: Arc<Mutex<Option<SessionIdentity>>>,
+    owned: Mutex<Option<CodexOwnedResources>>,
+}
+
+impl Drop for ActiveCodexSession {
+    fn drop(&mut self) {
+        self.detach();
+    }
+}
+
+impl HeadlessSession for ActiveCodexSession {
+    fn info(&self) -> ActiveSessionInfo {
+        self.info.clone()
+    }
+
+    fn current_state(&self) -> AgentState {
+        if self.rpc.is_closed() {
+            return AgentState::Error;
+        }
+        self.shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .turn
+            .current_state()
+    }
+
+    fn send_message(&self, message: &str) -> Result<(), String> {
+        let sandbox_override = self
+            .identity
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .and_then(|id_info| id_info.turn_sandbox_policy.clone());
+
+        let req_id = {
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            if self.rpc.is_closed() {
+                drop(guard);
+                return Err(self.rpc.disconnect_error());
+            }
+            match guard.turn.enqueue_or_start(message) {
+                Ok(EnqueueAction::Queued) => return Ok(()),
+                Ok(EnqueueAction::StartNow) => {
+                    let req_id = self.rpc.next_id();
+                    guard.active_turn_id = None;
+                    guard.completed_before_ack = None;
+                    guard.direct_turn_start_id = Some(req_id);
+                    req_id
+                }
+                Err(()) => {
+                    drop(guard);
+                    return Err(self.rpc.disconnect_error());
+                }
+            }
+        };
+
+        let response = self.rpc.call_with_id(
+            req_id,
+            "turn/start",
+            &turn_start_params(&self.info.id, message, sandbox_override.as_ref()),
+            TURN_START_TIMEOUT,
+        );
+        match response {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if guard.direct_turn_start_id == Some(req_id) {
+                    guard.direct_turn_start_id = None;
+                }
+                guard.active_turn_id = None;
+                guard.completed_before_ack = None;
+                guard.turn.on_start_write_failed(self.rpc.is_closed());
+                Err(err)
+            }
+        }
+    }
+
+    fn detach(&self) {
+        let owned = self
+            .owned
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let Some(CodexOwnedResources {
+            connection,
+            fork_lock,
+        }) = owned
+        else {
+            return;
+        };
+
+        let interrupt_info = self
+            .shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take_detach_interrupt(self.shared_daemon);
+        if let Some((turn_id, rx)) = interrupt_info {
+            let _ = self.rpc.call(
+                "turn/interrupt",
+                &json!({
+                    "threadId": self.info.id,
+                    "turnId": turn_id,
+                }),
+                INTERRUPT_TIMEOUT,
+            );
+            let _ = rx.recv_timeout(INTERRUPT_TIMEOUT);
+        }
+        if self.shared_daemon {
+            let _ = self.rpc.call(
+                "thread/unsubscribe",
+                &json!({ "threadId": self.info.id }),
+                INTERRUPT_TIMEOUT,
+            );
+        }
+
+        connection.shutdown();
+
+        if !self.shared_daemon {
+            finalize_file_fork_on_detach(
+                &self.ledger,
+                HARNESS,
+                &self.info.id,
+                self.fork_path.as_deref(),
+            );
+        }
+        drop(fork_lock);
+    }
+}
+
+pub(super) struct CodexHarness {
     binary: PathBuf,
     permissions: HeadlessPermissions,
     ledger: ForkLedger,
     codex_home_override: Option<PathBuf>,
-    active: Mutex<Option<ActiveCodexSession>>,
 }
 
+#[cfg(test)]
 impl CodexAppServerHost {
+    pub(super) fn with_test_paths(
+        binary: PathBuf,
+        permissions: HeadlessPermissions,
+        state_dir: PathBuf,
+        codex_home_override: Option<PathBuf>,
+    ) -> Self {
+        Self::new(CodexHarness::with_test_paths(
+            binary,
+            permissions,
+            state_dir,
+            codex_home_override,
+        ))
+    }
+}
+
+impl CodexHarness {
     pub(super) fn detect(permissions: HeadlessPermissions) -> Option<Self> {
         let binary = find_binary_on_path(HARNESS)?;
         let ledger = ForkLedger::default_ledger()?;
@@ -513,7 +519,6 @@ impl CodexAppServerHost {
             permissions,
             ledger,
             codex_home_override: None,
-            active: Mutex::new(None),
         })
     }
 
@@ -529,7 +534,6 @@ impl CodexAppServerHost {
             permissions,
             ledger: ForkLedger::in_state_dir(state_dir),
             codex_home_override,
-            active: Mutex::new(None),
         }
     }
 
@@ -555,7 +559,7 @@ impl CodexAppServerHost {
         &self,
         scope: Option<&ReviewScope>,
         id_hint: Option<&str>,
-    ) -> Vec<(Option<ScopeMatch>, CodexSessionMeta)> {
+    ) -> Vec<(Option<ScopeMatch>, DiscoveredSession)> {
         let Some(codex_home) = self.effective_codex_home() else {
             return Vec::new();
         };
@@ -576,14 +580,7 @@ impl CodexAppServerHost {
         sessions
     }
 
-    fn scan_sessions_for_scope(&self, scope: &ReviewScope) -> Vec<(ScopeMatch, CodexSessionMeta)> {
-        self.scan_sessions(Some(scope), None)
-            .into_iter()
-            .filter_map(|(tier, meta)| Some((tier?, meta)))
-            .collect()
-    }
-
-    fn find_session_meta(&self, hint: &str) -> Option<CodexSessionMeta> {
+    fn find_session_meta(&self, hint: &str) -> Option<DiscoveredSession> {
         let hint_path = Path::new(hint);
         if hint_path.is_file() {
             let names = self
@@ -593,43 +590,19 @@ impl CodexAppServerHost {
             return parse_codex_session_file(hint_path, &names, None, None).map(|(_, meta)| meta);
         }
 
-        let sessions: Vec<CodexSessionMeta> = self
+        let sessions: Vec<DiscoveredSession> = self
             .scan_sessions(None, Some(hint))
             .into_iter()
             .map(|(_, meta)| meta)
             .collect();
-        if let Some(exact) = sessions.iter().find(|meta| meta.id == hint) {
-            return Some(exact.clone());
-        }
-        if hint.len() < 6 {
-            return None;
-        }
-        let mut matches = sessions
-            .into_iter()
-            .filter(|meta| meta.id.starts_with(hint));
-        let first = matches.next()?;
-        if matches.next().is_some() {
-            None
-        } else {
-            Some(first)
-        }
-    }
-
-    fn default_work_dir(scope: &ReviewScope) -> PathBuf {
-        scope
-            .roots
-            .first()
-            .cloned()
-            .or_else(|| std::env::current_dir().ok())
-            .unwrap_or_else(|| PathBuf::from("."))
+        match_session_hint(&sessions, hint).cloned()
     }
 
     fn plan_forked_attach(&self, id: &str, scope: &ReviewScope) -> Result<AttachSpec, String> {
-        let default_work_dir = Self::default_work_dir(scope);
         if id == NEW_SESSION_ID {
             return Ok(AttachSpec {
                 mode: AttachMode::New {
-                    work_dir: default_work_dir,
+                    work_dir: default_work_dir(scope),
                 },
                 parent_id: None,
                 parent_snapshot: None,
@@ -640,11 +613,7 @@ impl CodexAppServerHost {
         let meta = self
             .find_session_meta(id)
             .ok_or_else(|| format!("codex session not found: {id}"))?;
-        let work_dir = if meta.cwd.is_dir() {
-            meta.cwd.clone()
-        } else {
-            default_work_dir
-        };
+        let work_dir = resolve_work_dir(&meta.cwd, scope);
 
         match self
             .ledger
@@ -681,17 +650,7 @@ impl CodexAppServerHost {
         if let Some(codex_home) = &self.codex_home_override {
             cmd.env("CODEX_HOME", codex_home);
         }
-        if std::env::var_os("LUMIERE_BIN").is_none() {
-            if let Ok(exe) = std::env::current_exe() {
-                cmd.env("LUMIERE_BIN", exe);
-            }
-        }
-        if work_dir.is_dir() {
-            cmd.current_dir(work_dir);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        configure_headless_command(&mut cmd, Some(work_dir));
         cmd
     }
 
@@ -799,23 +758,18 @@ impl CodexAppServerHost {
         id: &str,
         scope: &ReviewScope,
     ) -> Result<Option<ActiveCodexSession>, String> {
-        let default_work_dir = Self::default_work_dir(scope);
         let (method, target_thread_id, work_dir, fallback_summary) = if id == NEW_SESSION_ID {
             (
                 "thread/start",
                 None,
-                default_work_dir,
+                default_work_dir(scope),
                 "New codex session".to_string(),
             )
         } else {
             let meta = self
                 .find_session_meta(id)
                 .ok_or_else(|| format!("codex session not found: {id}"))?;
-            let dir = if meta.cwd.is_dir() {
-                meta.cwd
-            } else {
-                default_work_dir
-            };
+            let dir = resolve_work_dir(&meta.cwd, scope);
             ("thread/resume", Some(meta.id), dir, meta.summary)
         };
 
@@ -855,14 +809,10 @@ impl CodexAppServerHost {
 
         let turn_sandbox_policy = merged_turn_sandbox_policy(&response, &writable_roots);
         {
-            let mut guard = conn
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = conn.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if !guard.saw_turn_notification && is_thread_active(&response) {
-                guard.turn_in_flight = true;
-                guard.state = AgentState::Working;
+                guard.turn.in_flight = true;
+                guard.turn.state = AgentState::Working;
             }
         }
         *conn.identity.lock().unwrap_or_else(PoisonError::into_inner) = Some(SessionIdentity {
@@ -871,15 +821,27 @@ impl CodexAppServerHost {
             turn_sandbox_policy,
         });
 
+        let rpc = conn.rpc.clone();
+        let shared = Arc::clone(&conn.shared);
+        let identity = Arc::clone(&conn.identity);
         Ok(Some(ActiveCodexSession {
-            thread_id,
-            parent_id: None,
+            info: ActiveSessionInfo {
+                id: thread_id,
+                parent_id: None,
+                cwd: work_dir,
+                summary,
+                fork_status: ForkStatus::None,
+            },
             fork_path,
-            cwd: work_dir,
-            summary,
             shared_daemon: true,
-            connection: conn,
-            fork_lock: None,
+            ledger: self.ledger.clone(),
+            rpc,
+            shared,
+            identity,
+            owned: Mutex::new(Some(CodexOwnedResources {
+                connection: conn,
+                fork_lock: None,
+            })),
         }))
     }
 
@@ -922,14 +884,8 @@ impl CodexAppServerHost {
         let existing_lock = spec.mode.into_lock();
         let fork_lock = match existing_lock {
             Some(lock) => lock,
-            None => match self.ledger.try_lock_fork(HARNESS, &fork_id) {
-                Ok(Some(lock)) => lock,
-                Ok(None) => {
-                    conn.shutdown();
-                    return Err(format!(
-                        "codex session {fork_id} is locked by another Lumiere"
-                    ));
-                }
+            None => match acquire_fork_lock(&self.ledger, HARNESS, &fork_id) {
+                Ok(lock) => lock,
                 Err(err) => {
                     conn.shutdown();
                     return Err(err);
@@ -960,238 +916,77 @@ impl CodexAppServerHost {
             return Err(err);
         }
 
+        let rpc = conn.rpc.clone();
+        let shared = Arc::clone(&conn.shared);
+        let identity = Arc::clone(&conn.identity);
         Ok(ActiveCodexSession {
-            thread_id: fork_id,
-            parent_id: spec.parent_id,
+            info: ActiveSessionInfo {
+                id: fork_id,
+                parent_id: spec.parent_id,
+                cwd: work_dir,
+                summary,
+                fork_status: ForkStatus::ResumableFork,
+            },
             fork_path,
-            cwd: work_dir,
-            summary,
             shared_daemon: false,
-            connection: conn,
-            fork_lock: Some(fork_lock),
+            ledger: self.ledger.clone(),
+            rpc,
+            shared,
+            identity,
+            owned: Mutex::new(Some(CodexOwnedResources {
+                connection: conn,
+                fork_lock: Some(fork_lock),
+            })),
         })
     }
-
-    fn detach_active_session(&self) {
-        let session = self
-            .active
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(session) = session {
-            self.teardown_session(session);
-        }
-    }
-
-    fn teardown_session(&self, session: ActiveCodexSession) {
-        let interrupt_info = session
-            .connection
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take_detach_interrupt(session.shared_daemon);
-        if let Some((turn_id, rx)) = interrupt_info {
-            let _ = session.connection.rpc.call(
-                "turn/interrupt",
-                &json!({
-                    "threadId": session.thread_id,
-                    "turnId": turn_id,
-                }),
-                INTERRUPT_TIMEOUT,
-            );
-            let _ = rx.recv_timeout(INTERRUPT_TIMEOUT);
-        }
-        if session.shared_daemon {
-            let _ = session.connection.rpc.call(
-                "thread/unsubscribe",
-                &json!({ "threadId": session.thread_id }),
-                INTERRUPT_TIMEOUT,
-            );
-        }
-
-        session.connection.shutdown();
-
-        if !session.shared_daemon {
-            if let Some(path) = &session.fork_path {
-                if let Some(snapshot) = SessionSnapshot::from_path(path) {
-                    let _ = self
-                        .ledger
-                        .update_fork_snapshot(HARNESS, &session.thread_id, snapshot);
-                } else if session.parent_id.is_none() {
-                    let _ = self.ledger.remove_record(HARNESS, &session.thread_id);
-                }
-            }
-        }
-        drop(session.fork_lock);
-    }
 }
 
-impl Drop for CodexAppServerHost {
-    fn drop(&mut self) {
-        self.detach_active_session();
-    }
-}
-
-impl AgentHost for CodexAppServerHost {
-    #[cfg(test)]
-    fn name(&self) -> &'static str {
-        HARNESS
+impl HeadlessHarness for CodexHarness {
+    fn kind(&self) -> KnownAgent {
+        KnownAgent::Codex
     }
 
-    fn list_agents(&self, scope: &ReviewScope) -> Vec<AgentTarget> {
-        let scanned = self.scan_sessions_for_scope(scope);
-        let ledger = self.ledger.snapshot();
-        let visible_ids: HashSet<&str> = scanned.iter().map(|(_, m)| m.id.as_str()).collect();
-
-        let ranked = rank_targets(scanned.iter().filter_map(|(tier, meta)| {
-            if ledger.is_owned_child_fork(HARNESS, &meta.id, meta.snapshot, &visible_ids) {
-                return None;
-            }
-            Some((
-                (*tier, meta.updated_at),
-                session_target_from_meta(meta, &ledger),
-            ))
-        }));
-
-        let new_cwd = scope.roots.first().cloned().unwrap_or_default();
-        let mut targets = Vec::with_capacity(ranked.len() + 1);
-        targets.push(new_codex_session_target(new_cwd));
-        targets.extend(ranked);
-        targets
+    fn ledger(&self) -> Option<&ForkLedger> {
+        Some(&self.ledger)
     }
 
-    fn find_agent(&self, target_hint: &str) -> Option<AgentTarget> {
-        if target_hint == NEW_SESSION_ID {
-            let cwd = std::env::current_dir().unwrap_or_default();
-            return Some(new_codex_session_target(cwd));
-        }
-
+    fn uses_fork_ledger_badges(&self) -> bool {
+        #[cfg(unix)]
         {
-            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if let Some(session) = active.as_ref() {
-                if session.thread_id == target_hint
-                    || session.parent_id.as_deref() == Some(target_hint)
-                {
-                    return Some(active_session_target(session));
-                }
-            }
+            !(self.permissions == HeadlessPermissions::Auto
+                && self.daemon_socket_path().is_some_and(|path| path.exists()))
         }
-
-        let meta = self.find_session_meta(target_hint)?;
-        let ledger = self.ledger.snapshot();
-        Some(session_target_from_meta(&meta, &ledger))
-    }
-
-    fn inspect_agent(&self, id: &str) -> Option<AgentStatus> {
-        let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-        let session = active.as_ref()?;
-        if session.thread_id != id {
-            return None;
-        }
-        Some(AgentStatus::known(
-            KnownAgent::Codex,
-            session.connection.rpc.current_state(),
-        ))
-    }
-
-    fn send_message(&self, id: &str, message: &str) -> Result<(), String> {
-        let (rpc, thread_id, identity) = {
-            let active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            let Some(session) = active.as_ref().filter(|s| s.thread_id == id) else {
-                return Err("codex session is not attached".to_string());
-            };
-            (
-                session.connection.rpc.clone(),
-                session.thread_id.clone(),
-                Arc::clone(&session.connection.identity),
-            )
-        };
-
-        let sandbox_override = identity
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .and_then(|id_info| id_info.turn_sandbox_policy.clone());
-
+        #[cfg(not(unix))]
         {
-            let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            if guard.exited {
-                return Err(rpc.disconnect_error());
-            }
-            if guard.turn_in_flight {
-                guard.queued_prompts.push_back(message.to_string());
-                guard.state = AgentState::Working;
-                return Ok(());
-            }
-            guard.turn_in_flight = true;
-            guard.active_turn_id = None;
-            guard.completed_before_ack = None;
-            guard.state = AgentState::Working;
-        }
-
-        let response = rpc.call_turn_start(
-            &turn_start_params(&thread_id, message, sandbox_override.as_ref()),
-            TURN_START_TIMEOUT,
-        );
-        match response {
-            Ok(_) => Ok(()),
-            Err(err) => {
-                let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.turn_in_flight = false;
-                guard.active_turn_id = None;
-                guard.completed_before_ack = None;
-                guard.state = if guard.exited {
-                    AgentState::Error
-                } else {
-                    AgentState::Idle
-                };
-                Err(err)
-            }
+            true
         }
     }
 
-    fn attach_agent(&self, id: &str, scope: &ReviewScope) -> Result<Option<AgentTarget>, String> {
-        self.detach_active_session();
+    fn discover_sessions(&self, scope: &ReviewScope) -> Vec<DiscoveredSession> {
+        self.scan_sessions(Some(scope), None)
+            .into_iter()
+            .filter_map(|(tier, meta)| tier.map(|_| meta))
+            .collect()
+    }
+
+    fn find_session(&self, hint: &str) -> Option<DiscoveredSession> {
+        self.find_session_meta(hint)
+    }
+
+    fn attach(&self, id: &str, scope: &ReviewScope) -> Result<Arc<dyn HeadlessSession>, String> {
         #[cfg(unix)]
         if self.permissions == HeadlessPermissions::Auto {
             if let Some(session) = self.try_attach_shared_daemon(id, scope)? {
-                let target = active_session_target(&session);
-                *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
-                return Ok(Some(target));
+                return Ok(Arc::new(session));
             }
         }
         let spec = self.plan_forked_attach(id, scope)?;
         let session = self.spawn_and_attach_forked(spec, scope)?;
-        let target = active_session_target(&session);
-        *self.active.lock().unwrap_or_else(PoisonError::into_inner) = Some(session);
-        Ok(Some(target))
-    }
-
-    fn detach_agent(&self, id: &str) {
-        let to_stop = {
-            let mut active = self.active.lock().unwrap_or_else(PoisonError::into_inner);
-            if active
-                .as_ref()
-                .is_some_and(|session| session.thread_id == id)
-            {
-                active.take()
-            } else {
-                None
-            }
-        };
-        if let Some(session) = to_stop {
-            self.teardown_session(session);
-        }
-    }
-
-    fn detach_active(&self) -> bool {
-        self.detach_active_session();
-        true
+        Ok(Arc::new(session))
     }
 }
 
-fn initialize_app_server(rpc: &RpcHandle) -> Result<(), String> {
+fn initialize_app_server(rpc: &JsonRpc2Client) -> Result<(), String> {
     rpc.call(
         "initialize",
         &json!({
@@ -1299,89 +1094,14 @@ fn push_writable_root(path: &Path, seen: &mut HashSet<PathBuf>, out: &mut Vec<St
     }
 }
 
-fn new_codex_session_target(cwd: PathBuf) -> AgentTarget {
-    AgentTarget {
-        id: NEW_SESSION_ID.to_string(),
-        location: "+ New codex session".to_string(),
-        cwd,
-        status: AgentStatus::known(KnownAgent::Codex, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: "+ New codex session".to_string(),
-            updated_at: None,
-            is_new: true,
-            fork_status: ForkStatus::None,
-            parent_id: None,
-        }),
-    }
-}
-
-fn session_target_from_meta(meta: &CodexSessionMeta, ledger: &LedgerSnapshot) -> AgentTarget {
-    let (fork_status, _) = ledger.classify_parent(HARNESS, &meta.id, meta.snapshot);
-    AgentTarget {
-        id: meta.id.clone(),
-        location: meta.summary.clone(),
-        cwd: meta.cwd.clone(),
-        status: AgentStatus::known(KnownAgent::Codex, AgentState::Idle),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: meta.summary.clone(),
-            updated_at: Some(meta.updated_at),
-            is_new: false,
-            fork_status,
-            parent_id: None,
-        }),
-    }
-}
-
-fn active_session_target(session: &ActiveCodexSession) -> AgentTarget {
-    let fork_status = if session.shared_daemon {
-        ForkStatus::None
-    } else {
-        ForkStatus::ResumableFork
-    };
-    AgentTarget {
-        id: session.thread_id.clone(),
-        location: session.summary.clone(),
-        cwd: session.cwd.clone(),
-        status: AgentStatus::known(KnownAgent::Codex, session.connection.rpc.current_state()),
-        kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: session.summary.clone(),
-            updated_at: None,
-            is_new: false,
-            fork_status,
-            parent_id: session.parent_id.clone(),
-        }),
-    }
-}
-
-fn spawn_stdio_reader(stdout: ChildStdout, ctx: ReaderContext) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        while let Ok(Some(line)) = read_lf_line(&mut reader, &mut buf) {
-            if line.trim().is_empty() {
-                continue;
-            }
-            if let Ok(record) = serde_json::from_str::<Value>(&line) {
-                handle_incoming_record(&ctx, &record);
-            }
-        }
-        finish_reader(&ctx);
-    })
-}
-
 #[cfg(unix)]
-fn spawn_ws_reader(mut ws_reader: UnixWsReader, ctx: ReaderContext) -> thread::JoinHandle<()> {
+fn spawn_ws_reader(
+    mut ws_reader: UnixWsReader,
+    ws_sink: Arc<CodexWsSink>,
+    ctx: ReaderContext,
+) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let mut send_pong = |payload: &[u8]| {
-            let mut guard = ctx
-                .rpc
-                .writer
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if let Some(writer) = guard.as_mut() {
-                writer.write_pong(payload);
-            }
-        };
+        let mut send_pong = |payload: &[u8]| ws_sink.write_pong(payload);
         while let Ok(Some(text)) = ws_reader.read_text_message(&mut send_pong) {
             if text.trim().is_empty() {
                 continue;
@@ -1395,39 +1115,20 @@ fn spawn_ws_reader(mut ws_reader: UnixWsReader, ctx: ReaderContext) -> thread::J
 }
 
 fn finish_reader(ctx: &ReaderContext) {
-    {
-        let mut guard = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard.exited = true;
-        guard.turn_in_flight = false;
+    let waiter = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.active_turn_id = None;
         guard.lumiere_turn_ids.clear();
         guard.completed_before_ack = None;
         guard.direct_turn_start_id = None;
         guard.queued_turn_start_id = None;
-        guard.queued_prompts.clear();
-        if let Some(tx) = guard.interrupt_waiter.take() {
-            let _ = tx.send(());
-        }
-        if !guard.detaching {
-            guard.state = AgentState::Error;
-        }
+        guard.turn.on_eof()
+    };
+    if let Some(tx) = waiter {
+        let _ = tx.send(());
     }
     let error_msg = ctx.rpc.disconnect_error();
-    let pending: Vec<_> = ctx
-        .rpc
-        .shared
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .pending_rpc
-        .drain()
-        .collect();
-    for (_, tx) in pending {
-        let _ = tx.send(Err(error_msg.clone()));
-    }
+    ctx.rpc.close_with_error(&error_msg);
 }
 
 fn handle_incoming_record(ctx: &ReaderContext, record: &Value) {
@@ -1443,7 +1144,7 @@ fn handle_incoming_record(ctx: &ReaderContext, record: &Value) {
 }
 
 fn should_handle_shared_server_request(ctx: &ReaderContext, params: Option<&Value>) -> bool {
-    if !ctx.rpc.is_shared_daemon {
+    if !ctx.is_shared_daemon {
         return true;
     }
     let active_thread = ctx
@@ -1461,11 +1162,7 @@ fn should_handle_shared_server_request(ctx: &ReaderContext, params: Option<&Valu
     if active != req {
         return false;
     }
-    let guard = ctx
-        .rpc
-        .shared
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner);
+    let guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(turn_id) = params.and_then(|p| p.get("turnId")).and_then(Value::as_str) {
         return guard.lumiere_turn_ids.contains(turn_id);
     }
@@ -1489,23 +1186,10 @@ fn handle_server_request(ctx: &ReaderContext, method: &str, record: &Value) {
         ctx.permissions,
         ctx.lumiere_exe.as_deref(),
     ) {
-        Some(result) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": result,
-        }),
-        None => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "error": {
-                "code": -32601,
-                "message": format!("unsupported client method: {method}"),
-            },
-        }),
+        Some(result) => jsonrpc2_result_response(id, &result),
+        None => jsonrpc2_method_not_found(id, method),
     };
-    if let Ok(line) = serde_json::to_string(&response) {
-        let _ = ctx.rpc.write_line(&line);
-    }
+    let _ = ctx.rpc.write_value(&response);
 }
 
 fn build_server_request_result(
@@ -1521,7 +1205,7 @@ fn build_server_request_result(
                 HeadlessPermissions::ReadOnly => params
                     .and_then(|p| p.get("command"))
                     .and_then(Value::as_str)
-                    .is_some_and(|cmd| is_allowed_codex_command_str(cmd, lumiere_exe)),
+                    .is_some_and(|cmd| is_allowed_shell_wrapped_lumiere_command(cmd, lumiere_exe)),
             };
             Some(json!({ "decision": if allow { "accept" } else { "decline" } }))
         }
@@ -1536,7 +1220,7 @@ fn build_server_request_result(
                             .map(|item| item.as_str().map(ToString::to_string))
                             .collect::<Option<Vec<_>>>()
                     })
-                    .is_some_and(|argv| is_allowed_codex_command_argv(&argv, lumiere_exe)),
+                    .is_some_and(|argv| is_allowed_shell_wrapped_lumiere_argv(&argv, lumiere_exe)),
             };
             Some(json!({ "decision": if allow { "approved" } else { "denied" } }))
         }
@@ -1593,21 +1277,17 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
     match method {
         "turn/started" => {
             let turn_id = params.and_then(extract_turn_id);
-            let mut guard = ctx
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
             #[cfg(unix)]
             {
                 guard.saw_turn_notification = true;
             }
-            if !guard.exited && !guard.detaching {
-                guard.turn_in_flight = true;
+            if !guard.turn.exited && !guard.turn.detaching {
+                guard.turn.in_flight = true;
                 if let Some(tid) = turn_id {
                     guard.active_turn_id = Some(tid);
                 }
-                guard.state = AgentState::Working;
+                guard.turn.state = AgentState::Working;
             }
         }
         "turn/completed" => {
@@ -1621,16 +1301,12 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(Value::as_str)
                 .unwrap_or("completed");
             let defer_to_ack = {
-                let mut guard = ctx
-                    .rpc
-                    .shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
+                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 #[cfg(unix)]
                 {
                     guard.saw_turn_notification = true;
                 }
-                if !guard.detaching && guard.direct_turn_start_id.is_some() {
+                if !guard.turn.detaching && guard.direct_turn_start_id.is_some() {
                     guard.completed_before_ack =
                         Some((turn_id.map(ToString::to_string), status.to_string()));
                     true
@@ -1639,7 +1315,7 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 }
             };
             if !defer_to_ack {
-                finalize_turn_completion(&ctx.rpc, &ctx.ledger, &ctx.identity, turn_id, status);
+                finalize_turn_completion(ctx, turn_id, status);
             }
         }
         "error" => {
@@ -1648,13 +1324,9 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
             if !will_retry {
-                let mut guard = ctx
-                    .rpc
-                    .shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !guard.exited && !guard.detaching && !guard.turn_in_flight {
-                    guard.state = AgentState::Error;
+                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if !guard.turn.exited && !guard.turn.detaching && !guard.turn.in_flight {
+                    guard.turn.state = AgentState::Error;
                 }
             }
         }
@@ -1664,13 +1336,9 @@ fn handle_server_notification(ctx: &ReaderContext, method: &str, params: Option<
                 .and_then(|s| s.get("type"))
                 .and_then(Value::as_str);
             if status_type == Some("systemError") {
-                let mut guard = ctx
-                    .rpc
-                    .shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                if !guard.exited && !guard.detaching {
-                    guard.state = AgentState::Error;
+                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+                if !guard.turn.exited && !guard.turn.detaching {
+                    guard.turn.state = AgentState::Error;
                 }
             }
         }
@@ -1692,13 +1360,9 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
         return;
     };
 
-    let (rpc_sender, is_direct_turn_start, is_queued_turn_start) = {
-        let mut guard = ctx
-            .rpc
-            .shared
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let sender = guard.pending_rpc.remove(&req_id);
+    let rpc_sender = ctx.rpc.take_waiter(req_id);
+    let (is_direct_turn_start, is_queued_turn_start) = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         let direct = guard.direct_turn_start_id == Some(req_id);
         if direct {
             guard.direct_turn_start_id = None;
@@ -1707,18 +1371,14 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
         if queued {
             guard.queued_turn_start_id = None;
         }
-        (sender, direct, queued)
+        (direct, queued)
     };
 
     if is_direct_turn_start {
-        let outcome = extract_rpc_result(record);
+        let outcome = ctx.rpc.extract_result(record);
         let early_match = if let Ok(result) = &outcome {
             let turn_id = extract_turn_id(result);
-            let mut guard = ctx
-                .rpc
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+            let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
             if let Some(tid) = &turn_id {
                 guard.lumiere_turn_ids.insert(tid.clone());
                 guard.active_turn_id = Some(tid.clone());
@@ -1735,13 +1395,7 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
             None
         };
         if let Some((completed_id, status)) = early_match {
-            finalize_turn_completion(
-                &ctx.rpc,
-                &ctx.ledger,
-                &ctx.identity,
-                completed_id.as_deref(),
-                &status,
-            );
+            finalize_turn_completion(ctx, completed_id.as_deref(), &status);
         }
         if let Some(tx) = rpc_sender {
             let _ = tx.send(outcome);
@@ -1750,97 +1404,71 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
     }
 
     if let Some(tx) = rpc_sender {
-        let _ = tx.send(extract_rpc_result(record));
+        let _ = tx.send(ctx.rpc.extract_result(record));
         return;
     }
     if is_queued_turn_start {
-        match extract_rpc_result(record) {
+        match ctx.rpc.extract_result(record) {
             Ok(result) => {
-                ctx.rpc
-                    .shared
+                ctx.shared
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .record_lumiere_turn_ack(extract_turn_id(&result));
             }
             Err(_) => {
-                let mut guard = ctx
-                    .rpc
-                    .shared
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner);
-                guard.turn_in_flight = false;
+                let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.active_turn_id = None;
-                guard.queued_prompts.clear();
-                if !guard.detaching {
-                    guard.state = AgentState::Error;
-                }
+                let _ = guard.turn.on_turn_finished(TurnFinishOutcome::Failed);
             }
         }
     }
 }
 
-fn finalize_turn_completion(
-    rpc: &RpcHandle,
-    ledger: &ForkLedger,
-    identity_lock: &Arc<Mutex<Option<SessionIdentity>>>,
-    completed_turn_id: Option<&str>,
-    status: &str,
-) {
-    let identity = identity_lock
+fn finalize_turn_completion(ctx: &ReaderContext, completed_turn_id: Option<&str>, status: &str) {
+    let identity = ctx
+        .identity
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
 
-    let next_dispatch = {
-        let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
+    let outcome = match status {
+        "failed" => TurnFinishOutcome::Failed,
+        "completed" => TurnFinishOutcome::Succeeded,
+        _ => TurnFinishOutcome::Interrupted,
+    };
+
+    let (waiter, next_dispatch) = {
+        let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(tid) = completed_turn_id {
             guard.lumiere_turn_ids.remove(tid);
         }
-        if guard.exited || guard.detaching {
-            guard.turn_in_flight = false;
-            guard.active_turn_id = None;
-            guard.queued_prompts.clear();
-            if !guard.exited {
-                guard.state = AgentState::Idle;
+        guard.active_turn_id = None;
+        let (waiter, action) = guard.turn.on_turn_finished(outcome);
+        let dispatch = match action {
+            TurnFinishAction::DispatchNext(next_msg) => {
+                if let Some(id_info) = &identity {
+                    let next_id = ctx.rpc.next_id();
+                    guard.queued_turn_start_id = Some(next_id);
+                    Some((
+                        next_id,
+                        id_info.thread_id.clone(),
+                        next_msg,
+                        id_info.turn_sandbox_policy.clone(),
+                    ))
+                } else {
+                    guard.turn.in_flight = false;
+                    guard.turn.state = AgentState::Idle;
+                    None
+                }
             }
-            if let Some(tx) = guard.interrupt_waiter.take() {
-                let _ = tx.send(());
-            }
-            return;
-        }
-        if status == "failed" {
-            guard.turn_in_flight = false;
-            guard.active_turn_id = None;
-            guard.queued_prompts.clear();
-            guard.state = AgentState::Error;
-            None
-        } else if status != "completed" {
-            guard.turn_in_flight = false;
-            guard.active_turn_id = None;
-            guard.queued_prompts.clear();
-            guard.state = AgentState::Idle;
-            None
-        } else if let (Some(next_msg), Some(id_info)) =
-            (guard.queued_prompts.pop_front(), &identity)
-        {
-            let next_id = rpc.next_req_id.fetch_add(1, Ordering::Relaxed);
-            guard.turn_in_flight = true;
-            guard.active_turn_id = None;
-            guard.queued_turn_start_id = Some(next_id);
-            guard.state = AgentState::Working;
-            Some((
-                next_id,
-                id_info.thread_id.clone(),
-                next_msg,
-                id_info.turn_sandbox_policy.clone(),
-            ))
-        } else {
-            guard.turn_in_flight = false;
-            guard.active_turn_id = None;
-            guard.state = AgentState::Idle;
-            None
-        }
+            TurnFinishAction::BecameIdle | TurnFinishAction::Stopped => None,
+        };
+        (waiter, dispatch)
     };
+
+    if let Some(tx) = waiter {
+        let _ = tx.send(());
+    }
 
     if let Some((next_id, thread_id, message, sandbox_policy)) = next_dispatch {
         let payload = json!({
@@ -1849,16 +1477,13 @@ fn finalize_turn_completion(
             "method": "turn/start",
             "params": turn_start_params(&thread_id, &message, sandbox_policy.as_ref()),
         });
-        let sent = serde_json::to_string(&payload).is_ok_and(|line| rpc.write_line(&line).is_ok());
-        if !sent {
-            let mut guard = rpc.shared.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.turn_in_flight = false;
+        if ctx.rpc.write_value(&payload).is_err() {
+            let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.active_turn_id = None;
             guard.queued_turn_start_id = None;
-            guard.queued_prompts.clear();
-            guard.state = AgentState::Error;
+            guard.turn.on_start_write_failed(true);
         }
-    } else if !rpc.is_shared_daemon {
+    } else if !ctx.is_shared_daemon {
         if let Some(SessionIdentity {
             thread_id,
             fork_path: Some(fork_path),
@@ -1866,22 +1491,12 @@ fn finalize_turn_completion(
         }) = identity
         {
             if let Some(snapshot) = SessionSnapshot::from_path(&fork_path) {
-                let _ = ledger.update_fork_snapshot(HARNESS, &thread_id, snapshot);
+                let _ = ctx
+                    .ledger
+                    .update_fork_snapshot(HARNESS, &thread_id, snapshot);
             }
         }
     }
-}
-
-fn extract_rpc_result(record: &Value) -> Result<Value, String> {
-    if let Some(error) = record.get("error").filter(|v| !v.is_null()) {
-        let message = error
-            .get("message")
-            .and_then(Value::as_str)
-            .unwrap_or("codex RPC error")
-            .to_string();
-        return Err(message);
-    }
-    Ok(record.get("result").cloned().unwrap_or(Value::Null))
 }
 
 fn load_session_index_names(index_path: &Path) -> HashMap<String, String> {
@@ -1942,15 +1557,11 @@ fn parse_codex_session_file(
     index_names: &HashMap<String, String>,
     scope: Option<&ReviewScope>,
     id_hint: Option<&str>,
-) -> Option<(Option<ScopeMatch>, CodexSessionMeta)> {
+) -> Option<(Option<ScopeMatch>, DiscoveredSession)> {
     let file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    let updated_at = metadata
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map_or(0, |d| d.as_secs());
-    let snapshot = SessionSnapshot::from_path(path);
+    let snapshot = SessionSnapshot::from_metadata(&metadata);
+    let updated_at = snapshot.map(SessionSnapshot::updated_at_secs);
 
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
@@ -2034,74 +1645,15 @@ fn parse_codex_session_file(
 
     Some((
         scope_match,
-        CodexSessionMeta {
+        DiscoveredSession {
             id,
             cwd,
             summary,
             updated_at,
             snapshot,
+            path: Some(path.to_path_buf()),
         },
     ))
-}
-
-fn is_allowed_codex_command_str(raw_command: &str, lumiere_exe: Option<&Path>) -> bool {
-    if !has_no_shell_metacharacters(raw_command) {
-        return false;
-    }
-    let Some(argv) = shlex::split(raw_command) else {
-        return false;
-    };
-    is_allowed_codex_command_argv(&argv, lumiere_exe)
-}
-
-fn is_allowed_codex_command_argv(argv: &[String], lumiere_exe: Option<&Path>) -> bool {
-    if is_allowed_lumiere_thread_argv(argv, lumiere_exe) {
-        return true;
-    }
-    if argv.len() == 3
-        && is_posix_shell_binary(&argv[0])
-        && matches!(argv[1].as_str(), "-c" | "-lc")
-    {
-        return is_allowed_lumiere_thread_command(&argv[2], lumiere_exe);
-    }
-    false
-}
-
-fn is_posix_shell_binary(arg0: &str) -> bool {
-    if !arg0.contains('/') {
-        return matches!(arg0, "sh" | "bash" | "zsh" | "dash");
-    }
-    let path = Path::new(arg0);
-    if !path.is_absolute() {
-        return false;
-    }
-    let Some(base) = path.file_name().and_then(|name| name.to_str()) else {
-        return false;
-    };
-    if !matches!(base, "sh" | "bash" | "zsh" | "dash") {
-        return false;
-    }
-    if path.parent().is_some_and(|dir| {
-        matches!(
-            dir.to_str(),
-            Some(
-                "/bin"
-                    | "/usr/bin"
-                    | "/usr/local/bin"
-                    | "/opt/homebrew/bin"
-                    | "/run/current-system/sw/bin"
-            )
-        )
-    }) {
-        return true;
-    }
-    let Some(resolved) = find_binary_on_path(base) else {
-        return false;
-    };
-    matches!(
-        (path.canonicalize(), resolved.canonicalize()),
-        (Ok(left), Ok(right)) if left == right
-    )
 }
 
 fn is_subagent_session_meta(meta: &Value) -> bool {
@@ -2132,30 +1684,9 @@ fn extract_response_user_message(payload: &Value) -> Option<String> {
     if payload.get("role").and_then(Value::as_str) != Some("user") {
         return None;
     }
-    let content = payload.get("content")?;
-    if let Some(text) = content.as_str() {
-        let trimmed = text.trim();
-        return (!trimmed.is_empty() && !is_injected_user_wrapper(trimmed))
-            .then(|| trimmed.to_string());
-    }
-    let parts = content.as_array()?;
-    let joined: Vec<&str> = parts
-        .iter()
-        .filter(|part| {
-            matches!(
-                part.get("type").and_then(Value::as_str),
-                Some("input_text" | "text")
-            )
-        })
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|text| !text.is_empty() && !is_injected_user_wrapper(text))
-        .collect();
-    if joined.is_empty() {
-        None
-    } else {
-        Some(joined.join(" "))
-    }
+    extract_text_content(payload.get("content")?, &["input_text", "text"], |text| {
+        !is_injected_user_wrapper(text)
+    })
 }
 
 fn is_injected_user_wrapper(text: &str) -> bool {

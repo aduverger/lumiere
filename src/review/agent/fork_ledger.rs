@@ -35,8 +35,7 @@ impl SessionSnapshot {
         }
     }
 
-    pub fn from_path(path: &Path) -> Option<Self> {
-        let metadata = fs::metadata(path).ok()?;
+    pub fn from_metadata(metadata: &fs::Metadata) -> Option<Self> {
         let modified = metadata.modified().ok()?;
         let modified_ms = u64::try_from(modified.duration_since(UNIX_EPOCH).ok()?.as_millis())
             .unwrap_or(u64::MAX);
@@ -44,6 +43,15 @@ impl SessionSnapshot {
             modified_ms,
             byte_len: Some(metadata.len()),
         })
+    }
+
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let metadata = fs::metadata(path).ok()?;
+        Self::from_metadata(&metadata)
+    }
+
+    pub const fn updated_at_secs(self) -> u64 {
+        self.modified_ms / 1_000
     }
 
     pub fn is_unchanged(recorded: Option<Self>, current: Option<Self>) -> bool {
@@ -141,6 +149,7 @@ impl LedgerSnapshot {
         })
     }
 
+    #[cfg(test)]
     pub fn classify_parent(
         &self,
         harness: &str,
