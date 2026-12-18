@@ -282,7 +282,7 @@ impl HeadlessSession for ActiveClaudeSession {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .turn
-                .on_start_write_failed(true, Some(err.clone()));
+                .on_start_write_failed(true, &err);
             return Err(err);
         }
         Ok(())
@@ -934,7 +934,7 @@ fn handle_result_record(ctx: &ReaderContext, record: &Value) {
         let outcome = if is_error {
             guard.last_result_error.clone_from(&error_detail);
             TurnFinishOutcome::Failed(
-                error_detail.or_else(|| Some("claude turn failed".to_string())),
+                error_detail.unwrap_or_else(|| "claude turn failed".to_string()),
             )
         } else {
             guard.last_result_error = None;
@@ -958,7 +958,7 @@ fn handle_result_record(ctx: &ReaderContext, record: &Value) {
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .turn
-                .on_start_write_failed(true, Some(err));
+                .on_start_write_failed(true, &err);
         }
     }
 }

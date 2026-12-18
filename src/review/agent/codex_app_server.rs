@@ -435,7 +435,7 @@ impl HeadlessSession for ActiveCodexSession {
                 }
                 guard.active_turn_id = None;
                 guard.completed_before_ack = None;
-                guard.turn.on_start_write_failed(closed, Some(err.clone()));
+                guard.turn.on_start_write_failed(closed, &err);
                 Err(err)
             }
         }
@@ -1472,11 +1472,9 @@ fn handle_rpc_response(ctx: &ReaderContext, record: &Value) {
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.active_turn_id = None;
                 if closed {
-                    guard.turn.on_start_write_failed(true, Some(err));
+                    guard.turn.on_start_write_failed(true, &err);
                 } else {
-                    let _ = guard
-                        .turn
-                        .on_turn_finished(TurnFinishOutcome::Failed(Some(err)));
+                    let _ = guard.turn.on_turn_finished(TurnFinishOutcome::Failed(err));
                 }
             }
         }
@@ -1506,7 +1504,7 @@ fn finalize_turn_completion(
             "failed" => TurnFinishOutcome::Failed(
                 error_detail
                     .or(last_err)
-                    .or_else(|| Some("codex turn failed".to_string())),
+                    .unwrap_or_else(|| "codex turn failed".to_string()),
             ),
             "completed" => TurnFinishOutcome::Succeeded,
             _ => TurnFinishOutcome::Interrupted,
@@ -1550,7 +1548,7 @@ fn finalize_turn_completion(
                 let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
                 guard.active_turn_id = None;
                 guard.queued_turn_start_id = None;
-                guard.turn.on_start_write_failed(true, Some(err.clone()));
+                guard.turn.on_start_write_failed(true, &err);
             }
             ctx.rpc.close_with_error(&err);
         }

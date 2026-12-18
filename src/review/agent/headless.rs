@@ -983,7 +983,7 @@ pub(super) enum EnqueueAction {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum TurnFinishOutcome {
     Succeeded,
-    Failed(Option<String>),
+    Failed(String),
     Interrupted,
 }
 
@@ -1080,7 +1080,7 @@ impl TurnQueue {
         }
     }
 
-    pub fn on_start_write_failed(&mut self, mark_exited: bool, detail: Option<String>) {
+    pub fn on_start_write_failed(&mut self, mark_exited: bool, detail: &str) {
         self.in_flight = false;
         self.queued_prompts.clear();
         if mark_exited {
@@ -1089,8 +1089,8 @@ impl TurnQueue {
         if self.exited {
             if !self.detaching {
                 self.state = AgentState::Error;
-                if let Some(msg) = detail.filter(|m| !m.is_empty()) {
-                    self.error = Some(AgentError::Fatal(msg));
+                if !detail.is_empty() {
+                    self.error = Some(AgentError::Fatal(detail.to_string()));
                 }
             }
         } else {
@@ -1122,7 +1122,7 @@ impl TurnQueue {
             match (!self.detaching, outcome) {
                 (true, TurnFinishOutcome::Failed(detail)) => {
                     self.state = AgentState::Error;
-                    self.error = Some(AgentError::Recoverable(detail.unwrap_or_default()));
+                    self.error = Some(AgentError::Recoverable(detail));
                 }
                 _ => {
                     self.state = AgentState::Idle;

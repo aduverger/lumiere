@@ -206,7 +206,7 @@ impl HeadlessSession for ActiveAgySession {
                 if guard.in_flight_prompt_id == Some(prompt_req_id) {
                     guard.in_flight_prompt_id = None;
                 }
-                guard.turn.on_start_write_failed(true, Some(err.clone()));
+                guard.turn.on_start_write_failed(true, &err);
             }
             self.rpc.close_with_error(&err);
             return Err(err);
@@ -1109,7 +1109,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         }
         let turn_outcome = match outcome {
             Ok(_) => TurnFinishOutcome::Succeeded,
-            Err(err) => TurnFinishOutcome::Failed(Some(err.clone())),
+            Err(err) => TurnFinishOutcome::Failed(err.clone()),
         };
         let (waiter, action) = guard.turn.on_turn_finished(turn_outcome);
         let next = match action {
@@ -1160,7 +1160,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
                     if guard.in_flight_prompt_id == Some(next_id) {
                         guard.in_flight_prompt_id = None;
                     }
-                    guard.turn.on_start_write_failed(true, Some(err.clone()));
+                    guard.turn.on_start_write_failed(true, &err);
                 }
                 ctx.rpc.close_with_error(&err);
             }
