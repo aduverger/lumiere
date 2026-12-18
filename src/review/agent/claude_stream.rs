@@ -191,7 +191,7 @@ impl RunningClaudeProcess {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .turn
-            .begin_detach(true);
+            .begin_detach();
         let waiters = self
             .pending_control
             .lock()

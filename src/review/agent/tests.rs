@@ -4197,7 +4197,7 @@ fn test_turn_queue_and_pending_requests_primitives() {
 
     // Detach while in-flight installs an interrupt waiter resolved by turn finish or EOF.
     assert_eq!(q.enqueue_or_start("fourth"), Ok(EnqueueAction::StartNow));
-    let rx = q.begin_detach(true).expect("interrupt waiter");
+    let rx = q.begin_detach().expect("interrupt waiter");
     let waiter = q.on_eof().expect("eof waiter");
     waiter.send(()).unwrap();
     assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());

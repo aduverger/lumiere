@@ -1036,48 +1036,33 @@ impl TurnQueue {
         outcome: TurnFinishOutcome,
     ) -> (Option<Sender<()>>, TurnFinishAction) {
         let waiter = self.interrupt_waiter.take();
-        if self.exited {
+        if !self.exited && !self.detaching && outcome == TurnFinishOutcome::Succeeded {
+            if let Some(next) = self.queued_prompts.pop_front() {
+                self.in_flight = true;
+                self.state = AgentState::Working;
+                return (waiter, TurnFinishAction::DispatchNext(next));
+            }
             self.in_flight = false;
-            self.queued_prompts.clear();
-            return (waiter, TurnFinishAction::Stopped);
-        }
-        if self.detaching {
-            self.in_flight = false;
-            self.queued_prompts.clear();
             self.state = AgentState::Idle;
-            return (waiter, TurnFinishAction::Stopped);
+            return (waiter, TurnFinishAction::BecameIdle);
         }
-        match outcome {
-            TurnFinishOutcome::Failed => {
-                self.in_flight = false;
-                self.queued_prompts.clear();
-                self.state = AgentState::Error;
-                (waiter, TurnFinishAction::Stopped)
-            }
-            TurnFinishOutcome::Interrupted => {
-                self.in_flight = false;
-                self.queued_prompts.clear();
-                self.state = AgentState::Idle;
-                (waiter, TurnFinishAction::Stopped)
-            }
-            TurnFinishOutcome::Succeeded => {
-                if let Some(next) = self.queued_prompts.pop_front() {
-                    self.in_flight = true;
-                    self.state = AgentState::Working;
-                    (waiter, TurnFinishAction::DispatchNext(next))
-                } else {
-                    self.in_flight = false;
-                    self.state = AgentState::Idle;
-                    (waiter, TurnFinishAction::BecameIdle)
-                }
-            }
+
+        self.in_flight = false;
+        self.queued_prompts.clear();
+        if !self.exited {
+            self.state = if !self.detaching && outcome == TurnFinishOutcome::Failed {
+                AgentState::Error
+            } else {
+                AgentState::Idle
+            };
         }
+        (waiter, TurnFinishAction::Stopped)
     }
 
-    pub fn begin_detach(&mut self, wait_if_in_flight: bool) -> Option<Receiver<()>> {
+    pub fn begin_detach(&mut self) -> Option<Receiver<()>> {
         self.detaching = true;
         self.queued_prompts.clear();
-        if wait_if_in_flight && !self.exited && self.in_flight {
+        if !self.exited && self.in_flight {
             let (tx, rx) = mpsc::channel();
             self.interrupt_waiter = Some(tx);
             Some(rx)

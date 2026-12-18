@@ -112,13 +112,7 @@ impl RunningAgyProcess {
     }
 
     fn is_exited(&self) -> bool {
-        self.rpc.is_closed()
-            || self
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .turn
-                .exited
+        is_agy_disconnected(&self.rpc, &self.shared)
     }
 
     fn covers_dirs(&self, required: &[PathBuf]) -> bool {
@@ -149,13 +143,7 @@ struct WarmProcess {
 
 impl WarmProcess {
     fn is_exited(&self) -> bool {
-        self.rpc.is_closed()
-            || self
-                .shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .turn
-                .exited
+        is_agy_disconnected(&self.rpc, &self.shared)
     }
 }
 
@@ -244,8 +232,7 @@ impl HeadlessSession for ActiveAgySession {
         let cancel_rx = {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending_snapshot_refreshes.clear();
-            let has_in_flight = guard.in_flight_prompt_id.is_some();
-            guard.turn.begin_detach(has_in_flight)
+            guard.turn.begin_detach()
         };
         if let Some(rx) = cancel_rx {
             let _ = self
@@ -713,6 +700,15 @@ impl HeadlessHarness for AgyHarness {
         self.shutting_down.store(true, Ordering::SeqCst);
         self.shutdown_process();
     }
+}
+
+fn is_agy_disconnected(rpc: &JsonRpc2Client, shared: &Mutex<AgySessionShared>) -> bool {
+    rpc.is_closed()
+        || shared
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .turn
+            .exited
 }
 
 fn canonical_or_self(path: &Path) -> PathBuf {
