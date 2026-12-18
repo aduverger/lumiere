@@ -2,6 +2,7 @@
 //! discovery/polling, and safe message delivery behind the `AgentLink` facade.
 
 mod agy_acp;
+mod claude_stream;
 mod cmux;
 mod codex_app_server;
 #[cfg(unix)]
@@ -520,6 +521,9 @@ fn build_headless_hosts(
     let mut hosts: Vec<(&'static str, Box<dyn AgentHost>)> = Vec::new();
     if let Some(pi) = pi_rpc::PiRpcHost::detect(permissions) {
         hosts.push(("pi", Box::new(pi)));
+    }
+    if let Some(claude) = claude_stream::ClaudeStreamHost::detect(permissions) {
+        hosts.push(("claude", Box::new(claude)));
     }
     if let Some(codex) = codex_app_server::CodexAppServerHost::detect(permissions) {
         hosts.push(("codex", Box::new(codex)));
