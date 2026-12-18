@@ -3278,7 +3278,6 @@ fn test_headless_async_error_surfaces_notice_without_modal_and_allows_recoverabl
         "retry this".to_string(),
         crate::review::CommentState::Queued,
     );
-    *host.state.lock().unwrap() = AgentState::Error;
     app.handle_event(key(KeyCode::Char('s'), KeyModifiers::NONE), screen);
     assert_eq!(app.queued_total(), 0);
     assert_eq!(

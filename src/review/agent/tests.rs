@@ -1186,10 +1186,17 @@ fn test_agent_link_surfaces_async_error_notices_and_allows_recoverable_retries()
     assert!(err_update.error.is_none());
     assert_eq!(link.label(), "pi error");
 
-    // Repeated polls while unchanged do not re-emit the notice.
+    // Repeated refresh round-trip while unchanged does not re-emit the notice.
     thread::sleep(HEADLESS_REFRESH_INTERVAL + Duration::from_millis(40));
-    let quiet = link.poll();
-    assert!(quiet.notice.is_none());
+    let scheduled = link.poll();
+    assert!(scheduled.notice.is_none());
+    let settled_deadline = Instant::now() + Duration::from_secs(2);
+    while link.refreshes_in_flight > 0 && Instant::now() < settled_deadline {
+        let quiet = link.poll();
+        assert!(quiet.notice.is_none());
+        thread::sleep(Duration::from_millis(5));
+    }
+    assert_eq!(link.refreshes_in_flight, 0);
 
     // Retrying send_comments succeeds on a recoverable error and clears local error state so
     // even an immediate repeat of the exact same failure surfaces a fresh notice.
