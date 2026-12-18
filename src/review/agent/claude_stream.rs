@@ -34,6 +34,7 @@ const HARNESS: &str = "claude";
 const NEW_SESSION_ID: &str = "new";
 const INIT_TIMEOUT: Duration = Duration::from_secs(10);
 const INTERRUPT_TIMEOUT: Duration = Duration::from_secs(2);
+const EXIT_READER_WAIT: Duration = Duration::from_millis(150);
 const HEAD_SCAN_LIMIT: usize = 128 * 1024;
 const TAIL_SCAN_LIMIT: usize = 32 * 1024;
 const SUMMARY_MAX_CHARS: usize = 80;
@@ -200,12 +201,22 @@ impl RunningClaudeProcess {
         }
 
         if let Err(err) = write_json_line(&self.stdin, &line, HARNESS, &stderr) {
-            self.shared
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pending_control
-                .remove(&req_id);
-            return Err(err);
+            let drained = rx.recv_timeout(EXIT_READER_WAIT);
+            let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.pending_control.remove(&req_id);
+            return match drained {
+                Ok(result) => result,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    Err(claude_exit_error(&guard, &stderr))
+                }
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    if guard.exited {
+                        Err(claude_exit_error(&guard, &stderr))
+                    } else {
+                        Err(err)
+                    }
+                }
+            };
         }
 
         match rx.recv_timeout(timeout) {
@@ -596,9 +607,12 @@ impl ClaudeStreamHost {
 
         if let Some(path) = resolved_path {
             if let Some(snapshot) = SessionSnapshot::from_path(&path) {
-                let _ = self
-                    .ledger
-                    .update_fork_snapshot(HARNESS, &identity.fork_id, snapshot);
+                let _ = self.ledger.update_fork_snapshot_with_path(
+                    HARNESS,
+                    &identity.fork_id,
+                    Some(&path),
+                    snapshot,
+                );
             }
         } else {
             let _ = self.ledger.remove_record(HARNESS, &identity.fork_id);
@@ -1110,17 +1124,18 @@ fn handle_result_record(ctx: &ReaderContext, record: &Value) {
         } else if guard.detaching {
             guard.turn_in_flight = false;
             None
+        } else if is_error {
+            guard.turn_in_flight = false;
+            guard.queued_prompts.clear();
+            guard.state = AgentState::Error;
+            None
         } else if let Some(next) = guard.queued_prompts.pop_front() {
             guard.turn_in_flight = true;
             guard.state = AgentState::Working;
             Some(next)
         } else {
             guard.turn_in_flight = false;
-            guard.state = if is_error {
-                AgentState::Error
-            } else {
-                AgentState::Idle
-            };
+            guard.state = AgentState::Idle;
             None
         }
     };
@@ -1174,9 +1189,12 @@ fn refresh_fork_snapshot(ctx: &ReaderContext) {
         return;
     };
     if let Some(snapshot) = SessionSnapshot::from_path(&fork_path) {
-        let _ = ctx
-            .ledger
-            .update_fork_snapshot(HARNESS, &identity.fork_id, snapshot);
+        let _ = ctx.ledger.update_fork_snapshot_with_path(
+            HARNESS,
+            &identity.fork_id,
+            Some(&fork_path),
+            snapshot,
+        );
     }
 }
 
@@ -1199,14 +1217,43 @@ fn find_existing_session_file(
     cwd: &Path,
     session_id: &str,
 ) -> Option<PathBuf> {
-    let canonical_path = session_file_for_cwd(projects_root, cwd, session_id);
+    let canonical = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
+    let file_name = format!("{session_id}.jsonl");
+    let canonical_encoded = encode_claude_cwd(&canonical);
+    let canonical_path = projects_root.join(&canonical_encoded).join(&file_name);
     if canonical_path.is_file() {
         return Some(canonical_path);
     }
-    let raw_path = projects_root
-        .join(encode_claude_cwd(cwd))
-        .join(format!("{session_id}.jsonl"));
-    raw_path.is_file().then_some(raw_path)
+    let raw_encoded = encode_claude_cwd(cwd);
+    let raw_path = projects_root.join(&raw_encoded).join(&file_name);
+    if raw_path.is_file() {
+        return Some(raw_path);
+    }
+    let prefixes: Vec<&str> = [canonical_encoded.as_str(), raw_encoded.as_str()]
+        .into_iter()
+        .filter(|enc| enc.len() > ENCODED_PREFIX_LIMIT)
+        .map(|enc| &enc[..ENCODED_PREFIX_LIMIT])
+        .collect();
+    if prefixes.is_empty() {
+        return None;
+    }
+    for entry in fs::read_dir(projects_root).ok()?.flatten() {
+        let dir = entry.path();
+        if !dir.is_dir() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(ToString::to_string) else {
+            continue;
+        };
+        if !prefixes.iter().any(|prefix| name.starts_with(prefix)) {
+            continue;
+        }
+        let candidate = dir.join(&file_name);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
 }
 
 fn extra_workspace_dirs(scope: &ReviewScope, work_dir: &Path) -> Vec<PathBuf> {

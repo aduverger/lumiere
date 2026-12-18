@@ -3174,6 +3174,7 @@ fn test_codex_app_server_fork_reuse_followup_and_interrupt_on_detach() {
         .unwrap_or_else(|_| state_dir.clone());
     assert!(log_text.contains(&canonical_state.display().to_string()));
     assert!(log_text.contains("queued second"));
+    assert!(!log_text.contains("dropped-after-fail"));
     assert!(log_text.contains("\"lumiere_bin\": \""));
 }
 
@@ -3803,14 +3804,8 @@ fn test_claude_session_discovery_index_titles_sidechain_filter_and_folding() {
     );
 
     // External modification to the fork file un-folds it and clears ResumableFork on parent.
-    std::fs::write(
-        &fork_path,
-        format!(
-            "{{\"type\":\"user\",\"isSidechain\":false,\"cwd\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"Edited externally\"}}}}\n",
-            repo.display()
-        ),
-    )
-    .unwrap();
+    let edited_line = claude_user_line(&repo, &Value::String("Edited externally".into()), false);
+    std::fs::write(&fork_path, format!("{edited_line}\n")).unwrap();
     let after_edit = host.list_agents(&scope);
     assert!(after_edit
         .iter()
@@ -3900,6 +3895,7 @@ def run_turn(text):
         sys.stderr.flush()
         os._exit(1)
     if "fail-turn" in text:
+        threading.Event().wait(timeout=0.15)
         persist_turn(text)
         emit({"type": "result", "subtype": "error_during_execution", "is_error": True, "session_id": active_sid, "errors": ["rate limit hit"]})
         return
@@ -4047,8 +4043,9 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
     let resumed = host.attach_agent(parent_id, &scope).unwrap().unwrap();
     assert_eq!(resumed.id, fork_id);
 
-    // 5. Failed turn transitions to Error; unexpected exit surfaces stderr tail.
+    // 5. Failed turn clears queued follow-ups and transitions to Error; unexpected exit surfaces stderr tail.
     host.send_message(&fork_id, "fail-turn").unwrap();
+    host.send_message(&fork_id, "dropped-after-fail").unwrap();
     wait_for_claude_state(&host, &fork_id, AgentState::Error);
     host.send_message(&fork_id, "crash-now").unwrap();
     wait_for_claude_state(&host, &fork_id, AgentState::Error);
@@ -4070,6 +4067,7 @@ fn test_claude_stream_fork_reuse_followup_and_interrupt_on_detach() {
     assert!(log_text.contains(&extra_repo.display().to_string()));
     assert!(log_text.contains("\"control\": \"interrupt\""));
     assert!(log_text.contains("queued second"));
+    assert!(!log_text.contains("dropped-after-fail"));
     assert!(log_text.contains("\"lumiere_bin\": \""));
 
     let auto_perm_line = log_text

@@ -341,6 +341,16 @@ impl ForkLedger {
         fork_id: &str,
         snapshot: SessionSnapshot,
     ) -> Result<(), String> {
+        self.update_fork_snapshot_with_path(harness, fork_id, None, snapshot)
+    }
+
+    pub fn update_fork_snapshot_with_path(
+        &self,
+        harness: &str,
+        fork_id: &str,
+        fork_path: Option<&Path>,
+        snapshot: SessionSnapshot,
+    ) -> Result<(), String> {
         let _lock = acquire_store_lock(&self.state_dir, &self.ledger_lock_path())?;
         let mut file = self.load_file()?;
         let Some(existing) = file
@@ -350,6 +360,9 @@ impl ForkLedger {
         else {
             return Ok(());
         };
+        if let Some(path) = fork_path {
+            existing.fork_path = Some(path.to_path_buf());
+        }
         existing.fork_snapshot = Some(snapshot);
         existing.updated_at = now_seconds();
         file.version = LEDGER_SCHEMA_VERSION;
