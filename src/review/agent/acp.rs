@@ -373,10 +373,10 @@ impl HeadlessSession for ActiveAcpSession {
             unhealthy
         };
 
-        if !stuck_or_exited {
-            self.finalize_healthy_detach();
-        } else {
+        if stuck_or_exited {
             reset_process_if_same(&self.process_slot, &self.rpc);
+        } else {
+            self.finalize_healthy_detach();
         }
         drop(fork_lock);
     }
@@ -590,19 +590,19 @@ impl AcpHarness {
 
     fn open_new_session(
         &self,
-        rpc: &JsonRpc2Client,
-        capabilities: AcpCapabilities,
+        warm: &WarmProcess,
         work_dir: PathBuf,
         scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
         let harness = self.backend.name();
-        let additional = additional_directories_for(capabilities, &work_dir, scope);
+        let additional = additional_directories_for(warm.capabilities, &work_dir, scope);
         let params = build_session_params(None, &work_dir, &additional);
-        let response = rpc
+        let response = warm
+            .rpc
             .call("session/new", &params, SESSION_OP_TIMEOUT)
             .map_err(|err| format!("{harness} session/new failed: {err}"))?;
         let fork_id = extract_session_id(&response, harness, "session/new")?;
-        self.apply_session_mode(rpc, &fork_id, &response)?;
+        self.apply_session_mode(&warm.rpc, &fork_id, &response)?;
         let fork_lock = acquire_fork_lock(&self.ledger, harness, &fork_id)?;
         Ok(OpenedSession {
             fork_id,
@@ -617,19 +617,18 @@ impl AcpHarness {
 
     fn open_existing_session(
         &self,
-        rpc: &JsonRpc2Client,
-        capabilities: AcpCapabilities,
+        warm: &WarmProcess,
         id: &str,
         scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
         let harness = self.backend.name();
-        let sessions = fetch_session_list(rpc, LIST_TIMEOUT, self.backend)?;
+        let sessions = fetch_session_list(&warm.rpc, LIST_TIMEOUT, self.backend)?;
         let meta = match_session_hint(&sessions, id)
             .cloned()
             .ok_or_else(|| format!("{harness} session not found: {id}"))?;
         let snapshots = snapshots_by_id(&sessions);
         let work_dir = resolve_work_dir(&meta.cwd, scope);
-        let additional = additional_directories_for(capabilities, &work_dir, scope);
+        let additional = additional_directories_for(warm.capabilities, &work_dir, scope);
 
         match self
             .ledger
@@ -637,16 +636,17 @@ impl AcpHarness {
                 snapshots.get(record.fork_id.as_str()).copied()
             }) {
             AttachPlan::ResumeFork { record, lock } => {
-                let method = if capabilities.supports_resume {
+                let method = if warm.capabilities.supports_resume {
                     "session/resume"
                 } else {
                     "session/load"
                 };
                 let params = build_session_params(Some(&record.fork_id), &work_dir, &additional);
-                let response = rpc
+                let response = warm
+                    .rpc
                     .call(method, &params, SESSION_OP_TIMEOUT)
                     .map_err(|err| format!("{harness} {method} failed: {err}"))?;
-                self.apply_session_mode(rpc, &record.fork_id, &response)?;
+                self.apply_session_mode(&warm.rpc, &record.fork_id, &response)?;
                 let has_parent = record.parent_id.is_some();
                 let fork_snapshot = snapshots
                     .get(record.fork_id.as_str())
@@ -664,11 +664,12 @@ impl AcpHarness {
             }
             AttachPlan::ForkParent => {
                 let params = build_session_params(Some(&meta.id), &work_dir, &additional);
-                let response = rpc
+                let response = warm
+                    .rpc
                     .call("session/fork", &params, SESSION_OP_TIMEOUT)
                     .map_err(|err| format!("{harness} session/fork failed: {err}"))?;
                 let fork_id = extract_session_id(&response, harness, "session/fork")?;
-                self.apply_session_mode(rpc, &fork_id, &response)?;
+                self.apply_session_mode(&warm.rpc, &fork_id, &response)?;
                 let fork_lock = acquire_fork_lock(&self.ledger, harness, &fork_id)?;
                 Ok(OpenedSession {
                     fork_id,
@@ -709,9 +710,9 @@ impl AcpHarness {
         default_dir: PathBuf,
     ) -> Result<OpenedSession, String> {
         if id == NEW_SESSION_ID {
-            self.open_new_session(&warm.rpc, warm.capabilities, default_dir, scope)
+            self.open_new_session(warm, default_dir, scope)
         } else {
-            self.open_existing_session(&warm.rpc, warm.capabilities, id, scope)
+            self.open_existing_session(warm, id, scope)
         }
     }
 
@@ -939,17 +940,15 @@ fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
         .and_then(|caps| caps.get("loadSession"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let supports_resume = match session_caps {
-        Some(caps) => caps.get("resume").is_some() || !load_session,
-        None => !load_session,
+    let has_cap = |key| {
+        session_caps
+            .and_then(|caps| caps.get(key))
+            .is_some_and(|value| !value.is_null())
     };
-    let supports_close = session_caps.is_some_and(|caps| caps.get("close").is_some());
-    let supports_additional_directories =
-        session_caps.is_some_and(|caps| caps.get("additionalDirectories").is_some());
     AcpCapabilities {
-        supports_resume,
-        supports_close,
-        supports_additional_directories,
+        supports_resume: !load_session || has_cap("resume"),
+        supports_close: has_cap("close"),
+        supports_additional_directories: has_cap("additionalDirectories"),
     }
 }
 
