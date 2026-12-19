@@ -3406,6 +3406,7 @@ def run_prompt_async(req_id, session_id, text):
                 ("edit", "vr5"),
                 ("lumiere", "vr6"),
                 ("bad", "vr7"),
+                ("uncached", "vr_unknown"),
             ]
         }
         log_event({"ro_perm_results": results})
@@ -3488,22 +3489,6 @@ for raw in sys.stdin:
             "additionalDirectories": params.get("additionalDirectories"),
         })
         emit({"jsonrpc": "2.0", "id": req_id, "result": {"modes": VIBE_MODES}})
-    elif method == "session/new":
-        st = load_state()
-        nid = "vibe_new_1"
-        st["sessions"].append({
-            "sessionId": nid,
-            "cwd": params["cwd"],
-            "title": "New Vibe",
-            "updatedAt": "2026-12-19T12:00:00.000Z",
-        })
-        save_state(st)
-        log_event({
-            "method": "session/new",
-            "cwd": params["cwd"],
-            "additionalDirectories": params.get("additionalDirectories"),
-        })
-        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": nid, "modes": VIBE_MODES}})
     elif method == "session/close":
         log_event({"method": "session/close", "sessionId": params["sessionId"]})
         emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
@@ -3665,7 +3650,7 @@ fn test_vibe_acp_host_readonly_switches_to_ask_and_gates_minimal_tool_calls() {
             "expected {allowed} allowed"
         );
     }
-    for denied in ["think", "edit", "bad"] {
+    for denied in ["think", "edit", "bad", "uncached"] {
         assert_eq!(
             perms[denied]["result"]["outcome"]["optionId"], "reject_once",
             "expected {denied} denied"
