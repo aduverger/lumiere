@@ -13,6 +13,7 @@ pub enum KnownAgent {
     Agy,
     Codex,
     OpenCode,
+    Vibe,
     Hermes,
     Grok,
 }
@@ -27,6 +28,11 @@ const KNOWN_AGENTS: &[(&str, KnownAgent, bool)] = &[
     ("antigravity", KnownAgent::Agy, true),
     ("codex", KnownAgent::Codex, true),
     ("opencode", KnownAgent::OpenCode, true),
+    ("vibe", KnownAgent::Vibe, false),
+    ("vibe-rs", KnownAgent::Vibe, false),
+    ("vibe-acp", KnownAgent::Vibe, false),
+    ("vibe-app-server", KnownAgent::Vibe, false),
+    ("mistral-vibe", KnownAgent::Vibe, true),
     ("hermes", KnownAgent::Hermes, true),
     ("grok", KnownAgent::Grok, false),
     ("grok-build", KnownAgent::Grok, true),
@@ -40,6 +46,7 @@ impl KnownAgent {
             Self::Agy => "agy",
             Self::Codex => "codex",
             Self::OpenCode => "opencode",
+            Self::Vibe => "vibe",
             Self::Hermes => "hermes",
             Self::Grok => "grok",
         }
@@ -420,60 +427,48 @@ mod tests {
 
     #[test]
     fn test_agent_from_cmdline_handles_native_runtime_wrappers_and_rejects_noise() {
-        assert_eq!(
-            agent_from_cmdline("claude --resume"),
-            Some(KnownAgent::Claude)
-        );
-        assert_eq!(
-            agent_from_cmdline("/opt/homebrew/bin/codex"),
-            Some(KnownAgent::Codex)
-        );
-        assert_eq!(
-            agent_from_cmdline("node /usr/local/bin/pi --model opus"),
-            Some(KnownAgent::Pi)
-        );
-        assert_eq!(
-            agent_from_cmdline(
-                "node --enable-source-maps /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"
+        for (cmdline, expected) in [
+            ("claude --resume", Some(KnownAgent::Claude)),
+            ("/opt/homebrew/bin/codex", Some(KnownAgent::Codex)),
+            ("node /usr/local/bin/pi --model opus", Some(KnownAgent::Pi)),
+            (
+                "node --enable-source-maps /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js",
+                Some(KnownAgent::Claude),
             ),
-            Some(KnownAgent::Claude)
-        );
-        assert_eq!(
-            agent_from_cmdline(
-                "node /home/u/.local/share/mise/node_modules/@earendil-works/pi-coding-agent/dist/cli.js"
+            (
+                "node /home/u/.local/share/mise/node_modules/@earendil-works/pi-coding-agent/dist/cli.js",
+                Some(KnownAgent::Pi),
             ),
-            Some(KnownAgent::Pi)
-        );
-        assert_eq!(
-            agent_from_cmdline("env NODE_ENV=production node /usr/local/bin/claude"),
-            Some(KnownAgent::Claude)
-        );
-        assert_eq!(
-            agent_from_cmdline("python3 -m hermes"),
-            Some(KnownAgent::Hermes)
-        );
-        assert_eq!(
-            agent_from_cmdline("grok-build --resume"),
-            Some(KnownAgent::Grok)
-        );
-        assert_eq!(agent_from_cmdline("npx @foo/bar"), None);
-        assert_eq!(agent_from_cmdline("npx claude"), Some(KnownAgent::Claude));
-
-        // Non-wrapper commands and bare shells must never false-positive.
-        assert_eq!(agent_from_cmdline("-zsh"), None);
-        assert_eq!(agent_from_cmdline("bash"), None);
-        assert_eq!(agent_from_cmdline("fish"), None);
-        assert_eq!(
-            agent_from_cmdline("vim /home/u/claude-code/README.md"),
-            None
-        );
-        assert_eq!(agent_from_cmdline("rg claude src/"), None);
-        assert_eq!(agent_from_cmdline("node server.js --app claude"), None);
-        assert_eq!(agent_from_cmdline("node /home/u/pi/index.js"), None);
-        assert_eq!(
-            agent_from_cmdline("node -e 'console.log(\"claude\")'"),
-            None
-        );
+            (
+                "env NODE_ENV=production node /usr/local/bin/claude",
+                Some(KnownAgent::Claude),
+            ),
+            ("python3 -m hermes", Some(KnownAgent::Hermes)),
+            ("grok-build --resume", Some(KnownAgent::Grok)),
+            ("vibe --resume", Some(KnownAgent::Vibe)),
+            ("/home/u/.local/bin/vibe-rs", Some(KnownAgent::Vibe)),
+            ("vibe-acp", Some(KnownAgent::Vibe)),
+            ("vibe-app-server", Some(KnownAgent::Vibe)),
+            ("uv run vibe", Some(KnownAgent::Vibe)),
+            (
+                "python3 /home/u/.local/share/uv/tools/mistral-vibe/lib/main.py",
+                Some(KnownAgent::Vibe),
+            ),
+            ("npx claude", Some(KnownAgent::Claude)),
+            // Non-wrapper commands and bare shells must never false-positive.
+            ("node /home/u/vibe/index.js", None),
+            ("npx @foo/bar", None),
+            ("-zsh", None),
+            ("bash", None),
+            ("fish", None),
+            ("vim /home/u/claude-code/README.md", None),
+            ("rg claude src/", None),
+            ("node server.js --app claude", None),
+            ("node /home/u/pi/index.js", None),
+            ("node -e 'console.log(\"claude\")'", None),
+        ] {
+            assert_eq!(agent_from_cmdline(cmdline), expected, "{cmdline}");
+        }
 
         assert!(is_interactive_shell("-zsh"));
         assert!(is_interactive_shell("/bin/bash -l"));
@@ -563,6 +558,9 @@ mod tests {
             KnownAgent::parse_alias("claude-code"),
             Some(KnownAgent::Claude)
         );
+        assert_eq!(KnownAgent::parse_alias("vibe"), Some(KnownAgent::Vibe));
+        assert_eq!(KnownAgent::from_name("vibe-rs"), Some(KnownAgent::Vibe));
+        assert_eq!(KnownAgent::Vibe.as_str(), "vibe");
         assert_eq!(KnownAgent::parse_alias("/usr/bin/pi"), None);
         assert_eq!(KnownAgent::parse_alias("cargo"), None);
         assert_eq!(KnownAgent::from_name("/usr/bin/pi"), Some(KnownAgent::Pi));
