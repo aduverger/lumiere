@@ -77,10 +77,6 @@ impl AcpBackend {
         }
     }
 
-    const fn accepts_additional_directories(self) -> bool {
-        matches!(self, Self::Vibe)
-    }
-
     fn build_command(
         self,
         binary: &Path,
@@ -558,7 +554,7 @@ impl AcpHarness {
             self.ledger.clone(),
             sandbox_dirs,
         )?;
-        match initialize_acp(&proc.rpc) {
+        match initialize_acp(self.backend, &proc.rpc) {
             Ok(capabilities) => proc.capabilities = capabilities,
             Err(err) => {
                 proc.shutdown();
@@ -630,8 +626,7 @@ impl AcpHarness {
         scope: &ReviewScope,
     ) -> Result<OpenedSession, String> {
         let harness = self.backend.name();
-        let additional =
-            additional_directories_for(self.backend, warm.capabilities, &work_dir, scope);
+        let additional = additional_directories_for(warm.capabilities, &work_dir, scope);
         let params = build_session_params(None, &work_dir, &additional);
         let response = warm
             .rpc
@@ -664,8 +659,7 @@ impl AcpHarness {
             .ok_or_else(|| format!("{harness} session not found: {id}"))?;
         let snapshots = snapshots_by_id(&sessions);
         let work_dir = resolve_work_dir(&meta.cwd, scope);
-        let additional =
-            additional_directories_for(self.backend, warm.capabilities, &work_dir, scope);
+        let additional = additional_directories_for(warm.capabilities, &work_dir, scope);
 
         match self
             .ledger
@@ -904,12 +898,11 @@ fn absolutize_dir(path: &Path) -> PathBuf {
 }
 
 fn additional_directories_for(
-    backend: AcpBackend,
     capabilities: AcpCapabilities,
     work_dir: &Path,
     scope: &ReviewScope,
 ) -> Vec<String> {
-    if !(capabilities.supports_additional_directories || backend.accepts_additional_directories()) {
+    if !capabilities.supports_additional_directories {
         return Vec::new();
     }
     extra_workspace_dirs(scope, work_dir)
@@ -956,7 +949,7 @@ fn reset_process_if_same(slot: &Mutex<Option<RunningAcpProcess>>, rpc: &JsonRpc2
     }
 }
 
-fn initialize_acp(rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
+fn initialize_acp(backend: AcpBackend, rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
     let response = rpc.call(
         "initialize",
         &json!({
@@ -969,10 +962,10 @@ fn initialize_acp(rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
         }),
         INIT_TIMEOUT,
     )?;
-    Ok(parse_initialize_capabilities(&response))
+    Ok(parse_initialize_capabilities(backend, &response))
 }
 
-fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
+fn parse_initialize_capabilities(backend: AcpBackend, result: &Value) -> AcpCapabilities {
     let agent_caps = result.get("agentCapabilities");
     let session_caps = agent_caps.and_then(|caps| caps.get("sessionCapabilities"));
     let load_session = agent_caps
@@ -987,7 +980,8 @@ fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
     AcpCapabilities {
         supports_resume: !load_session || has_cap("resume"),
         supports_close: has_cap("close"),
-        supports_additional_directories: has_cap("additionalDirectories"),
+        supports_additional_directories: has_cap("additionalDirectories")
+            || matches!(backend, AcpBackend::Vibe),
     }
 }
 
