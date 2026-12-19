@@ -286,7 +286,7 @@ impl Theme {
             Some(KnownAgent::Claude) => self.syntax.label,
             Some(KnownAgent::Codex) => self.syntax.function_macro,
             Some(KnownAgent::OpenCode) => self.syntax.string,
-            Some(KnownAgent::Vibe) => self.syntax.r#type,
+            Some(KnownAgent::Vibe) => self.syntax.module,
             Some(KnownAgent::Hermes) => self.syntax.keyword,
             Some(KnownAgent::Grok) => self.syntax.number,
             None => {
@@ -1446,6 +1446,8 @@ mod tests {
         assert_eq!(dark.agent_color("agy"), dark.syntax.attribute);
         assert_eq!(dark.agent_color("claude"), dark.agent_color("claude-code"));
         assert_eq!(dark.agent_color("claude"), dark.syntax.label);
+        assert_eq!(dark.agent_color("vibe"), dark.agent_color("vibe-rs"));
+        assert_eq!(dark.agent_color("vibe"), dark.syntax.module);
         assert_eq!(dark.agent_color("grok"), dark.agent_color("grok-build"));
         assert_ne!(dark.agent_color("pi"), dark.agent_color("agy"));
         assert_ne!(dark.agent_color("pi"), dark.agent_color("claude"));
@@ -1459,6 +1461,8 @@ mod tests {
                 "claude-code",
                 "codex",
                 "opencode",
+                "vibe",
+                "vibe-rs",
                 "hermes",
                 "grok",
                 "custom-bot",
