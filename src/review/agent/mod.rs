@@ -610,6 +610,9 @@ fn build_headless_harnesses(
     if let Some(opencode) = acp::AcpHarness::detect(acp::AcpBackend::OpenCode, permissions) {
         harnesses.push(Box::new(opencode));
     }
+    if let Some(vibe) = acp::AcpHarness::detect(acp::AcpBackend::Vibe, permissions) {
+        harnesses.push(Box::new(vibe));
+    }
     if headless_agy {
         if let Some(agy) = acp::AcpHarness::detect(acp::AcpBackend::Agy, permissions) {
             harnesses.push(Box::new(agy));

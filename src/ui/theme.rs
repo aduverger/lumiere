@@ -286,6 +286,7 @@ impl Theme {
             Some(KnownAgent::Claude) => self.syntax.label,
             Some(KnownAgent::Codex) => self.syntax.function_macro,
             Some(KnownAgent::OpenCode) => self.syntax.string,
+            Some(KnownAgent::Vibe) => self.syntax.r#type,
             Some(KnownAgent::Hermes) => self.syntax.keyword,
             Some(KnownAgent::Grok) => self.syntax.number,
             None => {
