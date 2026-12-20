@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type DetectedMux, detectMux, isOnPath, type ReviewRun } from "./mux.ts";
 import {
 	isLumiereDisplayMode,
@@ -28,102 +28,21 @@ import {
 
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
-const TOOL_RESTORE_ENTRY_TYPE = "lumiere-tool-restore";
-const DIRECT_TOOL_FLAGS_ENV = "LUMIERE_PI_DIRECT_TOOL_FLAGS";
-const PENDING_TOOL_RESTORE_KEY = Symbol.for("@aduverger/pi-lumiere/pending-tool-restore");
+const CALLER_PI_FLAGS_ENV = "LUMIERE_PI_CALLER_FLAGS";
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 
 const GLOBAL_VALUE_FLAGS = new Set(["--config", "--vcs"]);
 
-type PendingToolRestore = {
-	sessionFile: string;
-	tools: string[];
-};
-
 function getLumiereBin(): string {
 	return process.env.LUMIERE_BIN ?? "lumiere";
 }
 
-function getPendingToolRestore(): PendingToolRestore | undefined {
-	return (globalThis as Record<symbol, PendingToolRestore | undefined>)[PENDING_TOOL_RESTORE_KEY];
-}
-
-function setPendingToolRestore(value: PendingToolRestore | undefined): void {
-	const store = globalThis as Record<symbol, PendingToolRestore | undefined>;
-	if (value === undefined) {
-		delete store[PENDING_TOOL_RESTORE_KEY];
-	} else {
-		store[PENDING_TOOL_RESTORE_KEY] = value;
-	}
-}
-
-function sameToolSet(left: readonly string[], right: readonly string[]): boolean {
-	if (left.length !== right.length) return false;
-	const rightSet = new Set(right);
-	return left.every((tool) => rightSet.has(tool));
-}
-
-type CliToolPolicy = { mode: "explicit" } | { mode: "default"; modifiers: string[] };
-
-function splitToolList(raw: string): string[] {
-	return raw
-		.split(",")
-		.map((entry) => entry.trim())
-		.filter((entry) => entry.length > 0);
-}
-
-function parseCliToolPolicy(argv: readonly string[]): CliToolPolicy {
-	let noTools = false;
-	let noBuiltinTools = false;
-	let toolsArg: string[] | undefined;
-
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") break;
-		if (arg === "--no-tools" || arg === "-nt") {
-			noTools = true;
-		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
-			noBuiltinTools = true;
-		} else if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
-			toolsArg = splitToolList(argv[++i]!);
-		} else if (arg.startsWith("--tools=")) {
-			toolsArg = splitToolList(arg.slice("--tools=".length));
-		} else if (arg.startsWith("-t=")) {
-			toolsArg = splitToolList(arg.slice("-t=".length));
-		}
-	}
-
-	if (noTools || noBuiltinTools) {
-		return { mode: "explicit" };
-	}
-	if (toolsArg !== undefined) {
-		const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
-		if (toolsArg.length > 0 && toolsArg.every(isModifier)) {
-			return { mode: "default", modifiers: toolsArg };
-		}
-		return { mode: "explicit" };
-	}
-	return { mode: "default", modifiers: [] };
-}
-
-function applyToolModifiers(tools: readonly string[], modifiers: readonly string[]): string[] {
-	const result = [...tools];
-	for (const modifier of modifiers) {
-		const name = modifier.slice(1).trim();
-		if (!name) continue;
-		if (modifier.startsWith("-")) {
-			const idx = result.indexOf(name);
-			if (idx !== -1) result.splice(idx, 1);
-		} else if (modifier.startsWith("+") && !result.includes(name)) {
-			result.push(name);
-		}
-	}
-	return result;
-}
-
-function extractCliToolFlags(argv: readonly string[]): string[] {
+function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean): string[] {
 	const flags: string[] = [];
+	if (!isProjectTrusted) {
+		flags.push("--no-approve");
+	}
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
 		if (arg === "--") break;
@@ -131,15 +50,14 @@ function extractCliToolFlags(argv: readonly string[]): string[] {
 			flags.push("--no-tools");
 		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
 			flags.push("--no-builtin-tools");
+		} else if (arg === "--no-mcp") {
+			flags.push("--no-mcp");
 		} else if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
-			const val = argv[++i]!.trim();
-			if (val) flags.push("--tools", val);
+			flags.push("--tools", argv[++i]!.trim());
 		} else if (arg.startsWith("--tools=")) {
-			const val = arg.slice("--tools=".length).trim();
-			if (val) flags.push("--tools", val);
+			flags.push("--tools", arg.slice("--tools=".length).trim());
 		} else if (arg.startsWith("-t=")) {
-			const val = arg.slice("-t=".length).trim();
-			if (val) flags.push("--tools", val);
+			flags.push("--tools", arg.slice("-t=".length).trim());
 		} else if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
 			const val = argv[++i]!.trim();
 			if (val) flags.push("--exclude-tools", val);
@@ -152,60 +70,6 @@ function extractCliToolFlags(argv: readonly string[]): string[] {
 		}
 	}
 	return flags;
-}
-
-function branchRemovedAnyTool(ctx: ExtensionContext, expectedTools: readonly string[]): boolean {
-	const expected = new Set(expectedTools);
-	const branch = ctx.sessionManager.getBranch();
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (!entry) continue;
-		if (entry.type === "message" && entry.message.role === "system") {
-			const removed = (entry.message as { toolsRemoved?: Array<{ name?: string }> }).toolsRemoved;
-			return Array.isArray(removed) && removed.some((tool) => typeof tool?.name === "string" && expected.has(tool.name));
-		}
-	}
-	return false;
-}
-
-function findBranchToolRestore(ctx: ExtensionContext): string[] | undefined {
-	const branch = ctx.sessionManager.getBranch();
-	for (let i = branch.length - 1; i >= 0; i--) {
-		const entry = branch[i];
-		if (!entry) continue;
-		if (entry.type === "message" && entry.message.role === "system") {
-			// A subsequent turn persisted the branch's canonical tool declarations.
-			return undefined;
-		}
-		if (entry.type === "custom" && entry.customType === TOOL_RESTORE_ENTRY_TYPE) {
-			const tools = (entry.data as { tools?: unknown } | undefined)?.tools;
-			if (Array.isArray(tools) && tools.every((tool): tool is string => typeof tool === "string")) {
-				return tools;
-			}
-			return undefined;
-		}
-	}
-	return undefined;
-}
-
-function restoreToolsFromBranchIfNeeded(
-	pi: ExtensionAPI,
-	ctx: ExtensionContext,
-	argv: readonly string[] = process.argv.slice(2),
-): void {
-	const policy = parseCliToolPolicy(argv);
-	if (policy.mode === "explicit") return;
-
-	const savedTools = findBranchToolRestore(ctx);
-	if (!savedTools) return;
-
-	const availableTools = new Set(pi.getAllTools().map((tool) => tool.name));
-	const desiredTools = applyToolModifiers(savedTools, policy.modifiers).filter((tool) =>
-		availableTools.has(tool),
-	);
-	if (!sameToolSet(pi.getActiveTools(), desiredTools)) {
-		pi.setActiveTools(desiredTools);
-	}
 }
 
 /**
@@ -389,7 +253,7 @@ async function runInPlace(
 	lumiereBin: string,
 	reviewArgs: string[],
 	errorsPath: string,
-	directToolFlags: readonly string[],
+	callerFlags: readonly string[],
 ): Promise<ReviewRun> {
 	const run = await ctx.ui.custom<ReviewRun>((tui, _theme, _keybindings, done) => {
 		tui.stop();
@@ -398,9 +262,9 @@ async function runInPlace(
 		// Keep stdout on the real TTY; only redirect stderr so crashes surface in pi.
 		const errorsFile = openSync(errorsPath, "w");
 		const env: NodeJS.ProcessEnv = { ...process.env };
-		delete env[DIRECT_TOOL_FLAGS_ENV];
-		if (directToolFlags.length > 0) {
-			env[DIRECT_TOOL_FLAGS_ENV] = JSON.stringify(directToolFlags);
+		delete env[CALLER_PI_FLAGS_ENV];
+		if (callerFlags.length > 0) {
+			env[CALLER_PI_FLAGS_ENV] = JSON.stringify(callerFlags);
 		}
 		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
@@ -471,37 +335,26 @@ async function runReview(
 		const isDirectLaunch = Boolean(inPlace.snapshot && sessionFile) && args.includes(inPlace.target);
 
 		let baselineSnapshot = inPlace.snapshot;
-		let previousTools: string[] | undefined;
-		if (isDirectLaunch && sessionFile) {
-			previousTools = pi.getActiveTools();
-			if (persistActiveTreeLeafIfNeeded(pi, ctx)) {
-				baselineSnapshot = snapshotFile(sessionFile);
-			}
+		if (isDirectLaunch && sessionFile && persistActiveTreeLeafIfNeeded(pi, ctx)) {
+			baselineSnapshot = snapshotFile(sessionFile);
 		}
 
-		const directToolFlags = isDirectLaunch ? extractCliToolFlags(process.argv.slice(2)) : [];
-		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, directToolFlags);
+		const callerFlags = extractCallerPiFlags(process.argv.slice(2), ctx.isProjectTrusted());
+		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
 
 		if (isDirectLaunch && baselineSnapshot && sessionFile) {
 			const after = snapshotFile(sessionFile);
 			if (after && (after.size !== baselineSnapshot.size || after.mtimeMs !== baselineSnapshot.mtimeMs)) {
-				if (previousTools) {
-					setPendingToolRestore({ sessionFile, tools: previousTools });
-				}
-				try {
-					const switchResult = await ctx.switchSession(sessionFile, {
-						withSession: async (freshCtx) => {
-							if (failureMessage) {
-								freshCtx.ui.notify(failureMessage, "error");
-							}
-						},
-					});
-					switched = !switchResult.cancelled;
-				} finally {
-					setPendingToolRestore(undefined);
-				}
+				const switchResult = await ctx.switchSession(sessionFile, {
+					withSession: async (freshCtx) => {
+						if (failureMessage) {
+							freshCtx.ui.notify(failureMessage, "error");
+						}
+					},
+				});
+				switched = !switchResult.cancelled;
 			}
 		}
 
@@ -615,24 +468,6 @@ async function review(
 
 export default function (pi: ExtensionAPI) {
 	const display = registerLumiereReviewDisplay(pi, getLumiereBin());
-	pi.on("session_start", (_event, ctx) => {
-		const pending = getPendingToolRestore();
-		if (pending && ctx.sessionManager.getSessionFile() === pending.sessionFile) {
-			setPendingToolRestore(undefined);
-			const activeChanged = !sameToolSet(pi.getActiveTools(), pending.tools);
-			if (activeChanged) {
-				pi.setActiveTools(pending.tools);
-			}
-			if (activeChanged || branchRemovedAnyTool(ctx, pending.tools)) {
-				pi.appendEntry(TOOL_RESTORE_ENTRY_TYPE, { tools: pending.tools });
-			}
-			return;
-		}
-		restoreToolsFromBranchIfNeeded(pi, ctx);
-	});
-	pi.on("session_tree", (_event, ctx) => {
-		restoreToolsFromBranchIfNeeded(pi, ctx);
-	});
 	pi.registerCommand("lumiere", {
 		description: "Review changes in Lumiere or switch transcript display (`/lumiere display [natural|raw|off]`)",
 		getArgumentCompletions: getLumiereArgumentCompletions,

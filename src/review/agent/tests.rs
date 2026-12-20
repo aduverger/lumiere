@@ -2026,7 +2026,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
 #[cfg(unix)]
 #[test]
 fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
-    let (tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
     let parent_path = session_dir.join("parent-1.jsonl");
     let direct_target = format!("pi:direct:{}", parent_path.display());
 
@@ -2071,44 +2071,89 @@ fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
     assert!(!log_text.contains("\"--fork\""));
     assert!(!session_dir.join("fork-1.jsonl").exists());
     assert!(!state_dir.join("headless-forks.json").exists());
+}
 
-    // Direct tool flags validate strictly to Pi tool flags and forward on direct Auto launches.
-    let parsed_flags = pi_rpc::parse_direct_tool_flags(
-        r#"["--no-builtin-tools","--extension","/evil.js","--exclude-tools","bash"]"#,
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
+    let (tmp, mock_pi_path, session_dir, state_dir, _scope) = setup_mock_pi_env();
+    let parent_path = session_dir.join("parent-1.jsonl");
+
+    // Caller flags validate strictly to Pi tool/trust flags and forward on Auto direct + pi:new.
+    let parsed_flags = pi_rpc::parse_caller_pi_flags(
+        r#"["--no-approve","--no-mcp","--no-builtin-tools","--extension","/evil.js","--tools","","--exclude-tools","bash"]"#,
     );
+    assert!(parsed_flags.no_approve);
     assert_eq!(
-        parsed_flags,
-        vec!["--no-builtin-tools", "--exclude-tools", "bash"]
+        parsed_flags.tool_flags,
+        vec![
+            "--no-mcp",
+            "--no-builtin-tools",
+            "--tools",
+            "",
+            "--exclude-tools",
+            "bash"
+        ]
     );
     let restricted_harness = pi_rpc::PiHarness::with_test_paths(
-        write_mock_pi_script(tmp.path()),
+        mock_pi_path.clone(),
         HeadlessPermissions::Auto,
         state_dir.clone(),
         Some(session_dir.clone()),
         None,
     )
-    .with_direct_tool_flags(parsed_flags);
+    .with_caller_flags(parsed_flags.clone());
     let restricted_composite: Arc<dyn AgentHost> = Arc::new(
         composite::CompositeHost::headless_only(vec![Box::new(restricted_harness)]),
     );
-    let restricted_target = format!("pi:direct:{}", parent_path.display());
-    let mut restricted_link = AgentLink::connect(
+    let mut new_link = AgentLink::connect(
         restricted_composite,
         ReviewScope::direct(vec![tmp.path().join("repo")]),
         tmp.path().join("repo"),
-        Some(restricted_target),
+        Some("pi:new".to_string()),
     );
-    poll_link_until(&mut restricted_link, |l, _| {
-        l.attached_id() == Some("pi:parent-1")
+    poll_link_until(&mut new_link, |l, _| {
+        l.attached_id() == Some("pi:new-unsaved-1")
     });
-    drop(restricted_link);
+    drop(new_link);
 
-    let updated_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
-    let last_invocation = updated_log.lines().last().unwrap();
-    assert!(last_invocation.contains("\"--no-builtin-tools\""));
-    assert!(last_invocation.contains("\"--exclude-tools\""));
-    assert!(last_invocation.contains("\"bash\""));
-    assert!(!last_invocation.contains("\"--fork\""));
+    let new_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    let new_invocation = new_log.lines().last().unwrap();
+    assert!(new_invocation.contains("\"--no-approve\""));
+    assert!(new_invocation.contains("\"--no-mcp\""));
+    assert!(new_invocation.contains("\"--no-builtin-tools\""));
+    assert!(new_invocation.contains("\"--tools\", \"\""));
+    assert!(new_invocation.contains("\"--exclude-tools\", \"bash\""));
+
+    // Read-only ALWAYS forks even when given `pi:direct:<path>`, preserving `--no-approve`.
+    let ro_harness = pi_rpc::PiHarness::with_test_paths(
+        mock_pi_path,
+        HeadlessPermissions::ReadOnly,
+        state_dir.clone(),
+        Some(session_dir.clone()),
+        None,
+    )
+    .with_caller_flags(parsed_flags);
+    let ro_composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            ro_harness,
+        )]));
+    let ro_direct = format!("pi:direct:{}", parent_path.display());
+    let mut ro_link = AgentLink::connect(
+        ro_composite,
+        ReviewScope::direct(vec![tmp.path().join("repo")]),
+        tmp.path().join("repo"),
+        Some(ro_direct),
+    );
+    poll_link_until(&mut ro_link, |l, _| l.attached_id() == Some("pi:fork-1"));
+    drop(ro_link);
+
+    let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    let ro_invocation = ro_log.lines().last().unwrap();
+    assert!(ro_invocation.contains("\"--fork\""));
+    assert!(ro_invocation.contains("\"--no-approve\""));
+    assert!(ro_invocation.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
+    assert!(session_dir.join("fork-1.jsonl").exists());
 }
 
 #[test]

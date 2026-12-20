@@ -175,9 +175,10 @@ test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
 	assert.match(notifications[0]?.message ?? "", /current turn to finish/i);
 });
 
-test("/lumiere direct in-place preserves active tree leaf, restores tools, and reports crash via replacement ctx", async () => {
+test("/lumiere direct in-place preserves active tree leaf, forwards caller flags, and reports crash via replacement ctx", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "lumiere-direct-test-"));
 	const savedLumiereBin = process.env.LUMIERE_BIN;
+	const savedArgv = process.argv;
 	try {
 		const sessionFile = join(dir, "session.jsonl");
 		const entries: Array<{ id: string; parentId: string | null; type: string; customType?: string }> = [
@@ -192,10 +193,8 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 			].join("\n") + "\n",
 		);
 
-		// Fake lumiere script: verify the active tree leaf was persisted before launch,
-		// record any forwarded tool restriction flags, append a review turn, emit stderr, and exit 1.
 		const observedBeforeSpawnPath = join(dir, "observed-last-entry.json");
-		const observedToolFlagsPath = join(dir, "observed-tool-flags.txt");
+		const observedFlagsPath = join(dir, "observed-caller-flags.txt");
 		const fakeLumiere = join(dir, "fake-lumiere.mjs");
 		writeFileSync(
 			fakeLumiere,
@@ -204,11 +203,13 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 				'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
 				"const targetIdx = process.argv.indexOf('--agent-target');",
 				"const target = targetIdx >= 0 ? process.argv[targetIdx + 1] : '';",
-				"const file = target.replace(/^pi:direct:/, '');",
-				'const lines = readFileSync(file, "utf8").trim().split("\\n");',
-				`writeFileSync(${JSON.stringify(observedBeforeSpawnPath)}, lines[lines.length - 1]);`,
-				`writeFileSync(${JSON.stringify(observedToolFlagsPath)}, process.env.LUMIERE_PI_DIRECT_TOOL_FLAGS ?? "");`,
-				'appendFileSync(file, JSON.stringify({ id: "e4", parentId: "e3", type: "message" }) + "\\n");',
+				`writeFileSync(${JSON.stringify(observedFlagsPath)}, process.env.LUMIERE_PI_CALLER_FLAGS ?? "");`,
+				"if (target.startsWith('pi:direct:')) {",
+				"  const file = target.slice('pi:direct:'.length);",
+				'  const lines = readFileSync(file, "utf8").trim().split("\\n");',
+				`  writeFileSync(${JSON.stringify(observedBeforeSpawnPath)}, lines[lines.length - 1]);`,
+				'  appendFileSync(file, JSON.stringify({ id: "e4", parentId: "e3", type: "message" }) + "\\n");',
+				"}",
 				'process.stderr.write("fatal review error\\n");',
 				"process.exit(1);",
 			].join("\n"),
@@ -217,7 +218,6 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		process.env.LUMIERE_BIN = fakeLumiere;
 
 		let leafId: string | null = "e1"; // Navigated back from e2 without summary.
-		const originalTools = ["read", "bash", "edit", "write", "lumiere_reply"];
 		let commandHandler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 
 		const fakePi = {
@@ -230,8 +230,6 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 			) {
 				if (name === "lumiere") commandHandler = spec.handler;
 			},
-			getActiveTools: () => [...originalTools],
-			setActiveTools() {},
 			appendEntry(customType: string, data: unknown) {
 				const next = { id: "e3", parentId: leafId, type: "custom", customType, data };
 				entries.push(next);
@@ -252,13 +250,6 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		let oldCtxStale = false;
 		const oldNotifications: Array<{ message: string; level: string | undefined }> = [];
 		const freshNotifications: Array<{ message: string; level: string | undefined }> = [];
-		let restoredTools: string[] | undefined;
-		const persistedBranch: Array<Record<string, unknown>> = [
-			{ type: "message", message: { role: "system", toolsRemoved: [{ name: "bash" }] } },
-		];
-		const allInteractiveTools = ["read", "grep", "find", "ls", "bash", "edit", "write", "lumiere_reply"].map(
-			(name) => ({ name }),
-		);
 
 		const rawOldUi = {
 			notify(message: string, level?: string) {
@@ -285,10 +276,12 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 			},
 		};
 
+		process.argv = ["node", "pi", "--no-mcp", "--tools", "", "--exclude-tools", "bash"];
 		const fakeCtx = {
 			mode: "tui",
 			cwd: dir,
 			isIdle: () => true,
+			isProjectTrusted: () => false,
 			get ui() {
 				if (oldCtxStale) {
 					throw new Error("stale extension ctx");
@@ -305,44 +298,14 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 				options?: { withSession?: (freshCtx: ExtensionCommandContext) => Promise<void> },
 			) {
 				assert.equal(targetPath, sessionFile);
-				// Invalidate old ctx just like Pi's AgentSessionRuntime.switchSession.
 				oldCtxStale = true;
-
-				// Simulate the replacement runtime loading with read-only tools from the transcript
-				// and firing session_start on a freshly registered extension instance.
-				let replacementTools = ["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"];
-				const sessionStartHandlers: Array<(event: unknown, ctx: unknown) => void> = [];
-				const replacementPi = {
-					on(event: string, handler: (event: unknown, ctx: unknown) => void) {
-						if (event === "session_start") sessionStartHandlers.push(handler);
-					},
-					registerTool() {},
-					registerMessageRenderer() {},
-					registerCommand() {},
-					getActiveTools: () => [...replacementTools],
-					getAllTools: () => allInteractiveTools,
-					setActiveTools(nextTools: string[]) {
-						replacementTools = [...nextTools];
-						restoredTools = [...nextTools];
-					},
-					appendEntry(customType: string, data: unknown) {
-						persistedBranch.push({ type: "custom", customType, data });
-					},
-				} as unknown as ExtensionAPI;
-
-				registerExtension(replacementPi);
 				const freshCtx = {
-					mode: "tui",
-					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => persistedBranch },
 					ui: {
 						notify(message: string, level?: string) {
 							freshNotifications.push({ message, level });
 						},
 					},
 				} as unknown as ExtensionCommandContext;
-				for (const handler of sessionStartHandlers) {
-					handler({ type: "session_start", reason: "resume" }, freshCtx);
-				}
 				await options?.withSession?.(freshCtx);
 				return { cancelled: false };
 			},
@@ -358,8 +321,15 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		assert.equal(observedLast.type, "custom");
 		assert.equal(observedLast.parentId, "e1");
 
-		// 2. Caller's interactive tools were restored on the replacement session.
-		assert.deepEqual(restoredTools, originalTools);
+		// 2. Denied project trust, --no-mcp, empty --tools, and --exclude-tools were forwarded.
+		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
+			"--no-approve",
+			"--no-mcp",
+			"--tools",
+			"",
+			"--exclude-tools",
+			"bash",
+		]);
 
 		// 3. Failure notification went through the replacement ctx, never touching stale old ctx.
 		assert.equal(oldNotifications.length, 0);
@@ -367,170 +337,36 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
-		// 4. Resuming again before any new turn restores original tools for default-tool launches
-		// (both TUI and direct auto RPC), respects CLI tool restrictions even when built-ins remain
-		// registered in getAllTools(), and yields once a subsequent system message supersedes it.
-		const runResume = (
-			active: string[],
-			available: Array<{ name: string }>,
-			branch: Array<Record<string, unknown>>,
-			options: { mode?: "tui" | "rpc"; argv?: string[] } = {},
-		) => {
-			const savedArgv = process.argv;
-			process.argv = ["node", "pi", ...(options.argv ?? [])];
-			try {
-				let updated: string[] | undefined;
-				const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
-				registerExtension({
-					on(event: string, handler: (event: unknown, ctx: unknown) => void) {
-						if (event === "session_start") handlers.push(handler);
-					},
-					registerTool() {},
-					registerMessageRenderer() {},
-					registerCommand() {},
-					getActiveTools: () => [...active],
-					getAllTools: () => available,
-					setActiveTools(nextTools: string[]) {
-						updated = [...nextTools];
-					},
-				} as unknown as ExtensionAPI);
-				const resumeCtx = {
-					mode: options.mode ?? "tui",
-					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => branch },
-				} as unknown as ExtensionCommandContext;
-				for (const handler of handlers) {
-					handler({ type: "session_start", reason: "resume" }, resumeCtx);
-				}
-				return updated;
-			} finally {
-				process.argv = savedArgv;
-			}
-		};
-
-		// Default interactive resume restores coding tools.
-		assert.deepEqual(
-			runResume(
-				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
-				allInteractiveTools,
-				persistedBranch,
-			),
-			originalTools,
-		);
-		// Explicit --no-builtin-tools keeps disabled built-ins inactive even though getAllTools() lists them.
-		assert.equal(
-			runResume(["lumiere_reply"], allInteractiveTools, persistedBranch, {
-				argv: ["--no-builtin-tools", "--session", sessionFile],
-			}),
-			undefined,
-		);
-		// Modifier --tools -write restores coding tools except the explicitly removed write tool.
-		assert.deepEqual(
-			runResume(
-				["read", "grep", "find", "ls", "lumiere_reply"],
-				allInteractiveTools,
-				persistedBranch,
-				{ argv: ["--tools", "-write", "--session", sessionFile] },
-			),
-			["read", "bash", "edit", "lumiere_reply"],
-		);
-		// Direct auto RPC immediately after read-only (no intervening turn) regains coding tools.
-		assert.deepEqual(
-			runResume(
-				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
-				allInteractiveTools,
-				persistedBranch,
-				{ mode: "rpc", argv: ["--mode", "rpc", "--session", sessionFile] },
-			),
-			originalTools,
-		);
-		// Explicit read-only RPC (--tools allowlist) stays restricted.
-		assert.equal(
-			runResume(
-				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
-				allInteractiveTools,
-				persistedBranch,
-				{
-					mode: "rpc",
-					argv: ["--mode", "rpc", "--session", sessionFile, "--tools", "read,grep,find,ls,lumiere_reply,lumiere_thread_show"],
-				},
-			),
-			undefined,
-		);
-		// Subsequent system message supersedes the restore marker.
-		assert.equal(
-			runResume(
-				["read", "grep"],
-				allInteractiveTools,
-				[...persistedBranch, { type: "message", message: { role: "system", toolsAdded: [] } }],
-			),
-			undefined,
-		);
-
-		// 5. Explicit --tools allowlist on the outer Pi masks toolsRemoved in-memory during reload,
-		// yet the restore entry is still persisted so a later default resume recovers coding tools.
-		const allowlistBranch: Array<Record<string, unknown>> = [
-			{ type: "message", message: { role: "system", toolsRemoved: [{ name: "bash" }] } },
-		];
-		const allowlistCtx = {
+		// 4. Unpersisted fallback (`pi:new`) also forwards caller restrictions without switching sessions.
+		let switchedForNew = false;
+		const newSessionCtx = {
 			mode: "tui",
 			cwd: dir,
 			isIdle: () => true,
+			isProjectTrusted: () => false,
 			ui: rawOldUi,
 			sessionManager: {
-				getSessionFile: () => sessionFile,
-				getEntries: () => entries,
-				getLeafId: () => leafId,
+				getSessionFile: () => undefined,
+				getEntries: () => [],
+				getLeafId: () => null,
 			},
-			async switchSession(targetPath: string) {
-				assert.equal(targetPath, sessionFile);
-				const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
-				registerExtension({
-					on(event: string, handler: (event: unknown, ctx: unknown) => void) {
-						if (event === "session_start") handlers.push(handler);
-					},
-					registerTool() {},
-					registerMessageRenderer() {},
-					registerCommand() {},
-					// Already matches originalTools because outer Pi had explicit --tools allowlist.
-					getActiveTools: () => [...originalTools],
-					getAllTools: () => allInteractiveTools,
-					setActiveTools() {},
-					appendEntry(customType: string, data: unknown) {
-						allowlistBranch.push({ type: "custom", customType, data });
-					},
-				} as unknown as ExtensionAPI);
-				const freshCtx = {
-					mode: "tui",
-					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => allowlistBranch },
-				} as unknown as ExtensionCommandContext;
-				for (const handler of handlers) {
-					handler({ type: "session_start", reason: "resume" }, freshCtx);
-				}
+			async switchSession() {
+				switchedForNew = true;
 				return { cancelled: false };
 			},
 		} as unknown as ExtensionCommandContext;
-
-		const savedOuterArgv = process.argv;
-		process.argv = ["node", "pi", "--no-builtin-tools", "--exclude-tools", "bash"];
-		try {
-			await commandHandler("", allowlistCtx);
-		} finally {
-			process.argv = savedOuterArgv;
-		}
-		assert.deepEqual(JSON.parse(readFileSync(observedToolFlagsPath, "utf8")), [
-			"--no-builtin-tools",
+		await commandHandler("", newSessionCtx);
+		assert.equal(switchedForNew, false);
+		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
+			"--no-approve",
+			"--no-mcp",
+			"--tools",
+			"",
 			"--exclude-tools",
 			"bash",
 		]);
-		assert.deepEqual(
-			runResume(
-				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
-				allInteractiveTools,
-				allowlistBranch,
-			),
-			originalTools,
-		);
 	} finally {
+		process.argv = savedArgv;
 		if (savedLumiereBin === undefined) {
 			delete process.env.LUMIERE_BIN;
 		} else {
