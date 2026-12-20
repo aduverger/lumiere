@@ -283,9 +283,11 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			"node",
 			"pi",
 			"-ne",
+			"-nc",
+			"-ns",
 			"--no-mcp",
 			"--session-dir",
-			customSessionDir,
+			"./custom-sessions",
 			"--tools",
 			"",
 			"--exclude-tools",
@@ -296,6 +298,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			cwd: dir,
 			isIdle: () => true,
 			isProjectTrusted: () => false,
+			model: { provider: "local", id: "qwen-3" },
 			get ui() {
 				if (oldCtxStale) {
 					throw new Error("stale extension ctx");
@@ -303,8 +306,9 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 				return rawOldUi;
 			},
 			sessionManager: {
-				getSessionFile: () => sessionFile,
-				getSessionDir: () => customSessionDir,
+				// Use relative paths to verify resolution against ctx.cwd before changing cwd to repo root.
+				getSessionFile: () => "./session.jsonl",
+				getSessionDir: () => "./custom-sessions",
 				getEntries: () => entries,
 				getLeafId: () => leafId,
 			},
@@ -336,10 +340,17 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(observedLast.type, "custom");
 		assert.equal(observedLast.parentId, "e1");
 
-		// 2. Denied project trust, --no-extensions, --no-mcp, empty --tools, --exclude-tools, and --session-dir were forwarded.
+		// 2. Denied project trust, active model, -ne/-nc/-ns, --no-mcp, empty --tools, --exclude-tools,
+		// and resolved absolute --session-dir were forwarded.
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
+			"--provider",
+			"local",
+			"--model",
+			"qwen-3",
 			"--no-extensions",
+			"--no-context-files",
+			"--no-skills",
 			"--no-mcp",
 			"--tools",
 			"",
@@ -354,7 +365,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
-		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards --no-session without switching sessions.
+		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards model & --no-session without switching sessions.
 		process.argv = ["node", "pi", "--no-session", "--no-mcp"];
 		let switchedForNew = false;
 		const newSessionCtx = {
@@ -362,6 +373,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			cwd: dir,
 			isIdle: () => true,
 			isProjectTrusted: () => false,
+			model: { provider: "local", id: "qwen-3" },
 			ui: rawOldUi,
 			sessionManager: {
 				getSessionFile: () => undefined,
@@ -378,6 +390,10 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(switchedForNew, false);
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
+			"--provider",
+			"local",
+			"--model",
+			"qwen-3",
 			"--no-session",
 			"--no-mcp",
 		]);

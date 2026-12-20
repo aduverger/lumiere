@@ -43,7 +43,11 @@ pub(super) struct CallerPiFlags {
     pub(super) tool_flags: Vec<String>,
     pub(super) no_approve: bool,
     pub(super) no_extensions: bool,
+    pub(super) no_context_files: bool,
+    pub(super) no_skills: bool,
     pub(super) no_session: bool,
+    pub(super) provider: Option<String>,
+    pub(super) model: Option<String>,
 }
 
 pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
@@ -62,9 +66,33 @@ pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
                 parsed.no_extensions = true;
                 i += 1;
             }
+            "--no-context-files" | "-nc" => {
+                parsed.no_context_files = true;
+                i += 1;
+            }
+            "--no-skills" | "-ns" => {
+                parsed.no_skills = true;
+                i += 1;
+            }
             "--no-session" => {
                 parsed.no_session = true;
                 i += 1;
+            }
+            "--provider" => {
+                if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
+                    parsed.provider = Some(value.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            "--model" => {
+                if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
+                    parsed.model = Some(value.clone());
+                    i += 2;
+                } else {
+                    i += 1;
+                }
             }
             "--no-tools" | "-nt" | "--no-builtin-tools" | "-nbt" | "--no-mcp" => {
                 parsed.tool_flags.push(tokens[i].clone());
@@ -468,6 +496,17 @@ impl PiHarness {
         }
         if self.caller_flags.no_extensions {
             cmd.arg("--no-extensions");
+        }
+        if self.caller_flags.no_context_files {
+            cmd.arg("--no-context-files");
+        }
+        if self.caller_flags.no_skills {
+            cmd.arg("--no-skills");
+        }
+        if let (Some(provider), Some(model)) =
+            (&self.caller_flags.provider, &self.caller_flags.model)
+        {
+            cmd.args(["--provider", provider, "--model", model]);
         }
         if self.permissions == HeadlessPermissions::ReadOnly {
             let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;

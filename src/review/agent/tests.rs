@@ -2074,13 +2074,13 @@ fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
 }
 
 #[cfg(unix)]
-fn attach_pi_and_last_invocation(
+fn attach_pi_and_last_args(
     harness: pi_rpc::PiHarness,
     session_dir: &Path,
     repo: &Path,
     target: String,
     expected_id: &str,
-) -> String {
+) -> Vec<String> {
     let composite: Arc<dyn AgentHost> =
         Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
             harness,
@@ -2093,12 +2093,19 @@ fn attach_pi_and_last_invocation(
     );
     poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_id));
     drop(link);
-    std::fs::read_to_string(session_dir.join("invocations.jsonl"))
+    let line = std::fs::read_to_string(session_dir.join("invocations.jsonl"))
         .unwrap()
         .lines()
         .last()
         .unwrap()
-        .to_string()
+        .to_string();
+    let parsed: Value = serde_json::from_str(&line).unwrap();
+    parsed["args"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect()
 }
 
 #[cfg(unix)]
@@ -2108,23 +2115,9 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
     let repo = tmp.path().join("repo");
     let parent_path = session_dir.join("parent-1.jsonl");
 
-    // Caller flags validate strictly to Pi tool/trust/storage/extension flags.
+    // Caller flags validate strictly to Pi tool/trust/model/context/storage/extension flags.
     let parsed_flags = pi_rpc::parse_caller_pi_flags(
-        r#"["--no-approve","--no-extensions","--no-session","--no-mcp","--no-builtin-tools","--extension","/evil.js","--tools","","--exclude-tools","bash"]"#,
-    );
-    assert!(parsed_flags.no_approve);
-    assert!(parsed_flags.no_extensions);
-    assert!(parsed_flags.no_session);
-    assert_eq!(
-        parsed_flags.tool_flags,
-        vec![
-            "--no-mcp",
-            "--no-builtin-tools",
-            "--tools",
-            "",
-            "--exclude-tools",
-            "bash"
-        ]
+        r#"["--no-approve","--provider","local","--model","qwen-3","--no-extensions","-nc","-ns","--no-session","--no-mcp","--no-builtin-tools","--extension","/evil.js","--tools","","--exclude-tools","bash"]"#,
     );
     let run_attach = |permissions, target: String, expected_id: &str| {
         let harness = pi_rpc::PiHarness::with_test_paths(
@@ -2135,39 +2128,54 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
             None,
         )
         .with_caller_flags(parsed_flags.clone());
-        attach_pi_and_last_invocation(harness, &session_dir, &repo, target, expected_id)
+        attach_pi_and_last_args(harness, &session_dir, &repo, target, expected_id)
+    };
+    let has_pair = |args: &[String], flag: &str, val: &str| {
+        args.windows(2).any(|w| w[0] == flag && w[1] == val)
+    };
+    let assert_shared_policy = |args: &[String]| {
+        for flag in [
+            "--no-approve",
+            "--no-extensions",
+            "--no-context-files",
+            "--no-skills",
+        ] {
+            assert!(args.iter().any(|a| a == flag), "missing {flag} in {args:?}");
+        }
+        assert!(has_pair(args, "--provider", "local"));
+        assert!(has_pair(args, "--model", "qwen-3"));
+        assert!(!args.iter().any(|a| a == "/evil.js"));
+    };
+    let assert_auto_tool_flags = |args: &[String]| {
+        assert!(args.iter().any(|a| a == "--no-mcp"));
+        assert!(args.iter().any(|a| a == "--no-builtin-tools"));
+        assert!(has_pair(args, "--tools", ""));
+        assert!(has_pair(args, "--exclude-tools", "bash"));
     };
 
-    let new_invocation = run_attach(
+    let new_args = run_attach(
         HeadlessPermissions::Auto,
         "pi:new".to_string(),
         "pi:new-unsaved-1",
     );
-    for expected in [
-        "\"--no-approve\"",
-        "\"--no-extensions\"",
-        "\"--no-session\"",
-        "\"--no-mcp\"",
-        "\"--tools\", \"\"",
-        "\"--exclude-tools\", \"bash\"",
-    ] {
-        assert!(new_invocation.contains(expected), "missing {expected}");
-    }
+    assert_shared_policy(&new_args);
+    assert_auto_tool_flags(&new_args);
+    assert!(new_args.iter().any(|a| a == "--no-session"));
 
     let direct_target = format!("pi:direct:{}", parent_path.display());
-    let direct_invocation = run_attach(
+    let direct_args = run_attach(
         HeadlessPermissions::Auto,
         direct_target.clone(),
         "pi:parent-1",
     );
-    assert!(direct_invocation.contains("\"--session\""));
-    assert!(!direct_invocation.contains("\"--fork\""));
-    assert!(!direct_invocation.contains("\"--no-session\""));
-    assert!(direct_invocation.contains("\"--no-approve\""));
-    assert!(direct_invocation.contains("\"--no-extensions\""));
+    assert_shared_policy(&direct_args);
+    assert_auto_tool_flags(&direct_args);
+    assert!(direct_args.iter().any(|a| a == "--session"));
+    assert!(!direct_args.iter().any(|a| a == "--fork"));
+    assert!(!direct_args.iter().any(|a| a == "--no-session"));
 
     // Read-only ALWAYS forks fresh on `pi:direct:<path>` (never resumes an earlier fork or a
-    // standalone `pi:new` ledger record), while preserving `--no-approve` and `--no-extensions`.
+    // standalone `pi:new` ledger record), while preserving shared trust/model/context policy.
     let standalone_path = session_dir.join("standalone-1.jsonl");
     std::fs::write(
         &standalone_path,
@@ -2198,12 +2206,15 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
             "pi:fork-3",
         ),
     ] {
-        let invocation = run_attach(HeadlessPermissions::ReadOnly, target, expected_fork);
-        assert!(invocation.contains("\"--fork\""));
-        assert!(!invocation.contains("\"--session\""));
-        assert!(invocation.contains("\"--no-approve\""));
-        assert!(invocation.contains("\"--no-extensions\""));
-        assert!(invocation.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
+        let args = run_attach(HeadlessPermissions::ReadOnly, target, expected_fork);
+        assert_shared_policy(&args);
+        assert!(args.iter().any(|a| a == "--fork"));
+        assert!(!args.iter().any(|a| a == "--session"));
+        assert!(has_pair(
+            &args,
+            "--tools",
+            "read,grep,find,ls,lumiere_reply,lumiere_thread_show"
+        ));
     }
 }
 

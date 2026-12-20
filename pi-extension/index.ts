@@ -16,7 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type DetectedMux, detectMux, isOnPath, type ReviewRun } from "./mux.ts";
 import {
@@ -69,10 +69,17 @@ function hasSessionDirFlag(argv: readonly string[]): boolean {
 	return false;
 }
 
-function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean): string[] {
+function extractCallerPiFlags(
+	argv: readonly string[],
+	isProjectTrusted: boolean,
+	model?: { provider?: string; id?: string },
+): string[] {
 	const flags: string[] = [];
 	if (!isProjectTrusted) {
 		flags.push("--no-approve");
+	}
+	if (model?.provider && model?.id) {
+		flags.push("--provider", model.provider, "--model", model.id);
 	}
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
@@ -85,6 +92,10 @@ function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean
 			flags.push("--no-mcp");
 		} else if (arg === "--no-extensions" || arg === "-ne") {
 			flags.push("--no-extensions");
+		} else if (arg === "--no-context-files" || arg === "-nc") {
+			flags.push("--no-context-files");
+		} else if (arg === "--no-skills" || arg === "-ns") {
+			flags.push("--no-skills");
 		} else if (arg === "--no-session") {
 			flags.push("--no-session");
 		} else {
@@ -365,7 +376,8 @@ async function runReview(
 			return;
 		}
 
-		const sessionFile = ctx.sessionManager.getSessionFile();
+		const rawSessionFile = ctx.sessionManager.getSessionFile();
+		const sessionFile = rawSessionFile ? resolve(ctx.cwd, rawSessionFile) : undefined;
 		const inPlace = resolveInPlaceTarget(sessionFile);
 		const args = withAgentArgs(undefined, reviewArgs, inPlace.target);
 		const isDirectLaunch = Boolean(inPlace.snapshot && sessionFile) && args.includes(inPlace.target);
@@ -376,10 +388,11 @@ async function runReview(
 		}
 
 		const outerArgv = process.argv.slice(2);
-		const callerFlags = extractCallerPiFlags(outerArgv, ctx.isProjectTrusted());
-		const customSessionDir = hasSessionDirFlag(outerArgv)
+		const callerFlags = extractCallerPiFlags(outerArgv, ctx.isProjectTrusted(), ctx.model);
+		const rawSessionDir = hasSessionDirFlag(outerArgv)
 			? ctx.sessionManager.getSessionDir()
 			: undefined;
+		const customSessionDir = rawSessionDir ? resolve(ctx.cwd, rawSessionDir) : undefined;
 		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags, customSessionDir);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
