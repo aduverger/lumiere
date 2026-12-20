@@ -364,39 +364,47 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
-		// 4. Resuming the session again before any new turn still restores original interactive tools
-		// from the branch entry (without any in-memory handoff), while respecting explicit --tools
-		// restrictions and yielding once a subsequent system message supersedes it.
+		// 4. Resuming again before any new turn restores original tools for default-tool launches
+		// (both TUI and direct auto RPC), respects CLI tool restrictions even when built-ins remain
+		// registered in getAllTools(), and yields once a subsequent system message supersedes it.
 		const runResume = (
 			active: string[],
 			available: Array<{ name: string }>,
 			branch: Array<Record<string, unknown>>,
+			options: { mode?: "tui" | "rpc"; argv?: string[] } = {},
 		) => {
-			let updated: string[] | undefined;
-			const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
-			registerExtension({
-				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
-					if (event === "session_start") handlers.push(handler);
-				},
-				registerTool() {},
-				registerMessageRenderer() {},
-				registerCommand() {},
-				getActiveTools: () => [...active],
-				getAllTools: () => available,
-				setActiveTools(nextTools: string[]) {
-					updated = [...nextTools];
-				},
-			} as unknown as ExtensionAPI);
-			const resumeCtx = {
-				mode: "tui",
-				sessionManager: { getSessionFile: () => sessionFile, getBranch: () => branch },
-			} as unknown as ExtensionCommandContext;
-			for (const handler of handlers) {
-				handler({ type: "session_start", reason: "resume" }, resumeCtx);
+			const savedArgv = process.argv;
+			process.argv = ["node", "pi", ...(options.argv ?? [])];
+			try {
+				let updated: string[] | undefined;
+				const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
+				registerExtension({
+					on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+						if (event === "session_start") handlers.push(handler);
+					},
+					registerTool() {},
+					registerMessageRenderer() {},
+					registerCommand() {},
+					getActiveTools: () => [...active],
+					getAllTools: () => available,
+					setActiveTools(nextTools: string[]) {
+						updated = [...nextTools];
+					},
+				} as unknown as ExtensionAPI);
+				const resumeCtx = {
+					mode: options.mode ?? "tui",
+					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => branch },
+				} as unknown as ExtensionCommandContext;
+				for (const handler of handlers) {
+					handler({ type: "session_start", reason: "resume" }, resumeCtx);
+				}
+				return updated;
+			} finally {
+				process.argv = savedArgv;
 			}
-			return updated;
 		};
 
+		// Default interactive resume restores coding tools.
 		assert.deepEqual(
 			runResume(
 				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
@@ -405,10 +413,47 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 			),
 			originalTools,
 		);
+		// Explicit --no-builtin-tools keeps disabled built-ins inactive even though getAllTools() lists them.
 		assert.equal(
-			runResume(["read", "grep"], [{ name: "read" }, { name: "grep" }], persistedBranch),
+			runResume(["lumiere_reply"], allInteractiveTools, persistedBranch, {
+				argv: ["--no-builtin-tools", "--session", sessionFile],
+			}),
 			undefined,
 		);
+		// Modifier --tools -write restores coding tools except the explicitly removed write tool.
+		assert.deepEqual(
+			runResume(
+				["read", "grep", "find", "ls", "lumiere_reply"],
+				allInteractiveTools,
+				persistedBranch,
+				{ argv: ["--tools", "-write", "--session", sessionFile] },
+			),
+			["read", "bash", "edit", "lumiere_reply"],
+		);
+		// Direct auto RPC immediately after read-only (no intervening turn) regains coding tools.
+		assert.deepEqual(
+			runResume(
+				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
+				allInteractiveTools,
+				persistedBranch,
+				{ mode: "rpc", argv: ["--mode", "rpc", "--session", sessionFile] },
+			),
+			originalTools,
+		);
+		// Explicit read-only RPC (--tools allowlist) stays restricted.
+		assert.equal(
+			runResume(
+				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
+				allInteractiveTools,
+				persistedBranch,
+				{
+					mode: "rpc",
+					argv: ["--mode", "rpc", "--session", sessionFile, "--tools", "read,grep,find,ls,lumiere_reply,lumiere_thread_show"],
+				},
+			),
+			undefined,
+		);
+		// Subsequent system message supersedes the restore marker.
 		assert.equal(
 			runResume(
 				["read", "grep"],

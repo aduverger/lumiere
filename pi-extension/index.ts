@@ -63,6 +63,64 @@ function sameToolSet(left: readonly string[], right: readonly string[]): boolean
 	return left.every((tool) => rightSet.has(tool));
 }
 
+type CliToolPolicy = { mode: "explicit" } | { mode: "default"; modifiers: string[] };
+
+function splitToolList(raw: string): string[] {
+	return raw
+		.split(",")
+		.map((entry) => entry.trim())
+		.filter((entry) => entry.length > 0);
+}
+
+function parseCliToolPolicy(argv: readonly string[]): CliToolPolicy {
+	let noTools = false;
+	let noBuiltinTools = false;
+	let toolsArg: string[] | undefined;
+
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") break;
+		if (arg === "--no-tools" || arg === "-nt") {
+			noTools = true;
+		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
+			noBuiltinTools = true;
+		} else if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
+			toolsArg = splitToolList(argv[++i]!);
+		} else if (arg.startsWith("--tools=")) {
+			toolsArg = splitToolList(arg.slice("--tools=".length));
+		} else if (arg.startsWith("-t=")) {
+			toolsArg = splitToolList(arg.slice("-t=".length));
+		}
+	}
+
+	if (noTools || noBuiltinTools) {
+		return { mode: "explicit" };
+	}
+	if (toolsArg !== undefined) {
+		const isModifier = (entry: string) => entry.startsWith("+") || entry.startsWith("-");
+		if (toolsArg.length > 0 && toolsArg.every(isModifier)) {
+			return { mode: "default", modifiers: toolsArg };
+		}
+		return { mode: "explicit" };
+	}
+	return { mode: "default", modifiers: [] };
+}
+
+function applyToolModifiers(tools: readonly string[], modifiers: readonly string[]): string[] {
+	const result = [...tools];
+	for (const modifier of modifiers) {
+		const name = modifier.slice(1).trim();
+		if (!name) continue;
+		if (modifier.startsWith("-")) {
+			const idx = result.indexOf(name);
+			if (idx !== -1) result.splice(idx, 1);
+		} else if (modifier.startsWith("+") && !result.includes(name)) {
+			result.push(name);
+		}
+	}
+	return result;
+}
+
 function findBranchToolRestore(ctx: ExtensionContext): string[] | undefined {
 	const branch = ctx.sessionManager.getBranch();
 	for (let i = branch.length - 1; i >= 0; i--) {
@@ -83,17 +141,23 @@ function findBranchToolRestore(ctx: ExtensionContext): string[] | undefined {
 	return undefined;
 }
 
-function restoreToolsFromBranchIfNeeded(pi: ExtensionAPI, ctx: ExtensionContext): void {
-	if (ctx.mode !== "tui") return;
-	const targetTools = findBranchToolRestore(ctx);
-	if (!targetTools) return;
-	const activeTools = new Set(pi.getActiveTools());
+function restoreToolsFromBranchIfNeeded(
+	pi: ExtensionAPI,
+	ctx: ExtensionContext,
+	argv: readonly string[] = process.argv.slice(2),
+): void {
+	const policy = parseCliToolPolicy(argv);
+	if (policy.mode === "explicit") return;
+
+	const savedTools = findBranchToolRestore(ctx);
+	if (!savedTools) return;
+
 	const availableTools = new Set(pi.getAllTools().map((tool) => tool.name));
-	const restoresInactiveAvailableTool = targetTools.some(
-		(tool) => availableTools.has(tool) && !activeTools.has(tool),
+	const desiredTools = applyToolModifiers(savedTools, policy.modifiers).filter((tool) =>
+		availableTools.has(tool),
 	);
-	if (restoresInactiveAvailableTool) {
-		pi.setActiveTools(targetTools);
+	if (!sameToolSet(pi.getActiveTools(), desiredTools)) {
+		pi.setActiveTools(desiredTools);
 	}
 }
 
