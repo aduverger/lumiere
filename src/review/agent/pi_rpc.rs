@@ -454,7 +454,7 @@ impl PiHarness {
         }
     }
 
-    fn spawn_direct_session(
+    fn attach_direct_path(
         &self,
         path: &Path,
         scope: &ReviewScope,
@@ -463,19 +463,51 @@ impl PiHarness {
         if !path.is_file() {
             return Err(format!("pi session file not found: {}", path.display()));
         }
-        let meta = cached.cloned().or_else(|| parse_pi_session_file(path));
-        let work_dir = meta
-            .as_ref()
-            .map_or_else(|| default_work_dir(scope), |m| m.cwd.clone());
-        let fallback_summary = meta.map_or_else(|| "(session)".to_string(), |m| m.summary);
+        let meta = if self.permissions == HeadlessPermissions::ReadOnly {
+            parse_pi_session_file(path)
+                .ok_or_else(|| format!("cannot read pi session file: {}", path.display()))?
+        } else {
+            cached
+                .cloned()
+                .or_else(|| parse_pi_session_file(path))
+                .unwrap_or_else(|| DiscoveredSession {
+                    id: String::new(),
+                    cwd: default_work_dir(scope),
+                    summary: "(session)".to_string(),
+                    updated_at: None,
+                    snapshot: None,
+                    path: Some(path.to_path_buf()),
+                })
+        };
+        let work_dir = if meta.cwd.is_dir() {
+            meta.cwd
+        } else {
+            default_work_dir(scope)
+        };
+
+        if self.permissions == HeadlessPermissions::ReadOnly {
+            // Read-only direct launches always create a fresh fork rather than consulting
+            // ForkLedger for resume eligibility, so a resumed standalone session file is never
+            // reopened with `--session` and mutated with read-only tool removals.
+            let plan = FileAttachPlan {
+                action: FileAttachAction::Fork {
+                    parent_id: meta.id.clone(),
+                    parent_path: Some(path.to_path_buf()),
+                },
+                work_dir,
+                parent_id: Some(meta.id),
+                parent_snapshot: meta.snapshot,
+                summary: meta.summary,
+            };
+            return self.spawn_and_handshake(plan);
+        }
 
         let mut cmd = Command::new(&self.binary);
         cmd.args(["--mode", "rpc", "--session"]).arg(path);
         self.finish_command(&mut cmd, &work_dir)?;
 
         let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
-        let (session_id, session_path, summary) = match fetch_initial_state(&proc, fallback_summary)
-        {
+        let (session_id, session_path, summary) = match fetch_initial_state(&proc, meta.summary) {
             Ok(info) => info,
             Err(err) => {
                 proc.shutdown();
@@ -603,35 +635,7 @@ impl HeadlessHarness for PiHarness {
         cached: Option<&DiscoveredSession>,
     ) -> Result<Arc<dyn HeadlessSession>, String> {
         if let Some(raw_path) = id.strip_prefix(DIRECT_SESSION_PREFIX) {
-            let path = Path::new(raw_path);
-            if self.permissions == HeadlessPermissions::Auto {
-                let session = self.spawn_direct_session(path, scope, cached)?;
-                return Ok(Arc::new(session));
-            }
-            if !path.is_file() {
-                return Err(format!("pi session file not found: {}", path.display()));
-            }
-            let meta = parse_pi_session_file(path)
-                .ok_or_else(|| format!("cannot read pi session file: {}", path.display()))?;
-            let work_dir = if meta.cwd.is_dir() {
-                meta.cwd
-            } else {
-                default_work_dir(scope)
-            };
-            // Read-only direct launches always create a fresh fork rather than consulting
-            // ForkLedger for resume eligibility, so a resumed standalone session file is never
-            // reopened with `--session` and mutated with read-only tool removals.
-            let plan = FileAttachPlan {
-                action: FileAttachAction::Fork {
-                    parent_id: meta.id.clone(),
-                    parent_path: Some(path.to_path_buf()),
-                },
-                work_dir,
-                parent_id: Some(meta.id),
-                parent_snapshot: meta.snapshot,
-                summary: meta.summary,
-            };
-            let session = self.spawn_and_handshake(plan)?;
+            let session = self.attach_direct_path(Path::new(raw_path), scope, cached)?;
             return Ok(Arc::new(session));
         }
         let plan = plan_file_session_attach(HARNESS, &self.ledger, id, scope, cached, || {

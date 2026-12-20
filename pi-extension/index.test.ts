@@ -126,9 +126,14 @@ test("resolveInPlaceTarget selects pi:direct:<file> when persisted and falls bac
 	}
 });
 
-test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
-	let commandHandler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-	const fakePi = {
+type Notification = { message: string; level: string | undefined };
+
+function registerLumiereCommand(options?: {
+	lumiereBin?: string;
+	appendEntry?: (customType: string, data: unknown) => void;
+}) {
+	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+	registerExtension({
 		on() {},
 		registerTool() {},
 		registerMessageRenderer() {},
@@ -136,40 +141,67 @@ test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
 			name: string,
 			spec: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> },
 		) {
-			if (name === "lumiere") commandHandler = spec.handler;
+			if (name === "lumiere") handler = spec.handler;
+		},
+		appendEntry(customType: string, data: unknown) {
+			options?.appendEntry?.(customType, data);
 		},
 		async exec(command: string, args: string[]) {
-			const lumiereBin = process.env.LUMIERE_BIN ?? "lumiere";
-			if (command === "sh" && args[1]?.includes("command -v") && args[2] === lumiereBin) {
-				return { code: 0, stdout: `${lumiereBin}\n`, stderr: "", killed: false };
+			const expected = options?.lumiereBin ?? process.env.LUMIERE_BIN ?? "lumiere";
+			if (command === "sh" && args[1]?.includes("command -v") && args[2] === expected) {
+				return { code: 0, stdout: `${expected}\n`, stderr: "", killed: false };
 			}
 			return { code: 1, stdout: "", stderr: "", killed: false };
 		},
-	} as unknown as ExtensionAPI;
+	} as unknown as ExtensionAPI);
+	assert.ok(handler);
+	return handler;
+}
 
-	registerExtension(fakePi);
-	assert.ok(commandHandler);
-
+function makeFakeUi() {
+	const notifications: Notification[] = [];
 	let customCalled = false;
-	const notifications: Array<{ message: string; level: string | undefined }> = [];
+	const ui = {
+		notify(message: string, level?: string) {
+			notifications.push({ message, level });
+		},
+		async custom<T>(
+			factory: (
+				tui: { stop(): void; start(): void; requestRender(force?: boolean): void },
+				theme: unknown,
+				keybindings: unknown,
+				done: (value: T) => void,
+			) => unknown,
+		): Promise<T> {
+			customCalled = true;
+			let resolved!: T;
+			factory(
+				{ stop() {}, start() {}, requestRender() {} },
+				{},
+				{},
+				(value) => {
+					resolved = value;
+				},
+			);
+			return resolved;
+		},
+	};
+	return { ui, notifications, wasCustomCalled: () => customCalled };
+}
+
+test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
+	const commandHandler = registerLumiereCommand();
+	const { ui, notifications, wasCustomCalled } = makeFakeUi();
 	const fakeCtx = {
 		mode: "tui",
 		cwd: "/work/repo",
 		isIdle: () => false,
 		sessionManager: { getSessionFile: () => undefined },
-		ui: {
-			notify(message: string, level?: string) {
-				notifications.push({ message, level });
-			},
-			async custom() {
-				customCalled = true;
-				return undefined;
-			},
-		},
+		ui,
 	} as unknown as ExtensionCommandContext;
 
 	await commandHandler("", fakeCtx);
-	assert.equal(customCalled, false);
+	assert.equal(wasCustomCalled(), false);
 	assert.equal(notifications.length, 1);
 	assert.equal(notifications[0]?.level, "warning");
 	assert.match(notifications[0]?.message ?? "", /current turn to finish/i);
@@ -216,73 +248,27 @@ test("/lumiere direct in-place preserves active tree leaf, reloads via replaceme
 		process.env.LUMIERE_BIN = fakeLumiere;
 
 		let leafId: string | null = "e1"; // Navigated back from e2 without summary.
-		let commandHandler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
-
-		const fakePi = {
-			on() {},
-			registerTool() {},
-			registerMessageRenderer() {},
-			registerCommand(
-				name: string,
-				spec: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> },
-			) {
-				if (name === "lumiere") commandHandler = spec.handler;
-			},
-			appendEntry(customType: string, data: unknown) {
+		const commandHandler = registerLumiereCommand({
+			lumiereBin: fakeLumiere,
+			appendEntry(customType, data) {
 				const next = { id: "e3", parentId: leafId, type: "custom", customType, data };
 				entries.push(next);
 				leafId = next.id;
 				appendFileSync(sessionFile, `${JSON.stringify(next)}\n`);
 			},
-			async exec(command: string, args: string[]) {
-				if (command === "sh" && args[1]?.includes("command -v") && args[2] === fakeLumiere) {
-					return { code: 0, stdout: `${fakeLumiere}\n`, stderr: "", killed: false };
-				}
-				return { code: 1, stdout: "", stderr: "", killed: false };
-			},
-		} as unknown as ExtensionAPI;
-
-		registerExtension(fakePi);
-		assert.ok(commandHandler);
+		});
 
 		let oldCtxStale = false;
-		const oldNotifications: Array<{ message: string; level: string | undefined }> = [];
-		const freshNotifications: Array<{ message: string; level: string | undefined }> = [];
-
-		const rawOldUi = {
-			notify(message: string, level?: string) {
-				oldNotifications.push({ message, level });
-			},
-			async custom<T>(
-				factory: (
-					tui: { stop(): void; start(): void; requestRender(force?: boolean): void },
-					theme: unknown,
-					keybindings: unknown,
-					done: (value: T) => void,
-				) => unknown,
-			): Promise<T> {
-				let resolved!: T;
-				factory(
-					{ stop() {}, start() {}, requestRender() {} },
-					{},
-					{},
-					(value) => {
-						resolved = value;
-					},
-				);
-				return resolved;
-			},
-		};
+		const oldUi = makeFakeUi();
+		const freshUi = makeFakeUi();
 
 		const fakeCtx = {
 			mode: "tui",
 			cwd: dir,
 			isIdle: () => true,
 			get ui() {
-				if (oldCtxStale) {
-					throw new Error("stale extension ctx");
-				}
-				return rawOldUi;
+				if (oldCtxStale) throw new Error("stale extension ctx");
+				return oldUi.ui;
 			},
 			sessionManager: {
 				getSessionFile: () => "./session.jsonl",
@@ -295,14 +281,7 @@ test("/lumiere direct in-place preserves active tree leaf, reloads via replaceme
 			) {
 				assert.equal(targetPath, sessionFile);
 				oldCtxStale = true;
-				const freshCtx = {
-					ui: {
-						notify(message: string, level?: string) {
-							freshNotifications.push({ message, level });
-						},
-					},
-				} as unknown as ExtensionCommandContext;
-				await options?.withSession?.(freshCtx);
+				await options?.withSession?.({ ui: freshUi.ui } as unknown as ExtensionCommandContext);
 				return { cancelled: false };
 			},
 		} as unknown as ExtensionCommandContext;
@@ -318,23 +297,18 @@ test("/lumiere direct in-place preserves active tree leaf, reloads via replaceme
 		assert.equal(observedLast.parentId, "e1");
 
 		// 2. Failure notification went through the replacement ctx, never touching stale old ctx.
-		assert.equal(oldNotifications.length, 0);
-		assert.equal(freshNotifications.length, 1);
-		assert.equal(freshNotifications[0]?.level, "error");
-		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
+		assert.equal(oldUi.notifications.length, 0);
+		assert.equal(freshUi.notifications.length, 1);
+		assert.equal(freshUi.notifications[0]?.level, "error");
+		assert.match(freshUi.notifications[0]?.message ?? "", /status 1.*fatal review error/);
 
 		// 3. Cancelled switchSession after a successful direct write warns on the still-valid original ctx.
-		const cancelNotifications: Array<{ message: string; level: string | undefined }> = [];
+		const cancelUi = makeFakeUi();
 		const cancelledCtx = {
 			mode: "tui",
 			cwd: dir,
 			isIdle: () => true,
-			ui: {
-				...rawOldUi,
-				notify(message: string, level?: string) {
-					cancelNotifications.push({ message, level });
-				},
-			},
+			ui: cancelUi.ui,
 			sessionManager: {
 				getSessionFile: () => sessionFile,
 				getEntries: () => entries,
@@ -345,9 +319,9 @@ test("/lumiere direct in-place preserves active tree leaf, reloads via replaceme
 			},
 		} as unknown as ExtensionCommandContext;
 		await commandHandler("diff --exit-zero", cancelledCtx);
-		assert.equal(cancelNotifications.length, 1);
-		assert.equal(cancelNotifications[0]?.level, "warning");
-		assert.match(cancelNotifications[0]?.message ?? "", /\/resume/);
+		assert.equal(cancelUi.notifications.length, 1);
+		assert.equal(cancelUi.notifications[0]?.level, "warning");
+		assert.match(cancelUi.notifications[0]?.message ?? "", /\/resume/);
 	} finally {
 		if (savedLumiereBin === undefined) {
 			delete process.env.LUMIERE_BIN;

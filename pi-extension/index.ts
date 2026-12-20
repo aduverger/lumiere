@@ -291,10 +291,10 @@ async function runReview(
 		const sessionFile = rawSessionFile ? resolve(ctx.cwd, rawSessionFile) : undefined;
 		const inPlace = resolveInPlaceTarget(sessionFile);
 		const args = withAgentArgs(undefined, reviewArgs, inPlace.target);
-		const isDirectLaunch = Boolean(inPlace.snapshot && sessionFile) && args.includes(inPlace.target);
 
-		let baselineSnapshot = inPlace.snapshot;
-		if (isDirectLaunch && sessionFile && persistActiveTreeLeafIfNeeded(pi, ctx)) {
+		let baselineSnapshot =
+			sessionFile && inPlace.snapshot && args.includes(inPlace.target) ? inPlace.snapshot : undefined;
+		if (baselineSnapshot && sessionFile && persistActiveTreeLeafIfNeeded(pi, ctx)) {
 			baselineSnapshot = snapshotFile(sessionFile);
 		}
 
@@ -302,9 +302,12 @@ async function runReview(
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
 
-		if (isDirectLaunch && baselineSnapshot && sessionFile) {
+		if (baselineSnapshot && sessionFile) {
 			const after = snapshotFile(sessionFile);
-			if (after && (after.size !== baselineSnapshot.size || after.mtimeMs !== baselineSnapshot.mtimeMs)) {
+			const fileChanged =
+				after !== undefined &&
+				(after.size !== baselineSnapshot.size || after.mtimeMs !== baselineSnapshot.mtimeMs);
+			if (fileChanged) {
 				const switchResult = await ctx.switchSession(sessionFile, {
 					withSession: async (freshCtx) => {
 						if (failureMessage) {

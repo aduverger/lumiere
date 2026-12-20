@@ -3312,81 +3312,63 @@ fn test_reset_terminal_for_redraw_avoids_cursor_query_and_repaints_full_frame() 
     use ratatui::layout::{Position, Size};
     use ratatui::widgets::Paragraph;
 
-    struct NoCursorQueryBackend {
-        inner: TestBackend,
+    fn ok<T>(res: Result<T, std::convert::Infallible>) -> io::Result<T> {
+        res.map_err(|err| match err {})
     }
+    struct NoCursorQueryBackend(TestBackend);
 
     impl Backend for NoCursorQueryBackend {
         type Error = io::Error;
 
-        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
-        where
-            I: Iterator<Item = (u16, u16, &'a Cell)>,
-        {
-            self.inner.draw(content).map_err(|err| match err {})
+        fn draw<'a, I: Iterator<Item = (u16, u16, &'a Cell)>>(&mut self, c: I) -> io::Result<()> {
+            ok(self.0.draw(c))
         }
-
         fn hide_cursor(&mut self) -> io::Result<()> {
-            self.inner.hide_cursor().map_err(|err| match err {})
+            ok(self.0.hide_cursor())
         }
-
         fn show_cursor(&mut self) -> io::Result<()> {
-            self.inner.show_cursor().map_err(|err| match err {})
+            ok(self.0.show_cursor())
         }
-
         fn get_cursor_position(&mut self) -> io::Result<Position> {
             Err(io::Error::other(
                 "The cursor position could not be read within a normal duration",
             ))
         }
-
-        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
-            self.inner
-                .set_cursor_position(position)
-                .map_err(|err| match err {})
+        fn set_cursor_position<P: Into<Position>>(&mut self, pos: P) -> io::Result<()> {
+            ok(self.0.set_cursor_position(pos))
         }
-
         fn clear(&mut self) -> io::Result<()> {
-            self.inner.clear().map_err(|err| match err {})
+            ok(self.0.clear())
         }
-
         fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
-            self.inner
-                .clear_region(clear_type)
-                .map_err(|err| match err {})
+            ok(self.0.clear_region(clear_type))
         }
-
         fn size(&self) -> io::Result<Size> {
-            self.inner.size().map_err(|err| match err {})
+            ok(self.0.size())
         }
-
         fn window_size(&mut self) -> io::Result<WindowSize> {
-            self.inner.window_size().map_err(|err| match err {})
+            ok(self.0.window_size())
         }
-
         fn flush(&mut self) -> io::Result<()> {
-            self.inner.flush().map_err(|err| match err {})
+            ok(self.0.flush())
         }
     }
 
-    let mut terminal = Terminal::new(NoCursorQueryBackend {
-        inner: TestBackend::new(12, 2),
-    })
-    .unwrap();
+    let mut terminal = Terminal::new(NoCursorQueryBackend(TestBackend::new(12, 2))).unwrap();
 
     terminal
         .draw(|frame| frame.render_widget(Paragraph::new("hello"), frame.area()))
         .unwrap();
     terminal
         .backend()
-        .inner
+        .0
         .assert_buffer_lines(["hello       ", "            "]);
 
     // Resuming after $EDITOR clears the backend and forces a full repaint without querying cursor.
     reset_terminal_for_redraw(&mut terminal).unwrap();
     terminal
         .backend()
-        .inner
+        .0
         .assert_buffer_lines(["            ", "            "]);
 
     terminal
@@ -3394,14 +3376,14 @@ fn test_reset_terminal_for_redraw_avoids_cursor_query_and_repaints_full_frame() 
         .unwrap();
     terminal
         .backend()
-        .inner
+        .0
         .assert_buffer_lines(["hello       ", "            "]);
 
     // Also adapts to a resize that happened while the external editor owned the terminal.
-    terminal.backend_mut().inner.resize(6, 1);
+    terminal.backend_mut().0.resize(6, 1);
     reset_terminal_for_redraw(&mut terminal).unwrap();
     terminal
         .draw(|frame| frame.render_widget(Paragraph::new("world"), frame.area()))
         .unwrap();
-    terminal.backend().inner.assert_buffer_lines(["world "]);
+    terminal.backend().0.assert_buffer_lines(["world "]);
 }
