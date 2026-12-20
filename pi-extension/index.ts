@@ -245,24 +245,25 @@ async function runReview(
 	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-"));
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
-		const sessionFile = mux ? undefined : ctx.sessionManager.getSessionFile();
-		const inPlace = mux ? undefined : resolveInPlaceTarget(sessionFile);
-		const args = withAgentArgs(mux, reviewArgs, inPlace?.target);
-		const run = mux
-			? await mux.runSplit({
-					pi,
-					lumiereBin: LUMIERE_BIN,
-					cwd: ctx.cwd,
-					reviewArgs: args,
-					tempDir,
-					errorsPath,
-				})
-			: await runInPlace(ctx, args, errorsPath);
-
-		if (inPlace?.snapshot && sessionFile) {
-			const after = snapshotFile(sessionFile);
-			if (after && (after.size !== inPlace.snapshot.size || after.mtimeMs !== inPlace.snapshot.mtimeMs)) {
-				await ctx.switchSession(sessionFile);
+		let run: ReviewRun;
+		if (mux) {
+			run = await mux.runSplit({
+				pi,
+				lumiereBin: LUMIERE_BIN,
+				cwd: ctx.cwd,
+				reviewArgs: withAgentArgs(mux, reviewArgs),
+				tempDir,
+				errorsPath,
+			});
+		} else {
+			const sessionFile = ctx.sessionManager.getSessionFile();
+			const inPlace = resolveInPlaceTarget(sessionFile);
+			run = await runInPlace(ctx, withAgentArgs(undefined, reviewArgs, inPlace.target), errorsPath);
+			if (inPlace.snapshot && sessionFile) {
+				const after = snapshotFile(sessionFile);
+				if (after && (after.size !== inPlace.snapshot.size || after.mtimeMs !== inPlace.snapshot.mtimeMs)) {
+					await ctx.switchSession(sessionFile);
+				}
 			}
 		}
 
