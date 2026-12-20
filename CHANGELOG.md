@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.4](https://github.com/aduverger/lumiere/compare/v0.4.3...v0.4.4) - 2026-12-20
+
+### Added
+
+- *(agent)* support Mistral Vibe live detection and headless ACP sessions ([#187](https://github.com/aduverger/lumiere/pull/187))
+
 ## [0.4.3](https://github.com/aduverger/lumiere/compare/v0.4.2...v0.4.3) - 2026-12-18
 
 ### Added
