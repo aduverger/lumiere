@@ -192,6 +192,7 @@ test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
 test("/lumiere direct in-place preserves active tree leaf, forwards caller flags, and reports crash via replacement ctx", async () => {
 	const dir = mkdtempSync(join(tmpdir(), "lumiere-direct-test-"));
 	const savedLumiereBin = process.env.LUMIERE_BIN;
+	const savedAgentDir = process.env.PI_CODING_AGENT_DIR;
 	const savedArgv = process.argv;
 	try {
 		const sessionFile = join(dir, "session.jsonl");
@@ -210,6 +211,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		const observedBeforeSpawnPath = join(dir, "observed-last-entry.json");
 		const observedFlagsPath = join(dir, "observed-caller-flags.txt");
 		const observedSessionDirPath = join(dir, "observed-session-dir.txt");
+		const observedAgentDirPath = join(dir, "observed-agent-dir.txt");
 		const fakeLumiere = join(dir, "fake-lumiere.mjs");
 		writeFileSync(
 			fakeLumiere,
@@ -220,20 +222,24 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 				"const target = targetIdx >= 0 ? process.argv[targetIdx + 1] : '';",
 				`writeFileSync(${JSON.stringify(observedFlagsPath)}, process.env.LUMIERE_PI_CALLER_FLAGS ?? "");`,
 				`writeFileSync(${JSON.stringify(observedSessionDirPath)}, process.env.PI_CODING_AGENT_SESSION_DIR ?? "");`,
+				`writeFileSync(${JSON.stringify(observedAgentDirPath)}, process.env.PI_CODING_AGENT_DIR ?? "");`,
 				"if (target.startsWith('pi:direct:')) {",
 				"  const file = target.slice('pi:direct:'.length);",
 				'  const lines = readFileSync(file, "utf8").trim().split("\\n");',
 				`  writeFileSync(${JSON.stringify(observedBeforeSpawnPath)}, lines[lines.length - 1]);`,
 				'  appendFileSync(file, JSON.stringify({ id: "e4", parentId: "e3", type: "message" }) + "\\n");',
 				"}",
+				'if (process.argv.includes("--exit-zero")) process.exit(0);',
 				'process.stderr.write("fatal review error\\n");',
 				"process.exit(1);",
 			].join("\n"),
 		);
 		chmodSync(fakeLumiere, 0o755);
 		process.env.LUMIERE_BIN = fakeLumiere;
+		process.env.PI_CODING_AGENT_DIR = ".pi-profile";
 
 		let leafId: string | null = "e1"; // Navigated back from e2 without summary.
+		let activeTools: string[] = [];
 		let commandHandler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
 
 		const fakePi = {
@@ -246,6 +252,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			) {
 				if (name === "lumiere") commandHandler = spec.handler;
 			},
+			getActiveTools: () => [...activeTools],
 			appendEntry(customType: string, data: unknown) {
 				const next = { id: "e3", parentId: leafId, type: "custom", customType, data };
 				entries.push(next);
@@ -354,8 +361,9 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(observedLast.type, "custom");
 		assert.equal(observedLast.parentId, "e1");
 
-		// 2. Denied project trust, active model, -ne/-nc/-ns, --no-mcp, empty --tools, --exclude-tools,
-		// and resolved absolute --session-dir were forwarded.
+		// 2. Denied project trust, active model, -ne/-nc/-ns, --no-mcp, empty --tools, merged
+		// --exclude-tools (including inactive read-only file tools), and resolved absolute
+		// --session-dir + PI_CODING_AGENT_DIR were forwarded.
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
 			"--provider",
@@ -369,9 +377,10 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			"--tools",
 			"",
 			"--exclude-tools",
-			"bash",
+			"bash,read,grep,find,ls",
 		]);
 		assert.equal(readFileSync(observedSessionDirPath, "utf8"), customSessionDir);
+		assert.equal(readFileSync(observedAgentDirPath, "utf8"), resolve(process.cwd(), ".pi-profile"));
 
 		// 3. Failure notification went through the replacement ctx, never touching stale old ctx.
 		assert.equal(oldNotifications.length, 0);
@@ -380,7 +389,8 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
 		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards model & --no-session without switching sessions,
-		// and resolves relative sessionDir from env/settings even when --session-dir was not passed on argv.
+		// does not add --exclude-tools for unrestricted callers, and resolves relative sessionDir from env/settings.
+		activeTools = ["read", "bash", "edit", "write", "lumiere_reply"];
 		process.argv = ["node", "pi", "--no-session", "--no-mcp"];
 		let switchedForNew = false;
 		const newSessionCtx = {
@@ -413,8 +423,41 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			"--no-session",
 			"--no-mcp",
 		]);
+
+		// 5. Cancelled switchSession after a successful direct write warns on the still-valid original ctx.
+		const cancelNotifications: Array<{ message: string; level: string | undefined }> = [];
+		const cancelledCtx = {
+			mode: "tui",
+			cwd: dir,
+			isIdle: () => true,
+			isProjectTrusted: () => true,
+			ui: {
+				...rawOldUi,
+				notify(message: string, level?: string) {
+					cancelNotifications.push({ message, level });
+				},
+			},
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getSessionDir: () => dir,
+				getEntries: () => entries,
+				getLeafId: () => leafId,
+			},
+			async switchSession() {
+				return { cancelled: true };
+			},
+		} as unknown as ExtensionCommandContext;
+		await commandHandler("diff --exit-zero", cancelledCtx);
+		assert.equal(cancelNotifications.length, 1);
+		assert.equal(cancelNotifications[0]?.level, "warning");
+		assert.match(cancelNotifications[0]?.message ?? "", /\/resume/);
 	} finally {
 		process.argv = savedArgv;
+		if (savedAgentDir === undefined) {
+			delete process.env.PI_CODING_AGENT_DIR;
+		} else {
+			process.env.PI_CODING_AGENT_DIR = savedAgentDir;
+		}
 		if (savedLumiereBin === undefined) {
 			delete process.env.LUMIERE_BIN;
 		} else {

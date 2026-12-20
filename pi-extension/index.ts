@@ -30,6 +30,8 @@ const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
 const CALLER_PI_FLAGS_ENV = "LUMIERE_PI_CALLER_FLAGS";
 const SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
+const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
+const READ_ONLY_FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 
@@ -72,9 +74,12 @@ function hasFlag(argv: readonly string[], longFlag: string): boolean {
 function extractCallerPiFlags(
 	argv: readonly string[],
 	isProjectTrusted: boolean,
+	activeTools: readonly string[],
 	model?: { provider?: string; id?: string },
 ): string[] {
 	const flags: string[] = [];
+	const excludedTools = new Set<string>();
+	let hasExplicitToolRestriction = false;
 	if (!isProjectTrusted) {
 		flags.push("--no-approve");
 	}
@@ -86,8 +91,10 @@ function extractCallerPiFlags(
 		if (arg === "--") break;
 		if (arg === "--no-tools" || arg === "-nt") {
 			flags.push("--no-tools");
+			hasExplicitToolRestriction = true;
 		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
 			flags.push("--no-builtin-tools");
+			hasExplicitToolRestriction = true;
 		} else if (arg === "--no-mcp") {
 			flags.push("--no-mcp");
 		} else if (arg === "--no-extensions" || arg === "-ne") {
@@ -102,15 +109,29 @@ function extractCallerPiFlags(
 			const tools = readOptionValue(argv, i, "--tools", "-t");
 			if (tools) {
 				flags.push("--tools", tools.value);
+				hasExplicitToolRestriction = true;
 				i = tools.nextIndex;
 				continue;
 			}
 			const excluded = readOptionValue(argv, i, "--exclude-tools", "-xt");
 			if (excluded) {
-				if (excluded.value) flags.push("--exclude-tools", excluded.value);
+				for (const name of excluded.value.split(",").map((s) => s.trim()).filter(Boolean)) {
+					excludedTools.add(name);
+				}
 				i = excluded.nextIndex;
 			}
 		}
+	}
+	if (hasExplicitToolRestriction) {
+		const active = new Set(activeTools);
+		for (const tool of READ_ONLY_FILE_TOOLS) {
+			if (!active.has(tool)) {
+				excludedTools.add(tool);
+			}
+		}
+	}
+	if (excludedTools.size > 0) {
+		flags.push("--exclude-tools", [...excludedTools].join(","));
 	}
 	return flags;
 }
@@ -313,6 +334,10 @@ async function runInPlace(
 		if (customSessionDir) {
 			env[SESSION_DIR_ENV] = customSessionDir;
 		}
+		const rawAgentDir = process.env[AGENT_DIR_ENV]?.trim();
+		if (rawAgentDir && !rawAgentDir.startsWith("~") && !isAbsolute(rawAgentDir)) {
+			env[AGENT_DIR_ENV] = resolve(process.cwd(), rawAgentDir);
+		}
 		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
 			env,
@@ -388,7 +413,12 @@ async function runReview(
 		}
 
 		const outerArgv = process.argv.slice(2);
-		const callerFlags = extractCallerPiFlags(outerArgv, ctx.isProjectTrusted(), ctx.model);
+		const callerFlags = extractCallerPiFlags(
+			outerArgv,
+			ctx.isProjectTrusted(),
+			pi.getActiveTools(),
+			ctx.model,
+		);
 		const rawSessionDir = ctx.sessionManager.getSessionDir();
 		const customSessionDir =
 			rawSessionDir && (!isAbsolute(rawSessionDir) || hasFlag(outerArgv, "--session-dir"))
@@ -409,6 +439,12 @@ async function runReview(
 					},
 				});
 				switched = !switchResult.cancelled;
+				if (switchResult.cancelled) {
+					ctx.ui.notify(
+						"lumiere updated the session file, but Pi did not reload it; run /resume before continuing",
+						"warning",
+					);
+				}
 			}
 		}
 
