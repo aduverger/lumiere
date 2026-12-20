@@ -2074,41 +2074,6 @@ fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
 }
 
 #[cfg(unix)]
-fn attach_pi_and_last_args(
-    harness: pi_rpc::PiHarness,
-    session_dir: &Path,
-    repo: &Path,
-    target: String,
-    expected_id: &str,
-) -> Vec<String> {
-    let composite: Arc<dyn AgentHost> =
-        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
-            harness,
-        )]));
-    let mut link = AgentLink::connect(
-        composite,
-        ReviewScope::direct(vec![repo.to_path_buf()]),
-        repo.to_path_buf(),
-        Some(target),
-    );
-    poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_id));
-    drop(link);
-    let line = std::fs::read_to_string(session_dir.join("invocations.jsonl"))
-        .unwrap()
-        .lines()
-        .last()
-        .unwrap()
-        .to_string();
-    let parsed: Value = serde_json::from_str(&line).unwrap();
-    parsed["args"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v.as_str().unwrap().to_string())
-        .collect()
-}
-
-#[cfg(unix)]
 #[test]
 fn test_pi_rpc_host_readonly_direct_always_forks_fresh() {
     let (tmp, mock_pi_path, session_dir, state_dir, _scope) = setup_mock_pi_env();
@@ -2155,13 +2120,33 @@ fn test_pi_rpc_host_readonly_direct_always_forks_fresh() {
             Some(session_dir.clone()),
             None,
         );
-        let args = attach_pi_and_last_args(harness, &session_dir, &repo, target, expected_fork);
-        assert!(args.iter().any(|a| a == "--fork"));
-        assert!(!args.iter().any(|a| a == "--session"));
-        assert!(args
-            .windows(2)
-            .any(|w| w[0] == "--tools"
-                && w[1] == "read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
+        let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(
+            vec![Box::new(harness)],
+        ));
+        let mut link = AgentLink::connect(
+            composite,
+            ReviewScope::direct(vec![repo.clone()]),
+            repo.clone(),
+            Some(target),
+        );
+        poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_fork));
+        drop(link);
+
+        let log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+        let parsed: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let args: Vec<&str> = parsed["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--fork"));
+        assert!(!args.contains(&"--session"));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--tools",
+                "read,grep,find,ls,lumiere_reply,lumiere_thread_show"
+            ]));
     }
 }
 

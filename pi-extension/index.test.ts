@@ -340,45 +340,31 @@ test("read-only Pi shim avoids duplicate lumiere_reply with installed extension 
 	};
 
 	const loadExtensions = (loaders: Array<{ id: string; load: (pi: ExtensionAPI) => void }>) => {
-		const perExtLoadTools = new Map<string, Set<string>>();
-		const allTools = new Map<string, { owner: string; definition: { name: string } }>();
+		const loadOwners = new Map<string, string>();
+		const conflicts: string[] = [];
+		const toolOwners = new Map<string, string>();
 		const sessionStartHandlers: Array<(event: unknown, ctx: unknown) => void> = [];
 
 		for (const { id, load } of loaders) {
-			const loadTools = new Set<string>();
-			perExtLoadTools.set(id, loadTools);
 			let loading = true;
-			const pi = {
+			load({
 				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
 					if (event === "session_start") sessionStartHandlers.push(handler);
 				},
 				registerTool(tool: { name: string }) {
 					if (loading) {
-						loadTools.add(tool.name);
+						const existing = loadOwners.get(tool.name);
+						if (existing && existing !== id) conflicts.push(`${tool.name}: ${existing} vs ${id}`);
+						else loadOwners.set(tool.name, id);
 					}
-					allTools.set(tool.name, { owner: id, definition: tool });
+					toolOwners.set(tool.name, id);
 				},
 				registerMessageRenderer() {},
 				registerCommand() {},
-				getAllTools: () => Array.from(allTools.keys(), (name) => ({ name })),
-				getActiveTools: () => Array.from(allTools.keys()),
-			} as unknown as ExtensionAPI;
-			load(pi);
+				getAllTools: () => Array.from(toolOwners.keys(), (name) => ({ name })),
+				getActiveTools: () => Array.from(toolOwners.keys()),
+			} as unknown as ExtensionAPI);
 			loading = false;
-		}
-
-		// Mirror Pi's detectExtensionConflicts() across load-time tool registrations.
-		const owners = new Map<string, string>();
-		const conflicts: string[] = [];
-		for (const [extId, tools] of perExtLoadTools) {
-			for (const name of tools) {
-				const existing = owners.get(name);
-				if (existing && existing !== extId) {
-					conflicts.push(`${name}: ${existing} vs ${extId}`);
-				} else {
-					owners.set(name, extId);
-				}
-			}
 		}
 
 		const startCtx = {
@@ -388,22 +374,19 @@ test("read-only Pi shim avoids duplicate lumiere_reply with installed extension 
 		for (const handler of sessionStartHandlers) {
 			handler({ type: "session_start", reason: "startup" }, startCtx);
 		}
-		return { conflicts, allTools };
+		return { conflicts, toolOwners };
 	};
 
-	// With @aduverger/pi-lumiere installed: zero load-time conflict, installed extension keeps
-	// lumiere_reply ownership, and shim provides lumiere_thread_show.
 	const withInstalled = loadExtensions([
 		{ id: "pi-lumiere", load: registerExtension },
 		{ id: "readonly-shim", load: registerReadOnlyShim },
 	]);
 	assert.deepEqual(withInstalled.conflicts, []);
-	assert.equal(withInstalled.allTools.get("lumiere_reply")?.owner, "pi-lumiere");
-	assert.equal(withInstalled.allTools.get("lumiere_thread_show")?.owner, "readonly-shim");
+	assert.equal(withInstalled.toolOwners.get("lumiere_reply"), "pi-lumiere");
+	assert.equal(withInstalled.toolOwners.get("lumiere_thread_show"), "readonly-shim");
 
-	// Standalone (shim only): both lumiere_reply and lumiere_thread_show are registered.
 	const standalone = loadExtensions([{ id: "readonly-shim", load: registerReadOnlyShim }]);
 	assert.deepEqual(standalone.conflicts, []);
-	assert.equal(standalone.allTools.get("lumiere_reply")?.owner, "readonly-shim");
-	assert.equal(standalone.allTools.get("lumiere_thread_show")?.owner, "readonly-shim");
+	assert.equal(standalone.toolOwners.get("lumiere_reply"), "readonly-shim");
+	assert.equal(standalone.toolOwners.get("lumiere_thread_show"), "readonly-shim");
 });

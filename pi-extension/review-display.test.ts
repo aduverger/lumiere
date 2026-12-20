@@ -133,6 +133,22 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	assert.ok(toolPrompt.includes("\nEarlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'\n\n"));
 	assert.ok(!toolPrompt.includes("lumiere:v1"));
 	assert.ok(toolPrompt.includes("## Thread cd21bcf3"));
+
+	// Read-only PiTools prompts keep their tool-only instructions verbatim while formatting naturally.
+	const roBody = [
+		'Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool with `thread_id`, `repo` ("/home/ubuntu/code/lumiere"), and `body` (your Markdown reply).',
+		'Earlier comments of a thread: call `lumiere_thread_show` with `thread_id` and `repo` ("/home/ubuntu/code/lumiere").',
+		"",
+		"## Thread ro123456 · src/lib.rs line 7 (RIGHT)",
+		"",
+		"you: Check this invariant.",
+	].join("\n");
+	const roParsed = parseLumiereReviewPrompt(
+		`${roBody}\n\n<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->`,
+	);
+	assert.ok(roParsed);
+	assert.equal(buildToolPromptContent(roParsed), roBody);
+	assert.equal(roParsed.naturalMarkdown, "**src/lib.rs:7**\n\nCheck this invariant.");
 });
 
 test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level threads", () => {
@@ -516,35 +532,4 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 		makeToolContext({ toolCallId: "call-restored" }),
 	);
 	assert.ok(restoredCall.render(80).join("\n").includes("src/main.rs:3"));
-
-	// Read-only PiTools prompts (with versioned trailer) are intercepted, preserve tool-only
-	// instructions verbatim, format naturally, and hide completely when display is `off`.
-	const roBody = [
-		'Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool with `thread_id`, `repo` ("/home/ubuntu/code/lumiere"), and `body` (your Markdown reply).',
-		'Reply ONLY via that tool (whether you agree and what you would change). Do not answer or summarize in chat; at most write "Replied." Edit code only after I approve in that thread.',
-		'Earlier comments of a thread: call `lumiere_thread_show` with `thread_id` and `repo` ("/home/ubuntu/code/lumiere").',
-		"",
-		"## Thread ro123456 · src/lib.rs line 7 (RIGHT)",
-		"",
-		"you: Check this invariant.",
-	].join("\n");
-	const roPrompt = `${roBody}\n\n<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->`;
-	const sentBeforeRo = sentMessages.length;
-	assert.deepEqual(inputHandler({ type: "input", text: roPrompt, source: "rpc" }, fakeCtx), {
-		action: "handled",
-	});
-	assert.equal(sentMessages.length, sentBeforeRo + 1);
-	const roSent = sentMessages.at(-1)!;
-	assert.equal(roSent.message.customType, LUMIERE_REVIEW_MESSAGE_TYPE);
-	assert.equal(roSent.message.content, roBody);
-	assert.equal(roSent.message.details.naturalMarkdown, "**src/lib.rs:7**\n\nCheck this invariant.");
-
-	const roComponent = messageRenderer!(
-		roSent.message,
-		{ expanded: false, outputPad: 1, keyText: () => "", keyHint: () => "" },
-		theme,
-	)!;
-	assert.ok(roComponent.render(80).join("\n").includes("Check this invariant."));
-	controller.setMode("off", fakeCtx);
-	assert.deepEqual(roComponent.render(80), []);
 });

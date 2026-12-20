@@ -319,6 +319,9 @@ export function parseLumiereReviewPrompt(
  * (such as `Earlier comments of a thread: ...`) and the thread payload verbatim.
  */
 export function buildToolPromptContent(parsed: ParsedLumierePrompt): string {
+	if (parsed.isToolPrompt) {
+		return parsed.bodyWithoutTrailer;
+	}
 	const extra =
 		parsed.extraHeaderLines.length > 0 ? `\n${parsed.extraHeaderLines.join("\n")}` : "";
 	return (
@@ -817,7 +820,7 @@ export function registerLumiereReviewDisplay(
 		recordThreads(parsed.threads);
 
 		const useReplyTool = pi.getActiveTools().includes(LUMIERE_REPLY_TOOL_NAME);
-		const prompt = !parsed.isToolPrompt && useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
+		const prompt = useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
 		const llmText = `${parsed.leadingText}${prompt}${parsed.trailingText}`;
 		const content =
 			event.images && event.images.length > 0

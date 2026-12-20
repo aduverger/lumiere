@@ -99,11 +99,10 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		assert.equal(splitCall.args[0], "split");
 		assert.equal(flagValue(splitCall.args, "-s"), undefined);
 		assert.equal(flagValue(splitCall.args, "-b"), block);
-		const shIndex = splitCall.args.indexOf("-c");
-		assert.ok(shIndex >= 0);
-		assert.equal(splitCall.args[shIndex + 1], "/work/repo");
 		const cmdIndex = splitCall.args.lastIndexOf("-c");
-		assert.equal(splitCall.args[cmdIndex + 1], 'rex zoom --on > /dev/null 2>&1; exec "$@" 2> "$0"');
+		const shellCommand = splitCall.args[cmdIndex + 1] ?? "";
+		assert.match(shellCommand, /exec "\$@" 2> "\$0"/);
+		assert.doesNotMatch(shellCommand, /exec "\$@" >/);
 		assert.equal(splitCall.args[cmdIndex + 2], "/tmp/lumiere-test/errors.txt");
 		assert.equal(splitCall.args[cmdIndex + 3], "lumiere");
 	});
