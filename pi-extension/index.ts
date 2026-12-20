@@ -16,7 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type DetectedMux, detectMux, isOnPath, type ReviewRun } from "./mux.ts";
 import {
@@ -28,10 +28,6 @@ import {
 
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
-const CALLER_PI_FLAGS_ENV = "LUMIERE_PI_CALLER_FLAGS";
-const SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
-const AGENT_DIR_ENV = "PI_CODING_AGENT_DIR";
-const READ_ONLY_FILE_TOOLS = ["read", "grep", "find", "ls"] as const;
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 
@@ -39,101 +35,6 @@ const GLOBAL_VALUE_FLAGS = new Set(["--config", "--vcs"]);
 
 function getLumiereBin(): string {
 	return process.env.LUMIERE_BIN ?? "lumiere";
-}
-
-function readOptionValue(
-	argv: readonly string[],
-	index: number,
-	longFlag: string,
-	shortFlag: string,
-): { value: string; nextIndex: number } | undefined {
-	const arg = argv[index]!;
-	if ((arg === longFlag || arg === shortFlag) && index + 1 < argv.length) {
-		return { value: argv[index + 1]!.trim(), nextIndex: index + 1 };
-	}
-	if (arg.startsWith(`${longFlag}=`)) {
-		return { value: arg.slice(longFlag.length + 1).trim(), nextIndex: index };
-	}
-	if (arg.startsWith(`${shortFlag}=`)) {
-		return { value: arg.slice(shortFlag.length + 1).trim(), nextIndex: index };
-	}
-	return undefined;
-}
-
-function hasFlag(argv: readonly string[], longFlag: string): boolean {
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") break;
-		if ((arg === longFlag && i + 1 < argv.length) || arg.startsWith(`${longFlag}=`)) {
-			return true;
-		}
-	}
-	return false;
-}
-
-function extractCallerPiFlags(
-	argv: readonly string[],
-	isProjectTrusted: boolean,
-	activeTools: readonly string[],
-	model?: { provider?: string; id?: string },
-): string[] {
-	const flags: string[] = [];
-	const excludedTools = new Set<string>();
-	let hasExplicitToolRestriction = false;
-	if (!isProjectTrusted) {
-		flags.push("--no-approve");
-	}
-	if (model?.provider && model?.id) {
-		flags.push("--provider", model.provider, "--model", model.id);
-	}
-	for (let i = 0; i < argv.length; i++) {
-		const arg = argv[i]!;
-		if (arg === "--") break;
-		if (arg === "--no-tools" || arg === "-nt") {
-			flags.push("--no-tools");
-			hasExplicitToolRestriction = true;
-		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
-			flags.push("--no-builtin-tools");
-			hasExplicitToolRestriction = true;
-		} else if (arg === "--no-mcp") {
-			flags.push("--no-mcp");
-		} else if (arg === "--no-extensions" || arg === "-ne") {
-			flags.push("--no-extensions");
-		} else if (arg === "--no-context-files" || arg === "-nc") {
-			flags.push("--no-context-files");
-		} else if (arg === "--no-skills" || arg === "-ns") {
-			flags.push("--no-skills");
-		} else if (arg === "--no-session") {
-			flags.push("--no-session");
-		} else {
-			const tools = readOptionValue(argv, i, "--tools", "-t");
-			if (tools) {
-				flags.push("--tools", tools.value);
-				hasExplicitToolRestriction = true;
-				i = tools.nextIndex;
-				continue;
-			}
-			const excluded = readOptionValue(argv, i, "--exclude-tools", "-xt");
-			if (excluded) {
-				for (const name of excluded.value.split(",").map((s) => s.trim()).filter(Boolean)) {
-					excludedTools.add(name);
-				}
-				i = excluded.nextIndex;
-			}
-		}
-	}
-	if (hasExplicitToolRestriction) {
-		const active = new Set(activeTools);
-		for (const tool of READ_ONLY_FILE_TOOLS) {
-			if (!active.has(tool)) {
-				excludedTools.add(tool);
-			}
-		}
-	}
-	if (excludedTools.size > 0) {
-		flags.push("--exclude-tools", [...excludedTools].join(","));
-	}
-	return flags;
 }
 
 /**
@@ -317,8 +218,6 @@ async function runInPlace(
 	lumiereBin: string,
 	reviewArgs: string[],
 	errorsPath: string,
-	callerFlags: readonly string[],
-	customSessionDir: string | undefined,
 ): Promise<ReviewRun> {
 	const run = await ctx.ui.custom<ReviewRun>((tui, _theme, _keybindings, done) => {
 		tui.stop();
@@ -326,21 +225,8 @@ async function runInPlace(
 
 		// Keep stdout on the real TTY; only redirect stderr so crashes surface in pi.
 		const errorsFile = openSync(errorsPath, "w");
-		const env: NodeJS.ProcessEnv = { ...process.env };
-		delete env[CALLER_PI_FLAGS_ENV];
-		if (callerFlags.length > 0) {
-			env[CALLER_PI_FLAGS_ENV] = JSON.stringify(callerFlags);
-		}
-		if (customSessionDir) {
-			env[SESSION_DIR_ENV] = customSessionDir;
-		}
-		const rawAgentDir = process.env[AGENT_DIR_ENV]?.trim();
-		if (rawAgentDir && !rawAgentDir.startsWith("~") && !isAbsolute(rawAgentDir)) {
-			env[AGENT_DIR_ENV] = resolve(process.cwd(), rawAgentDir);
-		}
 		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
-			env,
 			stdio: ["inherit", "inherit", errorsFile],
 		});
 		closeSync(errorsFile);
@@ -412,19 +298,7 @@ async function runReview(
 			baselineSnapshot = snapshotFile(sessionFile);
 		}
 
-		const outerArgv = process.argv.slice(2);
-		const callerFlags = extractCallerPiFlags(
-			outerArgv,
-			ctx.isProjectTrusted(),
-			pi.getActiveTools(),
-			ctx.model,
-		);
-		const rawSessionDir = ctx.sessionManager.getSessionDir();
-		const customSessionDir =
-			rawSessionDir && (!isAbsolute(rawSessionDir) || hasFlag(outerArgv, "--session-dir"))
-				? resolve(ctx.cwd, rawSessionDir)
-				: undefined;
-		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags, customSessionDir);
+		const run = await runInPlace(ctx, lumiereBin, args, errorsPath);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
 
@@ -540,13 +414,6 @@ async function review(
 	if (!mux) {
 		if (!ctx.isIdle()) {
 			ctx.ui.notify("Wait for the current turn to finish before running /lumiere", "warning");
-			return;
-		}
-		if (hasFlag(process.argv.slice(2), "--api-key")) {
-			ctx.ui.notify(
-				"/lumiere cannot forward an inline --api-key in headless mode; configure the API key via environment/auth settings or run inside a supported multiplexer",
-				"warning",
-			);
 			return;
 		}
 		await runReview(pi, ctx, undefined, reviewArgs);

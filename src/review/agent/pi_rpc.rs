@@ -29,7 +29,6 @@ use super::{
 
 const HARNESS: &str = "pi";
 const DIRECT_SESSION_PREFIX: &str = "direct:";
-const CALLER_PI_FLAGS_ENV: &str = "LUMIERE_PI_CALLER_FLAGS";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_SCAN_LIMIT: usize = 128 * 1024;
@@ -37,94 +36,6 @@ const TAIL_SCAN_LIMIT: usize = 32 * 1024;
 const READ_ONLY_TOOLS: &str = "read,grep,find,ls,lumiere_reply,lumiere_thread_show";
 const READ_ONLY_SHIM_FILE: &str = "pi-readonly-tools.js";
 const PI_READONLY_SHIM_JS: &str = include_str!("pi_readonly_shim.mjs");
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct CallerPiFlags {
-    pub(super) tool_flags: Vec<String>,
-    pub(super) exclude_tools: Vec<String>,
-    pub(super) no_approve: bool,
-    pub(super) no_extensions: bool,
-    pub(super) no_context_files: bool,
-    pub(super) no_skills: bool,
-    pub(super) no_session: bool,
-    pub(super) provider: Option<String>,
-    pub(super) model: Option<String>,
-}
-
-pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
-    let Ok(tokens) = serde_json::from_str::<Vec<String>>(raw) else {
-        return CallerPiFlags::default();
-    };
-    let mut parsed = CallerPiFlags::default();
-    let mut i = 0;
-    while i < tokens.len() {
-        match tokens[i].as_str() {
-            "--no-approve" | "-na" => {
-                parsed.no_approve = true;
-                i += 1;
-            }
-            "--no-extensions" | "-ne" => {
-                parsed.no_extensions = true;
-                i += 1;
-            }
-            "--no-context-files" | "-nc" => {
-                parsed.no_context_files = true;
-                i += 1;
-            }
-            "--no-skills" | "-ns" => {
-                parsed.no_skills = true;
-                i += 1;
-            }
-            "--no-session" => {
-                parsed.no_session = true;
-                i += 1;
-            }
-            "--provider" => {
-                if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
-                    parsed.provider = Some(value.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            "--model" => {
-                if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
-                    parsed.model = Some(value.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            "--no-tools" | "-nt" | "--no-builtin-tools" | "-nbt" | "--no-mcp" => {
-                parsed.tool_flags.push(tokens[i].clone());
-                i += 1;
-            }
-            "--tools" | "-t" => {
-                // Preserve explicit empty allowlists (`--tools ""`) so Pi keeps all tools disabled.
-                if let Some(value) = tokens.get(i + 1) {
-                    parsed.tool_flags.push(tokens[i].clone());
-                    parsed.tool_flags.push(value.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            "--exclude-tools" | "-xt" => {
-                if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
-                    parsed.exclude_tools.push(tokens[i].clone());
-                    parsed.exclude_tools.push(value.clone());
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    parsed
-}
 
 #[cfg(test)]
 pub(super) type PiRpcHost = HeadlessHost<PiHarness>;
@@ -336,7 +247,6 @@ pub(super) struct PiHarness {
     ledger: ForkLedger,
     session_dir_override: Option<PathBuf>,
     agent_dir_override: Option<PathBuf>,
-    caller_flags: CallerPiFlags,
 }
 
 #[cfg(test)]
@@ -362,17 +272,12 @@ impl PiHarness {
     pub(super) fn detect(permissions: HeadlessPermissions) -> Option<Self> {
         let binary = find_binary_on_path(HARNESS)?;
         let ledger = ForkLedger::default_ledger()?;
-        let caller_flags = std::env::var(CALLER_PI_FLAGS_ENV)
-            .ok()
-            .map(|raw| parse_caller_pi_flags(&raw))
-            .unwrap_or_default();
         Some(Self {
             binary,
             permissions,
             ledger,
             session_dir_override: None,
             agent_dir_override: None,
-            caller_flags,
         })
     }
 
@@ -390,14 +295,7 @@ impl PiHarness {
             ledger: ForkLedger::in_state_dir(state_dir),
             session_dir_override,
             agent_dir_override,
-            caller_flags: CallerPiFlags::default(),
         }
-    }
-
-    #[cfg(test)]
-    pub(super) fn with_caller_flags(mut self, flags: CallerPiFlags) -> Self {
-        self.caller_flags = flags;
-        self
     }
 
     fn effective_session_dir(&self) -> Option<PathBuf> {
@@ -492,30 +390,11 @@ impl PiHarness {
         if let Some(agent_dir) = &self.agent_dir_override {
             cmd.env("PI_CODING_AGENT_DIR", agent_dir);
         }
-        if self.caller_flags.no_approve {
-            cmd.arg("--no-approve");
-        }
-        if self.caller_flags.no_extensions {
-            cmd.arg("--no-extensions");
-        }
-        if self.caller_flags.no_context_files {
-            cmd.arg("--no-context-files");
-        }
-        if self.caller_flags.no_skills {
-            cmd.arg("--no-skills");
-        }
-        if let (Some(provider), Some(model)) =
-            (&self.caller_flags.provider, &self.caller_flags.model)
-        {
-            cmd.args(["--provider", provider, "--model", model]);
-        }
         if self.permissions == HeadlessPermissions::ReadOnly {
             let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
             cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
                 .arg(&shim_path);
         }
-        cmd.args(&self.caller_flags.exclude_tools);
-        cmd.env_remove(CALLER_PI_FLAGS_ENV);
         configure_headless_command(cmd, Some(work_dir));
         Ok(())
     }
@@ -525,14 +404,7 @@ impl PiHarness {
         cmd.args(["--mode", "rpc"]);
 
         match action {
-            FileAttachAction::New => {
-                if self.caller_flags.no_session {
-                    cmd.arg("--no-session");
-                }
-                if self.permissions == HeadlessPermissions::Auto {
-                    cmd.args(&self.caller_flags.tool_flags);
-                }
-            }
+            FileAttachAction::New => {}
             FileAttachAction::Fork {
                 parent_id,
                 parent_path,
@@ -599,7 +471,6 @@ impl PiHarness {
 
         let mut cmd = Command::new(&self.binary);
         cmd.args(["--mode", "rpc", "--session"]).arg(path);
-        cmd.args(&self.caller_flags.tool_flags);
         self.finish_command(&mut cmd, &work_dir)?;
 
         let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
