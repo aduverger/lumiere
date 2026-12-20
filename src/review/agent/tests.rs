@@ -242,7 +242,7 @@ fn test_message_for_agent_pi_tools_prompt_mode() {
     assert!(with_earlier.contains("`lumiere_reply` tool"));
     assert!(with_earlier.contains("`repo` (\"/Users/bob's/repo\")"));
     assert!(with_earlier.contains("`lumiere_thread_show`"));
-    assert!(!with_earlier.contains("<!-- lumiere:v1 "));
+    assert!(with_earlier.ends_with("<!-- lumiere:v1 {\"repo\":\"/Users/bob's/repo\"} -->"));
     assert!(!with_earlier.contains("thread reply"));
 
     let without_earlier = message_for_agent(

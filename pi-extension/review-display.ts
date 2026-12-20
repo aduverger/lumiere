@@ -32,6 +32,8 @@ export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 
 const REVIEW_PROMPT_START = "Lumiere review comments. Answer each thread below with:\n";
+const REVIEW_TOOL_PROMPT_START =
+	"Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool ";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
 const REVIEW_TRAILING_TEXT_PATTERN = /^(?:<\/[\w-]+>)?\s*$/;
@@ -60,6 +62,7 @@ interface LumiereReviewDetails {
 
 export interface ParsedLumierePrompt {
 	repoPath: string;
+	isToolPrompt: boolean;
 	leadingText: string;
 	trailingText: string;
 	extraHeaderLines: string[];
@@ -258,10 +261,13 @@ export function parseLumiereReviewPrompt(
 	const trailerJsonStart = trailerStart + 1 + REVIEW_TRAILER_PREFIX.length;
 	const trailerJsonEnd = normalized.indexOf(REVIEW_TRAILER_SUFFIX, trailerJsonStart);
 	// Lumiere appends to the input, so the delivered prompt is the one nearest the trailer.
-	const promptStart = normalized.lastIndexOf(REVIEW_PROMPT_START, trailerStart);
+	const shellStart = normalized.lastIndexOf(REVIEW_PROMPT_START, trailerStart);
+	const toolStart = normalized.lastIndexOf(REVIEW_TOOL_PROMPT_START, trailerStart);
+	const promptStart = Math.max(shellStart, toolStart);
 	if (trailerJsonEnd === -1 || promptStart === -1) {
 		return undefined;
 	}
+	const isToolPrompt = toolStart > shellStart;
 	const trailingText = normalized.slice(trailerJsonEnd + REVIEW_TRAILER_SUFFIX.length);
 	if (!REVIEW_TRAILING_TEXT_PATTERN.test(trailingText)) {
 		return undefined;
@@ -289,13 +295,14 @@ export function parseLumiereReviewPrompt(
 	const commentsMarkdown = bodyWithoutTrailer.slice(separatorIndex + 2);
 	const extraHeaderLines = header
 		.split("\n")
-		.slice(3)
+		.slice(isToolPrompt ? 2 : 3)
 		.filter((line) => line.length > 0);
 
 	const formatted = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
 	const draft = leadingText.trim();
 	return {
 		repoPath,
+		isToolPrompt,
 		leadingText,
 		trailingText: trailingText.trimEnd(),
 		extraHeaderLines,
@@ -810,7 +817,7 @@ export function registerLumiereReviewDisplay(
 		recordThreads(parsed.threads);
 
 		const useReplyTool = pi.getActiveTools().includes(LUMIERE_REPLY_TOOL_NAME);
-		const prompt = useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
+		const prompt = !parsed.isToolPrompt && useReplyTool ? buildToolPromptContent(parsed) : parsed.bodyWithoutTrailer;
 		const llmText = `${parsed.leadingText}${prompt}${parsed.trailingText}`;
 		const content =
 			event.images && event.images.length > 0

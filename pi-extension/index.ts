@@ -26,12 +26,41 @@ import {
 	type ReviewDisplayController,
 } from "./review-display.ts";
 
-const LUMIERE_BIN = process.env.LUMIERE_BIN ?? "lumiere";
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
+const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
+const PENDING_TOOL_RESTORE_KEY = Symbol.for("@aduverger/pi-lumiere/pending-tool-restore");
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 
 const GLOBAL_VALUE_FLAGS = new Set(["--config", "--vcs"]);
+
+type PendingToolRestore = {
+	sessionFile: string;
+	tools: string[];
+};
+
+function getLumiereBin(): string {
+	return process.env.LUMIERE_BIN ?? "lumiere";
+}
+
+function getPendingToolRestore(): PendingToolRestore | undefined {
+	return (globalThis as Record<symbol, PendingToolRestore | undefined>)[PENDING_TOOL_RESTORE_KEY];
+}
+
+function setPendingToolRestore(value: PendingToolRestore | undefined): void {
+	const store = globalThis as Record<symbol, PendingToolRestore | undefined>;
+	if (value === undefined) {
+		delete store[PENDING_TOOL_RESTORE_KEY];
+	} else {
+		store[PENDING_TOOL_RESTORE_KEY] = value;
+	}
+}
+
+function sameToolSet(left: readonly string[], right: readonly string[]): boolean {
+	if (left.length !== right.length) return false;
+	const rightSet = new Set(right);
+	return left.every((tool) => rightSet.has(tool));
+}
 
 /**
  * Splits a shell-style argument string supporting single quotes, double quotes,
@@ -211,6 +240,7 @@ export function withAgentArgs(
 
 async function runInPlace(
 	ctx: ExtensionCommandContext,
+	lumiereBin: string,
 	reviewArgs: string[],
 	errorsPath: string,
 ): Promise<ReviewRun> {
@@ -220,7 +250,7 @@ async function runInPlace(
 
 		// Keep stdout on the real TTY; only redirect stderr so crashes surface in pi.
 		const errorsFile = openSync(errorsPath, "w");
-		const result = spawnSync(LUMIERE_BIN, reviewArgs, {
+		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
 			stdio: ["inherit", "inherit", errorsFile],
 		});
@@ -235,6 +265,26 @@ async function runInPlace(
 	return run ?? { status: null, error: "pi could not hand over the terminal" };
 }
 
+function formatRunFailure(run: ReviewRun, errorsPath: string): string | undefined {
+	if (run.status === 0) return undefined;
+	const lumiereErrors = existsSync(errorsPath)
+		? readFileSync(errorsPath, "utf8").replace(ANSI_STYLE, "").trim()
+		: "";
+	const reason = lumiereErrors || run.error;
+	const detail = reason ? `: ${reason}` : "";
+	return `lumiere did not finish (status ${run.status})${detail}`;
+}
+
+function persistActiveTreeLeafIfNeeded(pi: ExtensionAPI, ctx: ExtensionCommandContext): boolean {
+	const entries = ctx.sessionManager.getEntries();
+	const lastEntryId = entries.length > 0 ? entries[entries.length - 1]!.id : null;
+	if (ctx.sessionManager.getLeafId() === lastEntryId) {
+		return false;
+	}
+	pi.appendEntry(DIRECT_BRANCH_ENTRY_TYPE, {});
+	return true;
+}
+
 /** Runs one review to its end, surfacing any startup/crash errors in pi. */
 async function runReview(
 	pi: ExtensionAPI,
@@ -242,38 +292,67 @@ async function runReview(
 	mux: DetectedMux | undefined,
 	reviewArgs: readonly string[],
 ): Promise<void> {
+	const lumiereBin = getLumiereBin();
 	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-"));
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
-		let run: ReviewRun;
 		if (mux) {
-			run = await mux.runSplit({
+			const run = await mux.runSplit({
 				pi,
-				lumiereBin: LUMIERE_BIN,
+				lumiereBin,
 				cwd: ctx.cwd,
 				reviewArgs: withAgentArgs(mux, reviewArgs),
 				tempDir,
 				errorsPath,
 			});
-		} else {
-			const sessionFile = ctx.sessionManager.getSessionFile();
-			const inPlace = resolveInPlaceTarget(sessionFile);
-			run = await runInPlace(ctx, withAgentArgs(undefined, reviewArgs, inPlace.target), errorsPath);
-			if (inPlace.snapshot && sessionFile) {
-				const after = snapshotFile(sessionFile);
-				if (after && (after.size !== inPlace.snapshot.size || after.mtimeMs !== inPlace.snapshot.mtimeMs)) {
-					await ctx.switchSession(sessionFile);
+			const failureMessage = formatRunFailure(run, errorsPath);
+			if (failureMessage) {
+				ctx.ui.notify(failureMessage, "error");
+			}
+			return;
+		}
+
+		const sessionFile = ctx.sessionManager.getSessionFile();
+		const inPlace = resolveInPlaceTarget(sessionFile);
+		const args = withAgentArgs(undefined, reviewArgs, inPlace.target);
+		const isDirectLaunch = Boolean(inPlace.snapshot && sessionFile) && args.includes(inPlace.target);
+
+		let baselineSnapshot = inPlace.snapshot;
+		let previousTools: string[] | undefined;
+		if (isDirectLaunch && sessionFile) {
+			previousTools = pi.getActiveTools();
+			if (persistActiveTreeLeafIfNeeded(pi, ctx)) {
+				baselineSnapshot = snapshotFile(sessionFile);
+			}
+		}
+
+		const run = await runInPlace(ctx, lumiereBin, args, errorsPath);
+		const failureMessage = formatRunFailure(run, errorsPath);
+		let switched = false;
+
+		if (isDirectLaunch && baselineSnapshot && sessionFile) {
+			const after = snapshotFile(sessionFile);
+			if (after && (after.size !== baselineSnapshot.size || after.mtimeMs !== baselineSnapshot.mtimeMs)) {
+				if (previousTools) {
+					setPendingToolRestore({ sessionFile, tools: previousTools });
+				}
+				try {
+					const switchResult = await ctx.switchSession(sessionFile, {
+						withSession: async (freshCtx) => {
+							if (failureMessage) {
+								freshCtx.ui.notify(failureMessage, "error");
+							}
+						},
+					});
+					switched = !switchResult.cancelled;
+				} finally {
+					setPendingToolRestore(undefined);
 				}
 			}
 		}
 
-		if (run.status !== 0) {
-			const lumiereErrors = existsSync(errorsPath)
-				? readFileSync(errorsPath, "utf8").replace(ANSI_STYLE, "").trim()
-				: "";
-			const reason = lumiereErrors || run.error;
-			const detail = reason ? `: ${reason}` : "";
-			ctx.ui.notify(`lumiere did not finish (status ${run.status})${detail}`, "error");
+		if (failureMessage && !switched) {
+			ctx.ui.notify(failureMessage, "error");
 		}
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
@@ -348,8 +427,9 @@ async function review(
 		ctx.ui.notify("/lumiere needs pi's interactive terminal UI", "warning");
 		return;
 	}
-	if (!(await isOnPath(pi, LUMIERE_BIN))) {
-		ctx.ui.notify(`${LUMIERE_BIN} was not found. Install it or set LUMIERE_BIN.`, "error");
+	const lumiereBin = getLumiereBin();
+	if (!(await isOnPath(pi, lumiereBin))) {
+		ctx.ui.notify(`${lumiereBin} was not found. Install it or set LUMIERE_BIN.`, "error");
 		return;
 	}
 
@@ -380,7 +460,17 @@ async function review(
 }
 
 export default function (pi: ExtensionAPI) {
-	const display = registerLumiereReviewDisplay(pi, LUMIERE_BIN);
+	const display = registerLumiereReviewDisplay(pi, getLumiereBin());
+	pi.on("session_start", (_event, ctx) => {
+		const pending = getPendingToolRestore();
+		if (!pending || ctx.sessionManager.getSessionFile() !== pending.sessionFile) {
+			return;
+		}
+		setPendingToolRestore(undefined);
+		if (!sameToolSet(pi.getActiveTools(), pending.tools)) {
+			pi.setActiveTools(pending.tools);
+		}
+	});
 	pi.registerCommand("lumiere", {
 		description: "Review changes in Lumiere or switch transcript display (`/lumiere display [natural|raw|off]`)",
 		getArgumentCompletions: getLumiereArgumentCompletions,
