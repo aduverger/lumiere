@@ -16,7 +16,7 @@
 import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { isAbsolute, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { type DetectedMux, detectMux, isOnPath, type ReviewRun } from "./mux.ts";
 import {
@@ -58,11 +58,11 @@ function readOptionValue(
 	return undefined;
 }
 
-function hasSessionDirFlag(argv: readonly string[]): boolean {
+function hasFlag(argv: readonly string[], longFlag: string): boolean {
 	for (let i = 0; i < argv.length; i++) {
 		const arg = argv[i]!;
 		if (arg === "--") break;
-		if ((arg === "--session-dir" && i + 1 < argv.length) || arg.startsWith("--session-dir=")) {
+		if ((arg === longFlag && i + 1 < argv.length) || arg.startsWith(`${longFlag}=`)) {
 			return true;
 		}
 	}
@@ -389,10 +389,11 @@ async function runReview(
 
 		const outerArgv = process.argv.slice(2);
 		const callerFlags = extractCallerPiFlags(outerArgv, ctx.isProjectTrusted(), ctx.model);
-		const rawSessionDir = hasSessionDirFlag(outerArgv)
-			? ctx.sessionManager.getSessionDir()
-			: undefined;
-		const customSessionDir = rawSessionDir ? resolve(ctx.cwd, rawSessionDir) : undefined;
+		const rawSessionDir = ctx.sessionManager.getSessionDir();
+		const customSessionDir =
+			rawSessionDir && (!isAbsolute(rawSessionDir) || hasFlag(outerArgv, "--session-dir"))
+				? resolve(ctx.cwd, rawSessionDir)
+				: undefined;
 		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags, customSessionDir);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
@@ -503,6 +504,13 @@ async function review(
 	if (!mux) {
 		if (!ctx.isIdle()) {
 			ctx.ui.notify("Wait for the current turn to finish before running /lumiere", "warning");
+			return;
+		}
+		if (hasFlag(process.argv.slice(2), "--api-key")) {
+			ctx.ui.notify(
+				"/lumiere cannot forward an inline --api-key in headless mode; configure the API key via environment/auth settings or run inside a supported multiplexer",
+				"warning",
+			);
 			return;
 		}
 		await runReview(pi, ctx, undefined, reviewArgs);

@@ -41,6 +41,7 @@ const PI_READONLY_SHIM_JS: &str = include_str!("pi_readonly_shim.mjs");
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct CallerPiFlags {
     pub(super) tool_flags: Vec<String>,
+    pub(super) exclude_tools: Vec<String>,
     pub(super) no_approve: bool,
     pub(super) no_extensions: bool,
     pub(super) no_context_files: bool,
@@ -110,8 +111,8 @@ pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
             }
             "--exclude-tools" | "-xt" => {
                 if let Some(value) = tokens.get(i + 1).filter(|v| !v.is_empty()) {
-                    parsed.tool_flags.push(tokens[i].clone());
-                    parsed.tool_flags.push(value.clone());
+                    parsed.exclude_tools.push(tokens[i].clone());
+                    parsed.exclude_tools.push(value.clone());
                     i += 2;
                 } else {
                     i += 1;
@@ -513,6 +514,7 @@ impl PiHarness {
             cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
                 .arg(&shim_path);
         }
+        cmd.args(&self.caller_flags.exclude_tools);
         cmd.env_remove(CALLER_PI_FLAGS_ENV);
         configure_headless_command(cmd, Some(work_dir));
         Ok(())

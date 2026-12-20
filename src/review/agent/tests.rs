@@ -2144,13 +2144,13 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
         }
         assert!(has_pair(args, "--provider", "local"));
         assert!(has_pair(args, "--model", "qwen-3"));
+        assert!(has_pair(args, "--exclude-tools", "bash"));
         assert!(!args.iter().any(|a| a == "/evil.js"));
     };
     let assert_auto_tool_flags = |args: &[String]| {
         assert!(args.iter().any(|a| a == "--no-mcp"));
         assert!(args.iter().any(|a| a == "--no-builtin-tools"));
         assert!(has_pair(args, "--tools", ""));
-        assert!(has_pair(args, "--exclude-tools", "bash"));
     };
 
     let new_args = run_attach(

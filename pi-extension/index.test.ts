@@ -173,6 +173,20 @@ test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
 	assert.equal(notifications.length, 1);
 	assert.equal(notifications[0]?.level, "warning");
 	assert.match(notifications[0]?.message ?? "", /current turn to finish/i);
+
+	// Also refuses to launch in-place when an inline --api-key was supplied to Pi.
+	const savedArgv = process.argv;
+	process.argv = ["node", "pi", "--api-key", "sk-inline-secret"];
+	try {
+		const idleCtx = { ...fakeCtx, isIdle: () => true } as unknown as ExtensionCommandContext;
+		await commandHandler("", idleCtx);
+	} finally {
+		process.argv = savedArgv;
+	}
+	assert.equal(customCalled, false);
+	assert.equal(notifications.length, 2);
+	assert.equal(notifications[1]?.level, "warning");
+	assert.match(notifications[1]?.message ?? "", /--api-key/);
 });
 
 test("/lumiere direct in-place preserves active tree leaf, forwards caller flags, and reports crash via replacement ctx", async () => {
@@ -365,7 +379,8 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
-		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards model & --no-session without switching sessions.
+		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards model & --no-session without switching sessions,
+		// and resolves relative sessionDir from env/settings even when --session-dir was not passed on argv.
 		process.argv = ["node", "pi", "--no-session", "--no-mcp"];
 		let switchedForNew = false;
 		const newSessionCtx = {
@@ -377,7 +392,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			ui: rawOldUi,
 			sessionManager: {
 				getSessionFile: () => undefined,
-				getSessionDir: () => dir,
+				getSessionDir: () => "./env-sessions",
 				getEntries: () => [],
 				getLeafId: () => null,
 			},
@@ -388,6 +403,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		} as unknown as ExtensionCommandContext;
 		await commandHandler("", newSessionCtx);
 		assert.equal(switchedForNew, false);
+		assert.equal(readFileSync(observedSessionDirPath, "utf8"), join(dir, "env-sessions"));
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
 			"--provider",
