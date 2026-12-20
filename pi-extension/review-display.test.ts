@@ -133,6 +133,22 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	assert.ok(toolPrompt.includes("\nEarlier comments of a thread: lumiere thread show <thread-id> --repo '/home/ubuntu/code/lumiere'\n\n"));
 	assert.ok(!toolPrompt.includes("lumiere:v1"));
 	assert.ok(toolPrompt.includes("## Thread cd21bcf3"));
+
+	// Read-only PiTools prompts keep their tool-only instructions verbatim while formatting naturally.
+	const roBody = [
+		'Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool with `thread_id`, `repo` ("/home/ubuntu/code/lumiere"), and `body` (your Markdown reply).',
+		'Earlier comments of a thread: call `lumiere_thread_show` with `thread_id` and `repo` ("/home/ubuntu/code/lumiere").',
+		"",
+		"## Thread ro123456 · src/lib.rs line 7 (RIGHT)",
+		"",
+		"you: Check this invariant.",
+	].join("\n");
+	const roParsed = parseLumiereReviewPrompt(
+		`${roBody}\n\n<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->`,
+	);
+	assert.ok(roParsed);
+	assert.equal(buildToolPromptContent(roParsed), roBody);
+	assert.equal(roParsed.naturalMarkdown, "**src/lib.rs:7**\n\nCheck this invariant.");
 });
 
 test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level threads", () => {

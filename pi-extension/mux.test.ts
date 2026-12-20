@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { detectMux } from "./mux.ts";
@@ -75,11 +78,10 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		cwd: "/work/repo",
 		reviewArgs,
 		tempDir: "/tmp/lumiere-test",
-		annotationsPath: "/tmp/lumiere-test/annotations.md",
 		errorsPath: "/tmp/lumiere-test/errors.txt",
 	});
 
-	// Rex 1.0+: REX_BLOCK alone is sufficient; rex split omits -s.
+	// Rex 1.0+: REX_BLOCK alone is sufficient; rex split omits -s and redirects only stderr.
 	await withEnv({ TERM_PROGRAM: "rex", REX_BLOCK: block, EDITOR: "hx" }, async () => {
 		const { pi, calls } = makeFakePi();
 		const mux = await detectMux(pi);
@@ -97,6 +99,12 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		assert.equal(splitCall.args[0], "split");
 		assert.equal(flagValue(splitCall.args, "-s"), undefined);
 		assert.equal(flagValue(splitCall.args, "-b"), block);
+		const cmdIndex = splitCall.args.lastIndexOf("-c");
+		const shellCommand = splitCall.args[cmdIndex + 1] ?? "";
+		assert.match(shellCommand, /exec "\$@" 2> "\$0"/);
+		assert.doesNotMatch(shellCommand, /exec "\$@" >/);
+		assert.equal(splitCall.args[cmdIndex + 2], "/tmp/lumiere-test/errors.txt");
+		assert.equal(splitCall.args[cmdIndex + 3], "lumiere");
 	});
 
 	// Legacy Rex: REX_SESSION is still forwarded with -s when present.
@@ -118,4 +126,44 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		const { pi } = makeFakePi();
 		assert.equal(await detectMux(pi), undefined);
 	});
+});
+
+test("script-based splits redirect only stderr and keep stdout attached to the TTY", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-mux-test-"));
+	try {
+		const errorsPath = join(tempDir, "errors.txt");
+		const statusPath = join(tempDir, "status");
+		let capturedScript = "";
+		const pi = {
+			async exec(command: string, args: string[]) {
+				if (command === "tmux" && args[0] === "split-window") {
+					const scriptPath = args[args.length - 1]!;
+					capturedScript = readFileSync(scriptPath, "utf8");
+					writeFileSync(statusPath, "0");
+					return { code: 0, stdout: "%42\n", stderr: "", killed: false };
+				}
+				return { code: 0, stdout: "", stderr: "", killed: false };
+			},
+		} as unknown as ExtensionAPI;
+
+		await withEnv({ TMUX: "/tmp/tmux-1000/default,1,0", TMUX_PANE: "%1" }, async () => {
+			const mux = await detectMux(pi);
+			assert.ok(mux);
+			assert.equal(mux.name, "tmux");
+
+			const run = await mux.runSplit({
+				pi,
+				lumiereBin: "lumiere",
+				cwd: "/work/repo",
+				reviewArgs: ["diff", "--watch", "--agent-host", "tmux", "--agent-target", "%1"],
+				tempDir,
+				errorsPath,
+			});
+			assert.deepEqual(run, { status: 0 });
+			assert.match(capturedScript, /'lumiere' 'diff' '--watch'.*2> '.*errors\.txt'/);
+			assert.doesNotMatch(capturedScript, /'lumiere' .* > /);
+		});
+	} finally {
+		rmSync(tempDir, { recursive: true, force: true });
+	}
 });

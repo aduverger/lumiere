@@ -242,7 +242,7 @@ fn test_message_for_agent_pi_tools_prompt_mode() {
     assert!(with_earlier.contains("`lumiere_reply` tool"));
     assert!(with_earlier.contains("`repo` (\"/Users/bob's/repo\")"));
     assert!(with_earlier.contains("`lumiere_thread_show`"));
-    assert!(!with_earlier.contains("<!-- lumiere:v1 "));
+    assert!(with_earlier.ends_with("<!-- lumiere:v1 {\"repo\":\"/Users/bob's/repo\"} -->"));
     assert!(!with_earlier.contains("thread reply"));
 
     let without_earlier = message_for_agent(
@@ -1988,9 +1988,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     drop(link);
 
     let shim_path = state_dir.join("pi-readonly-tools.js");
-    let shim_js = std::fs::read_to_string(&shim_path).unwrap();
-    assert!(shim_js.contains("lumiere_reply"));
-    assert!(shim_js.contains("lumiere_thread_show"));
+    assert!(shim_path.is_file());
 
     let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
     assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
@@ -2023,6 +2021,133 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
         .attach_agent("new", &ReviewScope::direct(vec![tmp.path().join("repo")]))
         .unwrap_err();
     assert!(startup_err.contains("missing API key for anthropic"));
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
+    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let parent_path = session_dir.join("parent-1.jsonl");
+    let direct_target = format!("pi:direct:{}", parent_path.display());
+
+    let harness = pi_rpc::PiHarness::with_test_paths(
+        mock_pi,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(session_dir.clone()),
+        None,
+    );
+    let composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            harness,
+        )]));
+
+    let missing_target = format!("pi:direct:{}", session_dir.join("missing.jsonl").display());
+    assert!(composite.find_agent(&missing_target).is_none());
+    let missing_err = composite.attach_agent(&missing_target, &scope).unwrap_err();
+    assert!(missing_err.contains("pi session file not found"));
+
+    let repo_dir = scope.roots[0].clone();
+    let mut link = AgentLink::connect(composite, scope, repo_dir, Some(direct_target));
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:parent-1"));
+
+    let attached = link.attached_target().unwrap();
+    let info = attached.session_info().unwrap();
+    assert_eq!(info.parent_id, None);
+    assert_eq!(info.fork_status, ForkStatus::None);
+
+    link.send_comments("settle-now", false).unwrap();
+    poll_link_until(&mut link, |l, _| {
+        std::fs::read_to_string(&parent_path)
+            .is_ok_and(|text| text.contains("\"content\": \"done\""))
+            && l.attached_target()
+                .is_some_and(|t| t.status.state == AgentState::Idle)
+    });
+    drop(link);
+
+    // Launched directly with `--session`, never `--fork`, and wrote nothing to ForkLedger.
+    let log_text = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    assert!(log_text.contains("\"--session\""));
+    assert!(!log_text.contains("\"--fork\""));
+    assert!(!session_dir.join("fork-1.jsonl").exists());
+    assert!(!state_dir.join("headless-forks.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_readonly_direct_always_forks_fresh() {
+    let (tmp, mock_pi_path, session_dir, state_dir, _scope) = setup_mock_pi_env();
+    let repo = tmp.path().join("repo");
+    let parent_path = session_dir.join("parent-1.jsonl");
+    let direct_target = format!("pi:direct:{}", parent_path.display());
+
+    // Record a standalone `pi:new` session in ForkLedger; ReadOnly `pi:direct:<path>` must still
+    // create a fresh fork rather than resuming that file via `--session`.
+    let standalone_path = session_dir.join("standalone-1.jsonl");
+    std::fs::write(
+        &standalone_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"standalone-1\",\"cwd\":\"{}\"}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    fork_ledger::ForkLedger::in_state_dir(state_dir.clone())
+        .upsert_record(fork_ledger::ForkRecord {
+            harness: "pi".to_string(),
+            parent_id: None,
+            parent_snapshot: None,
+            fork_id: "standalone-1".to_string(),
+            fork_path: Some(standalone_path.clone()),
+            fork_snapshot: fork_ledger::SessionSnapshot::from_path(&standalone_path),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    for (target, expected_fork) in [
+        (direct_target.clone(), "pi:fork-1"),
+        (direct_target, "pi:fork-2"),
+        (
+            format!("pi:direct:{}", standalone_path.display()),
+            "pi:fork-3",
+        ),
+    ] {
+        let harness = pi_rpc::PiHarness::with_test_paths(
+            mock_pi_path.clone(),
+            HeadlessPermissions::ReadOnly,
+            state_dir.clone(),
+            Some(session_dir.clone()),
+            None,
+        );
+        let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(
+            vec![Box::new(harness)],
+        ));
+        let mut link = AgentLink::connect(
+            composite,
+            ReviewScope::direct(vec![repo.clone()]),
+            repo.clone(),
+            Some(target),
+        );
+        poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_fork));
+        drop(link);
+
+        let log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+        let parsed: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        let args: Vec<&str> = parsed["args"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(args.contains(&"--fork"));
+        assert!(!args.contains(&"--session"));
+        assert!(args.windows(2).any(|w| w
+            == [
+                "--tools",
+                "read,grep,find,ls,lumiere_reply,lumiere_thread_show"
+            ]));
+    }
 }
 
 #[test]

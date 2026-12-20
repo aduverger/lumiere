@@ -32,6 +32,8 @@ export const LUMIERE_DISPLAY_ENTRY_TYPE = "lumiere-display";
 export const LUMIERE_REPLY_TOOL_NAME = "lumiere_reply";
 
 const REVIEW_PROMPT_START = "Lumiere review comments. Answer each thread below with:\n";
+const REVIEW_TOOL_PROMPT_START =
+	"Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool ";
 const REVIEW_TRAILER_PREFIX = "<!-- lumiere:v1 ";
 const REVIEW_TRAILER_SUFFIX = " -->";
 const REVIEW_TRAILING_TEXT_PATTERN = /^(?:<\/[\w-]+>)?\s*$/;
@@ -60,6 +62,7 @@ interface LumiereReviewDetails {
 
 export interface ParsedLumierePrompt {
 	repoPath: string;
+	isToolPrompt: boolean;
 	leadingText: string;
 	trailingText: string;
 	extraHeaderLines: string[];
@@ -258,10 +261,13 @@ export function parseLumiereReviewPrompt(
 	const trailerJsonStart = trailerStart + 1 + REVIEW_TRAILER_PREFIX.length;
 	const trailerJsonEnd = normalized.indexOf(REVIEW_TRAILER_SUFFIX, trailerJsonStart);
 	// Lumiere appends to the input, so the delivered prompt is the one nearest the trailer.
-	const promptStart = normalized.lastIndexOf(REVIEW_PROMPT_START, trailerStart);
+	const shellStart = normalized.lastIndexOf(REVIEW_PROMPT_START, trailerStart);
+	const toolStart = normalized.lastIndexOf(REVIEW_TOOL_PROMPT_START, trailerStart);
+	const promptStart = Math.max(shellStart, toolStart);
 	if (trailerJsonEnd === -1 || promptStart === -1) {
 		return undefined;
 	}
+	const isToolPrompt = toolStart > shellStart;
 	const trailingText = normalized.slice(trailerJsonEnd + REVIEW_TRAILER_SUFFIX.length);
 	if (!REVIEW_TRAILING_TEXT_PATTERN.test(trailingText)) {
 		return undefined;
@@ -289,13 +295,14 @@ export function parseLumiereReviewPrompt(
 	const commentsMarkdown = bodyWithoutTrailer.slice(separatorIndex + 2);
 	const extraHeaderLines = header
 		.split("\n")
-		.slice(3)
+		.slice(isToolPrompt ? 2 : 3)
 		.filter((line) => line.length > 0);
 
 	const formatted = formatNaturalReviewMarkdown(commentsMarkdown, languageForPath);
 	const draft = leadingText.trim();
 	return {
 		repoPath,
+		isToolPrompt,
 		leadingText,
 		trailingText: trailingText.trimEnd(),
 		extraHeaderLines,
@@ -312,6 +319,9 @@ export function parseLumiereReviewPrompt(
  * (such as `Earlier comments of a thread: ...`) and the thread payload verbatim.
  */
 export function buildToolPromptContent(parsed: ParsedLumierePrompt): string {
+	if (parsed.isToolPrompt) {
+		return parsed.bodyWithoutTrailer;
+	}
 	const extra =
 		parsed.extraHeaderLines.length > 0 ? `\n${parsed.extraHeaderLines.join("\n")}` : "";
 	return (
@@ -728,11 +738,6 @@ export interface ReviewDisplayController {
 	getMode(): LumiereDisplayMode;
 	setMode(mode: LumiereDisplayMode, ctx: ExtensionContext): void;
 	cycleMode(ctx: ExtensionContext): LumiereDisplayMode;
-	sendStandaloneReview(
-		reviewPrompt: string,
-		annotations: string,
-		options?: { deliverAs?: "steer" | "followUp" },
-	): void;
 }
 
 /**
@@ -968,34 +973,9 @@ export function registerLumiereReviewDisplay(
 		return next;
 	};
 
-	const sendStandaloneReview = (
-		reviewPrompt: string,
-		annotations: string,
-		options?: { deliverAs?: "steer" | "followUp" },
-	) => {
-		const rawContent = `${reviewPrompt}\n\n${annotations}`;
-		const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(annotations);
-		recordThreads(threads);
-		const details: LumiereReviewDetails = {
-			rawContent,
-			naturalMarkdown,
-			threads,
-		};
-		pi.sendMessage(
-			{
-				customType: LUMIERE_REVIEW_MESSAGE_TYPE,
-				content: rawContent,
-				display: true,
-				details,
-			},
-			options?.deliverAs ? { triggerTurn: true, deliverAs: options.deliverAs } : { triggerTurn: true },
-		);
-	};
-
 	return {
 		getMode: () => displayMode,
 		setMode,
 		cycleMode,
-		sendStandaloneReview,
 	};
 }

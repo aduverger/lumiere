@@ -245,7 +245,7 @@ pi install .
 ```
 
 - **Inside a supported terminal or multiplexer:** opens Lumiere in a split pane beside pi (zoomed where supported), pre-attached to that session while pi keeps running.
-- **Elsewhere:** suspends pi while Lumiere owns the terminal. Press `s` and `Enter` to send comments back, or `q` to cancel.
+- **Elsewhere:** suspends pi while Lumiere owns the terminal and attaches over headless Pi RPC for live two-way review threads. In `auto` mode, persisted sessions are reused directly and reloaded automatically on exit if modified (`pi:new` is used when not yet persisted, without switching sessions); in `read-only` mode, Lumiere always uses a separate fork so your interactive session stays untouched.
 - **Transcript display (`natural` by default):** strips Lumiere CLI boilerplate from incoming review prompts and renders agent replies via the `lumiere_reply` tool as normal assistant Markdown. Switch anytime with `/lumiere display` (cycles `natural` -> `raw` -> `off`).
 
 Set `LUMIERE_BIN` if `lumiere` is not on `PATH`. Keep both Lumiere and `@aduverger/pi-lumiere` up to date.

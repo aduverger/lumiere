@@ -906,6 +906,12 @@ fn message_for_agent(
     prompt_mode: PromptMode,
 ) -> String {
     let review_path_str = review_path.display().to_string();
+    let trailer = if author.map(str::trim).and_then(KnownAgent::from_name) == Some(KnownAgent::Pi) {
+        let payload = serde_json::json!({ "repo": review_path_str });
+        format!("\n\n<!-- lumiere:v1 {payload} -->")
+    } else {
+        String::new()
+    };
     let message = match prompt_mode {
         PromptMode::PiTools => {
             let repo_arg = serde_json::to_string(&review_path_str)
@@ -924,7 +930,7 @@ fn message_for_agent(
                  Do not answer or summarize in chat; at most write \"Replied.\" \
                  Edit code only after I approve in that thread.\
                  {earlier_comments}\n\n\
-                 {comments}"
+                 {comments}{trailer}"
             )
         }
         PromptMode::ShellCli => {
@@ -938,13 +944,6 @@ fn message_for_agent(
             } else {
                 String::new()
             };
-            let trailer =
-                if author.map(str::trim).and_then(KnownAgent::from_name) == Some(KnownAgent::Pi) {
-                    let payload = serde_json::json!({ "repo": review_path_str });
-                    format!("\n\n<!-- lumiere:v1 {payload} -->")
-                } else {
-                    String::new()
-                };
             format!(
                 "Lumiere review comments. Answer each thread below with:\n\
                  {lumiere} thread reply <thread-id> --repo {quoted_path}{author_arg} --body '<reply>'\n\

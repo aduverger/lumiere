@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { splitShellArgs, withAgentArgs } from "./index.ts";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import registerExtension, { resolveInPlaceTarget, splitShellArgs, withAgentArgs } from "./index.ts";
 
 test("splitShellArgs parses quoted paths, escapes, empty strings, and rejects unterminated quotes", () => {
 	assert.deepEqual(splitShellArgs(""), { args: [] });
@@ -42,8 +47,21 @@ test("withAgentArgs handles leading global flags, existing agent flags, -- separ
 		"diff",
 		"--watch",
 		"--agent-host",
-		"none",
+		"headless",
+		"--agent-target",
+		"pi:new",
 	]);
+	assert.deepEqual(
+		withAgentArgs(undefined, ["diff", "--watch"], "pi:direct:/tmp/sessions/s1.jsonl"),
+		[
+			"diff",
+			"--watch",
+			"--agent-host",
+			"headless",
+			"--agent-target",
+			"pi:direct:/tmp/sessions/s1.jsonl",
+		],
+	);
 
 	// Leading global flags (`--config`, `--vcs`) before `diff` still attach agent flags.
 	assert.deepEqual(withAgentArgs(mux, ["--vcs", "git", "--config=/tmp/my.toml", "diff", "--watch"]), [
@@ -87,4 +105,288 @@ test("withAgentArgs handles leading global flags, existing agent flags, -- separ
 		"review",
 		"list",
 	]);
+});
+
+test("resolveInPlaceTarget selects pi:direct:<file> when persisted and falls back to pi:new otherwise", () => {
+	assert.deepEqual(resolveInPlaceTarget(undefined), { target: "pi:new" });
+
+	const dir = mkdtempSync(join(tmpdir(), "lumiere-pi-ext-"));
+	try {
+		const missing = join(dir, "missing.jsonl");
+		assert.deepEqual(resolveInPlaceTarget(missing), { target: "pi:new" });
+
+		const existing = join(dir, "session.jsonl");
+		writeFileSync(existing, '{"type":"session","id":"s1"}\n');
+		const resolved = resolveInPlaceTarget(existing);
+		assert.equal(resolved.target, `pi:direct:${existing}`);
+		assert.ok(resolved.snapshot);
+		assert.ok(resolved.snapshot.size > 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+type Notification = { message: string; level: string | undefined };
+
+function registerLumiereCommand(options?: {
+	lumiereBin?: string;
+	appendEntry?: (customType: string, data: unknown) => void;
+}) {
+	let handler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+	registerExtension({
+		on() {},
+		registerTool() {},
+		registerMessageRenderer() {},
+		registerCommand(
+			name: string,
+			spec: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> },
+		) {
+			if (name === "lumiere") handler = spec.handler;
+		},
+		appendEntry(customType: string, data: unknown) {
+			options?.appendEntry?.(customType, data);
+		},
+		async exec(command: string, args: string[]) {
+			const expected = options?.lumiereBin ?? process.env.LUMIERE_BIN ?? "lumiere";
+			if (command === "sh" && args[1]?.includes("command -v") && args[2] === expected) {
+				return { code: 0, stdout: `${expected}\n`, stderr: "", killed: false };
+			}
+			return { code: 1, stdout: "", stderr: "", killed: false };
+		},
+	} as unknown as ExtensionAPI);
+	assert.ok(handler);
+	return handler;
+}
+
+function makeFakeUi() {
+	const notifications: Notification[] = [];
+	let customCalled = false;
+	const ui = {
+		notify(message: string, level?: string) {
+			notifications.push({ message, level });
+		},
+		async custom<T>(
+			factory: (
+				tui: { stop(): void; start(): void; requestRender(force?: boolean): void },
+				theme: unknown,
+				keybindings: unknown,
+				done: (value: T) => void,
+			) => unknown,
+		): Promise<T> {
+			customCalled = true;
+			let resolved!: T;
+			factory(
+				{ stop() {}, start() {}, requestRender() {} },
+				{},
+				{},
+				(value) => {
+					resolved = value;
+				},
+			);
+			return resolved;
+		},
+	};
+	return { ui, notifications, wasCustomCalled: () => customCalled };
+}
+
+test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
+	const commandHandler = registerLumiereCommand();
+	const { ui, notifications, wasCustomCalled } = makeFakeUi();
+	const fakeCtx = {
+		mode: "tui",
+		cwd: "/work/repo",
+		isIdle: () => false,
+		sessionManager: { getSessionFile: () => undefined },
+		ui,
+	} as unknown as ExtensionCommandContext;
+
+	await commandHandler("", fakeCtx);
+	assert.equal(wasCustomCalled(), false);
+	assert.equal(notifications.length, 1);
+	assert.equal(notifications[0]?.level, "warning");
+	assert.match(notifications[0]?.message ?? "", /current turn to finish/i);
+});
+
+test("/lumiere direct in-place preserves active tree leaf, reloads via replacement ctx, and warns on cancelled switch", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "lumiere-direct-test-"));
+	const savedLumiereBin = process.env.LUMIERE_BIN;
+	try {
+		const sessionFile = join(dir, "session.jsonl");
+		const entries: Array<{ id: string; parentId: string | null; type: string; customType?: string }> = [
+			{ id: "e1", parentId: null, type: "message" },
+			{ id: "e2", parentId: "e1", type: "message" },
+		];
+		writeFileSync(
+			sessionFile,
+			[
+				JSON.stringify({ type: "session", version: 3, id: "s1", cwd: dir }),
+				...entries.map((entry) => JSON.stringify(entry)),
+			].join("\n") + "\n",
+		);
+
+		const observedBeforeSpawnPath = join(dir, "observed-last-entry.json");
+		const fakeLumiere = join(dir, "fake-lumiere.mjs");
+		writeFileSync(
+			fakeLumiere,
+			[
+				"#!/usr/bin/env node",
+				'import { appendFileSync, readFileSync, writeFileSync } from "node:fs";',
+				"const targetIdx = process.argv.indexOf('--agent-target');",
+				"const target = targetIdx >= 0 ? process.argv[targetIdx + 1] : '';",
+				"if (target.startsWith('pi:direct:')) {",
+				"  const file = target.slice('pi:direct:'.length);",
+				'  const lines = readFileSync(file, "utf8").trim().split("\\n");',
+				`  writeFileSync(${JSON.stringify(observedBeforeSpawnPath)}, lines[lines.length - 1]);`,
+				'  appendFileSync(file, JSON.stringify({ id: "e4", parentId: "e3", type: "message" }) + "\\n");',
+				"}",
+				'if (process.argv.includes("--exit-zero")) process.exit(0);',
+				'process.stderr.write("fatal review error\\n");',
+				"process.exit(1);",
+			].join("\n"),
+		);
+		chmodSync(fakeLumiere, 0o755);
+		process.env.LUMIERE_BIN = fakeLumiere;
+
+		let leafId: string | null = "e1"; // Navigated back from e2 without summary.
+		const commandHandler = registerLumiereCommand({
+			lumiereBin: fakeLumiere,
+			appendEntry(customType, data) {
+				const next = { id: "e3", parentId: leafId, type: "custom", customType, data };
+				entries.push(next);
+				leafId = next.id;
+				appendFileSync(sessionFile, `${JSON.stringify(next)}\n`);
+			},
+		});
+
+		let oldCtxStale = false;
+		const oldUi = makeFakeUi();
+		const freshUi = makeFakeUi();
+
+		const fakeCtx = {
+			mode: "tui",
+			cwd: dir,
+			isIdle: () => true,
+			get ui() {
+				if (oldCtxStale) throw new Error("stale extension ctx");
+				return oldUi.ui;
+			},
+			sessionManager: {
+				getSessionFile: () => "./session.jsonl",
+				getEntries: () => entries,
+				getLeafId: () => leafId,
+			},
+			async switchSession(
+				targetPath: string,
+				options?: { withSession?: (freshCtx: ExtensionCommandContext) => Promise<void> },
+			) {
+				assert.equal(targetPath, sessionFile);
+				oldCtxStale = true;
+				await options?.withSession?.({ ui: freshUi.ui } as unknown as ExtensionCommandContext);
+				return { cancelled: false };
+			},
+		} as unknown as ExtensionCommandContext;
+
+		await commandHandler("", fakeCtx);
+
+		// 1. Selected /tree leaf ("e1") was persisted as a non-message child before spawning lumiere.
+		const observedLast = JSON.parse(readFileSync(observedBeforeSpawnPath, "utf8")) as {
+			type: string;
+			parentId: string | null;
+		};
+		assert.equal(observedLast.type, "custom");
+		assert.equal(observedLast.parentId, "e1");
+
+		// 2. Failure notification went through the replacement ctx, never touching stale old ctx.
+		assert.equal(oldUi.notifications.length, 0);
+		assert.equal(freshUi.notifications.length, 1);
+		assert.equal(freshUi.notifications[0]?.level, "error");
+		assert.match(freshUi.notifications[0]?.message ?? "", /status 1.*fatal review error/);
+
+		// 3. Cancelled switchSession after a successful direct write warns on the still-valid original ctx.
+		const cancelUi = makeFakeUi();
+		const cancelledCtx = {
+			mode: "tui",
+			cwd: dir,
+			isIdle: () => true,
+			ui: cancelUi.ui,
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getEntries: () => entries,
+				getLeafId: () => leafId,
+			},
+			async switchSession() {
+				return { cancelled: true };
+			},
+		} as unknown as ExtensionCommandContext;
+		await commandHandler("diff --exit-zero", cancelledCtx);
+		assert.equal(cancelUi.notifications.length, 1);
+		assert.equal(cancelUi.notifications[0]?.level, "warning");
+		assert.match(cancelUi.notifications[0]?.message ?? "", /\/resume/);
+	} finally {
+		if (savedLumiereBin === undefined) {
+			delete process.env.LUMIERE_BIN;
+		} else {
+			process.env.LUMIERE_BIN = savedLumiereBin;
+		}
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("read-only Pi shim avoids duplicate lumiere_reply with installed extension and provides fallback standalone", async () => {
+	const testDir = dirname(fileURLToPath(import.meta.url));
+	const shimUrl = pathToFileURL(resolve(testDir, "..", "src", "review", "agent", "pi_readonly_shim.mjs")).href;
+	const { default: registerReadOnlyShim } = (await import(shimUrl)) as {
+		default: (pi: ExtensionAPI) => void;
+	};
+
+	const loadExtensions = (loaders: Array<{ id: string; load: (pi: ExtensionAPI) => void }>) => {
+		const loadOwners = new Map<string, string>();
+		const conflicts: string[] = [];
+		const toolOwners = new Map<string, string>();
+		const sessionStartHandlers: Array<(event: unknown, ctx: unknown) => void> = [];
+
+		for (const { id, load } of loaders) {
+			let loading = true;
+			load({
+				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+					if (event === "session_start") sessionStartHandlers.push(handler);
+				},
+				registerTool(tool: { name: string }) {
+					if (loading) {
+						const existing = loadOwners.get(tool.name);
+						if (existing && existing !== id) conflicts.push(`${tool.name}: ${existing} vs ${id}`);
+						else loadOwners.set(tool.name, id);
+					}
+					toolOwners.set(tool.name, id);
+				},
+				registerMessageRenderer() {},
+				registerCommand() {},
+				getAllTools: () => Array.from(toolOwners.keys(), (name) => ({ name })),
+				getActiveTools: () => Array.from(toolOwners.keys()),
+			} as unknown as ExtensionAPI);
+			loading = false;
+		}
+
+		const startCtx = {
+			mode: "rpc",
+			sessionManager: { getSessionFile: () => undefined, getBranch: () => [] },
+		};
+		for (const handler of sessionStartHandlers) {
+			handler({ type: "session_start", reason: "startup" }, startCtx);
+		}
+		return { conflicts, toolOwners };
+	};
+
+	const withInstalled = loadExtensions([
+		{ id: "pi-lumiere", load: registerExtension },
+		{ id: "readonly-shim", load: registerReadOnlyShim },
+	]);
+	assert.deepEqual(withInstalled.conflicts, []);
+	assert.equal(withInstalled.toolOwners.get("lumiere_reply"), "pi-lumiere");
+	assert.equal(withInstalled.toolOwners.get("lumiere_thread_show"), "readonly-shim");
+
+	const standalone = loadExtensions([{ id: "readonly-shim", load: registerReadOnlyShim }]);
+	assert.deepEqual(standalone.conflicts, []);
+	assert.equal(standalone.toolOwners.get("lumiere_reply"), "readonly-shim");
+	assert.equal(standalone.toolOwners.get("lumiere_thread_show"), "readonly-shim");
 });

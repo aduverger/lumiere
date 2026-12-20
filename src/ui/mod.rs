@@ -84,6 +84,42 @@ fn open_tui_writer() -> Box<dyn Write + Send> {
     Box::new(io::stdout())
 }
 
+fn reset_terminal_for_redraw<B: Backend>(terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+    // Ratatui 0.30's `Terminal::clear()` queries `Backend::get_cursor_position()`, which in
+    // crossterm writes `ESC[6n` straight to `stdout` instead of the backend writer and times
+    // out when `stdout` is redirected (e.g. under `/lumiere` in Pi). `resize()` clears the
+    // fullscreen viewport through the backend writer and resets the back buffer without any
+    // cursor-position round-trip.
+    let area = terminal.size()?.into();
+    terminal.resize(area)
+}
+
+#[cfg(unix)]
+fn attach_child_stdio_to_tty(cmd: &mut std::process::Command) {
+    let need_stdout = !io::stdout().is_terminal();
+    let need_stderr = !io::stderr().is_terminal();
+    if !need_stdout && !need_stderr {
+        return;
+    }
+    let Ok(tty) = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open("/dev/tty")
+    else {
+        return;
+    };
+    if need_stdout && need_stderr {
+        if let Ok(stderr_tty) = tty.try_clone() {
+            cmd.stderr(stderr_tty);
+        }
+        cmd.stdout(tty);
+    } else if need_stdout {
+        cmd.stdout(tty);
+    } else {
+        cmd.stderr(tty);
+    }
+}
+
 fn restore_writer<W: Write>(writer: &mut W) {
     let _ = program_status::write_clear(writer);
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
@@ -169,7 +205,7 @@ impl TerminalGuard {
             self.terminal.backend_mut(),
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         );
-        self.terminal.clear()
+        reset_terminal_for_redraw(&mut self.terminal)
     }
 }
 
@@ -871,15 +907,7 @@ impl<'a> App<'a> {
         cmd.args(&words[1..]);
         cmd.current_dir(self.backend.working_tree_root());
         #[cfg(unix)]
-        if !io::stdout().is_terminal() {
-            if let Ok(tty) = std::fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open("/dev/tty")
-            {
-                cmd.stdout(tty);
-            }
-        }
+        attach_child_stdio_to_tty(&mut cmd);
         if let Some(line) = line_arg {
             cmd.arg(format!("+{line}"));
         }
