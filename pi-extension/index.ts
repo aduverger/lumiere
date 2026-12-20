@@ -17,7 +17,7 @@ import { spawnSync } from "node:child_process";
 import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type DetectedMux, detectMux, isOnPath, type ReviewRun } from "./mux.ts";
 import {
 	isLumiereDisplayMode,
@@ -28,6 +28,7 @@ import {
 
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
+const TOOL_RESTORE_ENTRY_TYPE = "lumiere-tool-restore";
 const PENDING_TOOL_RESTORE_KEY = Symbol.for("@aduverger/pi-lumiere/pending-tool-restore");
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
@@ -60,6 +61,40 @@ function sameToolSet(left: readonly string[], right: readonly string[]): boolean
 	if (left.length !== right.length) return false;
 	const rightSet = new Set(right);
 	return left.every((tool) => rightSet.has(tool));
+}
+
+function findBranchToolRestore(ctx: ExtensionContext): string[] | undefined {
+	const branch = ctx.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (!entry) continue;
+		if (entry.type === "message" && entry.message.role === "system") {
+			// A subsequent turn persisted the branch's canonical tool declarations.
+			return undefined;
+		}
+		if (entry.type === "custom" && entry.customType === TOOL_RESTORE_ENTRY_TYPE) {
+			const tools = (entry.data as { tools?: unknown } | undefined)?.tools;
+			if (Array.isArray(tools) && tools.every((tool): tool is string => typeof tool === "string")) {
+				return tools;
+			}
+			return undefined;
+		}
+	}
+	return undefined;
+}
+
+function restoreToolsFromBranchIfNeeded(pi: ExtensionAPI, ctx: ExtensionContext): void {
+	if (ctx.mode !== "tui") return;
+	const targetTools = findBranchToolRestore(ctx);
+	if (!targetTools) return;
+	const activeTools = new Set(pi.getActiveTools());
+	const availableTools = new Set(pi.getAllTools().map((tool) => tool.name));
+	const restoresInactiveAvailableTool = targetTools.some(
+		(tool) => availableTools.has(tool) && !activeTools.has(tool),
+	);
+	if (restoresInactiveAvailableTool) {
+		pi.setActiveTools(targetTools);
+	}
 }
 
 /**
@@ -463,13 +498,18 @@ export default function (pi: ExtensionAPI) {
 	const display = registerLumiereReviewDisplay(pi, getLumiereBin());
 	pi.on("session_start", (_event, ctx) => {
 		const pending = getPendingToolRestore();
-		if (!pending || ctx.sessionManager.getSessionFile() !== pending.sessionFile) {
+		if (pending && ctx.sessionManager.getSessionFile() === pending.sessionFile) {
+			setPendingToolRestore(undefined);
+			if (!sameToolSet(pi.getActiveTools(), pending.tools)) {
+				pi.setActiveTools(pending.tools);
+				pi.appendEntry(TOOL_RESTORE_ENTRY_TYPE, { tools: pending.tools });
+			}
 			return;
 		}
-		setPendingToolRestore(undefined);
-		if (!sameToolSet(pi.getActiveTools(), pending.tools)) {
-			pi.setActiveTools(pending.tools);
-		}
+		restoreToolsFromBranchIfNeeded(pi, ctx);
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		restoreToolsFromBranchIfNeeded(pi, ctx);
 	});
 	pi.registerCommand("lumiere", {
 		description: "Review changes in Lumiere or switch transcript display (`/lumiere display [natural|raw|off]`)",

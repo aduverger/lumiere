@@ -250,6 +250,12 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		const oldNotifications: Array<{ message: string; level: string | undefined }> = [];
 		const freshNotifications: Array<{ message: string; level: string | undefined }> = [];
 		let restoredTools: string[] | undefined;
+		const persistedBranch: Array<Record<string, unknown>> = [
+			{ type: "message", message: { role: "system", toolsRemoved: [{ name: "bash" }] } },
+		];
+		const allInteractiveTools = ["read", "grep", "find", "ls", "bash", "edit", "write", "lumiere_reply"].map(
+			(name) => ({ name }),
+		);
 
 		const rawOldUi = {
 			notify(message: string, level?: string) {
@@ -311,15 +317,20 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 					registerMessageRenderer() {},
 					registerCommand() {},
 					getActiveTools: () => [...replacementTools],
+					getAllTools: () => allInteractiveTools,
 					setActiveTools(nextTools: string[]) {
 						replacementTools = [...nextTools];
 						restoredTools = [...nextTools];
+					},
+					appendEntry(customType: string, data: unknown) {
+						persistedBranch.push({ type: "custom", customType, data });
 					},
 				} as unknown as ExtensionAPI;
 
 				registerExtension(replacementPi);
 				const freshCtx = {
-					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => [] },
+					mode: "tui",
+					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => persistedBranch },
 					ui: {
 						notify(message: string, level?: string) {
 							freshNotifications.push({ message, level });
@@ -336,15 +347,13 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 
 		await commandHandler("", fakeCtx);
 
-		// 1. Selected /tree leaf ("e1") was persisted before spawning lumiere.
+		// 1. Selected /tree leaf ("e1") was persisted as a non-message child before spawning lumiere.
 		const observedLast = JSON.parse(readFileSync(observedBeforeSpawnPath, "utf8")) as {
-			id: string;
+			type: string;
 			parentId: string | null;
-			customType: string;
 		};
-		assert.equal(observedLast.id, "e3");
+		assert.equal(observedLast.type, "custom");
 		assert.equal(observedLast.parentId, "e1");
-		assert.equal(observedLast.customType, "lumiere-direct-branch");
 
 		// 2. Caller's interactive tools were restored on the replacement session.
 		assert.deepEqual(restoredTools, originalTools);
@@ -354,6 +363,60 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		assert.equal(freshNotifications.length, 1);
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
+
+		// 4. Resuming the session again before any new turn still restores original interactive tools
+		// from the branch entry (without any in-memory handoff), while respecting explicit --tools
+		// restrictions and yielding once a subsequent system message supersedes it.
+		const runResume = (
+			active: string[],
+			available: Array<{ name: string }>,
+			branch: Array<Record<string, unknown>>,
+		) => {
+			let updated: string[] | undefined;
+			const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
+			registerExtension({
+				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+					if (event === "session_start") handlers.push(handler);
+				},
+				registerTool() {},
+				registerMessageRenderer() {},
+				registerCommand() {},
+				getActiveTools: () => [...active],
+				getAllTools: () => available,
+				setActiveTools(nextTools: string[]) {
+					updated = [...nextTools];
+				},
+			} as unknown as ExtensionAPI);
+			const resumeCtx = {
+				mode: "tui",
+				sessionManager: { getSessionFile: () => sessionFile, getBranch: () => branch },
+			} as unknown as ExtensionCommandContext;
+			for (const handler of handlers) {
+				handler({ type: "session_start", reason: "resume" }, resumeCtx);
+			}
+			return updated;
+		};
+
+		assert.deepEqual(
+			runResume(
+				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
+				allInteractiveTools,
+				persistedBranch,
+			),
+			originalTools,
+		);
+		assert.equal(
+			runResume(["read", "grep"], [{ name: "read" }, { name: "grep" }], persistedBranch),
+			undefined,
+		);
+		assert.equal(
+			runResume(
+				["read", "grep"],
+				allInteractiveTools,
+				[...persistedBranch, { type: "message", message: { role: "system", toolsAdded: [] } }],
+			),
+			undefined,
+		);
 	} finally {
 		if (savedLumiereBin === undefined) {
 			delete process.env.LUMIERE_BIN;

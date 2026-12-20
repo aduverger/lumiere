@@ -1991,6 +1991,8 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     let shim_js = std::fs::read_to_string(&shim_path).unwrap();
     assert!(shim_js.contains("lumiere_reply"));
     assert!(shim_js.contains("lumiere_thread_show"));
+    assert!(shim_js.contains("session_start"));
+    assert!(shim_js.contains("getAllTools"));
 
     let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
     assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
