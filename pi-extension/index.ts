@@ -7,10 +7,10 @@
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere_reply`.
  *
- * Elsewhere pi's UI is suspended while Lumiere owns the terminal and attaches directly
- * to the current persisted pi session via headless Pi RPC (or `pi:new` if the session is
- * not persisted yet). When Lumiere exits, pi reloads the session file if new review turns
- * were written to it.
+ * Elsewhere pi's UI is suspended while Lumiere owns the terminal and attaches to the
+ * current persisted pi session via headless Pi RPC (directly in auto mode, forked in
+ * read-only mode, or `pi:new` if the session is not persisted yet). When Lumiere exits,
+ * pi reloads the session file if new review turns were written to it.
  */
 
 import { spawnSync } from "node:child_process";
@@ -38,6 +38,25 @@ function getLumiereBin(): string {
 	return process.env.LUMIERE_BIN ?? "lumiere";
 }
 
+function readOptionValue(
+	argv: readonly string[],
+	index: number,
+	longFlag: string,
+	shortFlag: string,
+): { value: string; nextIndex: number } | undefined {
+	const arg = argv[index]!;
+	if ((arg === longFlag || arg === shortFlag) && index + 1 < argv.length) {
+		return { value: argv[index + 1]!.trim(), nextIndex: index + 1 };
+	}
+	if (arg.startsWith(`${longFlag}=`)) {
+		return { value: arg.slice(longFlag.length + 1).trim(), nextIndex: index };
+	}
+	if (arg.startsWith(`${shortFlag}=`)) {
+		return { value: arg.slice(shortFlag.length + 1).trim(), nextIndex: index };
+	}
+	return undefined;
+}
+
 function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean): string[] {
 	const flags: string[] = [];
 	if (!isProjectTrusted) {
@@ -52,21 +71,18 @@ function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean
 			flags.push("--no-builtin-tools");
 		} else if (arg === "--no-mcp") {
 			flags.push("--no-mcp");
-		} else if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
-			flags.push("--tools", argv[++i]!.trim());
-		} else if (arg.startsWith("--tools=")) {
-			flags.push("--tools", arg.slice("--tools=".length).trim());
-		} else if (arg.startsWith("-t=")) {
-			flags.push("--tools", arg.slice("-t=".length).trim());
-		} else if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
-			const val = argv[++i]!.trim();
-			if (val) flags.push("--exclude-tools", val);
-		} else if (arg.startsWith("--exclude-tools=")) {
-			const val = arg.slice("--exclude-tools=".length).trim();
-			if (val) flags.push("--exclude-tools", val);
-		} else if (arg.startsWith("-xt=")) {
-			const val = arg.slice("-xt=".length).trim();
-			if (val) flags.push("--exclude-tools", val);
+		} else {
+			const tools = readOptionValue(argv, i, "--tools", "-t");
+			if (tools) {
+				flags.push("--tools", tools.value);
+				i = tools.nextIndex;
+				continue;
+			}
+			const excluded = readOptionValue(argv, i, "--exclude-tools", "-xt");
+			if (excluded) {
+				if (excluded.value) flags.push("--exclude-tools", excluded.value);
+				i = excluded.nextIndex;
+			}
 		}
 	}
 	return flags;

@@ -472,9 +472,7 @@ impl PiHarness {
 
         match action {
             FileAttachAction::New => {
-                if self.permissions == HeadlessPermissions::Auto
-                    && !self.caller_flags.tool_flags.is_empty()
-                {
+                if self.permissions == HeadlessPermissions::Auto {
                     cmd.args(&self.caller_flags.tool_flags);
                 }
             }
@@ -544,9 +542,7 @@ impl PiHarness {
 
         let mut cmd = Command::new(&self.binary);
         cmd.args(["--mode", "rpc", "--session"]).arg(path);
-        if !self.caller_flags.tool_flags.is_empty() {
-            cmd.args(&self.caller_flags.tool_flags);
-        }
+        cmd.args(&self.caller_flags.tool_flags);
         self.finish_command(&mut cmd, &work_dir)?;
 
         let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
