@@ -3,7 +3,8 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { resolveInPlaceTarget, splitShellArgs, withAgentArgs } from "./index.ts";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import registerExtension, { resolveInPlaceTarget, splitShellArgs, withAgentArgs } from "./index.ts";
 
 test("splitShellArgs parses quoted paths, escapes, empty strings, and rejects unterminated quotes", () => {
 	assert.deepEqual(splitShellArgs(""), { args: [] });
@@ -122,4 +123,53 @@ test("resolveInPlaceTarget selects pi:direct:<file> when persisted and falls bac
 	} finally {
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("/lumiere refuses to launch in-place while Pi is mid-turn", async () => {
+	let commandHandler: ((args: string, ctx: ExtensionCommandContext) => Promise<void>) | undefined;
+	const fakePi = {
+		on() {},
+		registerTool() {},
+		registerMessageRenderer() {},
+		registerCommand(
+			name: string,
+			spec: { handler: (args: string, ctx: ExtensionCommandContext) => Promise<void> },
+		) {
+			if (name === "lumiere") commandHandler = spec.handler;
+		},
+		async exec(command: string, args: string[]) {
+			const lumiereBin = process.env.LUMIERE_BIN ?? "lumiere";
+			if (command === "sh" && args[1]?.includes("command -v") && args[2] === lumiereBin) {
+				return { code: 0, stdout: `${lumiereBin}\n`, stderr: "", killed: false };
+			}
+			return { code: 1, stdout: "", stderr: "", killed: false };
+		},
+	} as unknown as ExtensionAPI;
+
+	registerExtension(fakePi);
+	assert.ok(commandHandler);
+
+	let customCalled = false;
+	const notifications: Array<{ message: string; level: string | undefined }> = [];
+	const fakeCtx = {
+		mode: "tui",
+		cwd: "/work/repo",
+		isIdle: () => false,
+		sessionManager: { getSessionFile: () => undefined },
+		ui: {
+			notify(message: string, level?: string) {
+				notifications.push({ message, level });
+			},
+			async custom() {
+				customCalled = true;
+				return undefined;
+			},
+		},
+	} as unknown as ExtensionCommandContext;
+
+	await commandHandler("", fakeCtx);
+	assert.equal(customCalled, false);
+	assert.equal(notifications.length, 1);
+	assert.equal(notifications[0]?.level, "warning");
+	assert.match(notifications[0]?.message ?? "", /current turn to finish/i);
 });

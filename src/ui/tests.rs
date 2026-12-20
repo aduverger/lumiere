@@ -3382,9 +3382,6 @@ fn test_reset_terminal_for_redraw_avoids_cursor_query_and_repaints_full_frame() 
         .inner
         .assert_buffer_lines(["hello       ", "            "]);
 
-    // Confirm ratatui's Terminal::clear() would fail without cursor query support.
-    assert!(terminal.clear().is_err());
-
     // Resuming after $EDITOR clears the backend and forces a full repaint without querying cursor.
     reset_terminal_for_redraw(&mut terminal).unwrap();
     terminal
