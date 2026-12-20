@@ -42,6 +42,8 @@ const PI_READONLY_SHIM_JS: &str = include_str!("pi_readonly_shim.mjs");
 pub(super) struct CallerPiFlags {
     pub(super) tool_flags: Vec<String>,
     pub(super) no_approve: bool,
+    pub(super) no_extensions: bool,
+    pub(super) no_session: bool,
 }
 
 pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
@@ -54,6 +56,14 @@ pub(super) fn parse_caller_pi_flags(raw: &str) -> CallerPiFlags {
         match tokens[i].as_str() {
             "--no-approve" | "-na" => {
                 parsed.no_approve = true;
+                i += 1;
+            }
+            "--no-extensions" | "-ne" => {
+                parsed.no_extensions = true;
+                i += 1;
+            }
+            "--no-session" => {
+                parsed.no_session = true;
                 i += 1;
             }
             "--no-tools" | "-nt" | "--no-builtin-tools" | "-nbt" | "--no-mcp" => {
@@ -456,6 +466,9 @@ impl PiHarness {
         if self.caller_flags.no_approve {
             cmd.arg("--no-approve");
         }
+        if self.caller_flags.no_extensions {
+            cmd.arg("--no-extensions");
+        }
         if self.permissions == HeadlessPermissions::ReadOnly {
             let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
             cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
@@ -472,6 +485,9 @@ impl PiHarness {
 
         match action {
             FileAttachAction::New => {
+                if self.caller_flags.no_session {
+                    cmd.arg("--no-session");
+                }
                 if self.permissions == HeadlessPermissions::Auto {
                     cmd.args(&self.caller_flags.tool_flags);
                 }
@@ -662,9 +678,7 @@ impl HeadlessHarness for PiHarness {
                 return None;
             }
             let mut meta = parse_pi_session_file(path)?;
-            if self.permissions == HeadlessPermissions::Auto {
-                meta.id = hint.to_string();
-            }
+            meta.id = hint.to_string();
             return Some(meta);
         }
         self.find_session_meta(hint, None)
@@ -687,14 +701,24 @@ impl HeadlessHarness for PiHarness {
             }
             let meta = parse_pi_session_file(path)
                 .ok_or_else(|| format!("cannot read pi session file: {}", path.display()))?;
-            let plan = plan_file_session_attach(
-                HARNESS,
-                &self.ledger,
-                &meta.id,
-                scope,
-                Some(&meta),
-                || Some(meta.clone()),
-            )?;
+            let work_dir = if meta.cwd.is_dir() {
+                meta.cwd
+            } else {
+                default_work_dir(scope)
+            };
+            // Read-only direct launches always create a fresh fork rather than consulting
+            // ForkLedger for resume eligibility, so a resumed standalone session file is never
+            // reopened with `--session` and mutated with read-only tool removals.
+            let plan = FileAttachPlan {
+                action: FileAttachAction::Fork {
+                    parent_id: meta.id.clone(),
+                    parent_path: Some(path.to_path_buf()),
+                },
+                work_dir,
+                parent_id: Some(meta.id),
+                parent_snapshot: meta.snapshot,
+                summary: meta.summary,
+            };
             let session = self.spawn_and_handshake(plan)?;
             return Ok(Arc::new(session));
         }

@@ -2074,16 +2074,47 @@ fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
 }
 
 #[cfg(unix)]
+fn attach_pi_and_last_invocation(
+    harness: pi_rpc::PiHarness,
+    session_dir: &Path,
+    repo: &Path,
+    target: String,
+    expected_id: &str,
+) -> String {
+    let composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            harness,
+        )]));
+    let mut link = AgentLink::connect(
+        composite,
+        ReviewScope::direct(vec![repo.to_path_buf()]),
+        repo.to_path_buf(),
+        Some(target),
+    );
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_id));
+    drop(link);
+    std::fs::read_to_string(session_dir.join("invocations.jsonl"))
+        .unwrap()
+        .lines()
+        .last()
+        .unwrap()
+        .to_string()
+}
+
+#[cfg(unix)]
 #[test]
 fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
     let (tmp, mock_pi_path, session_dir, state_dir, _scope) = setup_mock_pi_env();
+    let repo = tmp.path().join("repo");
     let parent_path = session_dir.join("parent-1.jsonl");
 
-    // Caller flags validate strictly to Pi tool/trust flags and forward on Auto direct + pi:new.
+    // Caller flags validate strictly to Pi tool/trust/storage/extension flags.
     let parsed_flags = pi_rpc::parse_caller_pi_flags(
-        r#"["--no-approve","--no-mcp","--no-builtin-tools","--extension","/evil.js","--tools","","--exclude-tools","bash"]"#,
+        r#"["--no-approve","--no-extensions","--no-session","--no-mcp","--no-builtin-tools","--extension","/evil.js","--tools","","--exclude-tools","bash"]"#,
     );
     assert!(parsed_flags.no_approve);
+    assert!(parsed_flags.no_extensions);
+    assert!(parsed_flags.no_session);
     assert_eq!(
         parsed_flags.tool_flags,
         vec![
@@ -2095,7 +2126,7 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
             "bash"
         ]
     );
-    let attach_and_last_invocation = |permissions, target: String, expected_id: &str| {
+    let run_attach = |permissions, target: String, expected_id: &str| {
         let harness = pi_rpc::PiHarness::with_test_paths(
             mock_pi_path.clone(),
             permissions,
@@ -2104,55 +2135,76 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
             None,
         )
         .with_caller_flags(parsed_flags.clone());
-        let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(
-            vec![Box::new(harness)],
-        ));
-        let mut link = AgentLink::connect(
-            composite,
-            ReviewScope::direct(vec![tmp.path().join("repo")]),
-            tmp.path().join("repo"),
-            Some(target),
-        );
-        poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_id));
-        drop(link);
-        std::fs::read_to_string(session_dir.join("invocations.jsonl"))
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .to_string()
+        attach_pi_and_last_invocation(harness, &session_dir, &repo, target, expected_id)
     };
 
-    let new_invocation = attach_and_last_invocation(
+    let new_invocation = run_attach(
         HeadlessPermissions::Auto,
         "pi:new".to_string(),
         "pi:new-unsaved-1",
     );
-    assert!(new_invocation.contains("\"--no-approve\""));
-    assert!(new_invocation.contains("\"--no-mcp\""));
-    assert!(new_invocation.contains("\"--no-builtin-tools\""));
-    assert!(new_invocation.contains("\"--tools\", \"\""));
-    assert!(new_invocation.contains("\"--exclude-tools\", \"bash\""));
+    for expected in [
+        "\"--no-approve\"",
+        "\"--no-extensions\"",
+        "\"--no-session\"",
+        "\"--no-mcp\"",
+        "\"--tools\", \"\"",
+        "\"--exclude-tools\", \"bash\"",
+    ] {
+        assert!(new_invocation.contains(expected), "missing {expected}");
+    }
 
     let direct_target = format!("pi:direct:{}", parent_path.display());
-    let direct_invocation = attach_and_last_invocation(
+    let direct_invocation = run_attach(
         HeadlessPermissions::Auto,
         direct_target.clone(),
         "pi:parent-1",
     );
     assert!(direct_invocation.contains("\"--session\""));
     assert!(!direct_invocation.contains("\"--fork\""));
+    assert!(!direct_invocation.contains("\"--no-session\""));
     assert!(direct_invocation.contains("\"--no-approve\""));
-    assert!(direct_invocation.contains("\"--no-mcp\""));
-    assert!(direct_invocation.contains("\"--tools\", \"\""));
+    assert!(direct_invocation.contains("\"--no-extensions\""));
 
-    // Read-only ALWAYS forks even when given `pi:direct:<path>`, preserving `--no-approve`.
-    let ro_invocation =
-        attach_and_last_invocation(HeadlessPermissions::ReadOnly, direct_target, "pi:fork-1");
-    assert!(ro_invocation.contains("\"--fork\""));
-    assert!(ro_invocation.contains("\"--no-approve\""));
-    assert!(ro_invocation.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
-    assert!(session_dir.join("fork-1.jsonl").exists());
+    // Read-only ALWAYS forks fresh on `pi:direct:<path>` (never resumes an earlier fork or a
+    // standalone `pi:new` ledger record), while preserving `--no-approve` and `--no-extensions`.
+    let standalone_path = session_dir.join("standalone-1.jsonl");
+    std::fs::write(
+        &standalone_path,
+        format!(
+            "{{\"type\":\"session\",\"version\":3,\"id\":\"standalone-1\",\"cwd\":\"{}\"}}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    fork_ledger::ForkLedger::in_state_dir(state_dir.clone())
+        .upsert_record(fork_ledger::ForkRecord {
+            harness: "pi".to_string(),
+            parent_id: None,
+            parent_snapshot: None,
+            fork_id: "standalone-1".to_string(),
+            fork_path: Some(standalone_path.clone()),
+            fork_snapshot: fork_ledger::SessionSnapshot::from_path(&standalone_path),
+            created_at: 0,
+            updated_at: 0,
+        })
+        .unwrap();
+
+    for (target, expected_fork) in [
+        (direct_target.clone(), "pi:fork-1"),
+        (direct_target, "pi:fork-2"),
+        (
+            format!("pi:direct:{}", standalone_path.display()),
+            "pi:fork-3",
+        ),
+    ] {
+        let invocation = run_attach(HeadlessPermissions::ReadOnly, target, expected_fork);
+        assert!(invocation.contains("\"--fork\""));
+        assert!(!invocation.contains("\"--session\""));
+        assert!(invocation.contains("\"--no-approve\""));
+        assert!(invocation.contains("\"--no-extensions\""));
+        assert!(invocation.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
+    }
 }
 
 #[test]

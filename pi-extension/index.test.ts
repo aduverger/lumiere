@@ -195,6 +195,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 
 		const observedBeforeSpawnPath = join(dir, "observed-last-entry.json");
 		const observedFlagsPath = join(dir, "observed-caller-flags.txt");
+		const observedSessionDirPath = join(dir, "observed-session-dir.txt");
 		const fakeLumiere = join(dir, "fake-lumiere.mjs");
 		writeFileSync(
 			fakeLumiere,
@@ -204,6 +205,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 				"const targetIdx = process.argv.indexOf('--agent-target');",
 				"const target = targetIdx >= 0 ? process.argv[targetIdx + 1] : '';",
 				`writeFileSync(${JSON.stringify(observedFlagsPath)}, process.env.LUMIERE_PI_CALLER_FLAGS ?? "");`,
+				`writeFileSync(${JSON.stringify(observedSessionDirPath)}, process.env.PI_CODING_AGENT_SESSION_DIR ?? "");`,
 				"if (target.startsWith('pi:direct:')) {",
 				"  const file = target.slice('pi:direct:'.length);",
 				'  const lines = readFileSync(file, "utf8").trim().split("\\n");',
@@ -276,7 +278,19 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			},
 		};
 
-		process.argv = ["node", "pi", "--no-mcp", "--tools", "", "--exclude-tools", "bash"];
+		const customSessionDir = join(dir, "custom-sessions");
+		process.argv = [
+			"node",
+			"pi",
+			"-ne",
+			"--no-mcp",
+			"--session-dir",
+			customSessionDir,
+			"--tools",
+			"",
+			"--exclude-tools",
+			"bash",
+		];
 		const fakeCtx = {
 			mode: "tui",
 			cwd: dir,
@@ -290,6 +304,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			},
 			sessionManager: {
 				getSessionFile: () => sessionFile,
+				getSessionDir: () => customSessionDir,
 				getEntries: () => entries,
 				getLeafId: () => leafId,
 			},
@@ -321,15 +336,17 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(observedLast.type, "custom");
 		assert.equal(observedLast.parentId, "e1");
 
-		// 2. Denied project trust, --no-mcp, empty --tools, and --exclude-tools were forwarded.
+		// 2. Denied project trust, --no-extensions, --no-mcp, empty --tools, --exclude-tools, and --session-dir were forwarded.
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
+			"--no-extensions",
 			"--no-mcp",
 			"--tools",
 			"",
 			"--exclude-tools",
 			"bash",
 		]);
+		assert.equal(readFileSync(observedSessionDirPath, "utf8"), customSessionDir);
 
 		// 3. Failure notification went through the replacement ctx, never touching stale old ctx.
 		assert.equal(oldNotifications.length, 0);
@@ -337,7 +354,8 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(freshNotifications[0]?.level, "error");
 		assert.match(freshNotifications[0]?.message ?? "", /status 1.*fatal review error/);
 
-		// 4. Unpersisted fallback (`pi:new`) also forwards caller restrictions without switching sessions.
+		// 4. Unpersisted ephemeral fallback (`pi --no-session`) forwards --no-session without switching sessions.
+		process.argv = ["node", "pi", "--no-session", "--no-mcp"];
 		let switchedForNew = false;
 		const newSessionCtx = {
 			mode: "tui",
@@ -347,6 +365,7 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 			ui: rawOldUi,
 			sessionManager: {
 				getSessionFile: () => undefined,
+				getSessionDir: () => dir,
 				getEntries: () => [],
 				getLeafId: () => null,
 			},
@@ -359,11 +378,8 @@ test("/lumiere direct in-place preserves active tree leaf, forwards caller flags
 		assert.equal(switchedForNew, false);
 		assert.deepEqual(JSON.parse(readFileSync(observedFlagsPath, "utf8")), [
 			"--no-approve",
+			"--no-session",
 			"--no-mcp",
-			"--tools",
-			"",
-			"--exclude-tools",
-			"bash",
 		]);
 	} finally {
 		process.argv = savedArgv;

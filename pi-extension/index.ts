@@ -29,6 +29,7 @@ import {
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
 const CALLER_PI_FLAGS_ENV = "LUMIERE_PI_CALLER_FLAGS";
+const SESSION_DIR_ENV = "PI_CODING_AGENT_SESSION_DIR";
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
 
@@ -57,6 +58,17 @@ function readOptionValue(
 	return undefined;
 }
 
+function hasSessionDirFlag(argv: readonly string[]): boolean {
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") break;
+		if ((arg === "--session-dir" && i + 1 < argv.length) || arg.startsWith("--session-dir=")) {
+			return true;
+		}
+	}
+	return false;
+}
+
 function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean): string[] {
 	const flags: string[] = [];
 	if (!isProjectTrusted) {
@@ -71,6 +83,10 @@ function extractCallerPiFlags(argv: readonly string[], isProjectTrusted: boolean
 			flags.push("--no-builtin-tools");
 		} else if (arg === "--no-mcp") {
 			flags.push("--no-mcp");
+		} else if (arg === "--no-extensions" || arg === "-ne") {
+			flags.push("--no-extensions");
+		} else if (arg === "--no-session") {
+			flags.push("--no-session");
 		} else {
 			const tools = readOptionValue(argv, i, "--tools", "-t");
 			if (tools) {
@@ -270,6 +286,7 @@ async function runInPlace(
 	reviewArgs: string[],
 	errorsPath: string,
 	callerFlags: readonly string[],
+	customSessionDir: string | undefined,
 ): Promise<ReviewRun> {
 	const run = await ctx.ui.custom<ReviewRun>((tui, _theme, _keybindings, done) => {
 		tui.stop();
@@ -281,6 +298,9 @@ async function runInPlace(
 		delete env[CALLER_PI_FLAGS_ENV];
 		if (callerFlags.length > 0) {
 			env[CALLER_PI_FLAGS_ENV] = JSON.stringify(callerFlags);
+		}
+		if (customSessionDir) {
+			env[SESSION_DIR_ENV] = customSessionDir;
 		}
 		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
@@ -355,8 +375,12 @@ async function runReview(
 			baselineSnapshot = snapshotFile(sessionFile);
 		}
 
-		const callerFlags = extractCallerPiFlags(process.argv.slice(2), ctx.isProjectTrusted());
-		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags);
+		const outerArgv = process.argv.slice(2);
+		const callerFlags = extractCallerPiFlags(outerArgv, ctx.isProjectTrusted());
+		const customSessionDir = hasSessionDirFlag(outerArgv)
+			? ctx.sessionManager.getSessionDir()
+			: undefined;
+		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, callerFlags, customSessionDir);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
 
