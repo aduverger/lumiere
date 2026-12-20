@@ -3304,3 +3304,107 @@ fn test_headless_async_error_surfaces_notice_without_modal_and_allows_recoverabl
         Some("pi exited: segfault: still queued")
     );
 }
+
+#[test]
+fn test_reset_terminal_for_redraw_avoids_cursor_query_and_repaints_full_frame() {
+    use ratatui::backend::{Backend, ClearType, WindowSize};
+    use ratatui::buffer::Cell;
+    use ratatui::layout::{Position, Size};
+    use ratatui::widgets::Paragraph;
+
+    struct NoCursorQueryBackend {
+        inner: TestBackend,
+    }
+
+    impl Backend for NoCursorQueryBackend {
+        type Error = io::Error;
+
+        fn draw<'a, I>(&mut self, content: I) -> io::Result<()>
+        where
+            I: Iterator<Item = (u16, u16, &'a Cell)>,
+        {
+            self.inner.draw(content).map_err(|err| match err {})
+        }
+
+        fn hide_cursor(&mut self) -> io::Result<()> {
+            self.inner.hide_cursor().map_err(|err| match err {})
+        }
+
+        fn show_cursor(&mut self) -> io::Result<()> {
+            self.inner.show_cursor().map_err(|err| match err {})
+        }
+
+        fn get_cursor_position(&mut self) -> io::Result<Position> {
+            Err(io::Error::other(
+                "The cursor position could not be read within a normal duration",
+            ))
+        }
+
+        fn set_cursor_position<P: Into<Position>>(&mut self, position: P) -> io::Result<()> {
+            self.inner
+                .set_cursor_position(position)
+                .map_err(|err| match err {})
+        }
+
+        fn clear(&mut self) -> io::Result<()> {
+            self.inner.clear().map_err(|err| match err {})
+        }
+
+        fn clear_region(&mut self, clear_type: ClearType) -> io::Result<()> {
+            self.inner
+                .clear_region(clear_type)
+                .map_err(|err| match err {})
+        }
+
+        fn size(&self) -> io::Result<Size> {
+            self.inner.size().map_err(|err| match err {})
+        }
+
+        fn window_size(&mut self) -> io::Result<WindowSize> {
+            self.inner.window_size().map_err(|err| match err {})
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush().map_err(|err| match err {})
+        }
+    }
+
+    let mut terminal = Terminal::new(NoCursorQueryBackend {
+        inner: TestBackend::new(12, 2),
+    })
+    .unwrap();
+
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new("hello"), frame.area()))
+        .unwrap();
+    terminal
+        .backend()
+        .inner
+        .assert_buffer_lines(["hello       ", "            "]);
+
+    // Confirm ratatui's Terminal::clear() would fail without cursor query support.
+    assert!(terminal.clear().is_err());
+
+    // Resuming after $EDITOR clears the backend and forces a full repaint without querying cursor.
+    reset_terminal_for_redraw(&mut terminal).unwrap();
+    terminal
+        .backend()
+        .inner
+        .assert_buffer_lines(["            ", "            "]);
+
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new("hello"), frame.area()))
+        .unwrap();
+    terminal
+        .backend()
+        .inner
+        .assert_buffer_lines(["hello       ", "            "]);
+
+    // Also adapts to a resize that happened while the external editor owned the terminal.
+    terminal.backend_mut().inner.resize(6, 1);
+    reset_terminal_for_redraw(&mut terminal).unwrap();
+    terminal
+        .draw(|frame| frame.render_widget(Paragraph::new("world"), frame.area()))
+        .unwrap();
+    terminal.backend().inner.assert_buffer_lines(["world "]);
+}
