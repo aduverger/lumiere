@@ -1,5 +1,5 @@
 //! Forked headless Agent Client Protocol (ACP v1) hosts driven over stdio
-//! JSON-RPC 2.0 (`agy acp` and `opencode acp`).
+//! JSON-RPC 2.0 (`agy acp`, `opencode acp`, and `vibe-acp`).
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -40,6 +40,7 @@ const OPENCODE_READONLY_CONFIG: &str = r#"{"permission":{"*":"deny","edit":"deny
 pub(super) enum AcpBackend {
     Agy,
     OpenCode,
+    Vibe,
 }
 
 impl AcpBackend {
@@ -47,6 +48,7 @@ impl AcpBackend {
         match self {
             Self::Agy => KnownAgent::Agy,
             Self::OpenCode => KnownAgent::OpenCode,
+            Self::Vibe => KnownAgent::Vibe,
         }
     }
 
@@ -54,12 +56,25 @@ impl AcpBackend {
         self.kind().as_str()
     }
 
+    const fn binary_name(self) -> &'static str {
+        match self {
+            Self::Agy => "agy",
+            Self::OpenCode => "opencode",
+            Self::Vibe => "vibe-acp",
+        }
+    }
+
     const fn needs_sandbox_dirs(self, permissions: HeadlessPermissions) -> bool {
         matches!((self, permissions), (Self::Agy, HeadlessPermissions::Auto))
     }
 
-    const fn uses_session_mode(self) -> bool {
-        matches!(self, Self::Agy)
+    const fn target_session_mode(self, permissions: HeadlessPermissions) -> Option<&'static str> {
+        match (self, permissions) {
+            (Self::Agy, HeadlessPermissions::Auto) => Some("auto"),
+            (Self::Agy, HeadlessPermissions::ReadOnly) => Some("default"),
+            (Self::Vibe, HeadlessPermissions::ReadOnly) => Some("ask"),
+            (Self::OpenCode, _) | (Self::Vibe, HeadlessPermissions::Auto) => None,
+        }
     }
 
     fn build_command(
@@ -71,7 +86,9 @@ impl AcpBackend {
         extra_dirs: &[PathBuf],
     ) -> (Command, HashSet<PathBuf>) {
         let mut cmd = Command::new(binary);
-        cmd.arg("acp");
+        if !matches!(self, Self::Vibe) {
+            cmd.arg("acp");
+        }
         let mut sandbox_dirs = HashSet::new();
         match (self, permissions) {
             (Self::Agy, HeadlessPermissions::Auto) => {
@@ -89,8 +106,8 @@ impl AcpBackend {
             (Self::OpenCode, HeadlessPermissions::ReadOnly) => {
                 cmd.env("OPENCODE_CONFIG_CONTENT", OPENCODE_READONLY_CONFIG);
             }
-            (Self::Agy, HeadlessPermissions::ReadOnly)
-            | (Self::OpenCode, HeadlessPermissions::Auto) => {}
+            (Self::Agy | Self::Vibe, HeadlessPermissions::ReadOnly)
+            | (Self::OpenCode | Self::Vibe, HeadlessPermissions::Auto) => {}
         }
         configure_headless_command(&mut cmd, Some(work_dir));
         (cmd, sandbox_dirs)
@@ -108,17 +125,23 @@ impl AcpBackend {
         self,
         permissions: HeadlessPermissions,
         tool_call: Option<&Value>,
-        cached_command: Option<&str>,
+        cached_tool_call: Option<&CachedToolCall>,
         lumiere_exe: Option<&Path>,
     ) -> bool {
+        let cached_kind = cached_tool_call.and_then(|tc| tc.kind.as_deref());
+        let cached_command = cached_tool_call.and_then(|tc| tc.command.as_deref());
         match (self, permissions) {
             (Self::Agy, HeadlessPermissions::Auto) => tool_call
                 .is_none_or(|tc| is_auto_sandbox_tool_call(tc, cached_command, lumiere_exe)),
-            (Self::Agy, HeadlessPermissions::ReadOnly) => tool_call
-                .is_some_and(|tc| is_readonly_tool_call(tc, cached_command, lumiere_exe, true)),
-            (Self::OpenCode, HeadlessPermissions::Auto) => true,
-            (Self::OpenCode, HeadlessPermissions::ReadOnly) => tool_call
-                .is_some_and(|tc| is_readonly_tool_call(tc, cached_command, lumiere_exe, false)),
+            (Self::Agy, HeadlessPermissions::ReadOnly) => tool_call.is_some_and(|tc| {
+                is_readonly_tool_call(tc, cached_kind, cached_command, lumiere_exe, true)
+            }),
+            (Self::OpenCode | Self::Vibe, HeadlessPermissions::Auto) => true,
+            (Self::OpenCode | Self::Vibe, HeadlessPermissions::ReadOnly) => {
+                tool_call.is_some_and(|tc| {
+                    is_readonly_tool_call(tc, cached_kind, cached_command, lumiere_exe, false)
+                })
+            }
         }
     }
 }
@@ -133,11 +156,17 @@ struct AcpCapabilities {
 #[cfg(test)]
 pub(super) type AcpHost = HeadlessHost<AcpHarness>;
 
+#[derive(Clone, Debug, Default)]
+struct CachedToolCall {
+    kind: Option<String>,
+    command: Option<String>,
+}
+
 struct AcpSessionShared {
     turn: TurnQueue,
     in_flight_prompt_id: Option<u64>,
     pending_snapshot_refreshes: HashSet<u64>,
-    tool_call_commands: HashMap<String, String>,
+    tool_calls: HashMap<String, CachedToolCall>,
 }
 
 impl AcpSessionShared {
@@ -146,7 +175,7 @@ impl AcpSessionShared {
             turn: TurnQueue::new(),
             in_flight_prompt_id: None,
             pending_snapshot_refreshes: HashSet::new(),
-            tool_call_commands: HashMap::new(),
+            tool_calls: HashMap::new(),
         }
     }
 }
@@ -236,7 +265,7 @@ impl RunningAcpProcess {
             guard.turn.detaching = true;
             guard.turn.queued_prompts.clear();
             guard.pending_snapshot_refreshes.clear();
-            guard.tool_call_commands.clear();
+            guard.tool_calls.clear();
         }
         self.rpc
             .close_with_error(&format!("{} session detached", self.backend.name()));
@@ -352,7 +381,7 @@ impl HeadlessSession for ActiveAcpSession {
         let cancel_rx = {
             let mut guard = self.shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.pending_snapshot_refreshes.clear();
-            guard.tool_call_commands.clear();
+            guard.tool_calls.clear();
             guard.turn.begin_detach()
         };
         if let Some(rx) = cancel_rx {
@@ -458,7 +487,7 @@ impl AcpHost {
 
 impl AcpHarness {
     pub(super) fn detect(backend: AcpBackend, permissions: HeadlessPermissions) -> Option<Self> {
-        let binary = find_binary_on_path(backend.name())?;
+        let binary = find_binary_on_path(backend.binary_name())?;
         let ledger = ForkLedger::default_ledger()?;
         Some(Self {
             backend,
@@ -525,7 +554,7 @@ impl AcpHarness {
             self.ledger.clone(),
             sandbox_dirs,
         )?;
-        match initialize_acp(&proc.rpc) {
+        match initialize_acp(self.backend, &proc.rpc) {
             Ok(capabilities) => proc.capabilities = capabilities,
             Err(err) => {
                 proc.shutdown();
@@ -692,13 +721,13 @@ impl AcpHarness {
         session_id: &str,
         session_response: &Value,
     ) -> Result<(), String> {
-        if !self.backend.uses_session_mode() {
+        let Some(target_mode) = self.backend.target_session_mode(self.permissions) else {
             return Ok(());
-        }
+        };
         maybe_set_session_mode(
             rpc,
             self.backend.name(),
-            self.permissions,
+            target_mode,
             session_id,
             session_response,
         )
@@ -750,7 +779,7 @@ impl AcpHarness {
             let mut guard = shared.lock().unwrap_or_else(PoisonError::into_inner);
             guard.turn.reset_for_reuse();
             guard.pending_snapshot_refreshes.clear();
-            guard.tool_call_commands.clear();
+            guard.tool_calls.clear();
         }
         *active_session_id
             .lock()
@@ -920,7 +949,7 @@ fn reset_process_if_same(slot: &Mutex<Option<RunningAcpProcess>>, rpc: &JsonRpc2
     }
 }
 
-fn initialize_acp(rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
+fn initialize_acp(backend: AcpBackend, rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
     let response = rpc.call(
         "initialize",
         &json!({
@@ -933,10 +962,10 @@ fn initialize_acp(rpc: &JsonRpc2Client) -> Result<AcpCapabilities, String> {
         }),
         INIT_TIMEOUT,
     )?;
-    Ok(parse_initialize_capabilities(&response))
+    Ok(parse_initialize_capabilities(backend, &response))
 }
 
-fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
+fn parse_initialize_capabilities(backend: AcpBackend, result: &Value) -> AcpCapabilities {
     let agent_caps = result.get("agentCapabilities");
     let session_caps = agent_caps.and_then(|caps| caps.get("sessionCapabilities"));
     let load_session = agent_caps
@@ -951,7 +980,8 @@ fn parse_initialize_capabilities(result: &Value) -> AcpCapabilities {
     AcpCapabilities {
         supports_resume: !load_session || has_cap("resume"),
         supports_close: has_cap("close"),
-        supports_additional_directories: has_cap("additionalDirectories"),
+        supports_additional_directories: has_cap("additionalDirectories")
+            || matches!(backend, AcpBackend::Vibe),
     }
 }
 
@@ -1072,14 +1102,10 @@ fn extract_session_id(result: &Value, harness: &str, method: &str) -> Result<Str
 fn maybe_set_session_mode(
     rpc: &JsonRpc2Client,
     harness: &str,
-    permissions: HeadlessPermissions,
+    target_mode: &str,
     session_id: &str,
     session_response: &Value,
 ) -> Result<(), String> {
-    let target_mode = match permissions {
-        HeadlessPermissions::Auto => "auto",
-        HeadlessPermissions::ReadOnly => "default",
-    };
     let Some(modes) = session_response.get("modes") else {
         return Ok(());
     };
@@ -1137,7 +1163,7 @@ fn handle_stdout_eof(ctx: &ReaderContext) {
         let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
         guard.in_flight_prompt_id = None;
         guard.pending_snapshot_refreshes.clear();
-        guard.tool_call_commands.clear();
+        guard.tool_calls.clear();
         guard.turn.on_eof(error_msg.clone())
     };
     if let Some(tx) = waiter {
@@ -1187,14 +1213,25 @@ fn handle_session_update(ctx: &ReaderContext, record: &Value) {
     else {
         return;
     };
-    let Some(command) = extract_command_line(update) else {
+    let kind = update
+        .get("kind")
+        .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty());
+    let command = extract_command_line(update);
+    if kind.is_none() && command.is_none() {
         return;
-    };
-    ctx.shared
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .tool_call_commands
-        .insert(tool_call_id.to_string(), command.to_string());
+    }
+    let mut guard = ctx.shared.lock().unwrap_or_else(PoisonError::into_inner);
+    let cached = guard
+        .tool_calls
+        .entry(tool_call_id.to_string())
+        .or_default();
+    if let Some(kind) = kind {
+        cached.kind = Some(kind.to_string());
+    }
+    if let Some(command) = command {
+        cached.command = Some(command.to_string());
+    }
 }
 
 fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
@@ -1203,12 +1240,12 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
     };
     let response = if method == "session/request_permission" {
         let params = record.get("params");
-        let cached_command = lookup_cached_tool_command(ctx, params);
+        let cached_tool_call = lookup_cached_tool_call(ctx, params);
         let outcome = decide_permission_outcome(
             ctx.backend,
             ctx.permissions,
             params,
-            cached_command.as_deref(),
+            cached_tool_call.as_ref(),
             ctx.lumiere_exe.as_deref(),
         );
         jsonrpc2_result_response(id, &json!({ "outcome": outcome }))
@@ -1218,16 +1255,13 @@ fn handle_agent_request(ctx: &ReaderContext, method: &str, record: &Value) {
     let _ = ctx.rpc.write_value(&response);
 }
 
-fn lookup_cached_tool_command(ctx: &ReaderContext, params: Option<&Value>) -> Option<String> {
+fn lookup_cached_tool_call(ctx: &ReaderContext, params: Option<&Value>) -> Option<CachedToolCall> {
     let tool_call = params?.get("toolCall")?;
-    if extract_command_line(tool_call).is_some() {
-        return None;
-    }
     let tool_call_id = tool_call.get("toolCallId").and_then(Value::as_str)?;
     ctx.shared
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .tool_call_commands
+        .tool_calls
         .get(tool_call_id)
         .cloned()
 }
@@ -1236,14 +1270,14 @@ fn decide_permission_outcome(
     backend: AcpBackend,
     permissions: HeadlessPermissions,
     params: Option<&Value>,
-    cached_command: Option<&str>,
+    cached_tool_call: Option<&CachedToolCall>,
     lumiere_exe: Option<&Path>,
 ) -> Value {
     let options = params
         .and_then(|p| p.get("options"))
         .and_then(Value::as_array);
     let tool_call = params.and_then(|p| p.get("toolCall"));
-    let allow = backend.allow_permission(permissions, tool_call, cached_command, lumiere_exe);
+    let allow = backend.allow_permission(permissions, tool_call, cached_tool_call, lumiere_exe);
 
     let selected = if allow {
         pick_option_id(options, &["allow_once", "allow_always"])
@@ -1309,6 +1343,7 @@ fn requests_sandbox_bypass(tool_call: &Value) -> bool {
 
 fn is_readonly_tool_call(
     tool_call: &Value,
+    cached_kind: Option<&str>,
     cached_command: Option<&str>,
     lumiere_exe: Option<&Path>,
     allow_think: bool,
@@ -1316,6 +1351,8 @@ fn is_readonly_tool_call(
     let kind = tool_call
         .get("kind")
         .and_then(Value::as_str)
+        .filter(|kind| !kind.is_empty())
+        .or(cached_kind)
         .unwrap_or_default();
     match kind {
         "read" | "search" | "fetch" => true,
@@ -1392,7 +1429,7 @@ fn handle_prompt_response(ctx: &ReaderContext, req_id: u64, outcome: &Result<Val
         if guard.in_flight_prompt_id != Some(req_id) {
             return;
         }
-        guard.tool_call_commands.clear();
+        guard.tool_calls.clear();
         let turn_outcome = match outcome {
             Ok(_) => TurnFinishOutcome::Succeeded,
             Err(err) => TurnFinishOutcome::Failed(err.clone()),

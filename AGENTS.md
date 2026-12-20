@@ -69,3 +69,7 @@ Anti-suppression rules (`clippy::allow_attributes` + `clippy::allow_attributes_w
 - Add unit/integration UI tests using `ratatui::backend::TestBackend` in `src/ui/tests.rs` and `src/ui/state/tests.rs`.
 - Reuse temporary repository fixtures in `src/vcs/test_utils.rs` (`RepoGuard`, `JjRepoGuard`) for VCS tests.
 - Gate `jj`-specific code and tests with `#[cfg(feature = "jj")]`.
+
+## Pull Requests
+
+- For any change with user-visible UI updates (layout, colors, modals, status indicators, etc.), include screenshot(s) of the change in the PR description, captured from the compiled `lumiere` binary running in a real PTY.

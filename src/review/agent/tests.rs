@@ -3287,6 +3287,377 @@ fn assert_opencode_readonly_log(log_file: &Path) {
     assert_eq!(perms["bad"]["result"]["outcome"]["optionId"], "reject");
 }
 
+#[cfg(unix)]
+const MOCK_VIBE_ACP_SCRIPT: &str = r#"import json, os, sys, threading
+
+state_path = os.environ["MOCK_VIBE_STATE"]
+log_path = os.environ["MOCK_VIBE_LOG"]
+write_lock = threading.Lock()
+pending_perm = {}
+perm_seq = 0
+
+def log_event(obj):
+    with write_lock:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(obj) + "\n")
+
+def emit(obj):
+    with write_lock:
+        sys.stdout.write(json.dumps(obj) + "\n")
+        sys.stdout.flush()
+
+def load_state():
+    with open(state_path, "r", encoding="utf-8") as fh:
+        return json.load(fh)
+
+def save_state(st):
+    with open(state_path, "w", encoding="utf-8") as fh:
+        json.dump(st, fh)
+
+log_event({"args": sys.argv[1:], "pid": os.getpid()})
+
+VIBE_MODES = {
+    "currentModeId": "smart-approve",
+    "availableModes": [
+        {"id": "ask", "name": "Ask"},
+        {"id": "accept-edits", "name": "Accept Edits"},
+        {"id": "smart-approve", "name": "Smart Approve"},
+        {"id": "auto-approve", "name": "Auto Approve"},
+    ],
+}
+
+def ask_vibe_permission(session_id, tool_call):
+    global perm_seq
+    perm_seq += 1
+    pid = f"perm-{perm_seq}"
+    ev = threading.Event()
+    holder = {}
+    pending_perm[pid] = (ev, holder)
+    emit({
+        "jsonrpc": "2.0",
+        "id": pid,
+        "method": "session/request_permission",
+        "params": {
+            "sessionId": session_id,
+            "toolCall": tool_call,
+            "options": [
+                {"optionId": "allow_once", "name": "Allow once", "kind": "allow_once"},
+                {"optionId": "allow_always", "name": "Allow for session", "kind": "allow_always"},
+                {"optionId": "allow_always_permanent", "name": "Always allow", "kind": "allow_always"},
+                {"optionId": "reject_once", "name": "Deny", "kind": "reject_once"},
+            ],
+        },
+    })
+    ev.wait(timeout=5)
+    return holder.get("response")
+
+def emit_tool_update(session_id, update):
+    emit({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": {"sessionId": session_id, "update": update},
+    })
+
+def run_prompt_async(req_id, session_id, text):
+    log_event({"prompt": {"sessionId": session_id, "text": text}})
+    if "auto-perm-check" in text:
+        emit_tool_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "v1",
+            "kind": "edit",
+            "title": "Edit src/lib.rs",
+        })
+        r_edit = ask_vibe_permission(session_id, {"toolCallId": "v1"})
+        log_event({"auto_perm_results": {"edit": r_edit}})
+    if "ro-perm-check" in text:
+        for cid, kind, raw_input in [
+            ("vr1", "read", {"filePath": "src/main.rs"}),
+            ("vr2", "search", {"pattern": "TODO"}),
+            ("vr3", "fetch", {"url": "https://example.com"}),
+            ("vr4", "think", {"agent": "explore"}),
+            ("vr5", "edit", {"filePath": "src/main.rs"}),
+            ("vr7", "execute", {"command": "rm -rf /tmp/x"}),
+        ]:
+            emit_tool_update(session_id, {
+                "sessionUpdate": "tool_call",
+                "toolCallId": cid,
+                "kind": kind,
+                "rawInput": raw_input,
+            })
+        # Split update: tool_call announces kind, tool_call_update later fills rawInput.
+        emit_tool_update(session_id, {
+            "sessionUpdate": "tool_call",
+            "toolCallId": "vr6",
+            "kind": "execute",
+        })
+        emit_tool_update(session_id, {
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "vr6",
+            "rawInput": {"command": "lumiere thread reply t1 --repo '/repo' --author vibe --body 'ok'"},
+        })
+        # Main-session vibe-acp permission requests carry only toolCallId.
+        results = {
+            name: ask_vibe_permission(session_id, {"toolCallId": cid})
+            for name, cid in [
+                ("read", "vr1"),
+                ("search", "vr2"),
+                ("fetch", "vr3"),
+                ("think", "vr4"),
+                ("edit", "vr5"),
+                ("lumiere", "vr6"),
+                ("bad", "vr7"),
+                ("uncached", "vr_unknown"),
+            ]
+        }
+        log_event({"ro_perm_results": results})
+    st = load_state()
+    for s in st["sessions"]:
+        if s["sessionId"] == session_id:
+            s["updatedAt"] = "2026-12-19T12:10:00.500Z"
+    save_state(st)
+    emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    if "method" not in msg and "id" in msg:
+        entry = pending_perm.pop(msg["id"], None)
+        if entry:
+            ev, holder = entry
+            holder["response"] = msg
+            ev.set()
+        continue
+    method = msg.get("method")
+    req_id = msg.get("id")
+    params = msg.get("params") or {}
+    if method == "initialize":
+        emit({
+            "jsonrpc": "2.0",
+            "id": req_id,
+            "result": {
+                "protocolVersion": 1,
+                "agentCapabilities": {
+                    "loadSession": True,
+                    "sessionCapabilities": {
+                        "close": {},
+                        "delete": {},
+                        "fork": {},
+                        "list": {},
+                        "resume": {},
+                    },
+                },
+                "agentInfo": {"name": "@mistralai/mistral-vibe", "version": "3.2.7"},
+            },
+        })
+    elif method == "session/list":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessions": load_state()["sessions"]}})
+    elif method == "session/fork":
+        if params["sessionId"] == "ses_open_elsewhere":
+            emit({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -31011,
+                    "message": "This session is open in another Vibe window. Close it there, then try again.",
+                },
+            })
+            continue
+        st = load_state()
+        st["fork_seq"] = st.get("fork_seq", 0) + 1
+        fid = f"vibe_fork_{st['fork_seq']}"
+        st["sessions"].append({
+            "sessionId": fid,
+            "cwd": params["cwd"],
+            "title": "Forked Vibe",
+            "updatedAt": f"2026-12-19T12:0{st['fork_seq']}:00.000Z",
+        })
+        save_state(st)
+        log_event({
+            "method": "session/fork",
+            "parent": params["sessionId"],
+            "cwd": params["cwd"],
+            "additionalDirectories": params.get("additionalDirectories"),
+            "fork_id": fid,
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": fid, "modes": VIBE_MODES}})
+    elif method == "session/resume":
+        log_event({
+            "method": "session/resume",
+            "sessionId": params["sessionId"],
+            "additionalDirectories": params.get("additionalDirectories"),
+        })
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"modes": VIBE_MODES}})
+    elif method == "session/close":
+        log_event({"method": "session/close", "sessionId": params["sessionId"]})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/set_mode":
+        log_event({"method": "session/set_mode", "modeId": params.get("modeId")})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+    elif method == "session/prompt":
+        text = params["prompt"][0]["text"]
+        threading.Thread(
+            target=run_prompt_async,
+            args=(req_id, params["sessionId"], text),
+            daemon=True,
+        ).start()
+"#;
+
+#[cfg(unix)]
+fn write_mock_vibe_wrapper(dir: &Path, state_file: &Path, log_file: &Path) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let py_script = dir.join("mock-vibe-acp.py");
+    std::fs::write(&py_script, MOCK_VIBE_ACP_SCRIPT).unwrap();
+    let wrapper = dir.join("vibe-acp");
+    let body = format!(
+        "#!/bin/sh\nexport MOCK_VIBE_STATE='{}'\nexport MOCK_VIBE_LOG='{}'\nexec python3 '{}' \"$@\"\n",
+        state_file.display(),
+        log_file.display(),
+        py_script.display(),
+    );
+    std::fs::write(&wrapper, body).unwrap();
+    std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+    wrapper
+}
+
+#[cfg(unix)]
+#[test]
+fn test_vibe_acp_host_discovery_fork_open_elsewhere_and_auto_permissions() {
+    let tmp = tempfile::tempdir().unwrap();
+    let api = tmp.path().join("api");
+    let web = tmp.path().join("web");
+    std::fs::create_dir_all(&api).unwrap();
+    std::fs::create_dir_all(&web).unwrap();
+
+    let state_file = tmp.path().join("vibe-state.json");
+    let log_file = tmp.path().join("vibe-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "sessions": [
+            {"sessionId": "ses_parent", "cwd": api.display().to_string(), "title": "Refactor auth", "updatedAt": "2026-12-19T11:00:00.000Z"},
+            {"sessionId": "ses_open_elsewhere", "cwd": api.display().to_string(), "title": "Live window", "updatedAt": "2026-12-19T11:30:00.000Z"},
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_vibe = write_mock_vibe_wrapper(tmp.path(), &state_file, &log_file);
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Vibe,
+        mock_vibe,
+        HeadlessPermissions::Auto,
+        tmp.path().join("state"),
+    );
+    let scope = ReviewScope::direct(vec![api.clone(), web.clone()]);
+
+    let listed = host.list_agents(&scope);
+    let ids: Vec<&str> = listed.iter().map(|t| t.id.as_str()).collect();
+    assert_eq!(ids, vec!["new", "ses_open_elsewhere", "ses_parent"]);
+    assert_eq!(listed[1].status.app, "vibe");
+
+    let busy_err = host.attach_agent("ses_open_elsewhere", &scope).unwrap_err();
+    assert!(
+        busy_err.contains("open in another Vibe window"),
+        "expected open-elsewhere error, got: {busy_err}"
+    );
+
+    let forked = host.attach_agent("ses_parent", &scope).unwrap().unwrap();
+    assert_eq!(forked.id, "vibe_fork_1");
+    host.send_message("vibe_fork_1", "auto-perm-check").unwrap();
+    wait_for_acp_state(&host, "vibe_fork_1", &AgentState::Idle);
+    host.detach_agent("vibe_fork_1");
+
+    let resumed = host.attach_agent("ses_parent", &scope).unwrap().unwrap();
+    assert_eq!(resumed.id, "vibe_fork_1");
+    host.detach_agent("vibe_fork_1");
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    let spawn_line = log_text
+        .lines()
+        .find(|line| line.contains("\"args\":"))
+        .expect("spawn logged");
+    let spawn_json: Value = serde_json::from_str(spawn_line).unwrap();
+    assert_eq!(spawn_json["args"], serde_json::json!([]));
+    assert!(!log_text.contains("\"method\": \"session/set_mode\""));
+    assert!(log_text.contains("\"method\": \"session/resume\""));
+    assert!(log_text.contains("\"method\": \"session/close\""));
+
+    let fork_line = log_text
+        .lines()
+        .find(|line| line.contains("\"method\": \"session/fork\""))
+        .expect("fork logged");
+    let fork_json: Value = serde_json::from_str(fork_line).unwrap();
+    assert_eq!(
+        fork_json["additionalDirectories"],
+        serde_json::json!([web.display().to_string()])
+    );
+
+    let auto_perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"auto_perm_results\""))
+        .expect("auto_perm_results logged");
+    let auto_perms = &serde_json::from_str::<Value>(auto_perm_line).unwrap()["auto_perm_results"];
+    assert_eq!(
+        auto_perms["edit"]["result"]["outcome"]["optionId"],
+        "allow_once"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_vibe_acp_host_readonly_switches_to_ask_and_gates_minimal_tool_calls() {
+    let tmp = tempfile::tempdir().unwrap();
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    let state_file = tmp.path().join("vibe-ro-state.json");
+    let log_file = tmp.path().join("vibe-ro-log.jsonl");
+    let initial_state = serde_json::json!({
+        "fork_seq": 0,
+        "sessions": [
+            {"sessionId": "ses_ro", "cwd": repo.display().to_string(), "title": "RO Vibe", "updatedAt": "2026-12-19T11:00:00.000Z"},
+        ]
+    });
+    std::fs::write(&state_file, initial_state.to_string()).unwrap();
+
+    let mock_vibe = write_mock_vibe_wrapper(tmp.path(), &state_file, &log_file);
+    let host = acp::AcpHost::with_test_paths(
+        acp::AcpBackend::Vibe,
+        mock_vibe,
+        HeadlessPermissions::ReadOnly,
+        tmp.path().join("state"),
+    );
+    let scope = ReviewScope::direct(vec![repo]);
+
+    let forked = host.attach_agent("ses_ro", &scope).unwrap().unwrap();
+    host.send_message(&forked.id, "ro-perm-check").unwrap();
+    wait_for_acp_state(&host, &forked.id, &AgentState::Idle);
+    host.detach_agent(&forked.id);
+
+    let log_text = std::fs::read_to_string(&log_file).unwrap();
+    assert!(
+        log_text.contains("\"method\": \"session/set_mode\", \"modeId\": \"ask\""),
+        "expected ReadOnly Vibe to switch mode to ask:\n{log_text}"
+    );
+    let perm_line = log_text
+        .lines()
+        .find(|line| line.contains("\"ro_perm_results\""))
+        .expect("ro_perm_results logged");
+    let perms = &serde_json::from_str::<Value>(perm_line).unwrap()["ro_perm_results"];
+    for allowed in ["read", "search", "fetch", "lumiere"] {
+        assert_eq!(
+            perms[allowed]["result"]["outcome"]["optionId"], "allow_once",
+            "expected {allowed} allowed"
+        );
+    }
+    for denied in ["think", "edit", "bad", "uncached"] {
+        assert_eq!(
+            perms[denied]["result"]["outcome"]["optionId"], "reject_once",
+            "expected {denied} denied"
+        );
+    }
+}
+
 fn write_codex_rollout(
     sessions_root: &Path,
     date_path: &str,
