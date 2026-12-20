@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
-import { splitShellArgs, withAgentArgs } from "./index.ts";
+import { resolveInPlaceTarget, splitShellArgs, withAgentArgs } from "./index.ts";
 
 test("splitShellArgs parses quoted paths, escapes, empty strings, and rejects unterminated quotes", () => {
 	assert.deepEqual(splitShellArgs(""), { args: [] });
@@ -42,8 +45,21 @@ test("withAgentArgs handles leading global flags, existing agent flags, -- separ
 		"diff",
 		"--watch",
 		"--agent-host",
-		"none",
+		"headless",
+		"--agent-target",
+		"pi:new",
 	]);
+	assert.deepEqual(
+		withAgentArgs(undefined, ["diff", "--watch"], "pi:direct:/tmp/sessions/s1.jsonl"),
+		[
+			"diff",
+			"--watch",
+			"--agent-host",
+			"headless",
+			"--agent-target",
+			"pi:direct:/tmp/sessions/s1.jsonl",
+		],
+	);
 
 	// Leading global flags (`--config`, `--vcs`) before `diff` still attach agent flags.
 	assert.deepEqual(withAgentArgs(mux, ["--vcs", "git", "--config=/tmp/my.toml", "diff", "--watch"]), [
@@ -87,4 +103,23 @@ test("withAgentArgs handles leading global flags, existing agent flags, -- separ
 		"review",
 		"list",
 	]);
+});
+
+test("resolveInPlaceTarget selects pi:direct:<file> when persisted and falls back to pi:new otherwise", () => {
+	assert.deepEqual(resolveInPlaceTarget(undefined), { target: "pi:new" });
+
+	const dir = mkdtempSync(join(tmpdir(), "lumiere-pi-ext-"));
+	try {
+		const missing = join(dir, "missing.jsonl");
+		assert.deepEqual(resolveInPlaceTarget(missing), { target: "pi:new" });
+
+		const existing = join(dir, "session.jsonl");
+		writeFileSync(existing, '{"type":"session","id":"s1"}\n');
+		const resolved = resolveInPlaceTarget(existing);
+		assert.equal(resolved.target, `pi:direct:${existing}`);
+		assert.ok(resolved.snapshot);
+		assert.ok(resolved.snapshot.size > 0);
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
 });

@@ -728,11 +728,6 @@ export interface ReviewDisplayController {
 	getMode(): LumiereDisplayMode;
 	setMode(mode: LumiereDisplayMode, ctx: ExtensionContext): void;
 	cycleMode(ctx: ExtensionContext): LumiereDisplayMode;
-	sendStandaloneReview(
-		reviewPrompt: string,
-		annotations: string,
-		options?: { deliverAs?: "steer" | "followUp" },
-	): void;
 }
 
 /**
@@ -968,34 +963,9 @@ export function registerLumiereReviewDisplay(
 		return next;
 	};
 
-	const sendStandaloneReview = (
-		reviewPrompt: string,
-		annotations: string,
-		options?: { deliverAs?: "steer" | "followUp" },
-	) => {
-		const rawContent = `${reviewPrompt}\n\n${annotations}`;
-		const { naturalMarkdown, threads } = formatNaturalReviewMarkdown(annotations);
-		recordThreads(threads);
-		const details: LumiereReviewDetails = {
-			rawContent,
-			naturalMarkdown,
-			threads,
-		};
-		pi.sendMessage(
-			{
-				customType: LUMIERE_REVIEW_MESSAGE_TYPE,
-				content: rawContent,
-				display: true,
-				details,
-			},
-			options?.deliverAs ? { triggerTurn: true, deliverAs: options.deliverAs } : { triggerTurn: true },
-		);
-	};
-
 	return {
 		getMode: () => displayMode,
 		setMode,
 		cycleMode,
-		sendStandaloneReview,
 	};
 }

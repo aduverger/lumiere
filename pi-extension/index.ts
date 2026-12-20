@@ -7,13 +7,14 @@
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere_reply`.
  *
- * Elsewhere pi's UI is suspended while Lumiere owns the terminal, and the comments
- * written to stdout when the review is sent with `s` are handed to the agent as a
- * user message.
+ * Elsewhere pi's UI is suspended while Lumiere owns the terminal and attaches directly
+ * to the current persisted pi session via headless Pi RPC (or `pi:new` if the session is
+ * not persisted yet). When Lumiere exits, pi reloads the session file if new review turns
+ * were written to it.
  */
 
 import { spawnSync } from "node:child_process";
-import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync } from "node:fs";
+import { closeSync, existsSync, mkdtempSync, openSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
@@ -29,14 +30,6 @@ const LUMIERE_BIN = process.env.LUMIERE_BIN ?? "lumiere";
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
-
-const REVIEW_PROMPT = `I reviewed the changes in Lumiere and left the comments below.
-
-Each comment names its file, its line or line range, and the side it is on: LEFT is the old version, RIGHT is the new one. When several repositories were reviewed, comments are grouped under a "# Repository: name (path)" heading.
-
-Read the comments and inspect the relevant code. Respond here to each comment, grouped by repository and file, explaining whether you agree and what changes would address it.
-
-Discuss the comments before implementing. Only make changes after explicit user approval.`;
 
 const GLOBAL_VALUE_FLAGS = new Set(["--config", "--vcs"]);
 
@@ -163,9 +156,33 @@ function hasFlagBeforeDoubleDash(args: readonly string[], startIndex: number, fl
 	return false;
 }
 
+type FileSnapshot = { size: number; mtimeMs: number };
+
+function snapshotFile(path: string | undefined): FileSnapshot | undefined {
+	if (!path) return undefined;
+	try {
+		const stats = statSync(path);
+		return { size: stats.size, mtimeMs: stats.mtimeMs };
+	} catch {
+		return undefined;
+	}
+}
+
+export function resolveInPlaceTarget(sessionFile: string | undefined): {
+	target: string;
+	snapshot?: FileSnapshot;
+} {
+	const snapshot = snapshotFile(sessionFile);
+	if (snapshot && sessionFile) {
+		return { target: `pi:direct:${sessionFile}`, snapshot };
+	}
+	return { target: "pi:new" };
+}
+
 export function withAgentArgs(
 	mux: Pick<DetectedMux, "name" | "target"> | undefined,
 	reviewArgs: readonly string[],
+	inPlaceTarget = "pi:new",
 ): string[] {
 	const subcommandIndex = findSubcommandIndex(reviewArgs);
 	if (subcommandIndex === -1 || reviewArgs[subcommandIndex] !== "diff") {
@@ -180,7 +197,7 @@ export function withAgentArgs(
 	}
 	const extra = mux
 		? ["--agent-host", mux.name, "--agent-target", mux.target]
-		: ["--agent-host", "none"];
+		: ["--agent-host", "headless", "--agent-target", inPlaceTarget];
 	const doubleDashIndex = reviewArgs.indexOf("--", diffFlagStart);
 	if (doubleDashIndex === -1) {
 		return [...reviewArgs, ...extra];
@@ -195,21 +212,18 @@ export function withAgentArgs(
 async function runInPlace(
 	ctx: ExtensionCommandContext,
 	reviewArgs: string[],
-	annotationsPath: string,
 	errorsPath: string,
 ): Promise<ReviewRun> {
 	const run = await ctx.ui.custom<ReviewRun>((tui, _theme, _keybindings, done) => {
 		tui.stop();
 		process.stdout.write("\x1b[2J\x1b[H");
 
-		// Lumiere draws on /dev/tty when its stdout is not a terminal.
-		const annotationsFile = openSync(annotationsPath, "w");
+		// Keep stdout on the real TTY; only redirect stderr so crashes surface in pi.
 		const errorsFile = openSync(errorsPath, "w");
 		const result = spawnSync(LUMIERE_BIN, reviewArgs, {
 			cwd: ctx.cwd,
-			stdio: ["inherit", annotationsFile, errorsFile],
+			stdio: ["inherit", "inherit", errorsFile],
 		});
-		closeSync(annotationsFile);
 		closeSync(errorsFile);
 
 		tui.start();
@@ -221,19 +235,19 @@ async function runInPlace(
 	return run ?? { status: null, error: "pi could not hand over the terminal" };
 }
 
-/** Runs one review to its end and hands over what it wrote to stdout, if anything. */
+/** Runs one review to its end, surfacing any startup/crash errors in pi. */
 async function runReview(
 	pi: ExtensionAPI,
 	ctx: ExtensionCommandContext,
-	display: ReviewDisplayController,
 	mux: DetectedMux | undefined,
 	reviewArgs: readonly string[],
 ): Promise<void> {
 	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-"));
-	const annotationsPath = join(tempDir, "annotations.md");
 	const errorsPath = join(tempDir, "errors.txt");
 	try {
-		const args = withAgentArgs(mux, reviewArgs);
+		const sessionFile = mux ? undefined : ctx.sessionManager.getSessionFile();
+		const inPlace = mux ? undefined : resolveInPlaceTarget(sessionFile);
+		const args = withAgentArgs(mux, reviewArgs, inPlace?.target);
 		const run = mux
 			? await mux.runSplit({
 					pi,
@@ -241,10 +255,16 @@ async function runReview(
 					cwd: ctx.cwd,
 					reviewArgs: args,
 					tempDir,
-					annotationsPath,
 					errorsPath,
 				})
-			: await runInPlace(ctx, args, annotationsPath, errorsPath);
+			: await runInPlace(ctx, args, errorsPath);
+
+		if (inPlace?.snapshot && sessionFile) {
+			const after = snapshotFile(sessionFile);
+			if (after && (after.size !== inPlace.snapshot.size || after.mtimeMs !== inPlace.snapshot.mtimeMs)) {
+				await ctx.switchSession(sessionFile);
+			}
+		}
 
 		if (run.status !== 0) {
 			const lumiereErrors = existsSync(errorsPath)
@@ -253,22 +273,7 @@ async function runReview(
 			const reason = lumiereErrors || run.error;
 			const detail = reason ? `: ${reason}` : "";
 			ctx.ui.notify(`lumiere did not finish (status ${run.status})${detail}`, "error");
-			return;
 		}
-
-		const annotations = existsSync(annotationsPath)
-			? readFileSync(annotationsPath, "utf8").trim()
-			: "";
-		if (!annotations) {
-			ctx.ui.notify("lumiere: review closed, nothing left to send", "info");
-			return;
-		}
-
-		display.sendStandaloneReview(
-			REVIEW_PROMPT,
-			annotations,
-			ctx.isIdle() ? undefined : { deliverAs: "followUp" },
-		);
 	} finally {
 		rmSync(tempDir, { recursive: true, force: true });
 	}
@@ -355,12 +360,16 @@ async function review(
 	const reviewArgs = parsedArgs.args.length > 0 ? parsedArgs.args : DEFAULT_REVIEW_ARGS;
 	const mux = await detectMux(pi);
 	if (!mux) {
-		await runReview(pi, ctx, display, undefined, reviewArgs);
+		if (!ctx.isIdle()) {
+			ctx.ui.notify("Wait for the current turn to finish before running /lumiere", "warning");
+			return;
+		}
+		await runReview(pi, ctx, undefined, reviewArgs);
 		return;
 	}
 	// Not awaited: pi delivers nothing to the agent while a command handler runs, and
 	// the agent has to receive comments and answer them while the review is open.
-	runReview(pi, ctx, display, mux, reviewArgs).catch((error: unknown) => {
+	runReview(pi, ctx, mux, reviewArgs).catch((error: unknown) => {
 		try {
 			ctx.ui.notify(`lumiere: ${error instanceof Error ? error.message : String(error)}`, "error");
 		} catch {

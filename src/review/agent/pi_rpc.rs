@@ -16,7 +16,7 @@ use super::fork_ledger::{ForkLedger, ForkLock, ForkRecord, SessionSnapshot};
 use super::headless::HeadlessHost;
 use super::headless::{
     acquire_fork_lock, await_pending_response, collapse_whitespace, configure_headless_command,
-    exit_error_message, expand_tilde, extract_text_content, fail_pending_waiters,
+    default_work_dir, exit_error_message, expand_tilde, extract_text_content, fail_pending_waiters,
     finalize_file_fork_on_detach, find_binary_on_path, find_session_in_jsonl_files,
     plan_file_session_attach, resolve_write_error, scan_jsonl_head_and_tail, scan_matching_subdirs,
     spawn_ndjson_reader, write_json_line, ActiveSessionInfo, DiscoveredSession, FileAttachAction,
@@ -28,6 +28,7 @@ use super::{
 };
 
 const HARNESS: &str = "pi";
+const DIRECT_SESSION_PREFIX: &str = "direct:";
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const PROMPT_ACK_TIMEOUT: Duration = Duration::from_secs(10);
 const HEAD_SCAN_LIMIT: usize = 128 * 1024;
@@ -204,7 +205,7 @@ struct ReaderContext {
 
 struct PiOwnedResources {
     process: RunningPiProcess,
-    fork_lock: ForkLock,
+    fork_lock: Option<ForkLock>,
 }
 
 struct ActivePiSession {
@@ -294,13 +295,15 @@ impl HeadlessSession for ActivePiSession {
             return;
         };
         process.shutdown();
-        finalize_file_fork_on_detach(
-            &self.ledger,
-            HARNESS,
-            &self.info.id,
-            self.fork_path.as_deref(),
-        );
-        drop(fork_lock);
+        if let Some(fork_lock) = fork_lock {
+            finalize_file_fork_on_detach(
+                &self.ledger,
+                HARNESS,
+                &self.info.id,
+                self.fork_path.as_deref(),
+            );
+            drop(fork_lock);
+        }
     }
 }
 
@@ -446,16 +449,25 @@ impl PiHarness {
         scan_matching_subdirs(&root, |_| true)
     }
 
-    fn build_command(&self, action: &FileAttachAction, work_dir: &Path) -> Result<Command, String> {
-        let mut cmd = Command::new(&self.binary);
-        cmd.args(["--mode", "rpc"]);
-
+    fn finish_command(&self, cmd: &mut Command, work_dir: &Path) -> Result<(), String> {
         if let Some(session_dir) = &self.session_dir_override {
             cmd.arg("--session-dir").arg(session_dir);
         }
         if let Some(agent_dir) = &self.agent_dir_override {
             cmd.env("PI_CODING_AGENT_DIR", agent_dir);
         }
+        if self.permissions == HeadlessPermissions::ReadOnly {
+            let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
+            cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
+                .arg(&shim_path);
+        }
+        configure_headless_command(cmd, Some(work_dir));
+        Ok(())
+    }
+
+    fn build_command(&self, action: &FileAttachAction, work_dir: &Path) -> Result<Command, String> {
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["--mode", "rpc"]);
 
         match action {
             FileAttachAction::New => {}
@@ -476,14 +488,79 @@ impl PiHarness {
             }
         }
 
-        if self.permissions == HeadlessPermissions::ReadOnly {
-            let shim_path = ensure_readonly_shim(self.ledger.state_dir())?;
-            cmd.args(["--tools", READ_ONLY_TOOLS, "--no-mcp", "-e"])
-                .arg(&shim_path);
-        }
-
-        configure_headless_command(&mut cmd, Some(work_dir));
+        self.finish_command(&mut cmd, work_dir)?;
         Ok(cmd)
+    }
+
+    fn make_active_session(
+        &self,
+        info: ActiveSessionInfo,
+        fork_path: Option<PathBuf>,
+        proc: RunningPiProcess,
+        fork_lock: Option<ForkLock>,
+    ) -> ActivePiSession {
+        let stdin = Arc::clone(&proc.stdin);
+        let stderr = proc.stderr.clone();
+        let shared = Arc::clone(&proc.shared);
+        let pending = Arc::clone(&proc.pending);
+        let next_req_id = Arc::clone(&proc.next_req_id);
+        ActivePiSession {
+            info,
+            fork_path,
+            ledger: self.ledger.clone(),
+            stdin,
+            stderr,
+            shared,
+            pending,
+            next_req_id,
+            owned: Mutex::new(Some(PiOwnedResources {
+                process: proc,
+                fork_lock,
+            })),
+        }
+    }
+
+    fn spawn_direct_session(
+        &self,
+        path: &Path,
+        scope: &ReviewScope,
+        cached: Option<&DiscoveredSession>,
+    ) -> Result<ActivePiSession, String> {
+        if !path.is_file() {
+            return Err(format!("pi session file not found: {}", path.display()));
+        }
+        let meta = cached.cloned().or_else(|| parse_pi_session_file(path));
+        let work_dir = meta
+            .as_ref()
+            .map_or_else(|| default_work_dir(scope), |m| m.cwd.clone());
+        let fallback_summary = meta.map_or_else(|| "(session)".to_string(), |m| m.summary);
+
+        let mut cmd = Command::new(&self.binary);
+        cmd.args(["--mode", "rpc", "--session"]).arg(path);
+        self.finish_command(&mut cmd, &work_dir)?;
+
+        let proc = RunningPiProcess::spawn(&mut cmd, self.ledger.clone())?;
+        let (session_id, session_path, summary) = match fetch_initial_state(&proc, fallback_summary)
+        {
+            Ok(info) => info,
+            Err(err) => {
+                proc.shutdown();
+                return Err(err);
+            }
+        };
+
+        Ok(self.make_active_session(
+            ActiveSessionInfo {
+                id: session_id,
+                parent_id: None,
+                cwd: work_dir,
+                summary,
+                fork_status: ForkStatus::None,
+            },
+            session_path,
+            proc,
+            None,
+        ))
     }
 
     fn spawn_and_handshake(&self, plan: FileAttachPlan) -> Result<ActivePiSession, String> {
@@ -536,13 +613,8 @@ impl PiHarness {
             return Err(err);
         }
 
-        let stdin = Arc::clone(&proc.stdin);
-        let stderr = proc.stderr.clone();
-        let shared = Arc::clone(&proc.shared);
-        let pending = Arc::clone(&proc.pending);
-        let next_req_id = Arc::clone(&proc.next_req_id);
-        Ok(ActivePiSession {
-            info: ActiveSessionInfo {
+        Ok(self.make_active_session(
+            ActiveSessionInfo {
                 id: fork_id,
                 parent_id: plan.parent_id,
                 cwd: plan.work_dir,
@@ -550,17 +622,9 @@ impl PiHarness {
                 fork_status: ForkStatus::ResumableFork,
             },
             fork_path,
-            ledger: self.ledger.clone(),
-            stdin,
-            stderr,
-            shared,
-            pending,
-            next_req_id,
-            owned: Mutex::new(Some(PiOwnedResources {
-                process: proc,
-                fork_lock,
-            })),
-        })
+            proc,
+            Some(fork_lock),
+        ))
     }
 }
 
@@ -586,6 +650,15 @@ impl HeadlessHarness for PiHarness {
     }
 
     fn find_session(&self, hint: &str) -> Option<DiscoveredSession> {
+        if let Some(raw_path) = hint.strip_prefix(DIRECT_SESSION_PREFIX) {
+            let path = Path::new(raw_path);
+            if !path.is_file() {
+                return None;
+            }
+            let mut meta = parse_pi_session_file(path)?;
+            meta.id = hint.to_string();
+            return Some(meta);
+        }
         self.find_session_meta(hint, None)
     }
 
@@ -595,6 +668,10 @@ impl HeadlessHarness for PiHarness {
         scope: &ReviewScope,
         cached: Option<&DiscoveredSession>,
     ) -> Result<Arc<dyn HeadlessSession>, String> {
+        if let Some(raw_path) = id.strip_prefix(DIRECT_SESSION_PREFIX) {
+            let session = self.spawn_direct_session(Path::new(raw_path), scope, cached)?;
+            return Ok(Arc::new(session));
+        }
         let plan = plan_file_session_attach(HARNESS, &self.ledger, id, scope, cached, || {
             self.find_session_meta(id, Some(scope))
         })?;

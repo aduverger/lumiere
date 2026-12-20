@@ -2025,6 +2025,56 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     assert!(startup_err.contains("missing API key for anthropic"));
 }
 
+#[cfg(unix)]
+#[test]
+fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
+    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let parent_path = session_dir.join("parent-1.jsonl");
+    let direct_target = format!("pi:direct:{}", parent_path.display());
+
+    let harness = pi_rpc::PiHarness::with_test_paths(
+        mock_pi,
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(session_dir.clone()),
+        None,
+    );
+    let composite: Arc<dyn AgentHost> =
+        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
+            harness,
+        )]));
+
+    let missing_target = format!("pi:direct:{}", session_dir.join("missing.jsonl").display());
+    assert!(composite.find_agent(&missing_target).is_none());
+    let missing_err = composite.attach_agent(&missing_target, &scope).unwrap_err();
+    assert!(missing_err.contains("pi session file not found"));
+
+    let repo_dir = scope.roots[0].clone();
+    let mut link = AgentLink::connect(composite, scope, repo_dir, Some(direct_target));
+    poll_link_until(&mut link, |l, _| l.attached_id() == Some("pi:parent-1"));
+
+    let attached = link.attached_target().unwrap();
+    let info = attached.session_info().unwrap();
+    assert_eq!(info.parent_id, None);
+    assert_eq!(info.fork_status, ForkStatus::None);
+
+    link.send_comments("settle-now", false).unwrap();
+    poll_link_until(&mut link, |l, _| {
+        std::fs::read_to_string(&parent_path)
+            .is_ok_and(|text| text.contains("\"content\": \"done\""))
+            && l.attached_target()
+                .is_some_and(|t| t.status.state == AgentState::Idle)
+    });
+    drop(link);
+
+    // Launched directly with `--session`, never `--fork`, and wrote nothing to ForkLedger.
+    let log_text = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    assert!(log_text.contains("\"--session\""));
+    assert!(!log_text.contains("\"--fork\""));
+    assert!(!session_dir.join("fork-1.jsonl").exists());
+    assert!(!state_dir.join("headless-forks.json").exists());
+}
+
 #[test]
 fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
     use headless::{is_allowed_lumiere_thread_command, parse_rfc3339_millis};

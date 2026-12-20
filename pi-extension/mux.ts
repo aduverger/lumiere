@@ -17,11 +17,11 @@ const LIVENESS_CHECK_EVERY_POLLS = 7;
 
 /**
  * Zooms the pane this runs in to fill its window, then runs the command given as
- * arguments with stdout redirected to the file named by `$0` and stderr to `$1`.
+ * arguments with stderr redirected to the file named by `$0` while keeping stdout on the TTY.
  * Rex drops the zoom when the pane closes. A failed zoom leaves the split as it is.
  */
-const ZOOM_THEN_REDIRECT_OUTPUT_TO_FIRST_ARGS =
-	'rex zoom --on > /dev/null 2>&1; out="$0"; err="$1"; shift; exec "$@" > "$out" 2> "$err"';
+const ZOOM_THEN_REDIRECT_STDERR_TO_FIRST_ARG =
+	'rex zoom --on > /dev/null 2>&1; exec "$@" 2> "$0"';
 
 export type ReviewRun = { status: number | null; error?: string };
 
@@ -31,7 +31,6 @@ export type SplitContext = {
 	cwd: string;
 	reviewArgs: string[];
 	tempDir: string;
-	annotationsPath: string;
 	errorsPath: string;
 };
 
@@ -59,7 +58,6 @@ function shQuote(value: string): string {
 
 function writeRunScript(
 	tempDir: string,
-	annotationsPath: string,
 	errorsPath: string,
 	statusPath: string,
 	commandArgs: string[],
@@ -83,7 +81,7 @@ function writeRunScript(
 		lines.push(`export EDITOR=${shQuote(editor)}`);
 	}
 	lines.push(
-		`${command} > ${shQuote(annotationsPath)} 2> ${shQuote(errorsPath)}`,
+		`${command} 2> ${shQuote(errorsPath)}`,
 		"rc=$?",
 		writeStatus,
 		'exit "$rc"',
@@ -123,7 +121,6 @@ async function runScriptSplit(ctx: SplitContext, spec: ScriptSplitSpec): Promise
 	const statusPath = join(ctx.tempDir, "status");
 	const scriptPath = writeRunScript(
 		ctx.tempDir,
-		ctx.annotationsPath,
 		ctx.errorsPath,
 		statusPath,
 		[ctx.lumiereBin, ...ctx.reviewArgs],
@@ -156,7 +153,7 @@ async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	return {
 		name: "rex",
 		target: block,
-		runSplit: async ({ pi: execPi, lumiereBin, cwd, reviewArgs, annotationsPath, errorsPath }) => {
+		runSplit: async ({ pi: execPi, lumiereBin, cwd, reviewArgs, errorsPath }) => {
 			// A Rex pane starts from Rex's environment, not pi's, so the editor that `e`
 			// opens is passed on the command line.
 			const editor = process.env.EDITOR;
@@ -175,8 +172,7 @@ async function detectRex(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 				...(editor ? ["env", `EDITOR=${editor}`] : []),
 				"sh",
 				"-c",
-				ZOOM_THEN_REDIRECT_OUTPUT_TO_FIRST_ARGS,
-				annotationsPath,
+				ZOOM_THEN_REDIRECT_STDERR_TO_FIRST_ARG,
 				errorsPath,
 				lumiereBin,
 				...reviewArgs,
