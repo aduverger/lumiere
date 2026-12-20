@@ -519,7 +519,7 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 
 	// Read-only PiTools prompts (with versioned trailer) are intercepted, preserve tool-only
 	// instructions verbatim, format naturally, and hide completely when display is `off`.
-	const roPrompt = [
+	const roBody = [
 		'Lumiere review comments. Answer each thread below by calling the `lumiere_reply` tool with `thread_id`, `repo` ("/home/ubuntu/code/lumiere"), and `body` (your Markdown reply).',
 		'Reply ONLY via that tool (whether you agree and what you would change). Do not answer or summarize in chat; at most write "Replied." Edit code only after I approve in that thread.',
 		'Earlier comments of a thread: call `lumiere_thread_show` with `thread_id` and `repo` ("/home/ubuntu/code/lumiere").',
@@ -527,9 +527,8 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 		"## Thread ro123456 · src/lib.rs line 7 (RIGHT)",
 		"",
 		"you: Check this invariant.",
-		"",
-		'<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->',
 	].join("\n");
+	const roPrompt = `${roBody}\n\n<!-- lumiere:v1 {"repo":"/home/ubuntu/code/lumiere"} -->`;
 	const sentBeforeRo = sentMessages.length;
 	assert.deepEqual(inputHandler({ type: "input", text: roPrompt, source: "rpc" }, fakeCtx), {
 		action: "handled",
@@ -537,9 +536,7 @@ test("extension intercepts input, executes lumiere_reply --json, caches renders,
 	assert.equal(sentMessages.length, sentBeforeRo + 1);
 	const roSent = sentMessages.at(-1)!;
 	assert.equal(roSent.message.customType, LUMIERE_REVIEW_MESSAGE_TYPE);
-	assert.ok(roSent.message.content.includes("`lumiere_reply` tool"));
-	assert.ok(roSent.message.content.includes("`lumiere_thread_show`"));
-	assert.ok(!roSent.message.content.includes("<!-- lumiere:v1 "));
+	assert.equal(roSent.message.content, roBody);
 	assert.equal(roSent.message.details.naturalMarkdown, "**src/lib.rs:7**\n\nCheck this invariant.");
 
 	const roComponent = messageRenderer!(

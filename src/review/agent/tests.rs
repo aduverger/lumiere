@@ -2095,61 +2095,60 @@ fn test_pi_rpc_host_caller_flags_and_readonly_always_forks() {
             "bash"
         ]
     );
-    let restricted_harness = pi_rpc::PiHarness::with_test_paths(
-        mock_pi_path.clone(),
-        HeadlessPermissions::Auto,
-        state_dir.clone(),
-        Some(session_dir.clone()),
-        None,
-    )
-    .with_caller_flags(parsed_flags.clone());
-    let restricted_composite: Arc<dyn AgentHost> = Arc::new(
-        composite::CompositeHost::headless_only(vec![Box::new(restricted_harness)]),
-    );
-    let mut new_link = AgentLink::connect(
-        restricted_composite,
-        ReviewScope::direct(vec![tmp.path().join("repo")]),
-        tmp.path().join("repo"),
-        Some("pi:new".to_string()),
-    );
-    poll_link_until(&mut new_link, |l, _| {
-        l.attached_id() == Some("pi:new-unsaved-1")
-    });
-    drop(new_link);
+    let attach_and_last_invocation = |permissions, target: String, expected_id: &str| {
+        let harness = pi_rpc::PiHarness::with_test_paths(
+            mock_pi_path.clone(),
+            permissions,
+            state_dir.clone(),
+            Some(session_dir.clone()),
+            None,
+        )
+        .with_caller_flags(parsed_flags.clone());
+        let composite: Arc<dyn AgentHost> = Arc::new(composite::CompositeHost::headless_only(
+            vec![Box::new(harness)],
+        ));
+        let mut link = AgentLink::connect(
+            composite,
+            ReviewScope::direct(vec![tmp.path().join("repo")]),
+            tmp.path().join("repo"),
+            Some(target),
+        );
+        poll_link_until(&mut link, |l, _| l.attached_id() == Some(expected_id));
+        drop(link);
+        std::fs::read_to_string(session_dir.join("invocations.jsonl"))
+            .unwrap()
+            .lines()
+            .last()
+            .unwrap()
+            .to_string()
+    };
 
-    let new_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
-    let new_invocation = new_log.lines().last().unwrap();
+    let new_invocation = attach_and_last_invocation(
+        HeadlessPermissions::Auto,
+        "pi:new".to_string(),
+        "pi:new-unsaved-1",
+    );
     assert!(new_invocation.contains("\"--no-approve\""));
     assert!(new_invocation.contains("\"--no-mcp\""));
     assert!(new_invocation.contains("\"--no-builtin-tools\""));
     assert!(new_invocation.contains("\"--tools\", \"\""));
     assert!(new_invocation.contains("\"--exclude-tools\", \"bash\""));
 
-    // Read-only ALWAYS forks even when given `pi:direct:<path>`, preserving `--no-approve`.
-    let ro_harness = pi_rpc::PiHarness::with_test_paths(
-        mock_pi_path,
-        HeadlessPermissions::ReadOnly,
-        state_dir.clone(),
-        Some(session_dir.clone()),
-        None,
-    )
-    .with_caller_flags(parsed_flags);
-    let ro_composite: Arc<dyn AgentHost> =
-        Arc::new(composite::CompositeHost::headless_only(vec![Box::new(
-            ro_harness,
-        )]));
-    let ro_direct = format!("pi:direct:{}", parent_path.display());
-    let mut ro_link = AgentLink::connect(
-        ro_composite,
-        ReviewScope::direct(vec![tmp.path().join("repo")]),
-        tmp.path().join("repo"),
-        Some(ro_direct),
+    let direct_target = format!("pi:direct:{}", parent_path.display());
+    let direct_invocation = attach_and_last_invocation(
+        HeadlessPermissions::Auto,
+        direct_target.clone(),
+        "pi:parent-1",
     );
-    poll_link_until(&mut ro_link, |l, _| l.attached_id() == Some("pi:fork-1"));
-    drop(ro_link);
+    assert!(direct_invocation.contains("\"--session\""));
+    assert!(!direct_invocation.contains("\"--fork\""));
+    assert!(direct_invocation.contains("\"--no-approve\""));
+    assert!(direct_invocation.contains("\"--no-mcp\""));
+    assert!(direct_invocation.contains("\"--tools\", \"\""));
 
-    let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
-    let ro_invocation = ro_log.lines().last().unwrap();
+    // Read-only ALWAYS forks even when given `pi:direct:<path>`, preserving `--no-approve`.
+    let ro_invocation =
+        attach_and_last_invocation(HeadlessPermissions::ReadOnly, direct_target, "pi:fork-1");
     assert!(ro_invocation.contains("\"--fork\""));
     assert!(ro_invocation.contains("\"--no-approve\""));
     assert!(ro_invocation.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
