@@ -1988,9 +1988,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
     drop(link);
 
     let shim_path = state_dir.join("pi-readonly-tools.js");
-    let shim_js = std::fs::read_to_string(&shim_path).unwrap();
-    assert!(shim_js.contains("lumiere_reply"));
-    assert!(shim_js.contains("lumiere_thread_show"));
+    assert!(shim_path.is_file());
 
     let ro_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
     assert!(ro_log.contains("read,grep,find,ls,lumiere_reply,lumiere_thread_show"));
@@ -2028,7 +2026,7 @@ fn test_pi_rpc_host_readonly_injects_tool_shim_and_uses_tool_prompt() {
 #[cfg(unix)]
 #[test]
 fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
-    let (_tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
+    let (tmp, mock_pi, session_dir, state_dir, scope) = setup_mock_pi_env();
     let parent_path = session_dir.join("parent-1.jsonl");
     let direct_target = format!("pi:direct:{}", parent_path.display());
 
@@ -2073,6 +2071,44 @@ fn test_pi_rpc_host_direct_session_reuses_file_without_forking_or_ledger() {
     assert!(!log_text.contains("\"--fork\""));
     assert!(!session_dir.join("fork-1.jsonl").exists());
     assert!(!state_dir.join("headless-forks.json").exists());
+
+    // Direct tool flags validate strictly to Pi tool flags and forward on direct Auto launches.
+    let parsed_flags = pi_rpc::parse_direct_tool_flags(
+        r#"["--no-builtin-tools","--extension","/evil.js","--exclude-tools","bash"]"#,
+    );
+    assert_eq!(
+        parsed_flags,
+        vec!["--no-builtin-tools", "--exclude-tools", "bash"]
+    );
+    let restricted_harness = pi_rpc::PiHarness::with_test_paths(
+        write_mock_pi_script(tmp.path()),
+        HeadlessPermissions::Auto,
+        state_dir.clone(),
+        Some(session_dir.clone()),
+        None,
+    )
+    .with_direct_tool_flags(parsed_flags);
+    let restricted_composite: Arc<dyn AgentHost> = Arc::new(
+        composite::CompositeHost::headless_only(vec![Box::new(restricted_harness)]),
+    );
+    let restricted_target = format!("pi:direct:{}", parent_path.display());
+    let mut restricted_link = AgentLink::connect(
+        restricted_composite,
+        ReviewScope::direct(vec![tmp.path().join("repo")]),
+        tmp.path().join("repo"),
+        Some(restricted_target),
+    );
+    poll_link_until(&mut restricted_link, |l, _| {
+        l.attached_id() == Some("pi:parent-1")
+    });
+    drop(restricted_link);
+
+    let updated_log = std::fs::read_to_string(session_dir.join("invocations.jsonl")).unwrap();
+    let last_invocation = updated_log.lines().last().unwrap();
+    assert!(last_invocation.contains("\"--no-builtin-tools\""));
+    assert!(last_invocation.contains("\"--exclude-tools\""));
+    assert!(last_invocation.contains("\"bash\""));
+    assert!(!last_invocation.contains("\"--fork\""));
 }
 
 #[test]

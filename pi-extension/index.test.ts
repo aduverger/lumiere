@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import { appendFileSync, chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import registerExtension, { resolveInPlaceTarget, splitShellArgs, withAgentArgs } from "./index.ts";
 
@@ -192,8 +193,9 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		);
 
 		// Fake lumiere script: verify the active tree leaf was persisted before launch,
-		// append a review turn to the session file, emit an error to stderr, and exit 1.
+		// record any forwarded tool restriction flags, append a review turn, emit stderr, and exit 1.
 		const observedBeforeSpawnPath = join(dir, "observed-last-entry.json");
+		const observedToolFlagsPath = join(dir, "observed-tool-flags.txt");
 		const fakeLumiere = join(dir, "fake-lumiere.mjs");
 		writeFileSync(
 			fakeLumiere,
@@ -205,6 +207,7 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 				"const file = target.replace(/^pi:direct:/, '');",
 				'const lines = readFileSync(file, "utf8").trim().split("\\n");',
 				`writeFileSync(${JSON.stringify(observedBeforeSpawnPath)}, lines[lines.length - 1]);`,
+				`writeFileSync(${JSON.stringify(observedToolFlagsPath)}, process.env.LUMIERE_PI_DIRECT_TOOL_FLAGS ?? "");`,
 				'appendFileSync(file, JSON.stringify({ id: "e4", parentId: "e3", type: "message" }) + "\\n");',
 				'process.stderr.write("fatal review error\\n");',
 				"process.exit(1);",
@@ -462,6 +465,71 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 			),
 			undefined,
 		);
+
+		// 5. Explicit --tools allowlist on the outer Pi masks toolsRemoved in-memory during reload,
+		// yet the restore entry is still persisted so a later default resume recovers coding tools.
+		const allowlistBranch: Array<Record<string, unknown>> = [
+			{ type: "message", message: { role: "system", toolsRemoved: [{ name: "bash" }] } },
+		];
+		const allowlistCtx = {
+			mode: "tui",
+			cwd: dir,
+			isIdle: () => true,
+			ui: rawOldUi,
+			sessionManager: {
+				getSessionFile: () => sessionFile,
+				getEntries: () => entries,
+				getLeafId: () => leafId,
+			},
+			async switchSession(targetPath: string) {
+				assert.equal(targetPath, sessionFile);
+				const handlers: Array<(event: unknown, ctx: unknown) => void> = [];
+				registerExtension({
+					on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+						if (event === "session_start") handlers.push(handler);
+					},
+					registerTool() {},
+					registerMessageRenderer() {},
+					registerCommand() {},
+					// Already matches originalTools because outer Pi had explicit --tools allowlist.
+					getActiveTools: () => [...originalTools],
+					getAllTools: () => allInteractiveTools,
+					setActiveTools() {},
+					appendEntry(customType: string, data: unknown) {
+						allowlistBranch.push({ type: "custom", customType, data });
+					},
+				} as unknown as ExtensionAPI);
+				const freshCtx = {
+					mode: "tui",
+					sessionManager: { getSessionFile: () => sessionFile, getBranch: () => allowlistBranch },
+				} as unknown as ExtensionCommandContext;
+				for (const handler of handlers) {
+					handler({ type: "session_start", reason: "resume" }, freshCtx);
+				}
+				return { cancelled: false };
+			},
+		} as unknown as ExtensionCommandContext;
+
+		const savedOuterArgv = process.argv;
+		process.argv = ["node", "pi", "--no-builtin-tools", "--exclude-tools", "bash"];
+		try {
+			await commandHandler("", allowlistCtx);
+		} finally {
+			process.argv = savedOuterArgv;
+		}
+		assert.deepEqual(JSON.parse(readFileSync(observedToolFlagsPath, "utf8")), [
+			"--no-builtin-tools",
+			"--exclude-tools",
+			"bash",
+		]);
+		assert.deepEqual(
+			runResume(
+				["read", "grep", "find", "ls", "lumiere_reply", "lumiere_thread_show"],
+				allInteractiveTools,
+				allowlistBranch,
+			),
+			originalTools,
+		);
 	} finally {
 		if (savedLumiereBin === undefined) {
 			delete process.env.LUMIERE_BIN;
@@ -470,4 +538,80 @@ test("/lumiere direct in-place preserves active tree leaf, restores tools, and r
 		}
 		rmSync(dir, { recursive: true, force: true });
 	}
+});
+
+test("read-only Pi shim avoids duplicate lumiere_reply with installed extension and provides fallback standalone", async () => {
+	const testDir = dirname(fileURLToPath(import.meta.url));
+	const shimUrl = pathToFileURL(resolve(testDir, "..", "src", "review", "agent", "pi_readonly_shim.mjs")).href;
+	const { default: registerReadOnlyShim } = (await import(shimUrl)) as {
+		default: (pi: ExtensionAPI) => void;
+	};
+
+	const loadExtensions = (loaders: Array<{ id: string; load: (pi: ExtensionAPI) => void }>) => {
+		const perExtLoadTools = new Map<string, Set<string>>();
+		const allTools = new Map<string, { owner: string; definition: { name: string } }>();
+		const sessionStartHandlers: Array<(event: unknown, ctx: unknown) => void> = [];
+
+		for (const { id, load } of loaders) {
+			const loadTools = new Set<string>();
+			perExtLoadTools.set(id, loadTools);
+			let loading = true;
+			const pi = {
+				on(event: string, handler: (event: unknown, ctx: unknown) => void) {
+					if (event === "session_start") sessionStartHandlers.push(handler);
+				},
+				registerTool(tool: { name: string }) {
+					if (loading) {
+						loadTools.add(tool.name);
+					}
+					allTools.set(tool.name, { owner: id, definition: tool });
+				},
+				registerMessageRenderer() {},
+				registerCommand() {},
+				getAllTools: () => Array.from(allTools.keys(), (name) => ({ name })),
+				getActiveTools: () => Array.from(allTools.keys()),
+			} as unknown as ExtensionAPI;
+			load(pi);
+			loading = false;
+		}
+
+		// Mirror Pi's detectExtensionConflicts() across load-time tool registrations.
+		const owners = new Map<string, string>();
+		const conflicts: string[] = [];
+		for (const [extId, tools] of perExtLoadTools) {
+			for (const name of tools) {
+				const existing = owners.get(name);
+				if (existing && existing !== extId) {
+					conflicts.push(`${name}: ${existing} vs ${extId}`);
+				} else {
+					owners.set(name, extId);
+				}
+			}
+		}
+
+		const startCtx = {
+			mode: "rpc",
+			sessionManager: { getSessionFile: () => undefined, getBranch: () => [] },
+		};
+		for (const handler of sessionStartHandlers) {
+			handler({ type: "session_start", reason: "startup" }, startCtx);
+		}
+		return { conflicts, allTools };
+	};
+
+	// With @aduverger/pi-lumiere installed: zero load-time conflict, installed extension keeps
+	// lumiere_reply ownership, and shim provides lumiere_thread_show.
+	const withInstalled = loadExtensions([
+		{ id: "pi-lumiere", load: registerExtension },
+		{ id: "readonly-shim", load: registerReadOnlyShim },
+	]);
+	assert.deepEqual(withInstalled.conflicts, []);
+	assert.equal(withInstalled.allTools.get("lumiere_reply")?.owner, "pi-lumiere");
+	assert.equal(withInstalled.allTools.get("lumiere_thread_show")?.owner, "readonly-shim");
+
+	// Standalone (shim only): both lumiere_reply and lumiere_thread_show are registered.
+	const standalone = loadExtensions([{ id: "readonly-shim", load: registerReadOnlyShim }]);
+	assert.deepEqual(standalone.conflicts, []);
+	assert.equal(standalone.allTools.get("lumiere_reply")?.owner, "readonly-shim");
+	assert.equal(standalone.allTools.get("lumiere_thread_show")?.owner, "readonly-shim");
 });

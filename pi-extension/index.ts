@@ -29,6 +29,7 @@ import {
 const DEFAULT_REVIEW_ARGS: readonly string[] = ["diff", "--watch"];
 const DIRECT_BRANCH_ENTRY_TYPE = "lumiere-direct-branch";
 const TOOL_RESTORE_ENTRY_TYPE = "lumiere-tool-restore";
+const DIRECT_TOOL_FLAGS_ENV = "LUMIERE_PI_DIRECT_TOOL_FLAGS";
 const PENDING_TOOL_RESTORE_KEY = Symbol.for("@aduverger/pi-lumiere/pending-tool-restore");
 
 const ANSI_STYLE = /\x1b\[[0-9;]*m/g;
@@ -119,6 +120,52 @@ function applyToolModifiers(tools: readonly string[], modifiers: readonly string
 		}
 	}
 	return result;
+}
+
+function extractCliToolFlags(argv: readonly string[]): string[] {
+	const flags: string[] = [];
+	for (let i = 0; i < argv.length; i++) {
+		const arg = argv[i]!;
+		if (arg === "--") break;
+		if (arg === "--no-tools" || arg === "-nt") {
+			flags.push("--no-tools");
+		} else if (arg === "--no-builtin-tools" || arg === "-nbt") {
+			flags.push("--no-builtin-tools");
+		} else if ((arg === "--tools" || arg === "-t") && i + 1 < argv.length) {
+			const val = argv[++i]!.trim();
+			if (val) flags.push("--tools", val);
+		} else if (arg.startsWith("--tools=")) {
+			const val = arg.slice("--tools=".length).trim();
+			if (val) flags.push("--tools", val);
+		} else if (arg.startsWith("-t=")) {
+			const val = arg.slice("-t=".length).trim();
+			if (val) flags.push("--tools", val);
+		} else if ((arg === "--exclude-tools" || arg === "-xt") && i + 1 < argv.length) {
+			const val = argv[++i]!.trim();
+			if (val) flags.push("--exclude-tools", val);
+		} else if (arg.startsWith("--exclude-tools=")) {
+			const val = arg.slice("--exclude-tools=".length).trim();
+			if (val) flags.push("--exclude-tools", val);
+		} else if (arg.startsWith("-xt=")) {
+			const val = arg.slice("-xt=".length).trim();
+			if (val) flags.push("--exclude-tools", val);
+		}
+	}
+	return flags;
+}
+
+function branchRemovedAnyTool(ctx: ExtensionContext, expectedTools: readonly string[]): boolean {
+	const expected = new Set(expectedTools);
+	const branch = ctx.sessionManager.getBranch();
+	for (let i = branch.length - 1; i >= 0; i--) {
+		const entry = branch[i];
+		if (!entry) continue;
+		if (entry.type === "message" && entry.message.role === "system") {
+			const removed = (entry.message as { toolsRemoved?: Array<{ name?: string }> }).toolsRemoved;
+			return Array.isArray(removed) && removed.some((tool) => typeof tool?.name === "string" && expected.has(tool.name));
+		}
+	}
+	return false;
 }
 
 function findBranchToolRestore(ctx: ExtensionContext): string[] | undefined {
@@ -342,6 +389,7 @@ async function runInPlace(
 	lumiereBin: string,
 	reviewArgs: string[],
 	errorsPath: string,
+	directToolFlags: readonly string[],
 ): Promise<ReviewRun> {
 	const run = await ctx.ui.custom<ReviewRun>((tui, _theme, _keybindings, done) => {
 		tui.stop();
@@ -349,8 +397,14 @@ async function runInPlace(
 
 		// Keep stdout on the real TTY; only redirect stderr so crashes surface in pi.
 		const errorsFile = openSync(errorsPath, "w");
+		const env: NodeJS.ProcessEnv = { ...process.env };
+		delete env[DIRECT_TOOL_FLAGS_ENV];
+		if (directToolFlags.length > 0) {
+			env[DIRECT_TOOL_FLAGS_ENV] = JSON.stringify(directToolFlags);
+		}
 		const result = spawnSync(lumiereBin, reviewArgs, {
 			cwd: ctx.cwd,
+			env,
 			stdio: ["inherit", "inherit", errorsFile],
 		});
 		closeSync(errorsFile);
@@ -425,7 +479,8 @@ async function runReview(
 			}
 		}
 
-		const run = await runInPlace(ctx, lumiereBin, args, errorsPath);
+		const directToolFlags = isDirectLaunch ? extractCliToolFlags(process.argv.slice(2)) : [];
+		const run = await runInPlace(ctx, lumiereBin, args, errorsPath, directToolFlags);
 		const failureMessage = formatRunFailure(run, errorsPath);
 		let switched = false;
 
@@ -564,8 +619,11 @@ export default function (pi: ExtensionAPI) {
 		const pending = getPendingToolRestore();
 		if (pending && ctx.sessionManager.getSessionFile() === pending.sessionFile) {
 			setPendingToolRestore(undefined);
-			if (!sameToolSet(pi.getActiveTools(), pending.tools)) {
+			const activeChanged = !sameToolSet(pi.getActiveTools(), pending.tools);
+			if (activeChanged) {
 				pi.setActiveTools(pending.tools);
+			}
+			if (activeChanged || branchRemovedAnyTool(ctx, pending.tools)) {
 				pi.appendEntry(TOOL_RESTORE_ENTRY_TYPE, { tools: pending.tools });
 			}
 			return;
