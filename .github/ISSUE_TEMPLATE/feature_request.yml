@@ -47,7 +47,7 @@ body:
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives, prior art, or reference notes (optional)
+      label: Alternatives, prior art, or reference notes
       description: Other ways this could work, inspiration from other tools, or a link to a prototype/commit if you explored one.
     validations:
       required: false
