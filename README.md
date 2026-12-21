@@ -148,6 +148,7 @@ Use `A...-` on a feature branch so you keep seeing only your branch's changes ev
 | `--pr N`, `--detect-pr` | Review a GitHub PR, or auto-detect the current branch's PR |
 | `--wrap` | Soft-wrap long diff lines |
 | `--view hunks\|full` | Start in hunks-only (default) or full-file view |
+| `--layout auto\|split\|unified` | Diff layout: `auto` (default, switches at 160 diff-pane cols), `split`, or `unified` |
 | `--theme NAME`, `-t` | Override the color theme |
 | `--agent-host HOST` | Terminal or multiplexer host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `iterm2`, `none`) |
 | `--agent-target TARGET` | Target pane or terminal ID of the coding agent (alias: `--agent-block`) |

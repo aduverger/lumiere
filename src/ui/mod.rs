@@ -819,7 +819,9 @@ impl<'a> App<'a> {
         }
 
         let term_size = Rect::from((Position::ORIGIN, terminal.size()?));
-        self.sync_layout(term_size);
+        if self.sync_layout(term_size) {
+            self.sync_after_layout_change(term_size);
+        }
         self.state.update_search_matches();
         self.state.get_highlighters();
         let Some((old_hl, new_hl)) = self.state.session.highlighters_ref() else {

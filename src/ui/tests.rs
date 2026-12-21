@@ -3916,4 +3916,19 @@ fn test_layout_transitions_clamp_vertical_and_horizontal_scroll() {
     assert!(app.state.show_sidebar);
     assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
     assert_eq!(app.state.h_scroll, 0);
+
+    // 3. A layout flip first detected inside `App::draw` (e.g. terminal resized while in `$EDITOR`
+    //    without a queued `Event::Resize`) clamps both `scroll` and `h_scroll`.
+    app.state.focused_panel = state::FocusedPanel::DiffView;
+    app.state.show_sidebar = false;
+    app.state.diff_layout = DiffLayout::Auto;
+    let narrow = Rect::new(0, 0, 140, 24);
+    app.sync_after_layout_change(narrow);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::SHIFT), narrow);
+    assert!(app.state.scroll > 0);
+    let mut wide_term = Terminal::new(TestBackend::new(180, 24)).unwrap();
+    app.draw(&mut wide_term).unwrap();
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(app.state.scroll, 0);
 }
