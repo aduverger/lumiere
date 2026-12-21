@@ -176,6 +176,11 @@ impl App<'_> {
         }
     }
 
+    fn editor_captures_input(&self) -> bool {
+        self.annotation_editor.is_some()
+            && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
+    }
+
     pub fn handle_event(&mut self, event: Event, term_size: Rect) -> LoopAction {
         match event {
             Event::Resize(width, height) => {
@@ -191,9 +196,7 @@ impl App<'_> {
                 if self.state.session.search_state.is_active() {
                     self.handle_search_key(key, term_size);
                     LoopAction::Continue
-                } else if self.annotation_editor.is_some()
-                    && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
-                {
+                } else if self.editor_captures_input() {
                     self.handle_editor_key(key, term_size);
                     LoopAction::Continue
                 } else if self.active_modal.is_some() {
@@ -223,16 +226,16 @@ impl App<'_> {
 
     fn handle_paste(&mut self, text: &str, term_size: Rect) -> bool {
         if self.state.session.search_state.is_active() {
-            if !text.chars().any(|c| !c.is_control()) {
+            let mut pasted = String::new();
+            if !append_single_line_paste(&mut pasted, text) {
                 return false;
             }
-            self.state.session.search_state.edit_query(|query| {
-                append_single_line_paste(query, text);
-            });
+            self.state
+                .session
+                .search_state
+                .edit_query(|query| query.push_str(&pasted));
             true
-        } else if self.annotation_editor.is_some()
-            && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
-        {
+        } else if self.editor_captures_input() {
             let inserted = self
                 .annotation_editor
                 .as_mut()
