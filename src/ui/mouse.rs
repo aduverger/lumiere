@@ -22,12 +22,14 @@ impl App<'_> {
             term_size,
             self.state.session.is_stacked(),
             self.state.show_sidebar,
+            self.state.sidebar_width,
             effective_fullscreen,
         )
     }
 
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
         if self.active_modal.is_some() {
+            self.state.is_resizing_sidebar = false;
             self.handle_modal_mouse(mouse, term_size);
             return;
         }
@@ -39,9 +41,10 @@ impl App<'_> {
                 self.handle_left_click(mouse, term_size, &geometry);
             }
             MouseEventKind::Drag(MouseButton::Left) => {
-                self.handle_left_drag(mouse, &geometry);
+                self.handle_left_drag(mouse, term_size, &geometry);
             }
             MouseEventKind::Up(MouseButton::Left) => {
+                self.state.is_resizing_sidebar = false;
                 self.state.end_drag();
             }
             MouseEventKind::ScrollDown | MouseEventKind::ScrollUp => {
@@ -154,6 +157,20 @@ impl App<'_> {
             return;
         }
 
+        if rect_contains(geometry.footer, mouse.column, mouse.row) {
+            if let Some(action) = self.hit_map.footer_action_at(mouse.column, mouse.row) {
+                self.open_modal_action(action);
+            }
+            return;
+        }
+
+        if !self.state.session.file_diffs.is_empty()
+            && geometry.is_sidebar_border(mouse.column, mouse.row)
+        {
+            self.state.is_resizing_sidebar = true;
+            return;
+        }
+
         if geometry
             .header
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
@@ -183,7 +200,25 @@ impl App<'_> {
         }
     }
 
-    fn handle_left_drag(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
+    fn handle_left_drag(
+        &mut self,
+        mouse: MouseEvent,
+        term_size: Rect,
+        geometry: &DiffPaneGeometry,
+    ) {
+        if self.state.is_resizing_sidebar {
+            if !self.state.show_sidebar {
+                self.state.is_resizing_sidebar = false;
+                return;
+            }
+            self.state.sidebar_width = Some(DiffPaneGeometry::clamp_sidebar_width(
+                mouse.column,
+                term_size.width,
+            ));
+            clamp_sidebar_h_scroll(&mut self.state, term_size.width);
+            clamp_h_scroll(&mut self.state, term_size.width);
+            return;
+        }
         if !self.state.is_dragging || self.state.session.file_diffs.is_empty() {
             return;
         }

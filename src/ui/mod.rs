@@ -811,14 +811,13 @@ impl<'a> App<'a> {
         };
 
         let diff_reference = self.state.session.diff_reference();
-        let base_ref = diff_reference
+        let commit_ref = diff_reference
             .as_deref()
             .unwrap_or(&self.state.session.current_branch);
-        let workspace_commit_ref = self
+        let repo_name = self
             .workspace_session
             .as_ref()
-            .map(|session| format!("{} · {base_ref}", session.active_name()));
-        let commit_ref = workspace_commit_ref.as_deref().unwrap_or(base_ref);
+            .map(WorkspaceSession::active_name);
 
         let agent_label = self.agent.label();
         let review_status = ReviewStatus {
@@ -840,6 +839,7 @@ impl<'a> App<'a> {
                 frame,
                 &DiffRenderInput {
                     state: &self.state,
+                    repo_name,
                     commit_ref,
                     pr_info: self.state.session.pr_info(),
                     old_highlighter: old_hl,

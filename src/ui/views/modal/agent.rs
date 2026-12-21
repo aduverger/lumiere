@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{List, ListItem, Padding, Paragraph},
@@ -13,7 +13,7 @@ use crate::ui::text::{erase_word_backward, str_width, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
     render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
-    QueryInputStyle, TabBadge,
+    QueryInputStyle, TabBadge, TabBarHit,
 };
 
 const MODAL_MAX_WIDTH: u16 = 88;
@@ -68,6 +68,7 @@ pub struct AgentPickerState {
     attached_id: Option<String>,
     attached_parent_id: Option<String>,
     attached_is_session: bool,
+    tab_hits: TabBarHit,
 }
 
 impl AgentPickerState {
@@ -113,6 +114,7 @@ impl AgentPickerState {
             attached_id,
             attached_parent_id,
             attached_is_session,
+            tab_hits: TabBarHit::default(),
         };
         state.rebuild_filtered_rows(None);
         if attached_is_session {
@@ -257,6 +259,17 @@ impl AgentPickerState {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if let Some(&tab) = self
+                .tab_hits
+                .tab_at(mouse.column, mouse.row)
+                .and_then(|idx| AgentPickerTab::ALL.get(idx))
+            {
+                self.active_tab = tab;
+                return true;
+            }
+            return false;
+        }
         let delta = match mouse.kind {
             MouseEventKind::ScrollDown => 1isize,
             MouseEventKind::ScrollUp => -1isize,
@@ -401,13 +414,14 @@ impl AgentPickerState {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
         let t = theme::get();
         let block = rounded_block("Agents").padding(Padding::new(1, 1, 0, 1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
         if inner.height < 4 || inner.width == 0 {
+            self.tab_hits = TabBarHit::default();
             return;
         }
 
@@ -429,7 +443,8 @@ impl AgentPickerState {
                 accent: false,
             }
         });
-        let body_area = render_tab_header(frame, inner, &tabs, t);
+        let (body_area, tab_hits) = render_tab_header(frame, inner, &tabs, t);
+        self.tab_hits = tab_hits;
 
         match self.active_tab {
             AgentPickerTab::Live => self.render_live_tab(frame, body_area, t),

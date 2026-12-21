@@ -1,11 +1,16 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ratatui::{prelude::*, widgets::Paragraph};
 
 use crate::diff::PrInfo;
 use crate::search::SearchState;
+use crate::ui::coordinates::FooterHit;
+use crate::ui::keybindings::Action;
 use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme;
+
+type TaggedSpan<'a> = (Span<'a>, Option<Action>);
 
 pub struct ReviewStatus<'a> {
     pub agent: &'a str,
@@ -60,6 +65,7 @@ impl SelectionFooter {
 
 pub struct FooterData<'a> {
     pub filename: &'a str,
+    pub repo_name: Option<&'a str>,
     pub commit_ref: &'a str,
     pub pr_info: Option<&'a PrInfo>,
     pub watching: bool,
@@ -239,10 +245,13 @@ fn footer_right_spans<'a>(
     has_selection: bool,
     show_search_footer: bool,
     t: &theme::Theme,
-) -> Vec<Span<'a>> {
+) -> Vec<TaggedSpan<'a>> {
     let bg = t.ui.bg;
     if has_selection {
         selection_hint_spans(data.selection, t, bg)
+            .into_iter()
+            .map(|span| (span, None))
+            .collect()
     } else if show_search_footer {
         let match_count = data.search_state.match_count();
         let current_idx = data.search_state.current_match_index().map_or(0, |i| i + 1);
@@ -255,25 +264,99 @@ fn footer_right_spans<'a>(
             format!("[0/0] /{} ", data.search_state.query())
         };
         vec![
-            Span::styled(search_info, Style::default().fg(t.ui.accent).bg(bg)),
-            Span::styled(
-                " n/N navigate ",
-                Style::default().fg(t.ui.text_muted).bg(bg),
+            (
+                Span::styled(search_info, Style::default().fg(t.ui.accent).bg(bg)),
+                None,
+            ),
+            (
+                Span::styled(
+                    " n/N navigate ",
+                    Style::default().fg(t.ui.text_muted).bg(bg),
+                ),
+                None,
             ),
         ]
     } else if let Some(notice) = data.review.notice {
-        vec![Span::styled(
-            format!("{notice} "),
-            Style::default().fg(t.ui.accent).bg(bg),
+        vec![(
+            Span::styled(
+                format!("{notice} "),
+                Style::default().fg(t.ui.accent).bg(bg),
+            ),
+            None,
         )]
     } else {
         vec![
-            Span::styled(
-                footer_focus_label(data.focus),
-                Style::default().fg(t.ui.text_muted).bg(bg),
+            (
+                Span::styled(
+                    footer_focus_label(data.focus),
+                    Style::default().fg(t.ui.text_muted).bg(bg),
+                ),
+                None,
             ),
-            Span::styled(" ? help ", Style::default().fg(t.ui.text_muted).bg(bg)),
+            (
+                Span::styled(" ? help ", Style::default().fg(t.ui.text_muted).bg(bg)),
+                Some(Action::Help),
+            ),
         ]
+    }
+}
+
+fn push_dot_action<'a>(
+    suffix: &mut Vec<TaggedSpan<'a>>,
+    label: impl Into<Cow<'a, str>>,
+    fg: Color,
+    bg: Color,
+    action: Action,
+) {
+    let style = Style::default().fg(fg).bg(bg);
+    suffix.push((Span::styled(" · ", style), None));
+    suffix.push((Span::styled(label, style), Some(action)));
+}
+
+fn push_review_status_spans<'a>(
+    suffix: &mut Vec<TaggedSpan<'a>>,
+    review: &'a ReviewStatus<'a>,
+    t: &theme::Theme,
+) {
+    let bg = t.ui.bg;
+    push_dot_action(
+        suffix,
+        review.agent,
+        t.ui.text_muted,
+        bg,
+        Action::ChooseAgent,
+    );
+    if review.queued_comments > 0 {
+        push_dot_action(
+            suffix,
+            format!("{} queued", review.queued_comments),
+            t.ui.modified,
+            bg,
+            Action::ThreadsInbox,
+        );
+    }
+    if review.draft_comments > 0 {
+        let noun = if review.draft_comments == 1 {
+            "draft"
+        } else {
+            "drafts"
+        };
+        push_dot_action(
+            suffix,
+            format!("{} {noun}", review.draft_comments),
+            t.ui.text_secondary,
+            bg,
+            Action::ThreadsInbox,
+        );
+    }
+    if review.unread_threads > 0 {
+        push_dot_action(
+            suffix,
+            format!("{} unread", review.unread_threads),
+            t.ui.accent,
+            bg,
+            Action::ThreadsInbox,
+        );
     }
 }
 
@@ -281,8 +364,11 @@ fn footer_left_chrome<'a>(
     data: &'a FooterData<'a>,
     stats_spans: Vec<Span<'a>>,
     t: &theme::Theme,
-) -> (Vec<Span<'a>>, Vec<Span<'a>>) {
+) -> (Vec<TaggedSpan<'a>>, Vec<TaggedSpan<'a>>) {
     let bg = t.ui.bg;
+    let badge_style = Style::default()
+        .fg(t.ui.text_secondary)
+        .bg(t.ui.surface_raised);
     let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
         " ✓"
     } else {
@@ -305,87 +391,64 @@ fn footer_left_chrome<'a>(
         };
 
         let prefix = vec![
-            Span::styled(" ", Style::default().bg(bg)),
-            Span::styled(
-                base_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
+            (Span::styled(" ", Style::default().bg(bg)), None),
+            (Span::styled(base_label, badge_style), None),
+            (
+                Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
+                None,
             ),
-            Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
-            Span::styled(
-                head_label,
-                Style::default()
-                    .fg(t.ui.text_secondary)
-                    .bg(t.ui.surface_raised),
-            ),
-            Span::styled(" ", Style::default().bg(bg)),
+            (Span::styled(head_label, badge_style), None),
+            (Span::styled(" ", Style::default().bg(bg)), None),
         ];
-        let mut suffix = vec![Span::styled(
-            viewed_indicator,
-            Style::default().fg(t.ui.added).bg(bg),
+        let mut suffix = vec![(
+            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
+            None,
         )];
-        suffix.extend(stats_spans);
+        suffix.extend(stats_spans.into_iter().map(|span| (span, None)));
         return (prefix, suffix);
     }
 
     let watch_indicator = if data.watching { " watching" } else { "" };
-    let prefix = vec![
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            format!(" {} ", data.commit_ref),
-            Style::default()
-                .fg(t.ui.text_secondary)
-                .bg(t.ui.surface_raised),
-        ),
-        Span::styled(" ", Style::default().bg(bg)),
-    ];
-    let mut suffix = vec![Span::styled(
-        viewed_indicator,
-        Style::default().fg(t.ui.added).bg(bg),
+    let mut prefix = Vec::with_capacity(5);
+    prefix.push((Span::styled(" ", Style::default().bg(bg)), None));
+    if let Some(repo) = data.repo_name {
+        prefix.push((
+            Span::styled(format!(" {repo}"), badge_style),
+            Some(Action::SwitchRepo),
+        ));
+        prefix.push((Span::styled(" · ", badge_style), None));
+        prefix.push((
+            Span::styled(format!("{} ", data.commit_ref), badge_style),
+            Some(Action::Compare),
+        ));
+    } else {
+        prefix.push((
+            Span::styled(format!(" {} ", data.commit_ref), badge_style),
+            Some(Action::Compare),
+        ));
+    }
+    prefix.push((Span::styled(" ", Style::default().bg(bg)), None));
+
+    let mut suffix = vec![(
+        Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
+        None,
     )];
-    suffix.extend(stats_spans);
-    suffix.push(Span::styled(
-        watch_indicator,
-        Style::default().fg(t.ui.modified).bg(bg),
+    suffix.extend(stats_spans.into_iter().map(|span| (span, None)));
+    suffix.push((
+        Span::styled(watch_indicator, Style::default().fg(t.ui.modified).bg(bg)),
+        None,
     ));
-    suffix.push(Span::styled(
-        format!(" · {}", data.review.agent),
-        Style::default().fg(t.ui.text_muted).bg(bg),
-    ));
-    if data.review.queued_comments > 0 {
-        suffix.push(Span::styled(
-            format!(" · {} queued", data.review.queued_comments),
-            Style::default().fg(t.ui.modified).bg(bg),
-        ));
-    }
-    if data.review.draft_comments > 0 {
-        let noun = if data.review.draft_comments == 1 {
-            "draft"
-        } else {
-            "drafts"
-        };
-        suffix.push(Span::styled(
-            format!(" · {} {noun}", data.review.draft_comments),
-            Style::default().fg(t.ui.text_secondary).bg(bg),
-        ));
-    }
-    if data.review.unread_threads > 0 {
-        suffix.push(Span::styled(
-            format!(" · {} unread", data.review.unread_threads),
-            Style::default().fg(t.ui.accent).bg(bg),
-        ));
-    }
+    push_review_status_spans(&mut suffix, data.review, t);
     (prefix, suffix)
 }
 
-pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: &FooterData) {
+pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: &FooterData) -> Vec<FooterHit> {
     let t = theme::get();
     let bg = t.ui.bg;
 
     if data.search_state.is_active() {
         render_search_input_footer(frame, footer_area, data.search_state, t);
-        return;
+        return Vec::new();
     }
 
     let has_selection = data.selection.is_active();
@@ -411,16 +474,16 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: &FooterData) {
     let right_spans = footer_right_spans(data, has_selection, show_search_footer, t);
     let (left_prefix, left_suffix) = footer_left_chrome(data, stats_spans, t);
 
-    let right_line = Line::from(right_spans);
+    let right_width: usize = right_spans.iter().map(|(s, _)| s.width()).sum();
     let footer_width = footer_area.width as usize;
     let max_filename_len = if has_selection {
         let chrome_width: usize = left_prefix
             .iter()
             .chain(left_suffix.iter())
-            .map(Span::width)
+            .map(|(s, _)| s.width())
             .sum();
         footer_width
-            .saturating_sub(chrome_width + right_line.width() + 1)
+            .saturating_sub(chrome_width + right_width + 1)
             .min(45)
     } else if show_search_footer {
         (data.area_width as usize).saturating_sub(80).min(40)
@@ -430,23 +493,46 @@ pub fn render_footer(frame: &mut Frame, footer_area: Rect, data: &FooterData) {
     let truncated_filename = truncate_path(data.filename, max_filename_len);
 
     let mut left_spans = left_prefix;
-    left_spans.push(Span::styled(
-        truncated_filename,
-        Style::default().fg(t.ui.text_secondary).bg(bg),
+    left_spans.push((
+        Span::styled(
+            truncated_filename,
+            Style::default().fg(t.ui.text_secondary).bg(bg),
+        ),
+        None,
     ));
     left_spans.extend(left_suffix);
 
-    let left_line = Line::from(left_spans);
-    let padding = footer_width
-        .saturating_sub(left_line.width() + right_line.width())
-        .max(1);
+    let left_width: usize = left_spans.iter().map(|(s, _)| s.width()).sum();
+    let padding = footer_width.saturating_sub(left_width + right_width).max(1);
 
-    let mut final_spans: Vec<Span> = left_line.spans;
-    final_spans.push(Span::styled(" ".repeat(padding), Style::default().bg(bg)));
-    final_spans.extend(right_line.spans);
+    let mut hits = Vec::with_capacity(6);
+    let mut final_spans = Vec::with_capacity(left_spans.len() + 1 + right_spans.len());
+    let mut x = footer_area.x;
+    let right_edge = footer_area.right();
+    let all_spans = left_spans
+        .into_iter()
+        .chain(std::iter::once((
+            Span::styled(" ".repeat(padding), Style::default().bg(bg)),
+            None,
+        )))
+        .chain(right_spans);
+    for (span, action) in all_spans {
+        let w = span.width() as u16;
+        if let Some(action) = action {
+            if w > 0 && x < right_edge {
+                hits.push(FooterHit {
+                    area: Rect::new(x, footer_area.y, w.min(right_edge - x), 1),
+                    action,
+                });
+            }
+        }
+        x = x.saturating_add(w);
+        final_spans.push(span);
+    }
 
     let footer = Paragraph::new(Line::from(final_spans)).style(Style::default().bg(bg));
     frame.render_widget(footer, footer_area);
+    hits
 }
 
 #[cfg(test)]
@@ -484,13 +570,15 @@ mod tests {
             notice: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
+        let mut active_hits = Vec::new();
         terminal
             .draw(|frame| {
-                render_footer(
+                active_hits = render_footer(
                     frame,
                     frame.area(),
                     &FooterData {
                         filename: "src/lib.rs",
+                        repo_name: None,
                         commit_ref: "main",
                         pr_info: None,
                         watching: false,
@@ -510,6 +598,50 @@ mod tests {
                 );
             })
             .unwrap();
+        assert!(active_hits.is_empty());
+
+        let pr_info = PrInfo {
+            number: 42,
+            repo_owner: "org".to_string(),
+            repo_name: "repo".to_string(),
+            base_repo_owner: "org".to_string(),
+            head_repo_owner: Some("org".to_string()),
+            base_ref: "main".to_string(),
+            head_ref: "feat".to_string(),
+            node_id: "PR_1".to_string(),
+        };
+        let empty_search = SearchState::default();
+        let mut pr_terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let mut pr_hits = Vec::new();
+        pr_terminal
+            .draw(|frame| {
+                pr_hits = render_footer(
+                    frame,
+                    frame.area(),
+                    &FooterData {
+                        filename: "src/lib.rs",
+                        repo_name: None,
+                        commit_ref: "main",
+                        pr_info: Some(&pr_info),
+                        watching: false,
+                        current_file: 0,
+                        viewed_files: &viewed,
+                        line_stats_added: 1,
+                        line_stats_removed: 0,
+                        focus: FooterFocus::Hunks {
+                            focused: None,
+                            total: 1,
+                        },
+                        search_state: &empty_search,
+                        selection: SelectionFooter::None,
+                        area_width: 100,
+                        review: &review,
+                    },
+                );
+            })
+            .unwrap();
+        let pr_actions: Vec<Action> = pr_hits.iter().map(|h| h.action).collect();
+        assert_eq!(pr_actions, vec![Action::Help]);
     }
 
     #[test]
@@ -544,6 +676,7 @@ mod tests {
                         frame.area(),
                         &FooterData {
                             filename,
+                            repo_name: None,
                             commit_ref,
                             pr_info: None,
                             watching: false,

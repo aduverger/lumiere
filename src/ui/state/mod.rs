@@ -50,6 +50,7 @@ pub struct AppState {
     pub collapsed_dirs: HashSet<String>,
     pub unviewed_only: bool,
     pub show_sidebar: bool,
+    pub sidebar_width: Option<u16>,
     pub current_file: usize,
     pub sidebar_selected: usize,
     pub sidebar_scroll: usize,
@@ -63,6 +64,7 @@ pub struct AppState {
     pub selection: Selection,
     pub line_select: Option<LineSelectMode>,
     pub is_dragging: bool,
+    pub is_resizing_sidebar: bool,
     pub pending_key: Option<KeyChord>,
 }
 
@@ -142,6 +144,7 @@ impl AppState {
             collapsed_dirs,
             unviewed_only: false,
             show_sidebar,
+            sidebar_width: None,
             current_file,
             sidebar_selected,
             sidebar_scroll: 0,
@@ -155,6 +158,7 @@ impl AppState {
             selection: Selection::default(),
             line_select: None,
             is_dragging: false,
+            is_resizing_sidebar: false,
             pending_key: None,
         };
         if current_file < state.session.file_diffs.len()
@@ -387,6 +391,7 @@ impl AppState {
         self.h_scroll = 0;
         self.diff_fullscreen = DiffFullscreen::None;
         self.diff_focus = None;
+        self.is_resizing_sidebar = false;
         self.clear_selection();
 
         if first_file < self.session.file_diffs.len() {

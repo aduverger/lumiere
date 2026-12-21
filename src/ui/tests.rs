@@ -2819,7 +2819,7 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
 
     let screen = Rect::new(0, 0, 70, 24);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
-    let geom = DiffPaneGeometry::calculate(screen, false, false, DiffFullscreen::None);
+    let geom = DiffPaneGeometry::calculate(screen, false, false, None, DiffFullscreen::None);
     let new_inner = geom.panel_inner_rect(DiffSide::New).unwrap();
     let new_code_x = new_inner.x + geom.panel_prefix_width(DiffSide::New) + 2;
 
@@ -3450,4 +3450,173 @@ fn test_markdown_diff_renders_styles_modifiers_and_fenced_code() {
 
     let rust_fn_cell = find_word_cell("fn ").expect("fenced Rust keyword rendered");
     assert_eq!(rust_fn_cell.fg, t.syntax.keyword);
+}
+
+#[test]
+fn test_footer_clicks_open_repo_compare_agent_threads_and_help_modals() {
+    let root = TempDir::new().unwrap();
+    let workspace = init_two_repo_workspace(root.path());
+    let mut app = open_workspace_app(&workspace);
+    app.state.add_thread(
+        "api.txt".to_string(),
+        AnnotationTarget::File,
+        "review note".to_string(),
+    );
+
+    let screen = Rect::new(0, 0, 140, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    app.draw(&mut terminal).unwrap();
+
+    let footer_y = screen.height - 1;
+    let footer_row: String = (0..screen.width)
+        .map(|x| terminal.backend().buffer()[(x, footer_y)].symbol())
+        .collect();
+    let col_of = |needle: &str| -> u16 {
+        let byte = footer_row
+            .find(needle)
+            .unwrap_or_else(|| panic!("expected {needle:?} in footer: {footer_row:?}"));
+        footer_row[..byte].chars().count() as u16
+    };
+
+    let click_footer = |app: &mut App<'_>, column: u16| {
+        app.handle_event(
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column,
+                row: footer_y,
+                modifiers: KeyModifiers::NONE,
+            }),
+            screen,
+        );
+    };
+
+    // Clicking the separator between repo and ref is a no-op.
+    click_footer(&mut app, col_of(" · ") + 1);
+    assert!(app.active_modal.is_none());
+
+    // Repo name -> Repositories picker (`R`).
+    click_footer(&mut app, col_of("api"));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Repository,
+                ..
+            }
+        })
+    ));
+    app.active_modal = None;
+
+    // Source / compare ref -> Compare modal (`C`).
+    let branch = app.state.session.current_branch.clone();
+    click_footer(&mut app, col_of(&branch));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Compare(_)
+        })
+    ));
+    app.active_modal = None;
+
+    // Agent label -> Agent picker (`A`).
+    let agent_label = app.agent.label();
+    click_footer(&mut app, col_of(&agent_label));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::AgentPicker(_)
+        })
+    ));
+    app.active_modal = None;
+
+    // Thread counter (`1 queued`) -> Threads inbox (`I`).
+    click_footer(&mut app, col_of("1 queued"));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Annotations(_)
+        })
+    ));
+    app.active_modal = None;
+
+    // `? help` -> Keybindings modal (`?`).
+    click_footer(&mut app, col_of("? help"));
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::KeyBindings { .. }
+        })
+    ));
+}
+
+#[test]
+fn test_sidebar_drag_resize_clamps_bounds_and_updates_layout() {
+    use crate::diff::DiffFullscreen;
+    use crate::ui::views::DiffPaneGeometry;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::write(p.join("a.rs"), "fn a() {}\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("a.rs"), "fn b() {}\n").unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let mut app = open_session(&backend);
+    let screen = Rect::new(0, 0, 120, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    app.draw(&mut terminal).unwrap();
+
+    let initial_border = DiffPaneGeometry::sidebar_width_for(screen.width, true, None);
+    let send_mouse = |app: &mut App<'_>, kind, column, row| {
+        app.handle_event(
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            screen,
+        );
+    };
+
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        initial_border,
+        5,
+    );
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 45, 5);
+    assert_eq!(app.state.sidebar_width, Some(45));
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(terminal.backend().buffer()[(45, 0)].symbol(), "┬");
+
+    // Clamps to minimum (12) and maximum (term_width / 2 = 60).
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 2, 5);
+    assert_eq!(
+        app.state.sidebar_width,
+        Some(DiffPaneGeometry::MIN_SIDEBAR_WIDTH)
+    );
+
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 110, 5);
+    assert_eq!(app.state.sidebar_width, Some(60));
+
+    send_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 5);
+
+    // Dragging after mouse up does not resize the sidebar.
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 25, 5);
+    assert_eq!(app.state.sidebar_width, Some(60));
+
+    // Narrowing the terminal clamps the rendered sidebar width cleanly.
+    let narrow_geom = DiffPaneGeometry::calculate(
+        Rect::new(0, 0, 30, 12),
+        false,
+        true,
+        app.state.sidebar_width,
+        DiffFullscreen::None,
+    );
+    assert_eq!(narrow_geom.sidebar.unwrap().width, 15);
 }

@@ -8,7 +8,7 @@ pub mod threads_list;
 
 use std::borrow::Cow;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{
@@ -81,6 +81,7 @@ pub enum ModalContent {
         sections: Vec<KeyBindSection>,
         active_tab: usize,
         scroll: u16,
+        tab_hits: TabBarHit,
     },
     FilePicker {
         title: String,
@@ -200,12 +201,29 @@ pub(super) struct TabBadge<'a> {
     pub accent: bool,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TabBarHit {
+    y: u16,
+    ranges: Vec<(u16, u16)>,
+}
+
+impl TabBarHit {
+    pub(super) fn tab_at(&self, column: u16, row: u16) -> Option<usize> {
+        if row != self.y {
+            return None;
+        }
+        self.ranges
+            .iter()
+            .position(|&(start, end)| column >= start && column < end)
+    }
+}
+
 pub(super) fn render_tab_header(
     frame: &mut Frame,
     inner: Rect,
     tabs: &[TabBadge<'_>],
     t: &Theme,
-) -> Rect {
+) -> (Rect, TabBarHit) {
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -217,9 +235,13 @@ pub(super) fn render_tab_header(
         .split(inner);
 
     let mut tab_spans: Vec<Span<'static>> = Vec::with_capacity(tabs.len() * 2);
+    let mut ranges = Vec::with_capacity(tabs.len());
+    let mut x = chunks[0].x;
+    let right_edge = chunks[0].right();
     for (idx, tab) in tabs.iter().enumerate() {
         if idx > 0 {
             tab_spans.push(Span::raw(" "));
+            x = x.saturating_add(1);
         }
         let style = if tab.active {
             Style::default()
@@ -231,7 +253,12 @@ pub(super) fn render_tab_header(
         } else {
             Style::default().fg(t.ui.text_muted)
         };
-        tab_spans.push(Span::styled(format!(" {} ", tab.label), style));
+        let span = Span::styled(format!(" {} ", tab.label), style);
+        let w = span.width() as u16;
+        let end = x.saturating_add(w).min(right_edge);
+        ranges.push((x.min(right_edge), end));
+        x = x.saturating_add(w);
+        tab_spans.push(span);
     }
     frame.render_widget(Paragraph::new(Line::from(tab_spans)), chunks[0]);
 
@@ -241,7 +268,13 @@ pub(super) fn render_tab_header(
     ));
     frame.render_widget(rule, chunks[1]);
 
-    chunks[3]
+    (
+        chunks[3],
+        TabBarHit {
+            y: chunks[0].y,
+            ranges,
+        },
+    )
 }
 
 pub(super) fn render_vertical_scrollbar(
@@ -371,6 +404,7 @@ impl Modal {
                 sections,
                 active_tab,
                 scroll: 0,
+                tab_hits: TabBarHit::default(),
             },
         }
     }
@@ -587,8 +621,10 @@ impl Modal {
                 sections,
                 active_tab,
                 scroll,
+                tab_hits,
             } => {
-                render_keybindings(frame, modal_area, title, sections, *active_tab, *scroll);
+                *tab_hits =
+                    render_keybindings(frame, modal_area, title, sections, *active_tab, *scroll);
             }
             ModalContent::FilePicker {
                 title,
@@ -634,26 +670,16 @@ impl Modal {
                 sections,
                 active_tab,
                 scroll,
+                tab_hits,
                 ..
-            } => {
-                let active_height = sections
-                    .get(*active_tab)
-                    .map_or(0, |section| section.bindings.len() as u16);
-                let visible_height =
-                    calculate_keybindings_visible_height(terminal_height, sections);
-                let max_scroll = active_height.saturating_sub(visible_height);
-                match mouse.kind {
-                    MouseEventKind::ScrollDown => {
-                        *scroll = (*scroll + 3).min(max_scroll);
-                        true
-                    }
-                    MouseEventKind::ScrollUp => {
-                        *scroll = scroll.saturating_sub(3);
-                        true
-                    }
-                    _ => false,
-                }
-            }
+            } => handle_keybindings_mouse(
+                mouse,
+                terminal_height,
+                sections,
+                active_tab,
+                scroll,
+                tab_hits,
+            ),
             ModalContent::Annotations(list) => list.handle_mouse(mouse),
             ModalContent::ThreadView(view) => view.handle_mouse(mouse),
             ModalContent::Compare(state) => state.handle_mouse(mouse),
@@ -741,6 +767,42 @@ fn handle_select_input(
             index: *selected,
         }),
         _ => None,
+    }
+}
+
+fn handle_keybindings_mouse(
+    mouse: MouseEvent,
+    terminal_height: u16,
+    sections: &[KeyBindSection],
+    active_tab: &mut usize,
+    scroll: &mut u16,
+    tab_hits: &TabBarHit,
+) -> bool {
+    let active_height = sections
+        .get(*active_tab)
+        .map_or(0, |section| section.bindings.len() as u16);
+    let visible_height = calculate_keybindings_visible_height(terminal_height, sections);
+    let max_scroll = active_height.saturating_sub(visible_height);
+    match mouse.kind {
+        MouseEventKind::Down(MouseButton::Left) => {
+            let Some(idx) = tab_hits.tab_at(mouse.column, mouse.row) else {
+                return false;
+            };
+            if idx < sections.len() && idx != *active_tab {
+                *active_tab = idx;
+                *scroll = 0;
+            }
+            true
+        }
+        MouseEventKind::ScrollDown => {
+            *scroll = (*scroll + 3).min(max_scroll);
+            true
+        }
+        MouseEventKind::ScrollUp => {
+            *scroll = scroll.saturating_sub(3);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -955,14 +1017,14 @@ fn render_keybindings(
     sections: &[KeyBindSection],
     active_tab: usize,
     scroll: u16,
-) {
+) -> TabBarHit {
     let t = theme::get();
     let block = rounded_block(title).padding(Padding::new(1, 1, 0, 1));
     let inner = block.inner(area);
     frame.render_widget(block, area);
 
     if inner.height < 4 || inner.width == 0 {
-        return;
+        return TabBarHit::default();
     }
 
     let tabs: Vec<TabBadge<'_>> = sections
@@ -974,7 +1036,7 @@ fn render_keybindings(
             accent: false,
         })
         .collect();
-    let body_area = render_tab_header(frame, inner, &tabs, t);
+    let (body_area, tab_hits) = render_tab_header(frame, inner, &tabs, t);
 
     let key_width = keybindings_key_width(sections);
     let lines: Vec<Line> = sections
@@ -1015,6 +1077,7 @@ fn render_keybindings(
         scroll as usize,
         t,
     );
+    tab_hits
 }
 
 fn render_file_picker(

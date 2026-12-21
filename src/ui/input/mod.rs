@@ -57,6 +57,7 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
         Rect::new(0, 0, term_width, 10),
         state.session.is_stacked(),
         state.show_sidebar,
+        state.sidebar_width,
         effective_fullscreen,
     );
 
@@ -93,7 +94,8 @@ fn max_sidebar_h_scroll(state: &AppState, term_width: u16) -> u16 {
     if !state.show_sidebar {
         return 0;
     }
-    let sidebar_width = DiffPaneGeometry::sidebar_width_for(term_width, true) as usize;
+    let sidebar_width =
+        DiffPaneGeometry::sidebar_width_for(term_width, true, state.sidebar_width) as usize;
     let inner_width = sidebar_width.saturating_sub(1);
     let max_label = state
         .sidebar_visible
@@ -576,12 +578,39 @@ impl App<'_> {
                     self.scroll_to_search_row(line, term_size);
                 }
             }
+            _ => return false,
+        }
+        true
+    }
+
+    pub(in crate::ui) fn open_modal_action(&mut self, action: Action) -> bool {
+        match action {
             Action::Help => {
                 self.active_modal = Some(Modal::keybindings(
                     "Keybindings",
                     self.keymap.help_sections(),
                     help_initial_tab(self.state.focused_panel),
                 ));
+            }
+            Action::ThreadsInbox => {
+                if !self.state.session.threads.is_empty() {
+                    self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
+                }
+            }
+            Action::Compare => self.open_compare_modal(),
+            Action::SwitchRepo => {
+                if let Some(session) = &self.workspace_session {
+                    self.active_modal = Some(Modal::select(
+                        PickerKind::Repository,
+                        "Repositories",
+                        session.picker_items(&self.state.session),
+                        session.active(),
+                    ));
+                }
+            }
+            Action::ChooseAgent => {
+                self.active_modal = Some(agent_picker(&self.agent));
+                self.agent.request_candidates();
             }
             _ => return false,
         }
@@ -636,6 +665,9 @@ impl App<'_> {
         key: KeyEvent,
         term_size: Rect,
     ) -> LoopAction {
+        if self.open_modal_action(action) {
+            return LoopAction::Continue;
+        }
         match action {
             Action::Clear => {
                 self.clear_active_transient_state();
@@ -661,25 +693,7 @@ impl App<'_> {
                 Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
                 None => self.set_notice("no thread here"),
             },
-            Action::ThreadsInbox if !self.state.session.threads.is_empty() => {
-                self.active_modal = Some(Modal::annotations(ThreadsTab::Open, None));
-            }
             Action::Refresh => self.state.session.needs_reload = true,
-            Action::Compare => self.open_compare_modal(),
-            Action::SwitchRepo => {
-                if let Some(session) = &self.workspace_session {
-                    self.active_modal = Some(Modal::select(
-                        PickerKind::Repository,
-                        "Repositories",
-                        session.picker_items(&self.state.session),
-                        session.active(),
-                    ));
-                }
-            }
-            Action::ChooseAgent => {
-                self.active_modal = Some(agent_picker(&self.agent));
-                self.agent.request_candidates();
-            }
             Action::SendComments => self.handle_send_key(),
             Action::Copy => self.handle_copy_key(),
             Action::EditFile if !self.state.session.file_diffs.is_empty() => {
