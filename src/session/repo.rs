@@ -9,8 +9,8 @@ use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
     count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
     load_lazy_file_diffs_with_warning, load_lazy_stacked_entry_diffs, load_selected_file_contents,
-    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffSettings, DiffSide, DiffSource,
-    FileDiff, LineStats, PrInfo,
+    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
+    DiffSource, FileDiff, LineStats, PrInfo,
 };
 use crate::review::{
     resolve_review_target, AnnotationTarget, ReviewStore, StoreStamp, Thread, ViewedScope,
@@ -397,14 +397,10 @@ impl RepoSession {
         self.cached_diff.as_ref().map_or(&[], |c| c.rows.as_slice())
     }
 
-    pub fn rows_for(&self, unified: bool) -> &[DiffLine] {
-        self.cached_diff.as_ref().map_or(&[], |c| {
-            if unified {
-                c.unified().rows.as_slice()
-            } else {
-                c.rows.as_slice()
-            }
-        })
+    pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
+        self.cached_diff
+            .as_ref()
+            .map_or(DiffRows::EMPTY, |c| c.rows_for(unified))
     }
 
     pub fn hunks_ref(&self) -> &[usize] {
@@ -436,13 +432,10 @@ impl RepoSession {
     }
 
     pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen, unified: bool) {
-        let rows = self.cached_diff.as_ref().map_or(&[][..], |c| {
-            if unified {
-                c.unified().rows.as_slice()
-            } else {
-                c.rows.as_slice()
-            }
-        });
+        let rows = self
+            .cached_diff
+            .as_ref()
+            .map_or(DiffRows::EMPTY, |c| c.rows_for(unified));
         self.search_state.sync(rows, fullscreen, unified);
     }
 

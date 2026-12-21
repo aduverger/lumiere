@@ -2,7 +2,7 @@ use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line, FileHighlighter};
-use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffSide, InlineSegment};
+use crate::diff::{expand_tabs, ChangeType, DiffRows, DiffSide, InlineSegment};
 use crate::search::LineSearchMatches;
 use crate::ui::coordinates::{Selection, SelectionMode, VisualColumnSpan};
 use crate::ui::text::expand_tabs_in_spans;
@@ -86,7 +86,7 @@ pub fn hidden_lines_label(hidden_lines: usize) -> String {
     format!("⋯ {hidden_lines} unchanged lines")
 }
 
-pub fn top_line_position(rows: &[DiffLine], scroll: usize, side: DiffSide) -> usize {
+pub fn top_line_position(rows: DiffRows<'_>, scroll: usize, side: DiffSide) -> usize {
     rows.iter()
         .skip(scroll)
         .find_map(|row| row.line_number(side))

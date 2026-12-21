@@ -5,7 +5,8 @@ use sha2::{Digest, Sha256};
 use similar::{ChangeTag, TextDiff};
 
 use super::{
-    expand_tabs, ChangeType, DiffFullscreen, DiffLine, DiffSide, InlineSegment, LineStats,
+    expand_tabs, ChangeType, DiffFullscreen, DiffLine, DiffRows, DiffSide, InlineSegment,
+    LineStats, UnifiedRowEntry, UnifiedRowKind,
 };
 
 fn has_meaningful_content(s: &str) -> bool {
@@ -383,7 +384,7 @@ fn push_hidden_run(result: &mut Vec<DiffLine>, hidden_run: &mut Vec<DiffLine>) {
 }
 
 pub fn hunk_lines_on(
-    rows: &[DiffLine],
+    rows: DiffRows<'_>,
     hunk_start: usize,
     side: DiffSide,
 ) -> Option<(usize, usize)> {
@@ -399,7 +400,7 @@ pub fn hunk_lines_on(
 /// Side and line range a hunk comment attaches to: the visible reading side
 /// (`Old` in `OldOnly`, otherwise `New`), falling back to the opposite side when empty.
 pub fn hunk_comment_lines(
-    rows: &[DiffLine],
+    rows: DiffRows<'_>,
     hunk_start: usize,
     fullscreen: DiffFullscreen,
 ) -> Option<(DiffSide, usize, usize)> {
@@ -429,16 +430,16 @@ pub fn find_hunk_starts(lines: &[DiffLine]) -> Vec<usize> {
     hunks
 }
 
-/// Projects canonical side-by-side rows into grouped unified diff rows (`-` lines then `+` lines
-/// per hunk), preserving word-diff emphasis segments and 1:1 hunk indexing.
-pub fn project_unified_rows(rows: &[DiffLine]) -> (Vec<DiffLine>, Vec<usize>) {
+/// Projects canonical side-by-side rows into compact zero-copy unified row entries
+/// (`-` lines then `+` lines per hunk), preserving word-diff emphasis and 1:1 hunk indexing.
+pub fn project_unified_rows(rows: &[DiffLine]) -> (Vec<UnifiedRowEntry>, Vec<usize>) {
     let mut unified = Vec::with_capacity(rows.len());
     let mut hunks = Vec::new();
     let mut i = 0;
 
     while i < rows.len() {
         if matches!(rows[i].change_type, ChangeType::Equal) {
-            unified.push(rows[i].clone());
+            unified.push(UnifiedRowEntry::new(i, UnifiedRowKind::Equal));
             i += 1;
             continue;
         }
@@ -449,28 +450,20 @@ pub fn project_unified_rows(rows: &[DiffLine]) -> (Vec<DiffLine>, Vec<usize>) {
         }
 
         hunks.push(unified.len());
-        for row in &rows[hunk_start..i] {
-            if let Some(old_line) = row.old_line.clone() {
-                unified.push(DiffLine {
-                    old_line: Some(old_line),
-                    new_line: None,
-                    change_type: ChangeType::Delete,
-                    old_segments: row.old_segments.clone(),
-                    new_segments: None,
-                    hidden_lines: 0,
-                });
+        for (offset, row) in rows[hunk_start..i].iter().enumerate() {
+            if row.old_line.is_some() {
+                unified.push(UnifiedRowEntry::new(
+                    hunk_start + offset,
+                    UnifiedRowKind::Delete,
+                ));
             }
         }
-        for row in &rows[hunk_start..i] {
-            if let Some(new_line) = row.new_line.clone() {
-                unified.push(DiffLine {
-                    old_line: None,
-                    new_line: Some(new_line),
-                    change_type: ChangeType::Insert,
-                    old_segments: None,
-                    new_segments: row.new_segments.clone(),
-                    hidden_lines: 0,
-                });
+        for (offset, row) in rows[hunk_start..i].iter().enumerate() {
+            if row.new_line.is_some() {
+                unified.push(UnifiedRowEntry::new(
+                    hunk_start + offset,
+                    UnifiedRowKind::Insert,
+                ));
             }
         }
     }
@@ -829,7 +822,11 @@ mod tests {
         let new = "keep 1\nlet a = 10;\nlet b = 20;\nlet c = 30;\nkeep 2\nkeep 3\n";
         let split = compute_side_by_side(old, new, 4);
         let split_hunks = find_hunk_starts(&split);
-        let (unified, unified_hunks) = project_unified_rows(&split);
+        let (entries, unified_hunks) = project_unified_rows(&split);
+        let unified = DiffRows::Unified {
+            split: &split,
+            entries: &entries,
+        };
 
         assert_eq!(unified_hunks.len(), split_hunks.len());
         assert_eq!(unified_hunks, vec![1, 7]);
@@ -859,17 +856,17 @@ mod tests {
             ]
         );
 
-        assert!(unified[1].old_segments.is_some());
-        assert!(unified[3].new_segments.is_some());
-        assert!(unified[5].new_segments.is_none());
+        assert!(unified.get(1).unwrap().old_segments.is_some());
+        assert!(unified.get(3).unwrap().new_segments.is_some());
+        assert!(unified.get(5).unwrap().new_segments.is_none());
 
         assert_eq!(
-            hunk_lines_on(&unified, unified_hunks[0], DiffSide::Old),
-            hunk_lines_on(&split, split_hunks[0], DiffSide::Old)
+            hunk_lines_on(unified, unified_hunks[0], DiffSide::Old),
+            hunk_lines_on(DiffRows::Split(&split), split_hunks[0], DiffSide::Old)
         );
         assert_eq!(
-            hunk_lines_on(&unified, unified_hunks[0], DiffSide::New),
-            hunk_lines_on(&split, split_hunks[0], DiffSide::New)
+            hunk_lines_on(unified, unified_hunks[0], DiffSide::New),
+            hunk_lines_on(DiffRows::Split(&split), split_hunks[0], DiffSide::New)
         );
     }
 }

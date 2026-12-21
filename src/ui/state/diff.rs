@@ -1,6 +1,6 @@
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_lines_on, ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffLine, DiffSide,
+    hunk_lines_on, ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRowRef, DiffRows, DiffSide,
 };
 use crate::review::{AnnotationTarget, Thread};
 use crate::session::{find_thread_anchor_row, thread_row_span};
@@ -28,7 +28,7 @@ pub enum HunkThreads<'a> {
 }
 
 fn thread_overlaps_hunk(
-    rows: &[DiffLine],
+    rows: DiffRows<'_>,
     hunk_start: usize,
     filename: &str,
     thread: &Thread,
@@ -47,7 +47,7 @@ fn thread_overlaps_hunk(
     })
 }
 
-fn row_anchor_line(row: &DiffLine) -> Option<(DiffSide, usize)> {
+fn row_anchor_line(row: DiffRowRef<'_>) -> Option<(DiffSide, usize)> {
     row.line_number(DiffSide::New)
         .map(|line| (DiffSide::New, line))
         .or_else(|| {
@@ -56,7 +56,7 @@ fn row_anchor_line(row: &DiffLine) -> Option<(DiffSide, usize)> {
         })
 }
 
-fn find_scroll_for_anchor(rows: &[DiffLine], anchor: (usize, (DiffSide, usize))) -> usize {
+fn find_scroll_for_anchor(rows: DiffRows<'_>, anchor: (usize, (DiffSide, usize))) -> usize {
     let (rows_below_top, (side, line)) = anchor;
     rows.iter()
         .position(|row| row.line_number(side).is_some_and(|shown| shown >= line))
@@ -84,7 +84,7 @@ impl AppState {
             && self.effective_fullscreen() == DiffFullscreen::None
     }
 
-    pub fn active_rows(&self) -> &[DiffLine] {
+    pub fn active_rows(&self) -> DiffRows<'_> {
         self.session.rows_for(self.is_unified_view())
     }
 

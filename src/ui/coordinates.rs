@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 
-use crate::diff::{DiffLine, DiffSide};
+use crate::diff::{DiffRows, DiffSide};
 use crate::ui::keybindings::Action;
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
@@ -245,7 +245,7 @@ fn slice_by_char_columns(text: &str, start_col: usize, end_col: usize) -> &str {
     &text[start_byte..end_byte.max(start_byte)]
 }
 
-pub fn extract_selected_text(selection: &Selection, side_by_side: &[DiffLine]) -> Option<String> {
+pub fn extract_selected_text(selection: &Selection, rows: DiffRows<'_>) -> Option<String> {
     if !selection.is_active() {
         return None;
     }
@@ -253,15 +253,10 @@ pub fn extract_selected_text(selection: &Selection, side_by_side: &[DiffLine]) -
     let (start, end) = selection.normalized_range();
     let mut result = String::new();
 
-    for (line_idx, diff_line) in side_by_side
-        .iter()
-        .enumerate()
-        .take(end.line + 1)
-        .skip(start.line)
-    {
+    for (line_idx, diff_line) in rows.iter().enumerate().take(end.line + 1).skip(start.line) {
         let line_content = match selection.side {
-            Some(DiffSide::Old) => diff_line.old_line.as_ref().map(|(_, text)| text.as_str()),
-            Some(DiffSide::New) => diff_line.new_line.as_ref().map(|(_, text)| text.as_str()),
+            Some(DiffSide::Old) => diff_line.old_line.map(|(_, text)| text.as_str()),
+            Some(DiffSide::New) => diff_line.new_line.map(|(_, text)| text.as_str()),
             None => None,
         };
 
@@ -314,7 +309,7 @@ mod tests {
             mode: SelectionMode::Character,
         };
         assert_eq!(
-            extract_selected_text(&single_line, &rows).as_deref(),
+            extract_selected_text(&single_line, DiffRows::Split(&rows)).as_deref(),
             Some("é → 世界")
         );
 
@@ -328,7 +323,7 @@ mod tests {
             mode: SelectionMode::Character,
         };
         assert_eq!(
-            extract_selected_text(&reversed_multiline, &rows).as_deref(),
+            extract_selected_text(&reversed_multiline, DiffRows::Split(&rows)).as_deref(),
             Some("→ 世界\nsecond résumé")
         );
 
@@ -339,7 +334,7 @@ mod tests {
             mode: SelectionMode::Line,
         };
         assert_eq!(
-            extract_selected_text(&line_mode, &rows).as_deref(),
+            extract_selected_text(&line_mode, DiffRows::Split(&rows)).as_deref(),
             Some("café → 世界\nsecond résumé line")
         );
     }

@@ -198,7 +198,7 @@ impl DiffSide {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct DiffLine {
     pub old_line: Option<(usize, String)>,
     pub new_line: Option<(usize, String)>,
@@ -227,12 +227,167 @@ impl DiffLine {
             DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
         }
     }
+}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnifiedRowKind {
+    Equal = 0,
+    Delete = 1,
+    Insert = 2,
+}
+
+/// Compact 4-byte index into canonical split rows for zero-copy unified projection.
+/// Top 2 bits encode [`UnifiedRowKind`]; lower 30 bits store the split row index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnifiedRowEntry(u32);
+
+impl UnifiedRowEntry {
+    const KIND_SHIFT: u32 = 30;
+    const INDEX_MASK: u32 = (1 << Self::KIND_SHIFT) - 1;
+
+    #[must_use]
+    pub const fn new(split_index: usize, kind: UnifiedRowKind) -> Self {
+        Self(((kind as u32) << Self::KIND_SHIFT) | ((split_index as u32) & Self::INDEX_MASK))
+    }
+
+    #[must_use]
+    pub const fn split_index(self) -> usize {
+        (self.0 & Self::INDEX_MASK) as usize
+    }
+
+    #[must_use]
+    pub const fn kind(self) -> UnifiedRowKind {
+        match self.0 >> Self::KIND_SHIFT {
+            1 => UnifiedRowKind::Delete,
+            2 => UnifiedRowKind::Insert,
+            _ => UnifiedRowKind::Equal,
+        }
+    }
+}
+
+/// Borrowed view of one rendered diff row (either split or zero-copy unified).
+#[derive(Clone, Copy, Debug)]
+pub struct DiffRowRef<'a> {
+    pub old_line: Option<&'a (usize, String)>,
+    pub new_line: Option<&'a (usize, String)>,
+    pub change_type: ChangeType,
+    pub old_segments: Option<&'a [InlineSegment]>,
+    pub new_segments: Option<&'a [InlineSegment]>,
+    pub hidden_lines: usize,
+}
+
+impl<'a> DiffRowRef<'a> {
+    #[must_use]
+    pub fn from_split(row: &'a DiffLine) -> Self {
+        Self {
+            old_line: row.old_line.as_ref(),
+            new_line: row.new_line.as_ref(),
+            change_type: row.change_type,
+            old_segments: row.old_segments.as_deref(),
+            new_segments: row.new_segments.as_deref(),
+            hidden_lines: row.hidden_lines,
+        }
+    }
+
+    #[must_use]
+    pub fn from_unified(row: &'a DiffLine, kind: UnifiedRowKind) -> Self {
+        match kind {
+            UnifiedRowKind::Equal => Self {
+                old_line: row.old_line.as_ref(),
+                new_line: row.new_line.as_ref(),
+                change_type: ChangeType::Equal,
+                old_segments: None,
+                new_segments: None,
+                hidden_lines: row.hidden_lines,
+            },
+            UnifiedRowKind::Delete => Self {
+                old_line: row.old_line.as_ref(),
+                new_line: None,
+                change_type: ChangeType::Delete,
+                old_segments: row.old_segments.as_deref(),
+                new_segments: None,
+                hidden_lines: 0,
+            },
+            UnifiedRowKind::Insert => Self {
+                old_line: None,
+                new_line: row.new_line.as_ref(),
+                change_type: ChangeType::Insert,
+                old_segments: None,
+                new_segments: row.new_segments.as_deref(),
+                hidden_lines: 0,
+            },
+        }
+    }
+
+    #[must_use]
+    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
+        match side {
+            DiffSide::Old => self.old_line.map(|(n, _)| *n),
+            DiffSide::New => self.new_line.map(|(n, _)| *n),
+        }
+    }
+
+    #[must_use]
     pub const fn unified_side(&self) -> DiffSide {
         match self.change_type {
             ChangeType::Delete => DiffSide::Old,
             ChangeType::Equal | ChangeType::Insert | ChangeType::Modified => DiffSide::New,
         }
+    }
+}
+
+/// Zero-copy borrowed sequence of either canonical split rows or unified rows.
+#[derive(Clone, Copy, Debug)]
+pub enum DiffRows<'a> {
+    Split(&'a [DiffLine]),
+    Unified {
+        split: &'a [DiffLine],
+        entries: &'a [UnifiedRowEntry],
+    },
+}
+
+impl<'a> From<&'a [DiffLine]> for DiffRows<'a> {
+    fn from(rows: &'a [DiffLine]) -> Self {
+        Self::Split(rows)
+    }
+}
+
+impl<'a> DiffRows<'a> {
+    pub const EMPTY: Self = Self::Split(&[]);
+
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self {
+            Self::Split(rows) => rows.len(),
+            Self::Unified { entries, .. } => entries.len(),
+        }
+    }
+
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn get(self, index: usize) -> Option<DiffRowRef<'a>> {
+        match self {
+            Self::Split(rows) => rows.get(index).map(DiffRowRef::from_split),
+            Self::Unified { split, entries } => entries.get(index).and_then(|entry| {
+                split
+                    .get(entry.split_index())
+                    .map(|row| DiffRowRef::from_unified(row, entry.kind()))
+            }),
+        }
+    }
+
+    pub fn iter(self) -> impl DoubleEndedIterator<Item = DiffRowRef<'a>> + ExactSizeIterator + 'a {
+        (0..self.len()).map(move |idx| match self {
+            Self::Split(rows) => DiffRowRef::from_split(&rows[idx]),
+            Self::Unified { split, entries } => {
+                let entry = entries[idx];
+                DiffRowRef::from_unified(&split[entry.split_index()], entry.kind())
+            }
+        })
     }
 }
 
@@ -295,9 +450,9 @@ impl DiffLayout {
     }
 }
 
-/// Lazily projected unified representation derived from a canonical [`ComputedDiff`].
+/// Lazily projected zero-copy unified representation derived from a canonical [`ComputedDiff`].
 pub struct UnifiedDiff {
-    pub rows: Vec<DiffLine>,
+    pub entries: Vec<UnifiedRowEntry>,
     pub hunks: Vec<usize>,
 }
 
@@ -317,9 +472,20 @@ pub struct ComputedDiff {
 impl ComputedDiff {
     pub fn unified(&self) -> &UnifiedDiff {
         self.unified.get_or_init(|| {
-            let (rows, hunks) = project_unified_rows(&self.rows);
-            UnifiedDiff { rows, hunks }
+            let (entries, hunks) = project_unified_rows(&self.rows);
+            UnifiedDiff { entries, hunks }
         })
+    }
+
+    pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
+        if unified {
+            DiffRows::Unified {
+                split: self.rows.as_slice(),
+                entries: self.unified().entries.as_slice(),
+            }
+        } else {
+            DiffRows::Split(self.rows.as_slice())
+        }
     }
 
     pub fn build(

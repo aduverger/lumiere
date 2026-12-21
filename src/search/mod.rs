@@ -3,7 +3,7 @@ pub mod global;
 
 pub use fuzzy::{fuzzy_filter_indices, fuzzy_filter_multi};
 
-use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{DiffFullscreen, DiffRows, DiffSide};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -206,14 +206,14 @@ impl SearchState {
         }
     }
 
-    pub fn sync(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen, unified: bool) {
+    pub fn sync(&mut self, lines: DiffRows<'_>, fullscreen: DiffFullscreen, unified: bool) {
         if !self.dirty && self.last_fullscreen == fullscreen && self.last_unified == unified {
             return;
         }
         self.update_matches(lines, fullscreen, unified);
     }
 
-    fn update_matches(&mut self, lines: &[DiffLine], fullscreen: DiffFullscreen, unified: bool) {
+    fn update_matches(&mut self, lines: DiffRows<'_>, fullscreen: DiffFullscreen, unified: bool) {
         self.dirty = false;
         self.last_fullscreen = fullscreen;
         self.last_unified = unified;
@@ -239,16 +239,16 @@ impl SearchState {
                 }
                 let side = line.unified_side();
                 let target = match side {
-                    DiffSide::Old => line.old_line.as_ref(),
-                    DiffSide::New => line.new_line.as_ref(),
+                    DiffSide::Old => line.old_line,
+                    DiffSide::New => line.new_line,
                 };
                 self.push_line_matches(i, target, side, &query_lower);
             } else {
                 if !matches!(fullscreen, DiffFullscreen::NewOnly) {
-                    self.push_line_matches(i, line.old_line.as_ref(), DiffSide::Old, &query_lower);
+                    self.push_line_matches(i, line.old_line, DiffSide::Old, &query_lower);
                 }
                 if !matches!(fullscreen, DiffFullscreen::OldOnly) {
-                    self.push_line_matches(i, line.new_line.as_ref(), DiffSide::New, &query_lower);
+                    self.push_line_matches(i, line.new_line, DiffSide::New, &query_lower);
                 }
             }
         }
@@ -353,7 +353,7 @@ mod tests {
         let lines = compute_side_by_side("", "café CAFÉ İstanbul ⚠️ éé\n", 4);
         let mut search = SearchState::default();
         search.set_query("é");
-        search.sync(&lines, DiffFullscreen::NewOnly, false);
+        search.sync(DiffRows::Split(&lines), DiffFullscreen::NewOnly, false);
         assert_eq!(search.match_count(), 4);
         let text = &lines[0].new_line.as_ref().unwrap().1;
         for m in &search.matches {
@@ -364,7 +364,7 @@ mod tests {
 
         // 'İ' expands to 2 code points on .to_lowercase()
         search.set_query("istanbul");
-        search.sync(&lines, DiffFullscreen::NewOnly, false);
+        search.sync(DiffRows::Split(&lines), DiffFullscreen::NewOnly, false);
         for m in &search.matches {
             assert!(text.is_char_boundary(m.start_col));
             assert!(text.is_char_boundary(m.end_col));
@@ -376,7 +376,7 @@ mod tests {
         let lines = compute_side_by_side("alpha beta\nfoo foo\n", "alpha gamma\nfoo bar foo\n", 4);
         let mut search = SearchState::default();
         search.set_query("foo");
-        search.sync(&lines, DiffFullscreen::None, false);
+        search.sync(DiffRows::Split(&lines), DiffFullscreen::None, false);
         assert_eq!(search.match_count(), 4);
 
         // No matches on line 0; line 1 has two on Old and two on New.
@@ -424,7 +424,7 @@ mod tests {
         );
 
         // Switching fullscreen recomputes automatically in `sync` without manual invalidation.
-        search.sync(&lines, DiffFullscreen::NewOnly, false);
+        search.sync(DiffRows::Split(&lines), DiffFullscreen::NewOnly, false);
         assert_eq!(search.match_count(), 2);
         assert!(search.get_matches_for_line(1, DiffSide::Old).is_empty());
         assert_eq!(
@@ -444,10 +444,14 @@ mod tests {
     #[test]
     fn test_unified_search_deduplicates_equal_lines_and_separates_deleted_inserted_sides() {
         let split = compute_side_by_side("same foo\nold foo\n", "same foo\nnew foo\n", 4);
-        let (unified, _) = crate::diff::project_unified_rows(&split);
+        let (entries, _) = crate::diff::project_unified_rows(&split);
+        let unified = DiffRows::Unified {
+            split: &split,
+            entries: &entries,
+        };
         let mut search = SearchState::default();
         search.set_query("foo");
-        search.sync(&unified, DiffFullscreen::None, true);
+        search.sync(unified, DiffFullscreen::None, true);
 
         // Equal row 0 is indexed once (on New), Delete row 1 on Old, Insert row 2 on New.
         assert_eq!(search.match_count(), 3);

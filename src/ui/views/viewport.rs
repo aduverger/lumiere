@@ -475,7 +475,7 @@ impl<'a> DiffViewport<'a> {
         self.viewport_height
     }
 
-    fn rows(&self) -> &[crate::diff::DiffLine] {
+    fn rows(&self) -> crate::diff::DiffRows<'_> {
         self.state.session.rows_for(self.geometry.unified)
     }
 
@@ -669,8 +669,7 @@ impl<'a> DiffViewport<'a> {
         if self.geometry.unified {
             let text = diff_line
                 .new_line
-                .as_ref()
-                .or(diff_line.old_line.as_ref())
+                .or(diff_line.old_line)
                 .map_or("", |(_, s)| s.as_str());
             return wrapped_line_row_count(
                 text,
@@ -683,7 +682,7 @@ impl<'a> DiffViewport<'a> {
         let old_rows = self
             .geometry
             .old
-            .and(diff_line.old_line.as_ref())
+            .and(diff_line.old_line)
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
                     text,
@@ -695,7 +694,7 @@ impl<'a> DiffViewport<'a> {
         let new_rows = self
             .geometry
             .new
-            .and(diff_line.new_line.as_ref())
+            .and(diff_line.new_line)
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
                     text,

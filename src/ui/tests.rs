@@ -2881,7 +2881,10 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     send_mouse(&mut app, drag, row0_right_x, top_y);
     send_mouse(&mut app, up, row0_right_x, top_y);
     let rows = app.state.session.side_by_side_ref();
-    let selected = coordinates::extract_selected_text(&app.state.selection, rows);
+    let selected = coordinates::extract_selected_text(
+        &app.state.selection,
+        crate::diff::DiffRows::Split(rows),
+    );
     assert_eq!(selected.as_deref(), Some("pha beta"));
 
     send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
@@ -3829,7 +3832,10 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
     app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
     assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
     assert_eq!(
-        app.state.active_rows()[app.state.scroll as usize].line_number(DiffSide::New),
+        app.state
+            .active_rows()
+            .get(app.state.scroll as usize)
+            .and_then(|r| r.line_number(DiffSide::New)),
         Some(top_line_before)
     );
     assert!(app

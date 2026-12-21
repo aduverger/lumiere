@@ -8,7 +8,8 @@ use ratatui::{
 use crate::diff::context::compute_context_lines;
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_comment_lines, ChangeType, DiffLine, DiffSide, FileDiff, InlineSegment, PrInfo,
+    hunk_comment_lines, ChangeType, DiffLine, DiffRowRef, DiffRows, DiffSide, FileDiff,
+    InlineSegment, PrInfo,
 };
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, ThreadHitRect, VisualColumnSpan, VisualRow};
@@ -991,7 +992,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 .cached_trees
                 .old_file_trees
                 .get(&diff.filename),
-            top_line_position(side_by_side, scroll_usize, DiffSide::Old),
+            top_line_position(DiffRows::Split(side_by_side), scroll_usize, DiffSide::Old),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,
         )
@@ -1007,7 +1008,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 .cached_trees
                 .new_file_trees
                 .get(&diff.filename),
-            top_line_position(side_by_side, scroll_usize, DiffSide::New),
+            top_line_position(DiffRows::Split(side_by_side), scroll_usize, DiffSide::New),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,
         )
@@ -1171,15 +1172,14 @@ fn render_diff_panes(
     };
     prepare_header_rows(ctx, scroll_usize, &slots.file_slots, &mut buffers);
 
-    let ann_index_ranges = compute_target_index_ranges(&slots.line_slots, side_by_side);
-    let focused_hunk = if whole_file_single_panel {
-        None
-    } else {
-        state.focused_hunk()
-    };
+    let split_rows = DiffRows::Split(side_by_side);
+    let ann_index_ranges = compute_target_index_ranges(&slots.line_slots, split_rows);
+    let focused_hunk = (!whole_file_single_panel)
+        .then(|| state.focused_hunk())
+        .flatten();
     let commented_side = focused_hunk
         .and_then(|hunk_idx| hunks.get(hunk_idx))
-        .and_then(|&hunk_start| hunk_comment_lines(side_by_side, hunk_start, state.diff_fullscreen))
+        .and_then(|&start| hunk_comment_lines(split_rows, start, state.diff_fullscreen))
         .map(|(panel, _, _)| panel);
 
     let row_ctx = DiffRowCtx {
@@ -1256,7 +1256,7 @@ struct UnifiedRowCtx<'a> {
 
 fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
     ctx: &PanelFrameCtx<'_>,
-    unified_rows: &[DiffLine],
+    unified_rows: DiffRows<'_>,
     scroll_usize: usize,
     file_slots: &'s [OverlaySlot<'c, 'a, 'e>],
     buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
@@ -1331,7 +1331,7 @@ struct UnifiedRowStyle<'a> {
 }
 
 fn resolve_unified_row_style<'a>(
-    diff_line: &'a DiffLine,
+    diff_line: DiffRowRef<'a>,
     hunk_viewed: bool,
     input: &'a DiffRenderInput<'a>,
     t: &theme::Theme,
@@ -1344,9 +1344,9 @@ fn resolve_unified_row_style<'a>(
             gutter_fg: t.diff.deleted_gutter_fg,
             sign: "- ",
             word_bg: t.diff.deleted_word_bg,
-            segments: diff_line.old_segments.as_deref(),
+            segments: diff_line.old_segments,
             highlighter: input.old_highlighter,
-            line_ref: diff_line.old_line.as_ref(),
+            line_ref: diff_line.old_line,
         },
         ChangeType::Insert => UnifiedRowStyle {
             line_bg: if hunk_viewed { bg } else { t.diff.added_bg },
@@ -1354,9 +1354,9 @@ fn resolve_unified_row_style<'a>(
             gutter_fg: t.diff.added_gutter_fg,
             sign: "+ ",
             word_bg: t.diff.added_word_bg,
-            segments: diff_line.new_segments.as_deref(),
+            segments: diff_line.new_segments,
             highlighter: input.new_highlighter,
-            line_ref: diff_line.new_line.as_ref(),
+            line_ref: diff_line.new_line,
         },
         ChangeType::Equal | ChangeType::Modified => UnifiedRowStyle {
             line_bg: bg,
@@ -1366,14 +1366,14 @@ fn resolve_unified_row_style<'a>(
             word_bg: bg,
             segments: None,
             highlighter: input.new_highlighter,
-            line_ref: diff_line.new_line.as_ref().or(diff_line.old_line.as_ref()),
+            line_ref: diff_line.new_line.or(diff_line.old_line),
         },
     }
 }
 
 fn append_unified_line_slots<'s, 'c, 'a, 'e>(
     buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
-    diff_line: &DiffLine,
+    diff_line: DiffRowRef<'_>,
     line_idx: usize,
     line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
 ) {
@@ -1411,7 +1411,7 @@ struct UnifiedRowFlags {
 }
 
 fn resolve_unified_row_flags(
-    diff_line: &DiffLine,
+    diff_line: DiffRowRef<'_>,
     line_idx: usize,
     row_ctx: &UnifiedRowCtx<'_>,
 ) -> UnifiedRowFlags {
@@ -1457,7 +1457,7 @@ fn resolve_unified_row_flags(
 
 fn push_unified_diff_row<'s, 'c, 'a, 'e>(
     buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
-    diff_line: &DiffLine,
+    diff_line: DiffRowRef<'_>,
     line_idx: usize,
     line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
     row_ctx: &UnifiedRowCtx<'_>,
@@ -1488,8 +1488,8 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
         style.raw_gutter_bg
     };
     let gutter_text = format_unified_gutter(
-        diff_line.old_line.as_ref().map(|(n, _)| *n),
-        diff_line.new_line.as_ref().map(|(n, _)| *n),
+        diff_line.old_line.map(|(n, _)| *n),
+        diff_line.new_line.map(|(n, _)| *n),
         style.sign,
     );
     let prefix_spans = vec![

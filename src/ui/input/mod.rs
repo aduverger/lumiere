@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::Rect;
 
 use crate::diff::watcher::setup_watcher;
-use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffLine, DiffSide};
+use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRows, DiffSide};
 use crate::ui::coordinates::{extract_selected_text, SelectionMode};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
@@ -128,12 +128,11 @@ pub(in crate::ui) fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u1
 }
 
 pub(super) fn find_sbs_index_for_line(
-    side_by_side: &[DiffLine],
+    rows: DiffRows<'_>,
     side: DiffSide,
     line_num: usize,
 ) -> Option<usize> {
-    side_by_side
-        .iter()
+    rows.iter()
         .position(|dl| dl.line_number(side) == Some(line_num))
 }
 
