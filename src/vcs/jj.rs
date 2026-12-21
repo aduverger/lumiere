@@ -779,7 +779,7 @@ mod tests {
         assert_eq!(diffs_c[0].new_content, "commit C content\n");
     }
 
-    fn init_jj_lib_workspace() -> (tempfile::TempDir, UserSettings, Arc<ReadonlyRepo>) {
+    fn init_jj_lib_workspace() -> (tempfile::TempDir, Arc<ReadonlyRepo>) {
         let dir = tempfile::TempDir::new().expect("temp dir");
         let config = StackedConfig::with_defaults();
         let settings =
@@ -791,7 +791,7 @@ mod tests {
         )
         .block_on()
         .expect("init jj workspace");
-        (dir, settings, repo)
+        (dir, repo)
     }
 
     fn sig_at(millis: i64) -> jj_lib::backend::Signature {
@@ -807,7 +807,7 @@ mod tests {
 
     #[test]
     fn test_get_merge_base_criss_cross_is_deterministic() {
-        let (dir, _settings, repo) = init_jj_lib_workspace();
+        let (dir, repo) = init_jj_lib_workspace();
         let empty_tree = repo.store().empty_merged_tree();
         let root_id = repo.store().root_commit_id().clone();
 
@@ -884,7 +884,7 @@ mod tests {
     fn test_read_files_reads_symlink_target() {
         use jj_lib::merged_tree_builder::MergedTreeBuilder;
 
-        let (dir, _settings, repo) = init_jj_lib_workspace();
+        let (dir, repo) = init_jj_lib_workspace();
         let root_id = repo.store().root_commit_id().clone();
         let link_path = RepoPathBuf::from_internal_string("readme_link".to_string()).unwrap();
         let symlink_id = repo
