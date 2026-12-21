@@ -1,5 +1,6 @@
 name: Feature or improvement
 description: Propose a focused feature, UX polish, or workflow improvement
+type: "Feature"
 labels: ["enhancement"]
 body:
   - type: markdown
@@ -27,26 +28,10 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: area
-    attributes:
-      label: Area
-      multiple: true
-      options:
-        - Diff viewer / navigation / TUI
-        - Review threads & annotations
-        - Coding-agent integration
-        - Pi extension (@aduverger/pi-lumiere)
-        - VCS (Git / Jujutsu) / GitHub PRs
-        - Configuration / keybindings / themes
-        - CLI / packaging / docs
-    validations:
-      required: false
-
   - type: textarea
     id: alternatives
     attributes:
-      label: Alternatives, prior art, or reference notes (optional)
+      label: Alternatives, prior art, or reference notes
       description: Other ways this could work, inspiration from other tools, or a link to a prototype/commit if you explored one.
     validations:
       required: false

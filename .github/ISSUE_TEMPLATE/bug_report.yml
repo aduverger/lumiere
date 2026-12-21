@@ -1,5 +1,6 @@
 name: Bug report
 description: Report a bug, broken build/package, or unexpected TUI or agent behavior
+type: "Bug"
 labels: ["bug"]
 body:
   - type: markdown
@@ -30,24 +31,6 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: area
-    attributes:
-      label: Affected area
-      multiple: true
-      options:
-        - Diff viewer / TUI
-        - Review threads & annotations
-        - Coding-agent integration (tmux / kitty / rex / herdr / zellij / cmux / iterm2 / headless)
-        - Pi extension (@aduverger/pi-lumiere)
-        - VCS (Git / Jujutsu)
-        - GitHub PR mode (--pr / --detect-pr)
-        - Watch mode (-w)
-        - Installation / packaging (Homebrew, Nix, Cargo, install.sh)
-        - CLI / configuration
-    validations:
-      required: false
-
   - type: textarea
     id: environment
     attributes:
@@ -73,7 +56,7 @@ body:
   - type: textarea
     id: root-cause
     attributes:
-      label: Root cause or reference fix (optional)
+      label: Root cause or reference fix
       description: Not required, always appreciated. If you dug into the cause or prototyped a fix on a fork, share your notes or link the commit here.
     validations:
       required: false
