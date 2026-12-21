@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 
-use crate::diff::{DiffRows, DiffSide};
+use crate::diff::DiffSide;
 use crate::ui::keybindings::Action;
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
@@ -225,113 +225,9 @@ impl Selection {
     }
 }
 
-/// Slices `text` by 0-based Unicode scalar column offsets (matching how diff selection
-/// columns are counted in characters), returning an empty slice when out of bounds.
-fn slice_by_char_columns(text: &str, start_col: usize, end_col: usize) -> &str {
-    if start_col >= end_col {
-        return "";
-    }
-    let start_byte = text
-        .char_indices()
-        .nth(start_col)
-        .map_or(text.len(), |(idx, _)| idx);
-    let end_byte = if end_col == usize::MAX {
-        text.len()
-    } else {
-        text.char_indices()
-            .nth(end_col)
-            .map_or(text.len(), |(idx, _)| idx)
-    };
-    &text[start_byte..end_byte.max(start_byte)]
-}
-
-pub fn extract_selected_text(selection: &Selection, rows: DiffRows<'_>) -> Option<String> {
-    if !selection.is_active() {
-        return None;
-    }
-
-    let (start, end) = selection.normalized_range();
-    let mut result = String::new();
-
-    for (line_idx, diff_line) in rows.iter().enumerate().take(end.line + 1).skip(start.line) {
-        let Some((_, text)) = selection.side.and_then(|side| diff_line.line(side)) else {
-            continue;
-        };
-
-        match selection.mode {
-            SelectionMode::Line => {
-                if !result.is_empty() {
-                    result.push('\n');
-                }
-                result.push_str(text);
-            }
-            SelectionMode::Character => {
-                if !result.is_empty() {
-                    result.push('\n');
-                }
-                let slice = if start.line == end.line {
-                    slice_by_char_columns(text, start.column, end.column)
-                } else if line_idx == start.line {
-                    slice_by_char_columns(text, start.column, usize::MAX)
-                } else if line_idx == end.line {
-                    slice_by_char_columns(text, 0, end.column)
-                } else {
-                    text
-                };
-                result.push_str(slice);
-            }
-            SelectionMode::None => {}
-        }
-    }
-
-    (!result.is_empty()).then_some(result)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::diff::compute_side_by_side;
-
-    #[test]
-    fn test_extract_selected_text_handles_multibyte_utf8_char_columns() {
-        let rows = compute_side_by_side("", "café → 世界\nsecond résumé line\n", 4);
-
-        let single_line = Selection {
-            side: Some(DiffSide::New),
-            anchor: CursorPosition { line: 0, column: 3 },
-            head: CursorPosition { line: 0, column: 9 },
-            mode: SelectionMode::Character,
-        };
-        assert_eq!(
-            extract_selected_text(&single_line, DiffRows::Split(&rows)).as_deref(),
-            Some("é → 世界")
-        );
-
-        let reversed_multiline = Selection {
-            side: Some(DiffSide::New),
-            anchor: CursorPosition {
-                line: 1,
-                column: 13,
-            },
-            head: CursorPosition { line: 0, column: 5 },
-            mode: SelectionMode::Character,
-        };
-        assert_eq!(
-            extract_selected_text(&reversed_multiline, DiffRows::Split(&rows)).as_deref(),
-            Some("→ 世界\nsecond résumé")
-        );
-
-        let line_mode = Selection {
-            side: Some(DiffSide::New),
-            anchor: CursorPosition { line: 0, column: 0 },
-            head: CursorPosition { line: 1, column: 0 },
-            mode: SelectionMode::Line,
-        };
-        assert_eq!(
-            extract_selected_text(&line_mode, DiffRows::Split(&rows)).as_deref(),
-            Some("café → 世界\nsecond résumé line")
-        );
-    }
 
     #[test]
     fn test_has_visible_selection_ignores_zero_width_character_clicks() {

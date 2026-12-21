@@ -2,13 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const TUI_CRATES: &[&str] = &[
-    "ratatui",
-    "ratatui_textarea",
-    "crossterm",
-    "terminal_light",
-    "arboard",
-];
+const TUI_CRATES: &[&str] = &["ratatui", "ratatui_textarea", "crossterm", "terminal_light"];
 
 const VCS_CRATES: &[&str] = &["git2", "jj_lib"];
 

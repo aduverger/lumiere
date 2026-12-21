@@ -164,9 +164,6 @@ fn selection_hint_spans(
         Span::styled("i", key_style),
         Span::styled(" comment", primary_style),
         Span::styled(" · ", muted_style),
-        Span::styled("y", key_style),
-        Span::styled(" copy", muted_style),
-        Span::styled(" · ", muted_style),
         Span::styled("esc", key_style),
         Span::styled(" clear ", muted_style),
     ]);
@@ -712,7 +709,7 @@ mod tests {
             "src/lib.rs",
             100,
         );
-        assert!(selected.contains("i comment · y copy · esc clear"));
+        assert!(selected.contains("i comment · esc clear"));
         assert!(selected.contains("src/lib.rs"));
         assert!(selected.contains("+3 -1"));
         assert!(!selected.contains("n/N navigate"));
@@ -724,7 +721,7 @@ mod tests {
             "alpha/beta/gamma/very_long_filename.rs",
             80,
         );
-        assert!(narrow_selected.contains("i comment · y copy · esc clear"));
+        assert!(narrow_selected.contains("i comment · esc clear"));
         assert!(narrow_selected.contains("a/b/g/"));
         assert!(narrow_selected.contains("+3 -1"));
 
@@ -737,7 +734,7 @@ mod tests {
             "src/lib.rs",
             120,
         );
-        assert!(kb_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+        assert!(kb_cursor.contains("v range · tab side · i comment · esc clear"));
 
         let kb_range_narrow = render_text(
             SelectionFooter::KeyboardRange {
@@ -748,7 +745,7 @@ mod tests {
             "alpha/beta/gamma/very_long_filename.rs",
             100,
         );
-        assert!(kb_range_narrow.contains("v single · tab side · i comment · y copy · esc clear"));
+        assert!(kb_range_narrow.contains("v single · tab side · i comment · esc clear"));
 
         let kb_range = render_text(
             SelectionFooter::KeyboardRange {
@@ -759,7 +756,7 @@ mod tests {
             "src/lib.rs",
             120,
         );
-        assert!(kb_range.contains("v single · i comment · y copy · esc clear"));
+        assert!(kb_range.contains("v single · i comment · esc clear"));
         assert!(!kb_range.contains("tab side"));
 
         let unselected = render_text(
@@ -769,7 +766,7 @@ mod tests {
             "src/lib.rs",
             100,
         );
-        assert!(!unselected.contains("i comment · y copy · esc clear"));
+        assert!(!unselected.contains("i comment · esc clear"));
         assert!(!unselected.contains("unread"));
         assert!(unselected.contains("n/N navigate"));
     }

@@ -272,7 +272,6 @@ Press `?` inside Lumiere for the full keybinding sheet.
 | `w` | Toggle watch mode |
 | `z` | Toggle hunks-only / full file |
 | `e` | Open current file in `EDITOR` |
-| `y` | Copy selection, or current file path |
 | `C` | Compare branches, ranges, or commits |
 | `R` | Switch repository in a workspace |
 | `q` | Quit |
