@@ -192,22 +192,26 @@ impl GitBackend {
     ) -> Option<FileStatus> {
         let old_entry = tree.and_then(|t| t.get_path(rel_path).ok());
         let full_path = self.working_tree_root.join(rel_path);
-        let meta = match fs::symlink_metadata(&full_path) {
-            Ok(meta) => Some(meta),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
-                ) =>
-            {
-                None
-            }
-            Err(_) => {
-                return Some(if old_entry.is_some() {
-                    FileStatus::Modified
-                } else {
-                    FileStatus::Added
-                });
+        let meta = if has_symlink_ancestor(&self.working_tree_root, rel_path) {
+            None
+        } else {
+            match fs::symlink_metadata(&full_path) {
+                Ok(meta) => Some(meta),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                    ) =>
+                {
+                    None
+                }
+                Err(_) => {
+                    return Some(if old_entry.is_some() {
+                        FileStatus::Modified
+                    } else {
+                        FileStatus::Added
+                    });
+                }
             }
         };
         match (old_entry, meta) {
@@ -215,7 +219,22 @@ impl GitBackend {
             (None, Some(_)) => Some(FileStatus::Added),
             (Some(_), None) => Some(FileStatus::Deleted),
             (Some(entry), Some(meta)) => {
-                if !meta.is_file() {
+                let old_is_symlink = entry.filemode() == i32::from(FileMode::Link);
+                if meta.file_type().is_symlink() {
+                    if !old_is_symlink {
+                        return Some(FileStatus::Modified);
+                    }
+                    let Ok(old) = self.repo.find_blob(entry.id()) else {
+                        return Some(FileStatus::Modified);
+                    };
+                    return match fs::read_link(&full_path) {
+                        Ok(target) if old.content() == target.as_os_str().as_encoded_bytes() => {
+                            None
+                        }
+                        _ => Some(FileStatus::Modified),
+                    };
+                }
+                if old_is_symlink || !meta.is_file() {
                     return Some(FileStatus::Modified);
                 }
                 let header_size = self
@@ -368,6 +387,33 @@ fn compute_workdir_diff_stats(
     Some((total_added, total_removed))
 }
 
+fn has_symlink_ancestor(root: &Path, rel_path: &Path) -> bool {
+    let Some(parent) = rel_path.parent() else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for component in parent.components() {
+        cur.push(component);
+        if fs::symlink_metadata(&cur).is_ok_and(|meta| meta.file_type().is_symlink()) {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_workdir_text(root: &Path, rel_path: &Path) -> Option<String> {
+    if has_symlink_ancestor(root, rel_path) {
+        return None;
+    }
+    let full_path = root.join(rel_path);
+    let meta = fs::symlink_metadata(&full_path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(&full_path).ok()?;
+        return Some(target.to_string_lossy().into_owned());
+    }
+    fs::read_to_string(&full_path).ok()
+}
+
 fn is_binary_prefix(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
 }
@@ -510,7 +556,7 @@ impl VcsBackend for GitBackend {
             }
             TreeRef::WorkingTree => paths
                 .iter()
-                .map(|path| fs::read_to_string(self.working_tree_root.join(path)).ok())
+                .map(|path| read_workdir_text(&self.working_tree_root, path))
                 .collect(),
         }
     }
@@ -1190,5 +1236,106 @@ mod tests {
                 },
             ]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_symlink_reads_link_target_and_omits_reverted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = init_repo();
+        let p = dir.path();
+        let outside = TempDir::new().expect("outside temp dir");
+        let outside_secret = outside.path().join("secret.txt");
+        fs::write(&outside_secret, "do not read target contents\n").unwrap();
+
+        fs::write(p.join("target_a.txt"), "contents of a\n").unwrap();
+        symlink("target_a.txt", p.join("link")).unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "add symlink"]);
+
+        let backend = GitBackend::new(p).expect("open repo");
+
+        fs::remove_file(p.join("link")).unwrap();
+        symlink(&outside_secret, p.join("link")).unwrap();
+        symlink("dangling_target.txt", p.join("broken_link")).unwrap();
+
+        let outside_str = outside_secret.to_string_lossy().into_owned();
+        assert_eq!(
+            backend.read_files(&head_ref(), &[Path::new("link")]),
+            vec![Some("target_a.txt".to_string())]
+        );
+        assert_eq!(
+            backend.read_files(
+                &TreeRef::WorkingTree,
+                &[Path::new("link"), Path::new("broken_link")]
+            ),
+            vec![Some(outside_str), Some("dangling_target.txt".to_string())]
+        );
+
+        git(p, &["add", "link"]);
+        fs::remove_file(p.join("link")).unwrap();
+        fs::remove_file(p.join("broken_link")).unwrap();
+        symlink("target_a.txt", p.join("link")).unwrap();
+        assert!(
+            backend
+                .changed_files(&head_ref(), &TreeRef::WorkingTree)
+                .unwrap()
+                .is_empty(),
+            "staged symlink reverted to HEAD target should produce no net diff"
+        );
+
+        fs::remove_file(p.join("link")).unwrap();
+        fs::write(p.join("link"), "target_a.txt").unwrap();
+        assert_eq!(
+            backend
+                .changed_files(&head_ref(), &TreeRef::WorkingTree)
+                .unwrap(),
+            vec![ChangedFile {
+                path: "link".to_string(),
+                status: FileStatus::Modified,
+            }]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_does_not_traverse_directory_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = init_repo();
+        let p = dir.path();
+        let outside = TempDir::new().expect("outside temp dir");
+        fs::write(outside.path().join("file.txt"), "outside secret\n").unwrap();
+
+        fs::create_dir(p.join("nested")).unwrap();
+        fs::write(p.join("nested/file.txt"), "tracked content\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "add nested dir"]);
+
+        let base_sha = GitBackend::new(p).unwrap().resolve_ref("HEAD").unwrap();
+        fs::write(p.join("other.txt"), "other\n").unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "second commit"]);
+
+        fs::remove_dir_all(p.join("nested")).unwrap();
+        symlink(outside.path(), p.join("nested")).unwrap();
+
+        let backend = GitBackend::new(p).expect("open repo");
+        assert_eq!(
+            backend.read_files(
+                &TreeRef::WorkingTree,
+                &[Path::new("nested/file.txt"), Path::new("nested")]
+            ),
+            vec![None, Some(outside.path().to_string_lossy().into_owned())]
+        );
+
+        let changes = backend
+            .changed_files(&TreeRef::Commit(base_sha), &TreeRef::WorkingTree)
+            .unwrap();
+        assert!(changes.contains(&ChangedFile {
+            path: "nested/file.txt".to_string(),
+            status: FileStatus::Deleted,
+        }));
     }
 }
