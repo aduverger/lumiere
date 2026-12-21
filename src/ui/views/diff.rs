@@ -8,8 +8,7 @@ use ratatui::{
 use crate::diff::context::compute_context_lines;
 use crate::diff::highlight::FileHighlighter;
 use crate::diff::{
-    hunk_comment_lines, ChangeType, DiffFullscreen, DiffLine, DiffSide, FileDiff, InlineSegment,
-    PrInfo,
+    hunk_comment_lines, ChangeType, DiffLine, DiffSide, FileDiff, InlineSegment, PrInfo,
 };
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, ThreadHitRect, VisualColumnSpan, VisualRow};
@@ -19,8 +18,9 @@ use crate::ui::theme;
 use crate::ui::views::diff_lines::{
     apply_selection_to_spans, blank_diff_line, blend_with_selection, generate_stripe_pattern,
     get_selection_range_for_line, hidden_lines_label, highlight_diff_line, make_indicator_span,
-    pad_line_bg, push_wrapped_diff_line, render_context_lines, segments_to_emphasis_ranges,
-    separator_line, top_line_position, DiffLineStyle, LineHighlightParams,
+    pad_line_bg, push_wrapped_diff_line, render_context_lines, render_unified_context_lines,
+    segments_to_emphasis_ranges, separator_line, top_line_position, DiffLineStyle,
+    LineHighlightParams,
 };
 use crate::ui::views::footer::{
     render_footer, FooterData, FooterFocus, ReviewStatus, SelectionFooter, StopKind,
@@ -90,7 +90,11 @@ pub fn render_empty_state(
     frame.render_widget(msg, frame.area());
 }
 
-fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, usize, DiffSide)> {
+fn focused_thread_line_span(
+    state: &AppState,
+    filename: &str,
+    unified: bool,
+) -> Option<(usize, usize, DiffSide)> {
     let thread_id = state.focused_thread_id()?;
     let thread = state
         .session
@@ -99,7 +103,7 @@ fn focused_thread_line_span(state: &AppState, filename: &str) -> Option<(usize, 
     let AnnotationTarget::LineRange { side, .. } = thread.target else {
         return None;
     };
-    let (start_row, end_row) = thread_row_span(state.session.side_by_side_ref(), &thread.target)?;
+    let (start_row, end_row) = thread_row_span(state.session.rows_ref(unified), &thread.target)?;
     Some((start_row, end_row, side))
 }
 
@@ -244,15 +248,43 @@ fn render_all_overlay_slots(
     (annotation_rects, editor_rect)
 }
 
-fn selection_footer_for(state: &AppState, diff: &FileDiff, has_editor: bool) -> SelectionFooter {
+fn selection_footer_for(
+    state: &AppState,
+    geometry: &DiffPaneGeometry,
+    has_editor: bool,
+) -> SelectionFooter {
     if has_editor || !state.selection.has_visible_selection() {
         return SelectionFooter::None;
     }
-    let can_switch_side = diff.effective_fullscreen(state.diff_fullscreen) == DiffFullscreen::None;
+    let can_switch_side = geometry.is_side_by_side();
     match state.line_select {
         Some(LineSelectMode::Cursor) => SelectionFooter::KeyboardCursor { can_switch_side },
         Some(LineSelectMode::Range) => SelectionFooter::KeyboardRange { can_switch_side },
         None => SelectionFooter::Mouse,
+    }
+}
+
+fn render_diff_content(
+    frame: &mut Frame,
+    ctx: &PanelFrameCtx<'_>,
+    viewed_hunks: &HashSet<usize>,
+    overlay_cache: &mut OverlayCache,
+    t: &theme::Theme,
+) -> FrameHitMap {
+    if ctx.diff.is_binary {
+        render_binary_panel(
+            frame,
+            ctx.geometry.main,
+            &ctx.diff.filename,
+            ctx.title_style,
+            ctx.border_style,
+            t,
+        );
+        FrameHitMap::default()
+    } else if ctx.geometry.is_unified() {
+        render_unified_diff_pane(frame, ctx, viewed_hunks, overlay_cache)
+    } else {
+        render_diff_panes(frame, ctx, viewed_hunks, overlay_cache)
     }
 }
 
@@ -277,6 +309,7 @@ pub fn render_diff(
         state.show_sidebar,
         state.sidebar_width,
         diff.effective_fullscreen(state.diff_fullscreen),
+        state.diff_layout,
     );
     if let Some(header_area) = geometry.header {
         let stacked = state.session.stacked();
@@ -292,8 +325,6 @@ pub fn render_diff(
     if let Some(sidebar_area) = geometry.sidebar {
         render_sidebar(frame, sidebar_area, state);
     }
-    let main_area = geometry.main;
-    let footer_area = geometry.footer;
 
     let is_focused = state.focused_panel == FocusedPanel::DiffView;
     let border_style = Style::default().fg(if is_focused {
@@ -301,11 +332,11 @@ pub fn render_diff(
     } else {
         t.ui.border
     });
-    let title_style = if is_focused {
-        Style::default().fg(t.ui.accent)
+    let title_style = Style::default().fg(if is_focused {
+        t.ui.accent
     } else {
-        Style::default().fg(t.ui.text_muted)
-    };
+        t.ui.text_muted
+    });
 
     let empty_viewed_hunks = HashSet::new();
     let viewed_hunks = state
@@ -322,22 +353,10 @@ pub fn render_diff(
         border_style,
     };
 
-    let mut hit_map = if diff.is_binary {
-        render_binary_panel(
-            frame,
-            main_area,
-            &diff.filename,
-            title_style,
-            border_style,
-            t,
-        );
-        FrameHitMap::default()
-    } else {
-        render_diff_panes(frame, &panel_ctx, viewed_hunks, overlay_cache)
-    };
+    let mut hit_map = render_diff_content(frame, &panel_ctx, viewed_hunks, overlay_cache, t);
 
     if state.show_sidebar {
-        draw_sidebar_junctions(frame, main_area, t.ui.border_focused, !is_focused);
+        draw_sidebar_junctions(frame, geometry.main, t.ui.border_focused, !is_focused);
     }
 
     let line_stats = if diff.is_binary {
@@ -345,10 +364,10 @@ pub fn render_diff(
     } else {
         state.session.line_stats()
     };
-    let selection = selection_footer_for(state, diff, input.editor.is_some());
+    let selection = selection_footer_for(state, &geometry, input.editor.is_some());
     hit_map.footer_hits = render_footer(
         frame,
-        footer_area,
+        geometry.footer,
         &FooterData {
             filename: &diff.filename,
             repo_name: input.repo_name,
@@ -1107,7 +1126,7 @@ fn render_diff_panes(
 
     let scroll_usize = state.scroll as usize;
     let visible_height = ctx.geometry.viewport_height();
-    let focused_thread_span = focused_thread_line_span(state, &diff.filename);
+    let focused_thread_span = focused_thread_line_span(state, &diff.filename, false);
     let slots = build_diff_overlay_slots(
         overlay_cache,
         state,
@@ -1203,6 +1222,456 @@ fn render_diff_panes(
     }
 }
 
+struct UnifiedBuffers<'s, 'c, 'a, 'e> {
+    lines: Vec<Line<'static>>,
+    slot_overlays: Vec<(usize, &'s OverlaySlot<'c, 'a, 'e>)>,
+    visual_rows: Vec<VisualRow>,
+    last_diff_row: Option<usize>,
+    scratch_wrap: Vec<VisualColumnSpan>,
+}
+
+struct UnifiedRowCtx<'a> {
+    row_target_width: usize,
+    focused_hunk: Option<usize>,
+    focused_thread_span: Option<(usize, usize, DiffSide)>,
+    hunks: &'a [usize],
+    viewed_hunks: &'a HashSet<usize>,
+    ann_index_ranges: &'a [(usize, usize, DiffSide)],
+    input: &'a DiffRenderInput<'a>,
+    filename: &'a str,
+}
+
+fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
+    ctx: &PanelFrameCtx<'_>,
+    unified_rows: &[DiffLine],
+    scroll_usize: usize,
+    file_slots: &'s [OverlaySlot<'c, 'a, 'e>],
+    buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
+) {
+    let state = ctx.input.state;
+    let diff = ctx.diff;
+    if state.ui_settings.context.enabled {
+        let (side, source, tree, highlighter) = if !diff.new_content.is_empty() {
+            (
+                DiffSide::New,
+                &diff.new_content,
+                state
+                    .session
+                    .cached_trees
+                    .new_file_trees
+                    .get(&diff.filename),
+                ctx.input.new_highlighter,
+            )
+        } else {
+            (
+                DiffSide::Old,
+                &diff.old_content,
+                state
+                    .session
+                    .cached_trees
+                    .old_file_trees
+                    .get(&diff.filename),
+                ctx.input.old_highlighter,
+            )
+        };
+        let context = compute_context_lines(
+            source,
+            &diff.filename,
+            tree,
+            top_line_position(unified_rows, scroll_usize, side),
+            &state.ui_settings.context,
+            state.session.diff_settings.tab_width,
+        );
+        if !context.is_empty() {
+            render_unified_context_lines(
+                &context,
+                &mut buffers.lines,
+                &diff.filename,
+                highlighter,
+                state.session.diff_settings.tab_width,
+            );
+            buffers.visual_rows.resize(
+                context.len(),
+                VisualRow::NonDiff {
+                    preceding_diff_row: None,
+                },
+            );
+        }
+    }
+
+    for slot in file_slots {
+        let slot_start = buffers.visual_rows.len();
+        let slot_h = slot.height();
+        let target = buffers.lines.len() + slot_h;
+        buffers
+            .lines
+            .resize_with(target, || Line::from(vec![Span::raw("")]));
+        buffers.visual_rows.resize(
+            slot_start + slot_h,
+            VisualRow::NonDiff {
+                preceding_diff_row: None,
+            },
+        );
+        buffers.slot_overlays.push((slot_start, slot));
+    }
+}
+
+fn format_unified_gutter(old_num: Option<usize>, new_num: Option<usize>, sign: &str) -> String {
+    match (old_num, new_num) {
+        (Some(o), Some(n)) => format!("{o:4} {n:4} {sign}"),
+        (Some(o), None) => format!("{o:4}      {sign}"),
+        (None, Some(n)) => format!("     {n:4} {sign}"),
+        (None, None) => format!("          {sign}"),
+    }
+}
+
+struct UnifiedRowStyle<'a> {
+    line_bg: Color,
+    raw_gutter_bg: Color,
+    gutter_fg: Color,
+    sign: &'static str,
+    word_bg: Color,
+    segments: Option<&'a [InlineSegment]>,
+    highlighter: &'a FileHighlighter,
+    line_ref: Option<&'a (usize, String)>,
+}
+
+fn resolve_unified_row_style<'a>(
+    diff_line: &'a DiffLine,
+    hunk_viewed: bool,
+    input: &'a DiffRenderInput<'a>,
+    t: &theme::Theme,
+) -> UnifiedRowStyle<'a> {
+    let bg = t.ui.bg;
+    match diff_line.change_type {
+        ChangeType::Delete => UnifiedRowStyle {
+            line_bg: if hunk_viewed { bg } else { t.diff.deleted_bg },
+            raw_gutter_bg: t.diff.deleted_gutter_bg,
+            gutter_fg: t.diff.deleted_gutter_fg,
+            sign: "- ",
+            word_bg: t.diff.deleted_word_bg,
+            segments: diff_line.old_segments.as_deref(),
+            highlighter: input.old_highlighter,
+            line_ref: diff_line.old_line.as_ref(),
+        },
+        ChangeType::Insert => UnifiedRowStyle {
+            line_bg: if hunk_viewed { bg } else { t.diff.added_bg },
+            raw_gutter_bg: t.diff.added_gutter_bg,
+            gutter_fg: t.diff.added_gutter_fg,
+            sign: "+ ",
+            word_bg: t.diff.added_word_bg,
+            segments: diff_line.new_segments.as_deref(),
+            highlighter: input.new_highlighter,
+            line_ref: diff_line.new_line.as_ref(),
+        },
+        ChangeType::Equal | ChangeType::Modified => UnifiedRowStyle {
+            line_bg: bg,
+            raw_gutter_bg: bg,
+            gutter_fg: t.ui.line_number,
+            sign: "  ",
+            word_bg: bg,
+            segments: None,
+            highlighter: input.new_highlighter,
+            line_ref: diff_line.new_line.as_ref().or(diff_line.old_line.as_ref()),
+        },
+    }
+}
+
+fn append_unified_line_slots<'s, 'c, 'a, 'e>(
+    buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
+    diff_line: &DiffLine,
+    line_idx: usize,
+    line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
+) {
+    for slot in line_slots {
+        let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
+            continue;
+        };
+        if diff_line.line_number(*side) != Some(*end_line) {
+            continue;
+        }
+        let num_lines = slot.height();
+        let line_pos = buffers.visual_rows.len();
+        let target = buffers.lines.len() + num_lines;
+        buffers
+            .lines
+            .resize_with(target, || Line::from(vec![Span::raw("")]));
+        buffers.visual_rows.resize(
+            line_pos + num_lines,
+            VisualRow::NonDiff {
+                preceding_diff_row: Some(line_idx),
+            },
+        );
+        buffers.slot_overlays.push((line_pos, slot));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct UnifiedRowFlags {
+    row_side: DiffSide,
+    hunk_viewed: bool,
+    focus_bar: bool,
+    in_annotation: bool,
+    selection_range: Option<(usize, usize)>,
+    line_selected: bool,
+}
+
+fn resolve_unified_row_flags(
+    diff_line: &DiffLine,
+    line_idx: usize,
+    row_ctx: &UnifiedRowCtx<'_>,
+) -> UnifiedRowFlags {
+    let state = row_ctx.input.state;
+    let row_side = if matches!(diff_line.change_type, ChangeType::Delete) {
+        DiffSide::Old
+    } else {
+        DiffSide::New
+    };
+    let hunk_viewed = !matches!(diff_line.change_type, ChangeType::Equal)
+        && row_ctx
+            .hunks
+            .iter()
+            .rposition(|&h| h <= line_idx)
+            .is_some_and(|idx| row_ctx.viewed_hunks.contains(&idx));
+    let focus_bar = match row_ctx.focused_thread_span {
+        Some((s, e, side)) => {
+            line_idx >= s && line_idx <= e && diff_line.line_number(side).is_some()
+        }
+        None => is_in_focused_hunk(
+            row_ctx.hunks,
+            row_ctx.focused_hunk,
+            line_idx,
+            diff_line.change_type,
+        ),
+    };
+    let in_annotation = (diff_line.old_line.is_some()
+        && is_in_ann_range(line_idx, Some(DiffSide::Old), row_ctx.ann_index_ranges))
+        || (diff_line.new_line.is_some()
+            && is_in_ann_range(line_idx, Some(DiffSide::New), row_ctx.ann_index_ranges));
+    let selection_side = match diff_line.change_type {
+        ChangeType::Delete => DiffSide::Old,
+        ChangeType::Insert => DiffSide::New,
+        ChangeType::Equal | ChangeType::Modified => state.selection.side.unwrap_or(DiffSide::New),
+    };
+    let selection_range = get_selection_range_for_line(line_idx, selection_side, &state.selection);
+    let line_selected = selection_range.is_some_and(|(s, e)| s == 0 && e == usize::MAX);
+    UnifiedRowFlags {
+        row_side,
+        hunk_viewed,
+        focus_bar,
+        in_annotation,
+        selection_range,
+        line_selected,
+    }
+}
+
+fn push_unified_diff_row<'s, 'c, 'a, 'e>(
+    buffers: &mut UnifiedBuffers<'s, 'c, 'a, 'e>,
+    diff_line: &DiffLine,
+    line_idx: usize,
+    line_slots: &'s [OverlaySlot<'c, 'a, 'e>],
+    row_ctx: &UnifiedRowCtx<'_>,
+    t: &theme::Theme,
+) {
+    let bg = t.ui.bg;
+    if diff_line.hidden_lines > 0 {
+        let label = hidden_lines_label(diff_line.hidden_lines);
+        buffers
+            .lines
+            .push(separator_line(&label, row_ctx.row_target_width, t));
+        buffers.visual_rows.push(VisualRow::NonDiff {
+            preceding_diff_row: buffers.last_diff_row,
+        });
+        return;
+    }
+
+    let state = row_ctx.input.state;
+    let flags = resolve_unified_row_flags(diff_line, line_idx, row_ctx);
+    let style = resolve_unified_row_style(diff_line, flags.hunk_viewed, row_ctx.input, t);
+    let Some((num, text)) = style.line_ref else {
+        return;
+    };
+
+    let gutter_bg = if flags.line_selected {
+        blend_with_selection(style.raw_gutter_bg)
+    } else {
+        style.raw_gutter_bg
+    };
+    let gutter_text = format_unified_gutter(
+        diff_line.old_line.as_ref().map(|(n, _)| *n),
+        diff_line.new_line.as_ref().map(|(n, _)| *n),
+        style.sign,
+    );
+    let prefix_spans = vec![
+        make_indicator_span(
+            flags.focus_bar,
+            flags.in_annotation,
+            flags.line_selected,
+            bg,
+            Style::default().fg(t.ui.accent),
+            Style::default().fg(t.ui.accent_muted),
+        ),
+        Span::styled(
+            gutter_text,
+            Style::default().fg(style.gutter_fg).bg(gutter_bg),
+        ),
+    ];
+
+    let search_matches = state
+        .session
+        .search_state
+        .get_matches_for_line(line_idx, flags.row_side);
+    let emphasis_storage = (!flags.hunk_viewed)
+        .then_some(style.segments)
+        .flatten()
+        .map(segments_to_emphasis_ranges);
+    let word_emphasis = emphasis_storage
+        .as_deref()
+        .map(|ranges| (style.word_bg, ranges));
+
+    let content_spans = highlight_diff_line(&LineHighlightParams {
+        text,
+        filename: row_ctx.filename,
+        line_bg: Some(style.line_bg),
+        word_emphasis,
+        search_matches,
+        highlighter: Some(style.highlighter),
+        line_number: Some(*num),
+        tab_width: state.session.diff_settings.tab_width,
+    });
+    let content_spans =
+        apply_selection_to_spans(content_spans, flags.selection_range, style.line_bg);
+    let row_bg = if flags.line_selected {
+        blend_with_selection(style.line_bg)
+    } else {
+        style.line_bg
+    };
+
+    let wrap = state.ui_settings.wrap;
+    if wrap {
+        buffers.scratch_wrap.clear();
+    }
+    push_wrapped_diff_line(
+        &mut buffers.lines,
+        prefix_spans,
+        content_spans,
+        row_ctx.row_target_width,
+        row_bg,
+        wrap,
+        wrap.then_some(&mut buffers.scratch_wrap),
+    );
+
+    if wrap {
+        for &col_span in &buffers.scratch_wrap {
+            buffers.visual_rows.push(VisualRow::UnifiedDiff {
+                line_idx,
+                side: flags.row_side,
+                col_span,
+            });
+        }
+    } else {
+        buffers.visual_rows.push(VisualRow::UnifiedDiff {
+            line_idx,
+            side: flags.row_side,
+            col_span: VisualColumnSpan::default(),
+        });
+    }
+    buffers.last_diff_row = Some(line_idx);
+
+    append_unified_line_slots(buffers, diff_line, line_idx, line_slots);
+}
+
+#[inline(never)]
+fn render_unified_diff_pane(
+    frame: &mut Frame,
+    ctx: &PanelFrameCtx<'_>,
+    viewed_hunks: &HashSet<usize>,
+    overlay_cache: &mut OverlayCache,
+) -> FrameHitMap {
+    let state = ctx.input.state;
+    let diff = ctx.diff;
+    let t = theme::get();
+    let unified_rows = state.session.unified_rows_ref();
+    let hunks = state.session.unified_hunks_ref();
+    let scroll_usize = state.scroll as usize;
+    let visible_height = ctx.geometry.viewport_height();
+    let focused_thread_span = focused_thread_line_span(state, &diff.filename, true);
+    let slots = build_diff_overlay_slots(
+        overlay_cache,
+        state,
+        ctx.input.editor,
+        &diff.filename,
+        ctx.geometry,
+        visible_height,
+        t,
+    );
+
+    let mut buffers = UnifiedBuffers {
+        lines: Vec::with_capacity(visible_height),
+        slot_overlays: Vec::new(),
+        visual_rows: Vec::with_capacity(visible_height),
+        last_diff_row: None,
+        scratch_wrap: Vec::new(),
+    };
+    prepare_unified_header_rows(
+        ctx,
+        unified_rows,
+        scroll_usize,
+        &slots.file_slots,
+        &mut buffers,
+    );
+
+    let ann_index_ranges = compute_target_index_ranges(&slots.line_slots, unified_rows);
+    let row_ctx = UnifiedRowCtx {
+        row_target_width: ctx.geometry.unified_row_target_width() + ctx.h_scroll as usize,
+        focused_hunk: state.focused_hunk(),
+        focused_thread_span,
+        hunks,
+        viewed_hunks,
+        ann_index_ranges: &ann_index_ranges,
+        input: ctx.input,
+        filename: &diff.filename,
+    };
+
+    for (i, diff_line) in unified_rows.iter().skip(scroll_usize).enumerate() {
+        if buffers.visual_rows.len() >= visible_height {
+            break;
+        }
+        push_unified_diff_row(
+            &mut buffers,
+            diff_line,
+            scroll_usize + i,
+            &slots.line_slots,
+            &row_ctx,
+            t,
+        );
+    }
+
+    let para = Paragraph::new(buffers.lines)
+        .style(Style::default().bg(t.ui.bg))
+        .scroll((0, ctx.h_scroll))
+        .block(
+            Block::default()
+                .title(Line::styled(" [2] Diff ", ctx.title_style))
+                .borders(Borders::ALL)
+                .border_style(ctx.border_style)
+                .style(Style::default().bg(t.ui.bg)),
+        );
+    frame.render_widget(para, ctx.geometry.main);
+
+    let (annotation_rects, editor_rect) =
+        render_all_overlay_slots(frame, ctx.geometry, &buffers.slot_overlays, t);
+
+    buffers.visual_rows.truncate(visible_height);
+    FrameHitMap {
+        diff_content_top_y: ctx.geometry.diff_content_top_y(),
+        visual_rows: buffers.visual_rows,
+        annotation_rects,
+        editor_rect,
+        footer_hits: Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use ratatui::backend::TestBackend;
@@ -1270,6 +1739,7 @@ mod tests {
             vec![FileDiff::from_contents("src/lib.rs".into(), old, new)],
             None,
         );
+        state.set_diff_layout(crate::diff::DiffLayout::Split);
         let (thread_id, _) = state.add_thread(
             "src/lib.rs".into(),
             AnnotationTarget::LineRange {
@@ -1295,6 +1765,49 @@ mod tests {
         state.set_hunks_only(false, 25);
         let (full_screen, _) = render_state(&mut state, 120, 30);
         assert!(!full_screen.contains("unchanged lines"));
+    }
+
+    #[test]
+    fn test_render_diff_unified_gutter_threads_and_new_deleted_files() {
+        let old = numbered_lines(20);
+        let new = old.replace("line 10\n", "line 10 updated\n");
+        let mut state = AppState::new(
+            vec![FileDiff::from_contents("src/lib.rs".into(), old, new)],
+            None,
+        );
+        state.set_diff_layout(crate::diff::DiffLayout::Unified);
+        let (thread_id, _) = state.add_thread(
+            "src/lib.rs".into(),
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 10,
+                end_line: 10,
+            },
+            "unified inline thread".into(),
+        );
+
+        let (screen, output) = render_state(&mut state, 120, 30);
+        assert!(screen.contains("[2] Diff"));
+        assert!(!screen.contains("[2] Old"));
+        assert!(screen.contains("10      - line 10"));
+        assert!(screen.contains("     10 + line 10 updated"));
+        assert!(screen.contains("unified inline thread"));
+        assert_eq!(output.annotation_rects.len(), 1);
+        assert_eq!(output.annotation_rects[0].thread_id, thread_id);
+
+        // Brand-new files still use the clean single-column `[2] New File` view.
+        let mut added = AppState::new(
+            vec![FileDiff::from_contents(
+                "new.rs".into(),
+                String::new(),
+                "fn hello() {}\n".into(),
+            )],
+            None,
+        );
+        added.set_diff_layout(crate::diff::DiffLayout::Unified);
+        let (added_screen, _) = render_state(&mut added, 100, 18);
+        assert!(added_screen.contains("[2] New File"));
+        assert!(!added_screen.contains("[2] Diff"));
     }
 
     #[test]

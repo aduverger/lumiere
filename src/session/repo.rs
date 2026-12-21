@@ -397,10 +397,38 @@ impl RepoSession {
         self.cached_diff.as_ref().map_or(&[], |c| c.rows.as_slice())
     }
 
+    pub fn unified_rows_ref(&self) -> &[DiffLine] {
+        self.cached_diff
+            .as_ref()
+            .map_or(&[], |c| c.unified().rows.as_slice())
+    }
+
+    pub fn rows_ref(&self, unified: bool) -> &[DiffLine] {
+        if unified {
+            self.unified_rows_ref()
+        } else {
+            self.side_by_side_ref()
+        }
+    }
+
     pub fn hunks_ref(&self) -> &[usize] {
         self.cached_diff
             .as_ref()
             .map_or(&[], |c| c.hunks.as_slice())
+    }
+
+    pub fn unified_hunks_ref(&self) -> &[usize] {
+        self.cached_diff
+            .as_ref()
+            .map_or(&[], |c| c.unified().hunks.as_slice())
+    }
+
+    pub fn hunks_for(&self, unified: bool) -> &[usize] {
+        if unified {
+            self.unified_hunks_ref()
+        } else {
+            self.hunks_ref()
+        }
     }
 
     pub fn line_stats(&self) -> LineStats {
@@ -415,12 +443,15 @@ impl RepoSession {
             .map_or((0, 0), |c| (c.max_old_width, c.max_new_width))
     }
 
-    pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen) {
-        let sbs = self
-            .cached_diff
-            .as_ref()
-            .map_or(&[][..], |c| c.rows.as_slice());
-        self.search_state.sync(sbs, fullscreen);
+    pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen, unified: bool) {
+        let rows = self.cached_diff.as_ref().map_or(&[][..], |c| {
+            if unified {
+                c.unified().rows.as_slice()
+            } else {
+                c.rows.as_slice()
+            }
+        });
+        self.search_state.sync(rows, fullscreen, unified);
     }
 
     pub fn get_highlighters(&mut self, file_index: usize) -> (&FileHighlighter, &FileHighlighter) {

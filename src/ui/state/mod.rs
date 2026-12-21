@@ -5,7 +5,9 @@ mod tests;
 
 use std::collections::HashSet;
 
-use crate::diff::{DiffFullscreen, DiffSettings, DiffSide, DiffSource, FileDiff};
+use crate::diff::{
+    ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffSettings, DiffSide, DiffSource, FileDiff,
+};
 use crate::review::{AnnotationTarget, CommentState, ReviewStore, ReviewTarget};
 use crate::session::{ReloadOutcome, RepoSession, ReviewSource};
 use crate::ui::coordinates::Selection;
@@ -58,6 +60,8 @@ pub struct AppState {
     pub scroll: u16,
     pub h_scroll: u16,
     pub focused_panel: FocusedPanel,
+    pub diff_layout: DiffLayout,
+    pub active_layout: ActiveDiffLayout,
     pub diff_fullscreen: DiffFullscreen,
     pub diff_focus: Option<DiffFocus>,
     pub diff_panel_focus: Option<DiffSide>,
@@ -136,6 +140,12 @@ impl AppState {
             Self::find_first_file(&sidebar_items, &sidebar_visible)
         };
 
+        let diff_layout = ui_settings.layout;
+        let active_layout = match diff_layout {
+            DiffLayout::Unified => ActiveDiffLayout::Unified,
+            DiffLayout::Auto | DiffLayout::Split => ActiveDiffLayout::Split,
+        };
+
         let mut state = Self {
             session,
             ui_settings,
@@ -152,6 +162,8 @@ impl AppState {
             scroll: 0,
             h_scroll: 0,
             focused_panel: FocusedPanel::default(),
+            diff_layout,
+            active_layout,
             diff_fullscreen: DiffFullscreen::default(),
             diff_focus: None,
             diff_panel_focus: None,

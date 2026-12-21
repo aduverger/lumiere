@@ -429,6 +429,55 @@ pub fn find_hunk_starts(lines: &[DiffLine]) -> Vec<usize> {
     hunks
 }
 
+/// Projects canonical side-by-side rows into grouped unified diff rows (`-` lines then `+` lines
+/// per hunk), preserving word-diff emphasis segments and 1:1 hunk indexing.
+pub fn project_unified_rows(rows: &[DiffLine]) -> (Vec<DiffLine>, Vec<usize>) {
+    let mut unified = Vec::with_capacity(rows.len());
+    let mut hunks = Vec::new();
+    let mut i = 0;
+
+    while i < rows.len() {
+        if matches!(rows[i].change_type, ChangeType::Equal) {
+            unified.push(rows[i].clone());
+            i += 1;
+            continue;
+        }
+
+        let hunk_start = i;
+        while i < rows.len() && !matches!(rows[i].change_type, ChangeType::Equal) {
+            i += 1;
+        }
+
+        hunks.push(unified.len());
+        for row in &rows[hunk_start..i] {
+            if let Some(old_line) = row.old_line.clone() {
+                unified.push(DiffLine {
+                    old_line: Some(old_line),
+                    new_line: None,
+                    change_type: ChangeType::Delete,
+                    old_segments: row.old_segments.clone(),
+                    new_segments: None,
+                    hidden_lines: 0,
+                });
+            }
+        }
+        for row in &rows[hunk_start..i] {
+            if let Some(new_line) = row.new_line.clone() {
+                unified.push(DiffLine {
+                    old_line: None,
+                    new_line: Some(new_line),
+                    change_type: ChangeType::Insert,
+                    old_segments: None,
+                    new_segments: row.new_segments.clone(),
+                    hidden_lines: 0,
+                });
+            }
+        }
+    }
+
+    (unified, hunks)
+}
+
 const HUNK_FINGERPRINT_CONTEXT_LINES: usize = 2;
 
 #[derive(
@@ -771,6 +820,56 @@ mod tests {
                 added: count_added_removed(old, new).0,
                 removed: count_added_removed(old, new).1,
             }
+        );
+    }
+
+    #[test]
+    fn test_project_unified_rows_groups_hunks_and_preserves_word_segments() {
+        let old = "keep 1\nlet a = 1;\nlet b = 2;\nkeep 2\nremoved only\nkeep 3\n";
+        let new = "keep 1\nlet a = 10;\nlet b = 20;\nlet c = 30;\nkeep 2\nkeep 3\n";
+        let split = compute_side_by_side(old, new, 4);
+        let split_hunks = find_hunk_starts(&split);
+        let (unified, unified_hunks) = project_unified_rows(&split);
+
+        assert_eq!(unified_hunks.len(), split_hunks.len());
+        assert_eq!(unified_hunks, vec![1, 7]);
+
+        let kinds: Vec<(ChangeType, Option<usize>, Option<usize>)> = unified
+            .iter()
+            .map(|r| {
+                (
+                    r.change_type,
+                    r.line_number(DiffSide::Old),
+                    r.line_number(DiffSide::New),
+                )
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                (ChangeType::Equal, Some(1), Some(1)),
+                (ChangeType::Delete, Some(2), None),
+                (ChangeType::Delete, Some(3), None),
+                (ChangeType::Insert, None, Some(2)),
+                (ChangeType::Insert, None, Some(3)),
+                (ChangeType::Insert, None, Some(4)),
+                (ChangeType::Equal, Some(4), Some(5)),
+                (ChangeType::Delete, Some(5), None),
+                (ChangeType::Equal, Some(6), Some(6)),
+            ]
+        );
+
+        assert!(unified[1].old_segments.is_some());
+        assert!(unified[3].new_segments.is_some());
+        assert!(unified[5].new_segments.is_none());
+
+        assert_eq!(
+            hunk_lines_on(&unified, unified_hunks[0], DiffSide::Old),
+            hunk_lines_on(&split, split_hunks[0], DiffSide::Old)
+        );
+        assert_eq!(
+            hunk_lines_on(&unified, unified_hunks[0], DiffSide::New),
+            hunk_lines_on(&split, split_hunks[0], DiffSide::New)
         );
     }
 }

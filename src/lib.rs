@@ -34,8 +34,8 @@ use crate::vcs::VcsKind;
 pub mod bench_support {
     pub use crate::diff::highlight::FileHighlighter;
     pub use crate::diff::{
-        compute_side_by_side, count_added_removed, hide_unchanged_rows, DiffSettings, FileDiff,
-        HUNK_CONTEXT_ROWS,
+        compute_side_by_side, count_added_removed, hide_unchanged_rows, DiffLayout, DiffSettings,
+        FileDiff, HUNK_CONTEXT_ROWS,
     };
     pub use crate::ui::state::AppState;
     pub use crate::ui::views::{render_diff, DiffRenderInput, OverlayCache, ReviewStatus};
@@ -66,11 +66,15 @@ pub fn run() -> Result<(), LumiereError> {
             origin,
             wrap,
             view,
+            layout,
             agent_host,
             agent_target,
             headless_permissions,
         } => {
-            let tui_config = TuiConfig::from_core(&config, wrap)?;
+            let mut tui_config = TuiConfig::from_core(&config, wrap)?;
+            if layout.is_some() {
+                tui_config.ui_settings.layout = config.diff_layout(layout);
+            }
             let options = UiLaunchOptions {
                 query: DiffQuery {
                     reference,

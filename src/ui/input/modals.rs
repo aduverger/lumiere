@@ -113,10 +113,10 @@ impl App<'_> {
     ) {
         self.focus_file_in_sidebar(file_index, term_size.height);
         self.state.ensure_cache();
-        let mut row = find_sbs_index_for_line(self.state.session.side_by_side_ref(), side, line_no);
+        let mut row = find_sbs_index_for_line(self.state.active_rows(), side, line_no);
         if row.is_none() && self.state.session.diff_settings.hunks_only {
             self.state.set_hunks_only(false, 0);
-            row = find_sbs_index_for_line(self.state.session.side_by_side_ref(), side, line_no);
+            row = find_sbs_index_for_line(self.state.active_rows(), side, line_no);
             self.set_notice("full file: the match is outside the hunks");
         }
         if let Some(target_row) = row {

@@ -24,6 +24,7 @@ impl App<'_> {
             self.state.show_sidebar,
             self.state.sidebar_width,
             effective_fullscreen,
+            self.state.diff_layout,
         )
     }
 
@@ -107,20 +108,52 @@ impl App<'_> {
     fn handle_diff_left_click(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
         self.state.focused_panel = FocusedPanel::DiffView;
         self.state.clear_selection();
+        let h_scroll = if self.state.ui_settings.wrap {
+            0
+        } else {
+            self.state.h_scroll
+        };
+
+        if geometry.is_unified() {
+            let inner = geometry.unified_inner_rect();
+            if inner.width == 0
+                || mouse.column < inner.x
+                || mouse.column >= inner.x.saturating_add(inner.width)
+            {
+                return;
+            }
+            let Some((side, hit)) = self.hit_map.unified_row_at(mouse.row) else {
+                return;
+            };
+            if hit.line_idx >= self.state.active_rows().len() {
+                return;
+            }
+            let column = geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span);
+            let mode = if geometry.is_in_unified_gutter(mouse.column) {
+                SelectionMode::Line
+            } else {
+                SelectionMode::Character
+            };
+            self.state.start_selection(
+                side,
+                CursorPosition {
+                    line: hit.line_idx,
+                    column,
+                },
+                mode,
+            );
+            return;
+        }
+
         let Some(panel) = geometry.panel_at_x(mouse.column) else {
             return;
         };
         let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
             return;
         };
-        if hit.line_idx >= self.state.session.side_by_side_ref().len() {
+        if hit.line_idx >= self.state.active_rows().len() {
             return;
         }
-        let h_scroll = if self.state.ui_settings.wrap {
-            0
-        } else {
-            self.state.h_scroll
-        };
         let column = geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span);
         let mode = if geometry.is_in_gutter(mouse.column, panel) {
             SelectionMode::Line
@@ -215,6 +248,7 @@ impl App<'_> {
                 mouse.column,
                 term_size.width,
             ));
+            self.sync_layout(term_size);
             clamp_sidebar_h_scroll(&mut self.state, term_size.width);
             clamp_h_scroll(&mut self.state, term_size.width);
             return;
@@ -228,20 +262,28 @@ impl App<'_> {
         if mouse.row < self.hit_map.diff_content_top_y {
             return;
         }
-        let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
-            return;
-        };
-        let sbs_len = self.state.session.side_by_side_ref().len();
-        if sbs_len == 0 {
+        let row_count = self.state.active_rows().len();
+        if row_count == 0 {
             return;
         }
-        let line = hit.line_idx.min(sbs_len - 1);
         let h_scroll = if self.state.ui_settings.wrap {
             0
         } else {
             self.state.h_scroll
         };
-        let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
+        let (line, column) = if geometry.is_unified() {
+            let Some(hit) = self.hit_map.unified_row_clamped(mouse.row) else {
+                return;
+            };
+            let column = geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span);
+            (hit.line_idx.min(row_count - 1), column)
+        } else {
+            let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
+                return;
+            };
+            let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
+            (hit.line_idx.min(row_count - 1), column)
+        };
         self.state.extend_selection(CursorPosition { line, column });
     }
 

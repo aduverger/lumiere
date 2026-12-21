@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 
 use crate::diff::context::count_context_lines;
-use crate::diff::{DiffFullscreen, DiffSide};
+use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffSide};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::VisualColumnSpan;
 use crate::ui::editor::AnnotationEditor;
@@ -24,11 +24,14 @@ pub struct DiffPaneGeometry {
     pub footer: Rect,
     pub old: Option<Rect>,
     pub new: Option<Rect>,
+    pub unified: bool,
 }
 
 impl DiffPaneGeometry {
     pub const GUTTER_WIDTH: u16 = 5;
     pub const INDICATOR_WIDTH: u16 = 1;
+    /// `indicator (1) + old (4) + space (1) + new (4) + space (1) + sign (1) + space (1)`.
+    pub const UNIFIED_PREFIX_WIDTH: u16 = 13;
     pub const MIN_SIDEBAR_WIDTH: u16 = 12;
 
     pub fn clamp_sidebar_width(width: u16, term_width: u16) -> u16 {
@@ -51,12 +54,25 @@ impl DiffPaneGeometry {
         }
     }
 
+    pub fn main_width_for(
+        term_width: u16,
+        show_sidebar: bool,
+        custom_sidebar_width: Option<u16>,
+    ) -> u16 {
+        term_width.saturating_sub(Self::sidebar_width_for(
+            term_width,
+            show_sidebar,
+            custom_sidebar_width,
+        ))
+    }
+
     pub fn calculate(
         area: Rect,
         stacked_mode: bool,
         show_sidebar: bool,
         custom_sidebar_width: Option<u16>,
         diff_fullscreen: DiffFullscreen,
+        diff_layout: DiffLayout,
     ) -> Self {
         let (header_area, content_area, footer_area) = if stacked_mode {
             let chunks = Layout::default()
@@ -87,15 +103,22 @@ impl DiffPaneGeometry {
             (None, content_area)
         };
 
-        let (old_area, new_area) = match diff_fullscreen {
-            DiffFullscreen::OldOnly => (Some(main_area), None),
-            DiffFullscreen::NewOnly => (None, Some(main_area)),
-            DiffFullscreen::None => {
-                let content_chunks = Layout::default()
-                    .direction(Direction::Horizontal)
-                    .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-                    .split(main_area);
-                (Some(content_chunks[0]), Some(content_chunks[1]))
+        let unified = diff_fullscreen == DiffFullscreen::None
+            && diff_layout.resolve(main_area.width) == ActiveDiffLayout::Unified;
+
+        let (old_area, new_area) = if unified {
+            (None, None)
+        } else {
+            match diff_fullscreen {
+                DiffFullscreen::OldOnly => (Some(main_area), None),
+                DiffFullscreen::NewOnly => (None, Some(main_area)),
+                DiffFullscreen::None => {
+                    let content_chunks = Layout::default()
+                        .direction(Direction::Horizontal)
+                        .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
+                        .split(main_area);
+                    (Some(content_chunks[0]), Some(content_chunks[1]))
+                }
             }
         };
 
@@ -106,6 +129,7 @@ impl DiffPaneGeometry {
             footer: footer_area,
             old: old_area,
             new: new_area,
+            unified,
         }
     }
 
@@ -143,8 +167,30 @@ impl DiffPaneGeometry {
         self.main.y.saturating_add(1)
     }
 
+    pub fn is_unified(&self) -> bool {
+        self.unified
+    }
+
     pub fn is_side_by_side(&self) -> bool {
-        self.old.is_some() && self.new.is_some()
+        !self.unified && self.old.is_some() && self.new.is_some()
+    }
+
+    pub fn unified_inner_rect(&self) -> Rect {
+        Rect::new(
+            self.main.x.saturating_add(1),
+            self.main.y.saturating_add(1),
+            self.main.width.saturating_sub(2),
+            self.main.height.saturating_sub(2),
+        )
+    }
+
+    pub fn is_in_unified_gutter(&self, x: u16) -> bool {
+        let inner = self.unified_inner_rect();
+        inner.width > 0 && x >= inner.x && x < inner.x.saturating_add(Self::UNIFIED_PREFIX_WIDTH)
+    }
+
+    pub fn unified_row_target_width(&self) -> usize {
+        self.unified_inner_rect().width as usize
     }
 
     pub fn panel_inner_rect(&self, side: DiffSide) -> Option<Rect> {
@@ -195,18 +241,14 @@ impl DiffPaneGeometry {
         inner.width > 0 && x >= inner.x && x < inner.x.saturating_add(self.panel_prefix_width(side))
     }
 
-    pub fn content_column_at(
-        &self,
-        side: DiffSide,
+    fn column_in_rect(
+        inner: Rect,
+        prefix: u16,
         x: u16,
         h_scroll: u16,
         col_span: VisualColumnSpan,
     ) -> usize {
-        let Some(inner) = self.panel_inner_rect(side) else {
-            return 0;
-        };
         let rel_x = x.saturating_sub(inner.x);
-        let prefix = self.panel_prefix_width(side);
         if rel_x < prefix {
             return col_span.col_start;
         }
@@ -221,6 +263,34 @@ impl DiffPaneGeometry {
             .col_start
             .saturating_add(offset)
             .saturating_add(h_scroll as usize)
+    }
+
+    pub fn content_column_at(
+        &self,
+        side: DiffSide,
+        x: u16,
+        h_scroll: u16,
+        col_span: VisualColumnSpan,
+    ) -> usize {
+        let Some(inner) = self.panel_inner_rect(side) else {
+            return 0;
+        };
+        Self::column_in_rect(inner, self.panel_prefix_width(side), x, h_scroll, col_span)
+    }
+
+    pub fn unified_content_column_at(
+        &self,
+        x: u16,
+        h_scroll: u16,
+        col_span: VisualColumnSpan,
+    ) -> usize {
+        Self::column_in_rect(
+            self.unified_inner_rect(),
+            Self::UNIFIED_PREFIX_WIDTH,
+            x,
+            h_scroll,
+            col_span,
+        )
     }
 
     pub fn overlay_target(&self, target: &AnnotationTarget) -> OverlayRenderTarget {
@@ -290,7 +360,7 @@ fn collect_viewport_overlays(
     let Some(diff) = diff.filter(|d| !d.is_binary) else {
         return (0, Vec::new(), None);
     };
-    let rows = state.session.side_by_side_ref();
+    let rows = state.session.rows_ref(geometry.unified);
     let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
         || state
             .session
@@ -367,6 +437,7 @@ impl<'a> DiffViewport<'a> {
             state.show_sidebar,
             state.sidebar_width,
             effective_fullscreen,
+            state.diff_layout,
         );
         let viewport_height = geometry.viewport_height();
 
@@ -404,8 +475,12 @@ impl<'a> DiffViewport<'a> {
         self.viewport_height
     }
 
+    fn rows(&self) -> &[crate::diff::DiffLine] {
+        self.state.session.rows_ref(self.geometry.unified)
+    }
+
     pub fn max_scroll(&self) -> usize {
-        let total_rows = self.state.session.side_by_side_ref().len();
+        let total_rows = self.rows().len();
         if total_rows == 0 || self.viewport_height == 0 {
             return 0;
         }
@@ -425,7 +500,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     pub fn middle_visible_row(&self, current_scroll: usize) -> Option<usize> {
-        let total_rows = self.state.session.side_by_side_ref().len();
+        let total_rows = self.rows().len();
         if total_rows == 0 || self.viewport_height == 0 {
             return None;
         }
@@ -552,8 +627,7 @@ impl<'a> DiffViewport<'a> {
             return (current_scroll != 0).then_some(0);
         }
 
-        let (start_row, end_row) =
-            thread_row_span(self.state.session.side_by_side_ref(), &thread.target)?;
+        let (start_row, end_row) = thread_row_span(self.rows(), &thread.target)?;
         let anchor_height = self.row_total_height(end_row);
         if current_scroll <= start_row
             && self.range_fits_at(current_scroll, end_row, anchor_height, self.viewport_height)
@@ -584,7 +658,7 @@ impl<'a> DiffViewport<'a> {
         if !self.state.ui_settings.wrap {
             return 1;
         }
-        let Some(diff_line) = self.state.session.side_by_side_ref().get(row_idx) else {
+        let Some(diff_line) = self.rows().get(row_idx) else {
             return 1;
         };
         if diff_line.hidden_lines > 0 {
@@ -592,6 +666,20 @@ impl<'a> DiffViewport<'a> {
         }
 
         let tab_width = self.state.session.diff_settings.tab_width;
+        if self.geometry.unified {
+            let text = diff_line
+                .new_line
+                .as_ref()
+                .or(diff_line.old_line.as_ref())
+                .map_or("", |(_, s)| s.as_str());
+            return wrapped_line_row_count(
+                text,
+                tab_width,
+                DiffPaneGeometry::UNIFIED_PREFIX_WIDTH as usize,
+                self.geometry.unified_row_target_width(),
+            );
+        }
+
         let old_rows = self
             .geometry
             .old
@@ -633,7 +721,7 @@ impl<'a> DiffViewport<'a> {
         if diff.is_binary {
             return 0;
         }
-        let rows = self.state.session.side_by_side_ref();
+        let rows = self.rows();
         let ctx_cfg = &self.state.ui_settings.context;
         let panel_context = |side, source, tree| {
             count_context_lines(
@@ -644,6 +732,30 @@ impl<'a> DiffViewport<'a> {
                 ctx_cfg,
             )
         };
+
+        if self.geometry.unified {
+            return if !diff.new_content.is_empty() {
+                panel_context(
+                    DiffSide::New,
+                    &diff.new_content,
+                    self.state
+                        .session
+                        .cached_trees
+                        .new_file_trees
+                        .get(&diff.filename),
+                )
+            } else {
+                panel_context(
+                    DiffSide::Old,
+                    &diff.old_content,
+                    self.state
+                        .session
+                        .cached_trees
+                        .old_file_trees
+                        .get(&diff.filename),
+                )
+            };
+        }
 
         let old_len = if self.geometry.old.is_some() {
             panel_context(
@@ -780,6 +892,7 @@ mod tests {
             )],
             None,
         );
+        state.set_diff_layout(DiffLayout::Split);
         state.session.diff_settings.hunks_only = false;
         state.session.invalidate_cache();
         state.ensure_cache();
@@ -985,6 +1098,7 @@ mod tests {
             )],
             None,
         );
+        hunks_state.set_diff_layout(DiffLayout::Split);
         hunks_state.ensure_cache();
         assert!(hunks_state.session.side_by_side_ref()[0].hidden_lines > 0);
         let nested_editor = AnnotationEditor::new(
@@ -1125,7 +1239,14 @@ mod tests {
     #[test]
     fn test_diff_pane_geometry_excludes_shared_border_and_matches_sidebar_height() {
         let screen = Rect::new(0, 0, 121, 30);
-        let geom = DiffPaneGeometry::calculate(screen, false, true, None, DiffFullscreen::None);
+        let geom = DiffPaneGeometry::calculate(
+            screen,
+            false,
+            true,
+            None,
+            DiffFullscreen::None,
+            DiffLayout::Split,
+        );
 
         let sidebar_inner = geom.sidebar_inner_rect().expect("sidebar inner rect");
         assert_eq!(
@@ -1134,7 +1255,14 @@ mod tests {
         );
         assert_eq!(sidebar_inner.height as usize, geom.viewport_height());
 
-        let stacked = DiffPaneGeometry::calculate(screen, true, true, None, DiffFullscreen::None);
+        let stacked = DiffPaneGeometry::calculate(
+            screen,
+            true,
+            true,
+            None,
+            DiffFullscreen::None,
+            DiffLayout::Split,
+        );
         assert_eq!(
             stacked.sidebar_inner_rect().unwrap().height as usize,
             DiffPaneGeometry::sidebar_visible_height_for(screen.height, true)
@@ -1160,5 +1288,80 @@ mod tests {
         assert!(geom.is_in_gutter(new_area.x, DiffSide::New));
         assert!(geom.is_in_gutter(new_area.x + 4, DiffSide::New));
         assert!(!geom.is_in_gutter(new_area.x + 5, DiffSide::New));
+    }
+
+    #[test]
+    fn test_auto_layout_switches_at_diff_pane_width_threshold_and_respects_fullscreen() {
+        // Without sidebar: 159 -> unified, 160 -> split.
+        let narrow = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 159, 30),
+            false,
+            false,
+            None,
+            DiffFullscreen::None,
+            DiffLayout::Auto,
+        );
+        assert!(narrow.is_unified());
+        assert!(!narrow.is_side_by_side());
+        assert!(narrow.old.is_none());
+        assert!(narrow.new.is_none());
+
+        let wide = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 160, 30),
+            false,
+            false,
+            None,
+            DiffFullscreen::None,
+            DiffLayout::Auto,
+        );
+        assert!(!wide.is_unified());
+        assert!(wide.is_side_by_side());
+
+        // With 35-col sidebar on 190-col terminal: main width = 155 -> unified;
+        // narrowing sidebar to 30 cols -> main width = 160 -> split.
+        let with_default_sidebar = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 190, 30),
+            false,
+            true,
+            None,
+            DiffFullscreen::None,
+            DiffLayout::Auto,
+        );
+        assert!(with_default_sidebar.is_unified());
+        let with_narrow_sidebar = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 190, 30),
+            false,
+            true,
+            Some(30),
+            DiffFullscreen::None,
+            DiffLayout::Auto,
+        );
+        assert!(with_narrow_sidebar.is_side_by_side());
+
+        // Fullscreen (NewOnly/OldOnly) takes precedence over unified mode.
+        let new_only = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 100, 30),
+            false,
+            false,
+            None,
+            DiffFullscreen::NewOnly,
+            DiffLayout::Unified,
+        );
+        assert!(!new_only.is_unified());
+        assert!(new_only.new.is_some());
+
+        // Unified gutter spans 13 columns inside the left border.
+        let inner = narrow.unified_inner_rect();
+        assert!(narrow.is_in_unified_gutter(inner.x));
+        assert!(narrow.is_in_unified_gutter(inner.x + DiffPaneGeometry::UNIFIED_PREFIX_WIDTH - 1));
+        assert!(!narrow.is_in_unified_gutter(inner.x + DiffPaneGeometry::UNIFIED_PREFIX_WIDTH));
+        assert_eq!(
+            narrow.unified_content_column_at(
+                inner.x + DiffPaneGeometry::UNIFIED_PREFIX_WIDTH + 4,
+                0,
+                VisualColumnSpan::default()
+            ),
+            4
+        );
     }
 }

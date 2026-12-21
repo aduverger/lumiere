@@ -267,7 +267,7 @@ Press `?` inside Lumiere for the full keybinding sheet.
 | `/`, `Ctrl+F` | Search in current file, or across every file |
 | `Tab` | Toggle the file sidebar |
 | `Space` | Mark file as viewed and advance |
-| `0` / `-` / `=` | Old side only, new side only, both |
+| `0` / `-` / `=` | Old side only, new side only, toggle split/unified |
 | `w` | Toggle watch mode |
 | `z` | Toggle hunks-only / full file |
 | `e` | Open current file in `EDITOR` |
@@ -290,6 +290,7 @@ sidebar = true
 
 [diff]
 view = "hunks"
+layout = "auto" # "auto", "split", or "unified"
 wrap = false
 tab_width = 4
 hunk_context = 3

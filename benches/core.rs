@@ -4,8 +4,8 @@ use std::hint::black_box;
 use gungraun::prelude::*;
 use lumiere::bench_support::{
     compute_side_by_side, count_added_removed, hide_unchanged_rows, render_diff, theme, AppState,
-    DiffRenderInput, DiffSettings, FileDiff, FileHighlighter, OverlayCache, ReviewStatus,
-    UiSettings, HUNK_CONTEXT_ROWS,
+    DiffLayout, DiffRenderInput, DiffSettings, FileDiff, FileHighlighter, OverlayCache,
+    ReviewStatus, UiSettings, HUNK_CONTEXT_ROWS,
 };
 use ratatui::backend::TestBackend;
 use ratatui::Terminal;
@@ -116,7 +116,11 @@ fn setup_render_fixture(large: bool) -> RenderFixture {
         hunks_only: !large,
         ..DiffSettings::default()
     };
-    let mut state = AppState::new_with_settings(diffs, None, diff_settings, UiSettings::default());
+    let ui_settings = UiSettings {
+        layout: DiffLayout::Split,
+        ..UiSettings::default()
+    };
+    let mut state = AppState::new_with_settings(diffs, None, diff_settings, ui_settings);
     state.ensure_cache();
     if large {
         state.scroll = 500;

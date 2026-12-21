@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::mpsc::Sender;
+use std::sync::OnceLock;
 use std::thread;
 
 use crate::vcs::{ChangedFile, CommitReference, StackedEntry, TreeRef, VcsBackend};
@@ -16,7 +17,7 @@ pub use crate::vcs::FileStatus;
 pub use algo::{
     compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, count_added_removed,
     find_hunk_starts, hide_unchanged_rows, hunk_comment_lines, hunk_lines_on, match_viewed_hunks,
-    HunkFingerprint, HUNK_CONTEXT_ROWS,
+    project_unified_rows, HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
 pub use github::PrInfo;
@@ -197,6 +198,7 @@ impl DiffSide {
     }
 }
 
+#[derive(Clone, Debug)]
 pub struct DiffLine {
     pub old_line: Option<(usize, String)>,
     pub new_line: Option<(usize, String)>,
@@ -249,6 +251,49 @@ pub enum DiffFullscreen {
     NewOnly,
 }
 
+/// Configured diff layout policy.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum DiffLayout {
+    #[default]
+    Auto,
+    Split,
+    Unified,
+}
+
+/// Concrete layout active for the current diff pane width.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum ActiveDiffLayout {
+    #[default]
+    Split,
+    Unified,
+}
+
+/// Minimum diff-pane width (in columns) required for `DiffLayout::Auto` to use split view.
+pub const AUTO_SPLIT_MIN_WIDTH: u16 = 160;
+
+impl DiffLayout {
+    #[must_use]
+    pub const fn resolve(self, diff_pane_width: u16) -> ActiveDiffLayout {
+        match self {
+            Self::Split => ActiveDiffLayout::Split,
+            Self::Unified => ActiveDiffLayout::Unified,
+            Self::Auto => {
+                if diff_pane_width >= AUTO_SPLIT_MIN_WIDTH {
+                    ActiveDiffLayout::Split
+                } else {
+                    ActiveDiffLayout::Unified
+                }
+            }
+        }
+    }
+}
+
+/// Lazily projected unified representation derived from a canonical [`ComputedDiff`].
+pub struct UnifiedDiff {
+    pub rows: Vec<DiffLine>,
+    pub hunks: Vec<usize>,
+}
+
 /// Cached computed representation of one `FileDiff` for fast rendering, hunk navigation,
 /// and horizontal scrolling without rescanning large files every frame.
 pub struct ComputedDiff {
@@ -259,9 +304,17 @@ pub struct ComputedDiff {
     pub max_old_width: usize,
     pub max_new_width: usize,
     pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    unified: OnceLock<UnifiedDiff>,
 }
 
 impl ComputedDiff {
+    pub fn unified(&self) -> &UnifiedDiff {
+        self.unified.get_or_init(|| {
+            let (rows, hunks) = project_unified_rows(&self.rows);
+            UnifiedDiff { rows, hunks }
+        })
+    }
+
     pub fn build(
         file_index: usize,
         diff: &FileDiff,
@@ -308,6 +361,7 @@ impl ComputedDiff {
             max_old_width,
             max_new_width,
             pinned_ranges,
+            unified: OnceLock::new(),
         }
     }
 }

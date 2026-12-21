@@ -30,9 +30,9 @@ pub(in crate::ui) fn target_at_cursor(state: &mut AppState) -> Option<(String, A
         let sel_end = state.selection.anchor.line.max(state.selection.head.line);
 
         state.ensure_cache();
-        let sbs = state.session.side_by_side_ref();
+        let rows = state.active_rows();
         let mut line_numbers = (sel_start..=sel_end)
-            .filter_map(|idx| sbs.get(idx).and_then(|dl| dl.line_number(side)));
+            .filter_map(|idx| rows.get(idx).and_then(|dl| dl.line_number(side)));
         let start_line = line_numbers.next()?;
         let end_line = line_numbers.next_back().unwrap_or(start_line);
         return Some((
@@ -58,14 +58,9 @@ pub(in crate::ui) fn target_at_cursor(state: &mut AppState) -> Option<(String, A
     };
 
     state.ensure_cache();
-    let hunk_start = state
-        .session
-        .hunks_ref()
-        .get(hunk_index)
-        .copied()
-        .unwrap_or(0);
+    let hunk_start = state.active_hunks().get(hunk_index).copied().unwrap_or(0);
     let (side, start_line, end_line) = hunk_comment_lines(
-        state.session.side_by_side_ref(),
+        state.active_rows(),
         hunk_start,
         state.diff_fullscreen,
     )
@@ -108,10 +103,10 @@ pub(super) fn thread_at_cursor<'a>(
                 let AnnotationTarget::LineRange { side, .. } = target else {
                     return None;
                 };
-                let hunk_start = *state.session.hunks_ref().get(*hunk_idx)?;
+                let hunk_start = *state.active_hunks().get(*hunk_idx)?;
                 let other_side = side.other();
                 let (start_line, end_line) =
-                    hunk_lines_on(state.session.side_by_side_ref(), hunk_start, other_side)?;
+                    hunk_lines_on(state.active_rows(), hunk_start, other_side)?;
                 let other_side_of_hunk = AnnotationTarget::LineRange {
                     side: other_side,
                     start_line,
@@ -154,8 +149,7 @@ pub(super) fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
         AnnotationTarget::LineRange {
             side, start_line, ..
         } => {
-            if let Some(first_row) =
-                find_sbs_index_for_line(state.session.side_by_side_ref(), side, start_line)
+            if let Some(first_row) = find_sbs_index_for_line(state.active_rows(), side, start_line)
             {
                 state.scroll = first_row as u16;
             }

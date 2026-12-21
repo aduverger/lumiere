@@ -15,6 +15,19 @@ pub enum ViewMode {
     Full,
 }
 
+/// How changed lines are arranged in the diff viewer.
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, Default, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LayoutMode {
+    /// Switch between split and unified based on diff pane width
+    #[default]
+    Auto,
+    /// Side-by-side old and new panels
+    Split,
+    /// Single unified pane with inline `-` and `+` lines
+    Unified,
+}
+
 const VERSION: &str = match option_env!("LUMIERE_VERSION") {
     Some(version) if !version.is_empty() => version,
     _ => env!("CARGO_PKG_VERSION"),
@@ -85,6 +98,10 @@ pub enum Commands {
         /// Initial diff view mode (press `z` inside the viewer to toggle) [default: hunks]
         #[arg(value_enum, long)]
         view: Option<ViewMode>,
+
+        /// Diff layout (press `=` inside the viewer to toggle split/unified) [default: auto]
+        #[arg(value_enum, long)]
+        layout: Option<LayoutMode>,
 
         /// Multiplexer or terminal host used to discover and talk to coding agents [default: auto]
         #[arg(value_enum, long = "agent-host")]
@@ -272,6 +289,19 @@ mod tests {
         assert_eq!(view_of(&["--view", "full"]), Some(ViewMode::Full));
         assert_eq!(view_of(&["--view", "hunks"]), Some(ViewMode::Hunks));
         assert!(parse(&["--view", "unified"]).is_err());
+
+        let layout_of = |args: &[&str]| match parse(args).expect("arguments parse").command {
+            Commands::Diff { layout, .. } => layout,
+            _ => panic!("expected diff command"),
+        };
+        assert_eq!(layout_of(&[]), None);
+        assert_eq!(layout_of(&["--layout", "auto"]), Some(LayoutMode::Auto));
+        assert_eq!(layout_of(&["--layout", "split"]), Some(LayoutMode::Split));
+        assert_eq!(
+            layout_of(&["--layout", "unified"]),
+            Some(LayoutMode::Unified)
+        );
+        assert!(parse(&["--layout", "side-by-side"]).is_err());
     }
 
     #[test]

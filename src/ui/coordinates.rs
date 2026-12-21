@@ -60,6 +60,12 @@ pub enum VisualRow {
         old: VisualColumnSpan,
         new: VisualColumnSpan,
     },
+    /// Rendered visual row belonging to `unified[line_idx]`.
+    UnifiedDiff {
+        line_idx: usize,
+        side: DiffSide,
+        col_span: VisualColumnSpan,
+    },
 }
 
 impl VisualRow {
@@ -72,7 +78,18 @@ impl VisualRow {
                     DiffSide::New => new,
                 },
             }),
-            Self::NonDiff { .. } => None,
+            Self::NonDiff { .. } | Self::UnifiedDiff { .. } => None,
+        }
+    }
+
+    fn unified_hit(self) -> Option<(DiffSide, DiffRowHit)> {
+        match self {
+            Self::UnifiedDiff {
+                line_idx,
+                side,
+                col_span,
+            } => Some((side, DiffRowHit { line_idx, col_span })),
+            Self::NonDiff { .. } | Self::Diff { .. } => None,
         }
     }
 }
@@ -134,10 +151,47 @@ impl FrameHitMap {
                 }),
                 VisualRow::NonDiff {
                     preceding_diff_row: None,
-                } => self.visual_rows.iter().find_map(|r| r.diff_hit(side)),
+                }
+                | VisualRow::UnifiedDiff { .. } => {
+                    self.visual_rows.iter().find_map(|r| r.diff_hit(side))
+                }
             };
         }
         self.visual_rows.iter().rev().find_map(|r| r.diff_hit(side))
+    }
+
+    pub fn unified_row_at(&self, screen_row: u16) -> Option<(DiffSide, DiffRowHit)> {
+        let visual_idx = screen_row.checked_sub(self.diff_content_top_y)? as usize;
+        self.visual_rows.get(visual_idx)?.unified_hit()
+    }
+
+    pub fn unified_row_clamped(&self, screen_row: u16) -> Option<DiffRowHit> {
+        if self.visual_rows.is_empty() {
+            return None;
+        }
+        let visual_idx = screen_row.saturating_sub(self.diff_content_top_y) as usize;
+        if let Some(&row) = self.visual_rows.get(visual_idx) {
+            return match row {
+                VisualRow::UnifiedDiff { .. } => row.unified_hit().map(|(_, hit)| hit),
+                VisualRow::NonDiff {
+                    preceding_diff_row: Some(line_idx),
+                } => Some(DiffRowHit {
+                    line_idx,
+                    col_span: VisualColumnSpan::PADDING,
+                }),
+                VisualRow::NonDiff {
+                    preceding_diff_row: None,
+                }
+                | VisualRow::Diff { .. } => self
+                    .visual_rows
+                    .iter()
+                    .find_map(|r| r.unified_hit().map(|(_, hit)| hit)),
+            };
+        }
+        self.visual_rows
+            .iter()
+            .rev()
+            .find_map(|r| r.unified_hit().map(|(_, hit)| hit))
     }
 }
 
