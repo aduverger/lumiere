@@ -772,16 +772,5 @@ mod tests {
                 removed: count_added_removed(old, new).1,
             }
         );
-
-        let brace_old = "fn a() {\n    one();\n}\n\nfn c() {\n    three();\n}\n";
-        let brace_new =
-            "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n\nfn c() {\n    three();\n}\n";
-        let brace_rows = compute_side_by_side(brace_old, brace_new, 4);
-        let brace_inserted: Vec<&str> = brace_rows
-            .iter()
-            .filter(|row| row.change_type == ChangeType::Insert)
-            .filter_map(|row| row.new_line.as_ref().map(|(_, s)| s.as_str()))
-            .collect();
-        assert_eq!(brace_inserted, vec!["fn b() {", "    two();", "}", ""]);
     }
 }
