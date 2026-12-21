@@ -135,29 +135,35 @@ impl FrameHitMap {
         self.visual_rows.get(visual_idx)?.diff_hit(side)
     }
 
-    pub fn diff_row_clamped(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+    fn clamp_visual_row(
+        &self,
+        screen_row: u16,
+        extract: impl Fn(VisualRow) -> Option<DiffRowHit>,
+    ) -> Option<DiffRowHit> {
         if self.visual_rows.is_empty() {
             return None;
         }
         let visual_idx = screen_row.saturating_sub(self.diff_content_top_y) as usize;
         if let Some(&row) = self.visual_rows.get(visual_idx) {
-            return match row {
-                VisualRow::Diff { .. } => row.diff_hit(side),
-                VisualRow::NonDiff {
-                    preceding_diff_row: Some(line_idx),
-                } => Some(DiffRowHit {
+            if let Some(hit) = extract(row) {
+                return Some(hit);
+            }
+            if let VisualRow::NonDiff {
+                preceding_diff_row: Some(line_idx),
+            } = row
+            {
+                return Some(DiffRowHit {
                     line_idx,
                     col_span: VisualColumnSpan::PADDING,
-                }),
-                VisualRow::NonDiff {
-                    preceding_diff_row: None,
-                }
-                | VisualRow::UnifiedDiff { .. } => {
-                    self.visual_rows.iter().find_map(|r| r.diff_hit(side))
-                }
-            };
+                });
+            }
+            return self.visual_rows.iter().copied().find_map(&extract);
         }
-        self.visual_rows.iter().rev().find_map(|r| r.diff_hit(side))
+        self.visual_rows.iter().rev().copied().find_map(&extract)
+    }
+
+    pub fn diff_row_clamped(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+        self.clamp_visual_row(screen_row, |r| r.diff_hit(side))
     }
 
     pub fn unified_row_at(&self, screen_row: u16) -> Option<(DiffSide, DiffRowHit)> {
@@ -166,32 +172,7 @@ impl FrameHitMap {
     }
 
     pub fn unified_row_clamped(&self, screen_row: u16) -> Option<DiffRowHit> {
-        if self.visual_rows.is_empty() {
-            return None;
-        }
-        let visual_idx = screen_row.saturating_sub(self.diff_content_top_y) as usize;
-        if let Some(&row) = self.visual_rows.get(visual_idx) {
-            return match row {
-                VisualRow::UnifiedDiff { .. } => row.unified_hit().map(|(_, hit)| hit),
-                VisualRow::NonDiff {
-                    preceding_diff_row: Some(line_idx),
-                } => Some(DiffRowHit {
-                    line_idx,
-                    col_span: VisualColumnSpan::PADDING,
-                }),
-                VisualRow::NonDiff {
-                    preceding_diff_row: None,
-                }
-                | VisualRow::Diff { .. } => self
-                    .visual_rows
-                    .iter()
-                    .find_map(|r| r.unified_hit().map(|(_, hit)| hit)),
-            };
-        }
-        self.visual_rows
-            .iter()
-            .rev()
-            .find_map(|r| r.unified_hit().map(|(_, hit)| hit))
+        self.clamp_visual_row(screen_row, |r| r.unified_hit().map(|(_, hit)| hit))
     }
 }
 

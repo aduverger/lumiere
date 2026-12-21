@@ -3,7 +3,7 @@ pub mod global;
 
 pub use fuzzy::{fuzzy_filter_indices, fuzzy_filter_multi};
 
-use crate::diff::{ChangeType, DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SearchMatch {
@@ -237,38 +237,12 @@ impl SearchState {
                 if line.hidden_lines > 0 {
                     continue;
                 }
-                match line.change_type {
-                    ChangeType::Delete => {
-                        self.push_line_matches(
-                            i,
-                            line.old_line.as_ref(),
-                            DiffSide::Old,
-                            &query_lower,
-                        );
-                    }
-                    ChangeType::Insert | ChangeType::Equal => {
-                        self.push_line_matches(
-                            i,
-                            line.new_line.as_ref(),
-                            DiffSide::New,
-                            &query_lower,
-                        );
-                    }
-                    ChangeType::Modified => {
-                        self.push_line_matches(
-                            i,
-                            line.old_line.as_ref(),
-                            DiffSide::Old,
-                            &query_lower,
-                        );
-                        self.push_line_matches(
-                            i,
-                            line.new_line.as_ref(),
-                            DiffSide::New,
-                            &query_lower,
-                        );
-                    }
-                }
+                let side = line.unified_side();
+                let target = match side {
+                    DiffSide::Old => line.old_line.as_ref(),
+                    DiffSide::New => line.new_line.as_ref(),
+                };
+                self.push_line_matches(i, target, side, &query_lower);
             } else {
                 if !matches!(fullscreen, DiffFullscreen::NewOnly) {
                     self.push_line_matches(i, line.old_line.as_ref(), DiffSide::Old, &query_lower);

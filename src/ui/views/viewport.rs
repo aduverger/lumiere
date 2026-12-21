@@ -360,7 +360,7 @@ fn collect_viewport_overlays(
     let Some(diff) = diff.filter(|d| !d.is_binary) else {
         return (0, Vec::new(), None);
     };
-    let rows = state.session.rows_ref(geometry.unified);
+    let rows = state.session.rows_for(geometry.unified);
     let has_overlays = editor.is_some_and(|e| e.filename == diff.filename)
         || state
             .session
@@ -476,7 +476,7 @@ impl<'a> DiffViewport<'a> {
     }
 
     fn rows(&self) -> &[crate::diff::DiffLine] {
-        self.state.session.rows_ref(self.geometry.unified)
+        self.state.session.rows_for(self.geometry.unified)
     }
 
     pub fn max_scroll(&self) -> usize {
@@ -734,27 +734,15 @@ impl<'a> DiffViewport<'a> {
         };
 
         if self.geometry.unified {
-            return if !diff.new_content.is_empty() {
-                panel_context(
-                    DiffSide::New,
-                    &diff.new_content,
-                    self.state
-                        .session
-                        .cached_trees
-                        .new_file_trees
-                        .get(&diff.filename),
-                )
-            } else {
-                panel_context(
-                    DiffSide::Old,
-                    &diff.old_content,
-                    self.state
-                        .session
-                        .cached_trees
-                        .old_file_trees
-                        .get(&diff.filename),
-                )
-            };
+            return panel_context(
+                DiffSide::New,
+                &diff.new_content,
+                self.state
+                    .session
+                    .cached_trees
+                    .new_file_trees
+                    .get(&diff.filename),
+            );
         }
 
         let old_len = if self.geometry.old.is_some() {

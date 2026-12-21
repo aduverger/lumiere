@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::diff::{hunk_comment_lines, ChangeType, DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{hunk_comment_lines, DiffFullscreen, DiffLine, DiffSide};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::CursorPosition;
 use crate::ui::keybindings::Action;
@@ -15,14 +15,6 @@ fn is_selectable_row(row: &DiffLine, side: DiffSide) -> bool {
 
 fn is_any_unified_row(row: &DiffLine) -> bool {
     row.hidden_lines == 0 && (row.old_line.is_some() || row.new_line.is_some())
-}
-
-fn unified_row_side(row: &DiffLine) -> DiffSide {
-    if matches!(row.change_type, ChangeType::Delete) {
-        DiffSide::Old
-    } else {
-        DiffSide::New
-    }
 }
 
 fn nearest_row_matching(
@@ -167,7 +159,7 @@ impl App<'_> {
                     {
                         pref_side
                     }
-                    _ => unified_row_side(&rows[row]),
+                    _ => rows[row].unified_side(),
                 };
                 (side, row)
             })
@@ -242,7 +234,7 @@ impl App<'_> {
         if unified_cursor {
             let rows = self.state.active_rows();
             if let Some(target) = step_row_matching(rows, head, delta, is_any_unified_row) {
-                let next_side = unified_row_side(&rows[target]);
+                let next_side = rows[target].unified_side();
                 self.state.selection.side = Some(next_side);
                 self.state.diff_panel_focus = Some(next_side);
                 self.move_line_select(target, false, term_size);
@@ -269,7 +261,7 @@ impl App<'_> {
                 rows.iter().rposition(is_any_unified_row)
             };
             if let Some(row) = target {
-                let next_side = unified_row_side(&rows[row]);
+                let next_side = rows[row].unified_side();
                 self.state.selection.side = Some(next_side);
                 self.state.diff_panel_focus = Some(next_side);
                 self.move_line_select(row, false, term_size);

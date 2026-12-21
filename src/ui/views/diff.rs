@@ -103,7 +103,7 @@ fn focused_thread_line_span(
     let AnnotationTarget::LineRange { side, .. } = thread.target else {
         return None;
     };
-    let (start_row, end_row) = thread_row_span(state.session.rows_ref(unified), &thread.target)?;
+    let (start_row, end_row) = thread_row_span(state.session.rows_for(unified), &thread.target)?;
     Some((start_row, end_row, side))
 }
 
@@ -585,6 +585,19 @@ fn is_in_focused_hunk(
     line_idx >= hunk_start && line_idx < hunk_end
 }
 
+fn is_row_hunk_viewed(
+    hunks: &[usize],
+    viewed_hunks: &HashSet<usize>,
+    line_idx: usize,
+    change_type: ChangeType,
+) -> bool {
+    !matches!(change_type, ChangeType::Equal)
+        && hunks
+            .iter()
+            .rposition(|&h| h <= line_idx)
+            .is_some_and(|idx| viewed_hunks.contains(&idx))
+}
+
 #[derive(Clone, Copy)]
 struct DiffRowFlags {
     hunk_viewed: bool,
@@ -608,12 +621,12 @@ fn resolve_row_focus_and_style(
         diff_line.change_type,
     );
     let hunk_viewed = !row_ctx.whole_file_single_panel
-        && !matches!(diff_line.change_type, ChangeType::Equal)
-        && row_ctx
-            .hunks
-            .iter()
-            .rposition(|&h| h <= line_idx)
-            .is_some_and(|idx| row_ctx.viewed_hunks.contains(&idx));
+        && is_row_hunk_viewed(
+            row_ctx.hunks,
+            row_ctx.viewed_hunks,
+            line_idx,
+            diff_line.change_type,
+        );
     let mut style = DiffLineStyle::for_change_type(diff_line.change_type, bg, t);
     if hunk_viewed || row_ctx.whole_file_single_panel {
         if style.old_bg.is_some() {
@@ -1251,34 +1264,15 @@ fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
     let state = ctx.input.state;
     let diff = ctx.diff;
     if state.ui_settings.context.enabled {
-        let (side, source, tree, highlighter) = if !diff.new_content.is_empty() {
-            (
-                DiffSide::New,
-                &diff.new_content,
-                state
-                    .session
-                    .cached_trees
-                    .new_file_trees
-                    .get(&diff.filename),
-                ctx.input.new_highlighter,
-            )
-        } else {
-            (
-                DiffSide::Old,
-                &diff.old_content,
-                state
-                    .session
-                    .cached_trees
-                    .old_file_trees
-                    .get(&diff.filename),
-                ctx.input.old_highlighter,
-            )
-        };
         let context = compute_context_lines(
-            source,
+            &diff.new_content,
             &diff.filename,
-            tree,
-            top_line_position(unified_rows, scroll_usize, side),
+            state
+                .session
+                .cached_trees
+                .new_file_trees
+                .get(&diff.filename),
+            top_line_position(unified_rows, scroll_usize, DiffSide::New),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,
         );
@@ -1287,7 +1281,7 @@ fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
                 &context,
                 &mut buffers.lines,
                 &diff.filename,
-                highlighter,
+                ctx.input.new_highlighter,
                 state.session.diff_settings.tab_width,
             );
             buffers.visual_rows.resize(
@@ -1422,17 +1416,13 @@ fn resolve_unified_row_flags(
     row_ctx: &UnifiedRowCtx<'_>,
 ) -> UnifiedRowFlags {
     let state = row_ctx.input.state;
-    let row_side = if matches!(diff_line.change_type, ChangeType::Delete) {
-        DiffSide::Old
-    } else {
-        DiffSide::New
-    };
-    let hunk_viewed = !matches!(diff_line.change_type, ChangeType::Equal)
-        && row_ctx
-            .hunks
-            .iter()
-            .rposition(|&h| h <= line_idx)
-            .is_some_and(|idx| row_ctx.viewed_hunks.contains(&idx));
+    let row_side = diff_line.unified_side();
+    let hunk_viewed = is_row_hunk_viewed(
+        row_ctx.hunks,
+        row_ctx.viewed_hunks,
+        line_idx,
+        diff_line.change_type,
+    );
     let focus_bar = match row_ctx.focused_thread_span {
         Some((s, e, side)) => {
             line_idx >= s && line_idx <= e && diff_line.line_number(side).is_some()
@@ -1591,8 +1581,8 @@ fn render_unified_diff_pane(
     let state = ctx.input.state;
     let diff = ctx.diff;
     let t = theme::get();
-    let unified_rows = state.session.unified_rows_ref();
-    let hunks = state.session.unified_hunks_ref();
+    let unified_rows = state.session.rows_for(true);
+    let hunks = state.session.hunks_for(true);
     let scroll_usize = state.scroll as usize;
     let visible_height = ctx.geometry.viewport_height();
     let focused_thread_span = focused_thread_line_span(state, &diff.filename, true);

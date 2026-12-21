@@ -85,7 +85,7 @@ impl AppState {
     }
 
     pub fn active_rows(&self) -> &[DiffLine] {
-        self.session.rows_ref(self.is_unified_view())
+        self.session.rows_for(self.is_unified_view())
     }
 
     pub fn active_hunks(&self) -> &[usize] {
@@ -137,7 +137,7 @@ impl AppState {
         }
         let scroll = self.scroll as usize;
         if scroll > 0 {
-            let old_rows = self.session.rows_ref(was_unified);
+            let old_rows = self.session.rows_for(was_unified);
             let anchor = old_rows
                 .iter()
                 .enumerate()
@@ -146,7 +146,7 @@ impl AppState {
                     Some((row.saturating_sub(scroll), row_anchor_line(shown)?))
                 });
             if let Some(anchor) = anchor {
-                let new_rows = self.session.rows_ref(now_unified);
+                let new_rows = self.session.rows_for(now_unified);
                 if !new_rows.is_empty() {
                     let next_scroll = find_scroll_for_anchor(new_rows, anchor);
                     self.scroll = next_scroll.min(u16::MAX as usize) as u16;

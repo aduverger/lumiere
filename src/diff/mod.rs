@@ -227,6 +227,13 @@ impl DiffLine {
             DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
         }
     }
+
+    pub const fn unified_side(&self) -> DiffSide {
+        match self.change_type {
+            ChangeType::Delete => DiffSide::Old,
+            ChangeType::Equal | ChangeType::Insert | ChangeType::Modified => DiffSide::New,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
