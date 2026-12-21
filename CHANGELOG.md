@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.6](https://github.com/aduverger/lumiere/compare/v0.4.5...v0.4.6) - 2026-12-21
+
+### Added
+
+- *(highlight)* add inline markdown styling and fenced code injections ([#202](https://github.com/aduverger/lumiere/pull/202))
+
+### Other
+
+- add issues and contribution guidelines ([#199](https://github.com/aduverger/lumiere/pull/199))
+
 ## [0.4.5](https://github.com/aduverger/lumiere/compare/v0.4.4...v0.4.5) - 2026-12-21
 
 ### Added
