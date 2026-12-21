@@ -745,6 +745,10 @@ impl Modal {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
+        let pasted = sanitize_single_line_paste(text);
+        if pasted.is_empty() {
+            return false;
+        }
         match &mut self.content {
             ModalContent::FilePicker {
                 items,
@@ -753,17 +757,16 @@ impl Modal {
                 selected,
                 ..
             } => {
-                let pasted = sanitize_single_line_paste(text);
-                if pasted.is_empty() {
-                    return false;
-                }
                 query.push_str(&pasted);
                 update_filtered_indices(items, query, filtered_indices, selected);
                 true
             }
-            ModalContent::GlobalSearch { state, .. } => state.handle_paste(text),
-            ModalContent::Compare(state) => state.handle_paste(text),
-            ModalContent::AgentPicker(state) => state.handle_paste(text),
+            ModalContent::GlobalSearch { state, .. } => {
+                state.append_query(&pasted);
+                true
+            }
+            ModalContent::Compare(state) => state.append_query(&pasted),
+            ModalContent::AgentPicker(state) => state.append_query(&pasted),
             _ => false,
         }
     }

@@ -9,7 +9,7 @@ use ratatui::{
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{compute_side_by_side, ChangeType, DiffLine, DiffSide, FileDiff};
 use crate::search::global::{GlobalSearchEntry, GlobalSearchIndex, ScoredResult};
-use crate::ui::text::{erase_word_backward, expand_tabs_in_spans, sanitize_single_line_paste};
+use crate::ui::text::{erase_word_backward, expand_tabs_in_spans};
 use crate::ui::theme::{self, Theme, ThemeMode};
 use crate::ui::views::modal::{render_query_input, ModalResult, QueryInputStyle};
 
@@ -165,14 +165,9 @@ impl GlobalSearchModalState {
         self.results = self.index.search(&self.query);
     }
 
-    pub fn handle_paste(&mut self, text: &str) -> bool {
-        let pasted = sanitize_single_line_paste(text);
-        if pasted.is_empty() {
-            return false;
-        }
-        self.query.push_str(&pasted);
+    pub(super) fn append_query(&mut self, text: &str) {
+        self.query.push_str(text);
         self.refilter();
-        true
     }
 
     pub fn handle_input(&mut self, key: KeyEvent, terminal_height: u16) -> Option<ModalResult> {
