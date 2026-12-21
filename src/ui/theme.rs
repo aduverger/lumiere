@@ -1580,7 +1580,10 @@ mod tests {
         use crate::diff::highlight::FileHighlighter;
 
         let t = Theme::lumiere_dark();
-        let hl = FileHighlighter::new("[docs](https://lumiere.computer) plain\n", "README.md");
+        let hl = FileHighlighter::new(
+            "[docs](https://lumiere.computer) <https://example.com> plain\n",
+            "README.md",
+        );
         let spans = t.syntax.render_line_spans(hl.line_tokens(1), None);
 
         let docs = spans
@@ -1597,11 +1600,18 @@ mod tests {
         assert_eq!(url.style.fg, Some(t.ui.text_muted));
         assert!(url.style.add_modifier.contains(Modifier::UNDERLINED));
 
-        let trailing_plain = spans
+        // Plain whitespace immediately following an underlined autolink must not inherit UNDERLINED.
+        let autolink_idx = spans
             .iter()
-            .find(|s| s.content.contains("plain"))
-            .expect("plain text");
-        assert!(!trailing_plain
+            .position(|s| s.content.contains("https://example.com"))
+            .expect("autolink span");
+        assert!(spans[autolink_idx]
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+        let after_autolink = &spans[autolink_idx + 1];
+        assert!(after_autolink.content.starts_with(' '));
+        assert!(!after_autolink
             .style
             .add_modifier
             .contains(Modifier::UNDERLINED));
