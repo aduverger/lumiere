@@ -226,15 +226,20 @@ impl JjBackend {
         let value = tree.path_value(&repo_path).block_on().ok()?;
 
         if let Some(resolved) = value.as_resolved() {
-            let Some(TreeValue::File { id, .. }) = resolved else {
-                return None;
-            };
-            let mut content = Vec::new();
-            let mut reader = repo.store().read_file(&repo_path, id).block_on().ok()?;
-            async { reader.read_to_end(&mut content).await }
-                .block_on()
-                .ok()?;
-            Some(String::from_utf8_lossy(&content).into_owned())
+            match resolved {
+                Some(TreeValue::File { id, .. }) => {
+                    let mut content = Vec::new();
+                    let mut reader = repo.store().read_file(&repo_path, id).block_on().ok()?;
+                    async { reader.read_to_end(&mut content).await }
+                        .block_on()
+                        .ok()?;
+                    Some(String::from_utf8_lossy(&content).into_owned())
+                }
+                Some(TreeValue::Symlink(id)) => {
+                    repo.store().read_symlink(&repo_path, id).block_on().ok()
+                }
+                _ => None,
+            }
         } else {
             Self::materialize_conflict(repo, &repo_path, &value)
                 .ok()
@@ -322,7 +327,7 @@ impl VcsBackend for JjBackend {
     }
 
     fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError> {
-        let revset_str = format!("heads(::({}) & ::({}))", ref1.trim(), ref2.trim());
+        let revset_str = format!("latest(heads(::({}) & ::({})))", ref1.trim(), ref2.trim());
         let commit = self.resolve_single_commit(&revset_str)?;
         Ok(commit.id().hex())
     }
@@ -772,6 +777,144 @@ mod tests {
         assert_eq!(diffs_c.len(), 1);
         assert_eq!(diffs_c[0].filename, "c.txt");
         assert_eq!(diffs_c[0].new_content, "commit C content\n");
+    }
+
+    fn init_jj_lib_workspace() -> (tempfile::TempDir, UserSettings, Arc<ReadonlyRepo>) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let config = StackedConfig::with_defaults();
+        let settings =
+            UserSettings::from_config_and_home_dir(config, dirs::home_dir()).expect("jj settings");
+        let (_workspace, repo) = Workspace::init_simple(
+            &settings,
+            dir.path(),
+            jj_lib::ref_name::WorkspaceName::DEFAULT,
+        )
+        .block_on()
+        .expect("init jj workspace");
+        (dir, settings, repo)
+    }
+
+    fn sig_at(millis: i64) -> jj_lib::backend::Signature {
+        jj_lib::backend::Signature {
+            name: "Test User".to_string(),
+            email: "test@example.com".to_string(),
+            timestamp: jj_lib::backend::Timestamp {
+                timestamp: jj_lib::backend::MillisSinceEpoch(millis),
+                tz_offset: 0,
+            },
+        }
+    }
+
+    #[test]
+    fn test_get_merge_base_criss_cross_is_deterministic() {
+        let (dir, _settings, repo) = init_jj_lib_workspace();
+        let empty_tree = repo.store().empty_merged_tree();
+        let root_id = repo.store().root_commit_id().clone();
+
+        let mut tx = repo.start_transaction();
+        let base = tx
+            .repo_mut()
+            .new_commit(vec![root_id], empty_tree.clone())
+            .set_description("base")
+            .set_author(sig_at(1_000))
+            .set_committer(sig_at(1_000))
+            .write()
+            .block_on()
+            .expect("write base");
+        let side_a = tx
+            .repo_mut()
+            .new_commit(vec![base.id().clone()], empty_tree.clone())
+            .set_description("side a")
+            .set_author(sig_at(2_000))
+            .set_committer(sig_at(2_000))
+            .write()
+            .block_on()
+            .expect("write side a");
+        let side_b = tx
+            .repo_mut()
+            .new_commit(vec![base.id().clone()], empty_tree.clone())
+            .set_description("side b")
+            .set_author(sig_at(3_000))
+            .set_committer(sig_at(3_000))
+            .write()
+            .block_on()
+            .expect("write side b");
+        let m1 = tx
+            .repo_mut()
+            .new_commit(
+                vec![side_a.id().clone(), side_b.id().clone()],
+                empty_tree.clone(),
+            )
+            .set_description("merge 1")
+            .set_author(sig_at(4_000))
+            .set_committer(sig_at(4_000))
+            .write()
+            .block_on()
+            .expect("write m1");
+        let m2 = tx
+            .repo_mut()
+            .new_commit(vec![side_b.id().clone(), side_a.id().clone()], empty_tree)
+            .set_description("merge 2")
+            .set_author(sig_at(5_000))
+            .set_committer(sig_at(5_000))
+            .write()
+            .block_on()
+            .expect("write m2");
+        tx.commit("criss-cross").block_on().expect("commit tx");
+
+        let backend = JjBackend::new(dir.path()).expect("should load backend");
+        let m1_hex = m1.id().hex();
+        let m2_hex = m2.id().hex();
+        let side_b_hex = side_b.id().hex();
+
+        assert_eq!(
+            backend.get_merge_base(&m1_hex, &m2_hex).unwrap(),
+            side_b_hex
+        );
+        assert_eq!(
+            backend.get_merge_base(&m2_hex, &m1_hex).unwrap(),
+            side_b_hex
+        );
+        assert!(backend
+            .get_merge_base(&m1_hex, "nonexistent_ref_xyz")
+            .is_err());
+    }
+
+    #[test]
+    fn test_read_files_reads_symlink_target() {
+        use jj_lib::merged_tree_builder::MergedTreeBuilder;
+
+        let (dir, _settings, repo) = init_jj_lib_workspace();
+        let root_id = repo.store().root_commit_id().clone();
+        let link_path = RepoPathBuf::from_internal_string("readme_link".to_string()).unwrap();
+        let symlink_id = repo
+            .store()
+            .write_symlink(&link_path, "README.md")
+            .block_on()
+            .expect("write symlink");
+
+        let mut tree_builder = MergedTreeBuilder::new(repo.store().empty_merged_tree());
+        tree_builder.set_or_remove(link_path, Some(TreeValue::Symlink(symlink_id)));
+        let tree = tree_builder.write_tree().block_on().expect("write tree");
+
+        let mut tx = repo.start_transaction();
+        let commit = tx
+            .repo_mut()
+            .new_commit(vec![root_id], tree)
+            .set_description("add symlink")
+            .write()
+            .block_on()
+            .expect("write commit");
+        tx.commit("add symlink").block_on().expect("commit tx");
+
+        let backend = JjBackend::new(dir.path()).expect("should load backend");
+        assert_eq!(
+            backend.read_files(
+                &TreeRef::Commit(commit.id().hex()),
+                &[Path::new("readme_link")]
+            ),
+            vec![Some("README.md".to_string())]
+        );
     }
 
     #[test]

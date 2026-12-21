@@ -215,7 +215,22 @@ impl GitBackend {
             (None, Some(_)) => Some(FileStatus::Added),
             (Some(_), None) => Some(FileStatus::Deleted),
             (Some(entry), Some(meta)) => {
-                if !meta.is_file() {
+                let old_is_symlink = entry.filemode() == i32::from(FileMode::Link);
+                if meta.file_type().is_symlink() {
+                    if !old_is_symlink {
+                        return Some(FileStatus::Modified);
+                    }
+                    let Ok(old) = self.repo.find_blob(entry.id()) else {
+                        return Some(FileStatus::Modified);
+                    };
+                    return match fs::read_link(&full_path) {
+                        Ok(target) if old.content() == target.as_os_str().as_encoded_bytes() => {
+                            None
+                        }
+                        _ => Some(FileStatus::Modified),
+                    };
+                }
+                if old_is_symlink || !meta.is_file() {
                     return Some(FileStatus::Modified);
                 }
                 let header_size = self
@@ -368,6 +383,15 @@ fn compute_workdir_diff_stats(
     Some((total_added, total_removed))
 }
 
+fn read_workdir_text(full_path: &Path) -> Option<String> {
+    let meta = fs::symlink_metadata(full_path).ok()?;
+    if meta.file_type().is_symlink() {
+        let target = fs::read_link(full_path).ok()?;
+        return Some(target.to_string_lossy().into_owned());
+    }
+    fs::read_to_string(full_path).ok()
+}
+
 fn is_binary_prefix(bytes: &[u8]) -> bool {
     bytes.iter().take(BINARY_SNIFF_BYTES).any(|&b| b == 0)
 }
@@ -510,7 +534,7 @@ impl VcsBackend for GitBackend {
             }
             TreeRef::WorkingTree => paths
                 .iter()
-                .map(|path| fs::read_to_string(self.working_tree_root.join(path)).ok())
+                .map(|path| read_workdir_text(&self.working_tree_root.join(path)))
                 .collect(),
         }
     }
@@ -1189,6 +1213,66 @@ mod tests {
                     is_current: false,
                 },
             ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_working_tree_symlink_reads_link_target_and_omits_reverted_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let dir = init_repo();
+        let p = dir.path();
+        let outside = TempDir::new().expect("outside temp dir");
+        let outside_secret = outside.path().join("secret.txt");
+        fs::write(&outside_secret, "do not read target contents\n").unwrap();
+
+        fs::write(p.join("target_a.txt"), "contents of a\n").unwrap();
+        symlink("target_a.txt", p.join("link")).unwrap();
+        git(p, &["add", "."]);
+        git(p, &["commit", "-m", "add symlink"]);
+
+        let backend = GitBackend::new(p).expect("open repo");
+
+        fs::remove_file(p.join("link")).unwrap();
+        symlink(&outside_secret, p.join("link")).unwrap();
+        symlink("dangling_target.txt", p.join("broken_link")).unwrap();
+
+        let outside_str = outside_secret.to_string_lossy().into_owned();
+        assert_eq!(
+            backend.read_files(&head_ref(), &[Path::new("link")]),
+            vec![Some("target_a.txt".to_string())]
+        );
+        assert_eq!(
+            backend.read_files(
+                &TreeRef::WorkingTree,
+                &[Path::new("link"), Path::new("broken_link")]
+            ),
+            vec![Some(outside_str), Some("dangling_target.txt".to_string())]
+        );
+
+        git(p, &["add", "link"]);
+        fs::remove_file(p.join("link")).unwrap();
+        fs::remove_file(p.join("broken_link")).unwrap();
+        symlink("target_a.txt", p.join("link")).unwrap();
+        assert!(
+            backend
+                .changed_files(&head_ref(), &TreeRef::WorkingTree)
+                .unwrap()
+                .is_empty(),
+            "staged symlink reverted to HEAD target should produce no net diff"
+        );
+
+        fs::remove_file(p.join("link")).unwrap();
+        fs::write(p.join("link"), "target_a.txt").unwrap();
+        assert_eq!(
+            backend
+                .changed_files(&head_ref(), &TreeRef::WorkingTree)
+                .unwrap(),
+            vec![ChangedFile {
+                path: "link".to_string(),
+                status: FileStatus::Modified,
+            }]
         );
     }
 }
