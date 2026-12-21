@@ -5,6 +5,7 @@ use ratatui::{
 };
 use ratatui_textarea::TextArea;
 
+use super::text::normalize_multiline_paste;
 use super::theme;
 use crate::review::{AnnotationTarget, Comment, Thread};
 
@@ -120,6 +121,22 @@ impl AnnotationEditor {
     pub fn desired_height(&self) -> usize {
         let content_lines = self.textarea.lines().len().max(1);
         content_lines.max(MIN_INNER_LINES) + 2 + 1
+    }
+
+    pub fn insert_paste(&mut self, text: &str) -> bool {
+        let normalized = normalize_multiline_paste(text);
+        if normalized.is_empty() {
+            return false;
+        }
+        let mut lines = normalized.split('\n');
+        if let Some(first) = lines.next() {
+            self.textarea.insert_str(first);
+        }
+        for line in lines {
+            self.textarea.insert_newline();
+            self.textarea.insert_str(line);
+        }
+        true
     }
 
     pub fn handle_input(&mut self, key: KeyEvent) -> AnnotationEditorResult {
@@ -475,5 +492,14 @@ mod tests {
         assert!(render_hint(&new_text, 60).contains("Esc draft · ^C discard"));
         assert!(render_hint(&editing_draft, 60).contains("Esc delete"));
         assert!(render_hint(&editing_queued, 60).contains("Esc cancel"));
+    }
+
+    #[test]
+    fn test_insert_paste_preserves_multiline_text_without_submitting() {
+        let mut editor = editor_with("start ");
+        assert!(editor.insert_paste("line 1\r\nline 2\rline 3\n\tindented\x07"));
+        assert_eq!(editor.content(), "start line 1\nline 2\nline 3\n\tindented");
+        assert!(!editor.insert_paste("\x1b\x00"));
+        assert_eq!(editor.content(), "start line 1\nline 2\nline 3\n\tindented");
     }
 }

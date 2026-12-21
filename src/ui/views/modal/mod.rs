@@ -23,7 +23,7 @@ use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
-use crate::ui::text::erase_word_backward;
+use crate::ui::text::{append_single_line_paste, erase_word_backward};
 use crate::ui::theme::{self, Theme};
 use crate::ui::UiSettings;
 
@@ -741,6 +741,29 @@ impl Modal {
             ModalContent::Compare(state) => state.handle_input(key),
             ModalContent::AgentPicker(state) => state.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => state.handle_input(key, terminal_height),
+        }
+    }
+
+    pub fn handle_paste(&mut self, text: &str) -> bool {
+        match &mut self.content {
+            ModalContent::FilePicker {
+                items,
+                filtered_indices,
+                query,
+                selected,
+                ..
+            } => {
+                if append_single_line_paste(query, text) {
+                    update_filtered_indices(items, query, filtered_indices, selected);
+                    true
+                } else {
+                    false
+                }
+            }
+            ModalContent::GlobalSearch { state, .. } => state.handle_paste(text),
+            ModalContent::Compare(state) => state.handle_paste(text),
+            ModalContent::AgentPicker(state) => state.handle_paste(text),
+            _ => false,
         }
     }
 }
