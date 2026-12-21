@@ -3653,7 +3653,7 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
 
-    let base = numbered_lines("alpha line", 25);
+    let base = numbered_lines("alpha line", 40);
     std::fs::write(p.join("a.rs"), &base).unwrap();
     std::fs::write(p.join("b.rs"), "one\n").unwrap();
     git(p, &["add", "."]);
@@ -3810,10 +3810,10 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
     );
     app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
 
-    // Unified search counts each unchanged line once plus deleted and inserted lines (23 + 2 + 2 = 27).
+    // Unified search counts each unchanged line once plus deleted and inserted lines (38 + 2 + 2 = 42).
     app.state.session.search_state.set_query("alpha");
     app.state.update_search_matches();
-    assert_eq!(app.state.session.search_state.match_count(), 27);
+    assert_eq!(app.state.session.search_state.match_count(), 42);
 
     // Marking a hunk viewed in unified mode stays viewed in split mode, and toggling `=` from
     // mid-file preserves the top visible source line across split/unified row count shifts.
@@ -3838,4 +3838,55 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
         .viewed_hunks
         .get("a.rs")
         .is_some_and(|set| set.contains(&0)));
+}
+
+#[test]
+fn test_layout_transitions_clamp_vertical_and_horizontal_scroll() {
+    use crate::diff::{ActiveDiffLayout, DiffLayout};
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let long_suffix = "x".repeat(110);
+    let old = numbered_lines(&format!("old {long_suffix}"), 15);
+    let new = numbered_lines(&format!("new {long_suffix}"), 15);
+    std::fs::write(p.join("a.rs"), &old).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("a.rs"), &new).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+
+    // 1. Jumping to bottom (`G`) on a 15-line modified file in Unified (30 rows) and toggling `=`
+    //    to Split (15 rows, fits inside 24-row screen) clamps `scroll` to 0 instead of leaving 14.
+    let screen = Rect::new(0, 0, 180, 24);
+    app.state.set_diff_layout(DiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::SHIFT), screen);
+    assert!(app.state.scroll > 0);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(app.state.scroll, 0);
+
+    // 2. In `Auto` mode with hidden sidebar on 180-col screen (Split -> ~89 cols/panel), scrolling
+    //    horizontally and pressing `1` (`FocusSidebar`) opens the sidebar (diff pane = 145 < 160),
+    //    switches to Unified, and clamps `h_scroll` so the unified gutter isn't clipped.
+    app.state.diff_layout = DiffLayout::Auto;
+    app.state.show_sidebar = false;
+    app.sync_layout(screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    for _ in 0..8 {
+        app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
+    }
+    assert!(app.state.h_scroll > 0);
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    assert!(app.state.show_sidebar);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    assert_eq!(app.state.h_scroll, 0);
 }

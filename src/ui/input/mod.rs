@@ -170,6 +170,12 @@ impl App<'_> {
             .min(u16::MAX as usize) as u16
     }
 
+    pub(in crate::ui) fn sync_after_layout_change(&mut self, term_size: Rect) {
+        self.sync_layout(term_size);
+        clamp_h_scroll(&mut self.state, term_size.width);
+        self.state.scroll = self.clamp_scroll(self.state.scroll as usize, term_size);
+    }
+
     pub(super) fn ensure_editor_visible(&mut self, term_size: Rect) {
         if self.inline_editor().is_none() {
             return;
@@ -188,8 +194,7 @@ impl App<'_> {
         match event {
             Event::Resize(width, height) => {
                 let resized = Rect::new(0, 0, width, height);
-                self.sync_layout(resized);
-                clamp_h_scroll(&mut self.state, width);
+                self.sync_after_layout_change(resized);
                 self.ensure_editor_visible(resized);
                 self.dirty = true;
                 LoopAction::Continue
@@ -288,9 +293,13 @@ impl App<'_> {
         }
     }
 
-    fn focus_sidebar_panel(&mut self) {
+    fn focus_sidebar_panel(&mut self, term_size: Rect) {
+        let was_shown = self.state.show_sidebar;
         self.state.focused_panel = FocusedPanel::Sidebar;
         self.state.show_sidebar = true;
+        if !was_shown {
+            self.sync_after_layout_change(term_size);
+        }
         let on_file = matches!(
             self.state
                 .sidebar_item_at_visible(self.state.sidebar_selected),
@@ -307,7 +316,7 @@ impl App<'_> {
         }
     }
 
-    fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen, term_width: u16) {
+    fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen, term_size: Rect) {
         let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
         };
@@ -328,13 +337,12 @@ impl App<'_> {
         if self.state.diff_fullscreen == target && self.state.selection.side == Some(hidden_side) {
             self.state.clear_selection();
         }
-        clamp_h_scroll(&mut self.state, term_width);
+        self.sync_after_layout_change(term_size);
     }
 
     fn toggle_diff_layout(&mut self, term_size: Rect) {
         if self.state.diff_fullscreen != DiffFullscreen::None {
             self.state.set_diff_fullscreen(DiffFullscreen::None);
-            self.sync_layout(term_size);
         } else {
             let next = match self.state.active_layout {
                 ActiveDiffLayout::Split => DiffLayout::Unified,
@@ -342,7 +350,7 @@ impl App<'_> {
             };
             self.state.set_diff_layout(next);
         }
-        clamp_h_scroll(&mut self.state, term_size.width);
+        self.sync_after_layout_change(term_size);
         self.set_notice(match self.state.active_layout {
             ActiveDiffLayout::Split => "split view",
             ActiveDiffLayout::Unified => "unified view",
@@ -554,22 +562,21 @@ impl App<'_> {
         term_size: Rect,
     ) -> bool {
         match action {
-            Action::FocusSidebar => self.focus_sidebar_panel(),
+            Action::FocusSidebar => self.focus_sidebar_panel(term_size),
             Action::FocusDiff => self.state.focused_panel = FocusedPanel::DiffView,
             Action::ToggleSidebar => {
                 self.state.show_sidebar = !self.state.show_sidebar;
                 if !self.state.show_sidebar {
                     self.state.focused_panel = FocusedPanel::DiffView;
                 }
-                self.sync_layout(term_size);
-                clamp_h_scroll(&mut self.state, term_size.width);
+                self.sync_after_layout_change(term_size);
             }
             Action::FilePicker => self.open_file_picker(),
             Action::NewOnly => {
-                self.toggle_diff_fullscreen(DiffFullscreen::NewOnly, term_size.width);
+                self.toggle_diff_fullscreen(DiffFullscreen::NewOnly, term_size);
             }
             Action::OldOnly => {
-                self.toggle_diff_fullscreen(DiffFullscreen::OldOnly, term_size.width);
+                self.toggle_diff_fullscreen(DiffFullscreen::OldOnly, term_size);
             }
             Action::ToggleLayout => self.toggle_diff_layout(term_size),
             Action::ToggleHunksOnly => {

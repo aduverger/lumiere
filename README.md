@@ -100,11 +100,11 @@ How Lumiere compares to other interactive terminal code-review tools on features
 | Watch mode (live auto-reload) | ✅ | ❌² | ❌ | ❌ | ✅ |
 | Git & Jujutsu (`jj`) support | ✅ | Git only | ✅³ | Git only | ✅³ |
 | Hunks-only & full-file toggle | ✅ | ❌ | ✅ | ✅ | ✅ |
-| Split & unified / auto layouts | Side-by-side⁴ | ✅ | Unified | ✅ | ✅ |
+| Split & unified / auto layouts | ✅ | ✅ | Unified | ✅ | ✅ |
 | Git pager / stdin patch mode | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Markdown / plan review & gate | ❌ | App only | ✅ | ✅ | ❌ |
 
-<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`). ⁴ Lumiere renders side-by-side and lets you focus one panel (`0` old, `-` new, `=` both).</sup>
+<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`).</sup>
 
 ### Performance
 

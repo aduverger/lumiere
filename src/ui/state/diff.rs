@@ -145,13 +145,12 @@ impl AppState {
                 .find_map(|(row, shown)| {
                     Some((row.saturating_sub(scroll), row_anchor_line(shown)?))
                 });
-            if let Some(anchor) = anchor {
-                let new_rows = self.session.rows_for(now_unified);
-                if !new_rows.is_empty() {
-                    let next_scroll = find_scroll_for_anchor(new_rows, anchor);
-                    self.scroll = next_scroll.min(u16::MAX as usize) as u16;
-                }
-            }
+            let new_rows = self.session.rows_for(now_unified);
+            let next_scroll = match anchor {
+                Some(anchor) if !new_rows.is_empty() => find_scroll_for_anchor(new_rows, anchor),
+                _ => scroll.min(new_rows.len().saturating_sub(1)),
+            };
+            self.scroll = next_scroll.min(u16::MAX as usize) as u16;
         }
     }
 

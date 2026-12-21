@@ -248,9 +248,8 @@ impl App<'_> {
                 mouse.column,
                 term_size.width,
             ));
-            self.sync_layout(term_size);
             clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-            clamp_h_scroll(&mut self.state, term_size.width);
+            self.sync_after_layout_change(term_size);
             return;
         }
         if !self.state.is_dragging || self.state.session.file_diffs.is_empty() {
