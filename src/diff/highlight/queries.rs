@@ -635,11 +635,7 @@ pub const MD_INJECTIONS: &str = r#"
   (#set! injection.language "toml")
   (#set! injection.include-children))
 
-((inline) @injection.content
-  (#set! injection.language "markdown_inline")
-  (#set! injection.include-children))
-
-((pipe_table_cell) @injection.content
+([(inline) (pipe_table_cell)] @injection.content
   (#set! injection.language "markdown_inline")
   (#set! injection.include-children))
 "#;
