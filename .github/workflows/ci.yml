@@ -90,10 +90,16 @@ jobs:
       - uses: cachix/install-nix-action@v32
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
-      - run: nix build
+      - name: Build (release)
+        if: ${{ github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-') }}
+        run: nix build
+      - name: Build (debug)
+        if: ${{ !(github.event_name == 'pull_request' && startsWith(github.head_ref, 'release-plz-')) }}
+        run: nix build .#checks.x86_64-linux.build
       - name: Smoke test binary
         run: ./result/bin/lumiere --version
-      - run: nix flake check
+      - name: Check flake evaluation
+        run: nix flake check --no-build
 
   pi-extension:
     name: Pi Extension (Node ${{ matrix.node }})
