@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Open-ended Ideas, Workflows & Questions
+    url: https://github.com/aduverger/lumiere/discussions
+    about: Ask questions, brainstorm workflows, or discuss rough ideas before scoping an issue.
+  - name: Documentation
+    url: https://lumiere.computer/docs/
+    about: Installation, configuration, keybindings, and coding-agent integration guides.
