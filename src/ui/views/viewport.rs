@@ -66,6 +66,17 @@ impl DiffPaneGeometry {
         ))
     }
 
+    pub fn for_state(state: &AppState, area: Rect) -> Self {
+        Self::calculate(
+            area,
+            state.session.is_stacked(),
+            state.show_sidebar,
+            state.sidebar_width,
+            state.effective_fullscreen(),
+            state.diff_layout,
+        )
+    }
+
     pub fn calculate(
         area: Rect,
         stacked_mode: bool,
@@ -428,17 +439,7 @@ impl<'a> DiffViewport<'a> {
         overlay_cache: &mut OverlayCache,
     ) -> Self {
         let diff = state.session.file_diffs.get(state.current_file);
-        let effective_fullscreen = diff.map_or(state.diff_fullscreen, |d| {
-            d.effective_fullscreen(state.diff_fullscreen)
-        });
-        let geometry = DiffPaneGeometry::calculate(
-            term_size,
-            state.session.is_stacked(),
-            state.show_sidebar,
-            state.sidebar_width,
-            effective_fullscreen,
-            state.diff_layout,
-        );
+        let geometry = DiffPaneGeometry::for_state(state, term_size);
         let viewport_height = geometry.viewport_height();
 
         let (file_slots_height_total, row_overlay_heights, editor_anchor) =

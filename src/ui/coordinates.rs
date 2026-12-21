@@ -254,13 +254,7 @@ pub fn extract_selected_text(selection: &Selection, rows: DiffRows<'_>) -> Optio
     let mut result = String::new();
 
     for (line_idx, diff_line) in rows.iter().enumerate().take(end.line + 1).skip(start.line) {
-        let line_content = match selection.side {
-            Some(DiffSide::Old) => diff_line.old_line.map(|(_, text)| text.as_str()),
-            Some(DiffSide::New) => diff_line.new_line.map(|(_, text)| text.as_str()),
-            None => None,
-        };
-
-        let Some(text) = line_content else {
+        let Some((_, text)) = selection.side.and_then(|side| diff_line.line(side)) else {
             continue;
         };
 

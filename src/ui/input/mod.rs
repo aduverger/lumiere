@@ -47,20 +47,11 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
     if state.ui_settings.wrap || state.session.file_diffs.is_empty() {
         return 0;
     }
-    let diff = &state.session.file_diffs[state.current_file];
-    if diff.is_binary {
+    if state.session.file_diffs[state.current_file].is_binary {
         return 0;
     }
 
-    let effective_fullscreen = diff.effective_fullscreen(state.diff_fullscreen);
-    let geometry = DiffPaneGeometry::calculate(
-        Rect::new(0, 0, term_width, 10),
-        state.session.is_stacked(),
-        state.show_sidebar,
-        state.sidebar_width,
-        effective_fullscreen,
-        state.diff_layout,
-    );
+    let geometry = DiffPaneGeometry::for_state(state, Rect::new(0, 0, term_width, 10));
 
     state.ensure_cache();
     let (max_old, max_new) = state.session.max_line_widths();
@@ -127,7 +118,7 @@ pub(in crate::ui) fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u1
     }
 }
 
-pub(super) fn find_sbs_index_for_line(
+pub(super) fn find_row_index_for_line(
     rows: DiffRows<'_>,
     side: DiffSide,
     line_num: usize,

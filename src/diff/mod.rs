@@ -320,11 +320,16 @@ impl<'a> DiffRowRef<'a> {
     }
 
     #[must_use]
-    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
+    pub const fn line(&self, side: DiffSide) -> Option<&'a (usize, String)> {
         match side {
-            DiffSide::Old => self.old_line.map(|(n, _)| *n),
-            DiffSide::New => self.new_line.map(|(n, _)| *n),
+            DiffSide::Old => self.old_line,
+            DiffSide::New => self.new_line,
         }
+    }
+
+    #[must_use]
+    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
+        self.line(side).map(|(n, _)| *n)
     }
 
     #[must_use]
@@ -344,12 +349,6 @@ pub enum DiffRows<'a> {
         split: &'a [DiffLine],
         entries: &'a [UnifiedRowEntry],
     },
-}
-
-impl<'a> From<&'a [DiffLine]> for DiffRows<'a> {
-    fn from(rows: &'a [DiffLine]) -> Self {
-        Self::Split(rows)
-    }
 }
 
 impl<'a> DiffRows<'a> {

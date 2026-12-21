@@ -238,11 +238,7 @@ impl SearchState {
                     continue;
                 }
                 let side = line.unified_side();
-                let target = match side {
-                    DiffSide::Old => line.old_line,
-                    DiffSide::New => line.new_line,
-                };
-                self.push_line_matches(i, target, side, &query_lower);
+                self.push_line_matches(i, line.line(side), side, &query_lower);
             } else {
                 if !matches!(fullscreen, DiffFullscreen::NewOnly) {
                     self.push_line_matches(i, line.old_line, DiffSide::Old, &query_lower);

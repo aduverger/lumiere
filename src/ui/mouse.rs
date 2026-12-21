@@ -9,25 +9,6 @@ use crate::ui::views::DiffPaneGeometry;
 use crate::ui::App;
 
 impl App<'_> {
-    fn geometry(&self, term_size: Rect) -> DiffPaneGeometry {
-        let effective_fullscreen = self
-            .state
-            .session
-            .file_diffs
-            .get(self.state.current_file)
-            .map_or(self.state.diff_fullscreen, |d| {
-                d.effective_fullscreen(self.state.diff_fullscreen)
-            });
-        DiffPaneGeometry::calculate(
-            term_size,
-            self.state.session.is_stacked(),
-            self.state.show_sidebar,
-            self.state.sidebar_width,
-            effective_fullscreen,
-            self.state.diff_layout,
-        )
-    }
-
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
         if self.active_modal.is_some() {
             self.state.is_resizing_sidebar = false;
@@ -35,7 +16,7 @@ impl App<'_> {
             return;
         }
 
-        let geometry = self.geometry(term_size);
+        let geometry = DiffPaneGeometry::for_state(&self.state, term_size);
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -114,7 +95,7 @@ impl App<'_> {
             self.state.h_scroll
         };
 
-        if geometry.is_unified() {
+        let (side, hit, column, in_gutter) = if geometry.is_unified() {
             let inner = geometry.unified_inner_rect();
             if inner.width == 0
                 || mouse.column < inner.x
@@ -125,43 +106,36 @@ impl App<'_> {
             let Some((side, hit)) = self.hit_map.unified_row_at(mouse.row) else {
                 return;
             };
-            if hit.line_idx >= self.state.active_rows().len() {
-                return;
-            }
-            let column = geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span);
-            let mode = if geometry.is_in_unified_gutter(mouse.column) {
-                SelectionMode::Line
-            } else {
-                SelectionMode::Character
-            };
-            self.state.start_selection(
+            (
                 side,
-                CursorPosition {
-                    line: hit.line_idx,
-                    column,
-                },
-                mode,
-            );
-            return;
-        }
-
-        let Some(panel) = geometry.panel_at_x(mouse.column) else {
-            return;
-        };
-        let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
-            return;
+                hit,
+                geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span),
+                geometry.is_in_unified_gutter(mouse.column),
+            )
+        } else {
+            let Some(panel) = geometry.panel_at_x(mouse.column) else {
+                return;
+            };
+            let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
+                return;
+            };
+            (
+                panel,
+                hit,
+                geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span),
+                geometry.is_in_gutter(mouse.column, panel),
+            )
         };
         if hit.line_idx >= self.state.active_rows().len() {
             return;
         }
-        let column = geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span);
-        let mode = if geometry.is_in_gutter(mouse.column, panel) {
+        let mode = if in_gutter {
             SelectionMode::Line
         } else {
             SelectionMode::Character
         };
         self.state.start_selection(
-            panel,
+            side,
             CursorPosition {
                 line: hit.line_idx,
                 column,

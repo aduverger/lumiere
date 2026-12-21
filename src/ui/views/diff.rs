@@ -304,14 +304,7 @@ pub fn render_diff(
         state.h_scroll
     };
 
-    let geometry = DiffPaneGeometry::calculate(
-        area,
-        state.session.is_stacked(),
-        state.show_sidebar,
-        state.sidebar_width,
-        diff.effective_fullscreen(state.diff_fullscreen),
-        state.diff_layout,
-    );
+    let geometry = DiffPaneGeometry::for_state(state, area);
     if let Some(header_area) = geometry.header {
         let stacked = state.session.stacked();
         render_stacked_header(
@@ -419,6 +412,66 @@ fn draw_sidebar_junctions(
     }
 }
 
+struct HighlightedRowParams<'a> {
+    text: &'a str,
+    line_num: usize,
+    filename: &'a str,
+    line_bg: Option<Color>,
+    base_bg: Color,
+    word_bg: Color,
+    segments: Option<&'a [InlineSegment]>,
+    side: DiffSide,
+    line_idx: usize,
+    line_selected: bool,
+    selection_range: Option<(usize, usize)>,
+    highlighter: &'a FileHighlighter,
+    row_target_width: usize,
+}
+
+fn push_highlighted_diff_row(
+    out: &mut Vec<Line<'static>>,
+    wrap_spans: Option<&mut Vec<VisualColumnSpan>>,
+    prefix_spans: Vec<Span<'static>>,
+    params: &HighlightedRowParams<'_>,
+    state: &AppState,
+) {
+    let search_matches = state
+        .session
+        .search_state
+        .get_matches_for_line(params.line_idx, params.side);
+    let emphasis_storage = params.segments.map(segments_to_emphasis_ranges);
+    let word_emphasis = emphasis_storage
+        .as_deref()
+        .map(|ranges| (params.word_bg, ranges));
+
+    let content_spans = highlight_diff_line(&LineHighlightParams {
+        text: params.text,
+        filename: params.filename,
+        line_bg: params.line_bg,
+        word_emphasis,
+        search_matches,
+        highlighter: Some(params.highlighter),
+        line_number: Some(params.line_num),
+        tab_width: state.session.diff_settings.tab_width,
+    });
+    let content_spans =
+        apply_selection_to_spans(content_spans, params.selection_range, params.base_bg);
+    let row_bg = if params.line_selected {
+        blend_with_selection(params.base_bg)
+    } else {
+        params.base_bg
+    };
+    push_wrapped_diff_line(
+        out,
+        prefix_spans,
+        content_spans,
+        params.row_target_width,
+        row_bg,
+        state.ui_settings.wrap,
+        wrap_spans,
+    );
+}
+
 struct PanelRowParams<'a> {
     show_indicator: bool,
     focus_bar: bool,
@@ -426,7 +479,7 @@ struct PanelRowParams<'a> {
     line_selected: bool,
     selection_range: Option<(usize, usize)>,
     line: Option<&'a (usize, String)>,
-    segments: Option<&'a Vec<InlineSegment>>,
+    segments: Option<&'a [InlineSegment]>,
     change_type: ChangeType,
     hunk_viewed: bool,
     line_bg: Option<Color>,
@@ -499,44 +552,29 @@ fn render_panel_row(
             .bg(gutter_bg),
     ));
 
-    let search_matches = state
-        .session
-        .search_state
-        .get_matches_for_line(params.line_idx, params.side);
-    let emphasis_storage = (matches!(params.change_type, ChangeType::Modified)
-        && !params.hunk_viewed)
+    let segments = (matches!(params.change_type, ChangeType::Modified) && !params.hunk_viewed)
         .then_some(params.segments)
-        .flatten()
-        .map(|segs| segments_to_emphasis_ranges(segs));
-    let word_emphasis = emphasis_storage
-        .as_deref()
-        .map(|ranges| (params.word_bg, ranges));
-
-    let content_spans = highlight_diff_line(&LineHighlightParams {
-        text,
-        filename,
-        line_bg: params.line_bg,
-        word_emphasis,
-        search_matches,
-        highlighter: Some(params.highlighter),
-        line_number: Some(*num),
-        tab_width: state.session.diff_settings.tab_width,
-    });
-    let base_bg = params.line_bg.unwrap_or(bg);
-    let content_spans = apply_selection_to_spans(content_spans, params.selection_range, base_bg);
-    let row_bg = if params.line_selected {
-        blend_with_selection(base_bg)
-    } else {
-        base_bg
-    };
-    push_wrapped_diff_line(
+        .flatten();
+    push_highlighted_diff_row(
         out,
-        prefix_spans,
-        content_spans,
-        params.row_target_width,
-        row_bg,
-        state.ui_settings.wrap,
         wrap_spans,
+        prefix_spans,
+        &HighlightedRowParams {
+            text,
+            line_num: *num,
+            filename,
+            line_bg: params.line_bg,
+            base_bg: params.line_bg.unwrap_or(bg),
+            word_bg: params.word_bg,
+            segments,
+            side: params.side,
+            line_idx: params.line_idx,
+            line_selected: params.line_selected,
+            selection_range: params.selection_range,
+            highlighter: params.highlighter,
+            row_target_width: params.row_target_width,
+        },
+        state,
     );
 }
 
@@ -693,7 +731,7 @@ fn render_diff_panel_pair(
                 line_selected: old_selection_range.is_some_and(|(s, e)| s == 0 && e == usize::MAX),
                 selection_range: old_selection_range,
                 line: diff_line.old_line.as_ref(),
-                segments: diff_line.old_segments.as_ref(),
+                segments: diff_line.old_segments.as_deref(),
                 change_type: diff_line.change_type,
                 hunk_viewed: flags.hunk_viewed,
                 line_bg: style.old_bg,
@@ -723,7 +761,7 @@ fn render_diff_panel_pair(
                 line_selected: new_selection_range.is_some_and(|(s, e)| s == 0 && e == usize::MAX),
                 selection_range: new_selection_range,
                 line: diff_line.new_line.as_ref(),
-                segments: diff_line.new_segments.as_ref(),
+                segments: diff_line.new_segments.as_deref(),
                 change_type: diff_line.change_type,
                 hunk_viewed: flags.hunk_viewed,
                 line_bg: style.new_bg,
@@ -867,6 +905,34 @@ fn pad_panel_lines(
     }
 }
 
+impl<'s, 'c, 'a, 'e> DiffBuffers<'s, 'c, 'a, 'e> {
+    fn push_overlay_slot(
+        &mut self,
+        slot: &'s OverlaySlot<'c, 'a, 'e>,
+        preceding_diff_row: Option<usize>,
+        has_old: bool,
+        has_new: bool,
+    ) {
+        let line_pos = self.visual_rows.len();
+        let num_lines = slot.height();
+        if has_old {
+            let target = self.old_lines.len() + num_lines;
+            self.old_lines
+                .resize_with(target, || Line::from(vec![Span::raw("")]));
+        }
+        if has_new {
+            let target = self.new_lines.len() + num_lines;
+            self.new_lines
+                .resize_with(target, || Line::from(vec![Span::raw("")]));
+        }
+        self.visual_rows.resize(
+            line_pos + num_lines,
+            VisualRow::NonDiff { preceding_diff_row },
+        );
+        self.slot_overlays.push((line_pos, slot));
+    }
+}
+
 fn append_line_slots<'s, 'c, 'a, 'e>(
     buffers: &mut DiffBuffers<'s, 'c, 'a, 'e>,
     diff_line: &DiffLine,
@@ -879,30 +945,9 @@ fn append_line_slots<'s, 'c, 'a, 'e>(
         let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
             continue;
         };
-        if diff_line.line_number(*side) != Some(*end_line) {
-            continue;
+        if diff_line.line_number(*side) == Some(*end_line) {
+            buffers.push_overlay_slot(slot, Some(line_idx), has_old, has_new);
         }
-        let num_lines = slot.height();
-        let line_pos = buffers.visual_rows.len();
-        if has_old {
-            let target = buffers.old_lines.len() + num_lines;
-            buffers
-                .old_lines
-                .resize_with(target, || Line::from(vec![Span::raw("")]));
-        }
-        if has_new {
-            let target = buffers.new_lines.len() + num_lines;
-            buffers
-                .new_lines
-                .resize_with(target, || Line::from(vec![Span::raw("")]));
-        }
-        buffers.visual_rows.resize(
-            line_pos + num_lines,
-            VisualRow::NonDiff {
-                preceding_diff_row: Some(line_idx),
-            },
-        );
-        buffers.slot_overlays.push((line_pos, slot));
     }
 }
 
@@ -1047,27 +1092,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
     }
 
     for slot in file_slots {
-        let slot_start = buffers.visual_rows.len();
-        let slot_h = slot.height();
-        if old_area.is_some() {
-            let target = buffers.old_lines.len() + slot_h;
-            buffers
-                .old_lines
-                .resize_with(target, || Line::from(vec![Span::raw("")]));
-        }
-        if new_area.is_some() {
-            let target = buffers.new_lines.len() + slot_h;
-            buffers
-                .new_lines
-                .resize_with(target, || Line::from(vec![Span::raw("")]));
-        }
-        buffers.visual_rows.resize(
-            slot_start + slot_h,
-            VisualRow::NonDiff {
-                preceding_diff_row: None,
-            },
-        );
-        buffers.slot_overlays.push((slot_start, slot));
+        buffers.push_overlay_slot(slot, None, old_area.is_some(), new_area.is_some());
     }
 }
 
@@ -1243,6 +1268,25 @@ struct UnifiedBuffers<'s, 'c, 'a, 'e> {
     scratch_wrap: Vec<VisualColumnSpan>,
 }
 
+impl<'s, 'c, 'a, 'e> UnifiedBuffers<'s, 'c, 'a, 'e> {
+    fn push_overlay_slot(
+        &mut self,
+        slot: &'s OverlaySlot<'c, 'a, 'e>,
+        preceding_diff_row: Option<usize>,
+    ) {
+        let line_pos = self.visual_rows.len();
+        let num_lines = slot.height();
+        let target = self.lines.len() + num_lines;
+        self.lines
+            .resize_with(target, || Line::from(vec![Span::raw("")]));
+        self.visual_rows.resize(
+            line_pos + num_lines,
+            VisualRow::NonDiff { preceding_diff_row },
+        );
+        self.slot_overlays.push((line_pos, slot));
+    }
+}
+
 struct UnifiedRowCtx<'a> {
     row_target_width: usize,
     focused_hunk: Option<usize>,
@@ -1294,19 +1338,7 @@ fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
     }
 
     for slot in file_slots {
-        let slot_start = buffers.visual_rows.len();
-        let slot_h = slot.height();
-        let target = buffers.lines.len() + slot_h;
-        buffers
-            .lines
-            .resize_with(target, || Line::from(vec![Span::raw("")]));
-        buffers.visual_rows.resize(
-            slot_start + slot_h,
-            VisualRow::NonDiff {
-                preceding_diff_row: None,
-            },
-        );
-        buffers.slot_overlays.push((slot_start, slot));
+        buffers.push_overlay_slot(slot, None);
     }
 }
 
@@ -1381,22 +1413,9 @@ fn append_unified_line_slots<'s, 'c, 'a, 'e>(
         let AnnotationTarget::LineRange { side, end_line, .. } = slot.target() else {
             continue;
         };
-        if diff_line.line_number(*side) != Some(*end_line) {
-            continue;
+        if diff_line.line_number(*side) == Some(*end_line) {
+            buffers.push_overlay_slot(slot, Some(line_idx));
         }
-        let num_lines = slot.height();
-        let line_pos = buffers.visual_rows.len();
-        let target = buffers.lines.len() + num_lines;
-        buffers
-            .lines
-            .resize_with(target, || Line::from(vec![Span::raw("")]));
-        buffers.visual_rows.resize(
-            line_pos + num_lines,
-            VisualRow::NonDiff {
-                preceding_diff_row: Some(line_idx),
-            },
-        );
-        buffers.slot_overlays.push((line_pos, slot));
     }
 }
 
@@ -1507,48 +1526,30 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
         ),
     ];
 
-    let search_matches = state
-        .session
-        .search_state
-        .get_matches_for_line(line_idx, flags.row_side);
-    let emphasis_storage = (!flags.hunk_viewed)
-        .then_some(style.segments)
-        .flatten()
-        .map(segments_to_emphasis_ranges);
-    let word_emphasis = emphasis_storage
-        .as_deref()
-        .map(|ranges| (style.word_bg, ranges));
-
-    let content_spans = highlight_diff_line(&LineHighlightParams {
-        text,
-        filename: row_ctx.filename,
-        line_bg: Some(style.line_bg),
-        word_emphasis,
-        search_matches,
-        highlighter: Some(style.highlighter),
-        line_number: Some(*num),
-        tab_width: state.session.diff_settings.tab_width,
-    });
-    let content_spans =
-        apply_selection_to_spans(content_spans, flags.selection_range, style.line_bg);
-    let row_bg = if flags.line_selected {
-        blend_with_selection(style.line_bg)
-    } else {
-        style.line_bg
-    };
-
     let wrap = state.ui_settings.wrap;
     if wrap {
         buffers.scratch_wrap.clear();
     }
-    push_wrapped_diff_line(
+    push_highlighted_diff_row(
         &mut buffers.lines,
-        prefix_spans,
-        content_spans,
-        row_ctx.row_target_width,
-        row_bg,
-        wrap,
         wrap.then_some(&mut buffers.scratch_wrap),
+        prefix_spans,
+        &HighlightedRowParams {
+            text,
+            line_num: *num,
+            filename: row_ctx.filename,
+            line_bg: Some(style.line_bg),
+            base_bg: style.line_bg,
+            word_bg: style.word_bg,
+            segments: (!flags.hunk_viewed).then_some(style.segments).flatten(),
+            side: flags.row_side,
+            line_idx,
+            line_selected: flags.line_selected,
+            selection_range: flags.selection_range,
+            highlighter: style.highlighter,
+            row_target_width: row_ctx.row_target_width,
+        },
+        state,
     );
 
     if wrap {

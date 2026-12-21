@@ -56,6 +56,17 @@ fn row_anchor_line(row: DiffRowRef<'_>) -> Option<(DiffSide, usize)> {
         })
 }
 
+fn anchor_at(
+    rows: DiffRows<'_>,
+    from_row: usize,
+    scroll: usize,
+) -> Option<(usize, (DiffSide, usize))> {
+    rows.iter()
+        .enumerate()
+        .skip(from_row)
+        .find_map(|(row, shown)| Some((row.saturating_sub(scroll), row_anchor_line(shown)?)))
+}
+
 fn find_scroll_for_anchor(rows: DiffRows<'_>, anchor: (usize, (DiffSide, usize))) -> usize {
     let (rows_below_top, (side, line)) = anchor;
     rows.iter()
@@ -137,14 +148,7 @@ impl AppState {
         }
         let scroll = self.scroll as usize;
         if scroll > 0 {
-            let old_rows = self.session.rows_for(was_unified);
-            let anchor = old_rows
-                .iter()
-                .enumerate()
-                .skip(scroll)
-                .find_map(|(row, shown)| {
-                    Some((row.saturating_sub(scroll), row_anchor_line(shown)?))
-                });
+            let anchor = anchor_at(self.session.rows_for(was_unified), scroll, scroll);
             let new_rows = self.session.rows_for(now_unified);
             let next_scroll = match anchor {
                 Some(anchor) if !new_rows.is_empty() => find_scroll_for_anchor(new_rows, anchor),
@@ -462,11 +466,7 @@ impl AppState {
         let scroll = self.scroll as usize;
         let previous_rows = self.active_rows();
         let previous_row_count = previous_rows.len();
-        let anchor = previous_rows
-            .iter()
-            .enumerate()
-            .skip(anchor_row)
-            .find_map(|(row, shown)| Some((row.saturating_sub(scroll), row_anchor_line(shown)?)));
+        let anchor = anchor_at(previous_rows, anchor_row, scroll);
 
         self.session.build_rows(self.current_file);
         let rows = self.active_rows();
@@ -567,7 +567,7 @@ impl AppState {
         self.session.invalidate_cache();
 
         self.ensure_cache();
-        let hunks = self.active_hunks().to_vec();
+        let first_hunk = self.active_hunks().first().copied();
         let whole_file_single_hunk = self
             .session
             .file_diffs
@@ -583,7 +583,7 @@ impl AppState {
         if whole_file_single_hunk && has_open_threads {
             self.scroll = 0;
             self.diff_focus = None;
-        } else if let Some(&first_hunk) = hunks.first() {
+        } else if let Some(first_hunk) = first_hunk {
             self.scroll = (first_hunk as u16).saturating_sub(5);
             self.diff_focus = Some(DiffFocus::Hunk(0));
         } else {

@@ -82,15 +82,6 @@ fn step_row_matching(
     }
 }
 
-fn step_selectable_row(
-    rows: DiffRows<'_>,
-    side: DiffSide,
-    current: usize,
-    delta: isize,
-) -> Option<usize> {
-    step_row_matching(rows, current, delta, |row| is_selectable_row(row, side))
-}
-
 impl App<'_> {
     fn scroll_to_line_select_row(&mut self, row: usize, term_size: Rect) {
         let current = self.state.scroll as usize;
@@ -227,28 +218,37 @@ impl App<'_> {
         true
     }
 
+    fn is_unified_cursor(&self) -> bool {
+        self.state.is_unified_view() && self.state.line_select == Some(LineSelectMode::Cursor)
+    }
+
+    fn move_unified_cursor(&mut self, target: usize, term_size: Rect) {
+        let Some(row_ref) = self.state.active_rows().get(target) else {
+            return;
+        };
+        let next_side = row_ref.unified_side();
+        self.state.selection.side = Some(next_side);
+        self.state.diff_panel_focus = Some(next_side);
+        self.move_line_select(target, false, term_size);
+    }
+
     fn step_line_select(&mut self, delta: isize, extend_range: bool, term_size: Rect) {
         let Some(side) = self.state.selection.side else {
             return;
         };
         let head = self.state.selection.head.line;
         self.state.ensure_cache();
-        let unified_cursor = self.state.is_unified_view()
-            && !extend_range
-            && self.state.line_select == Some(LineSelectMode::Cursor);
-        if unified_cursor {
-            let rows = self.state.active_rows();
-            if let Some(target) = step_row_matching(rows, head, delta, is_any_unified_row) {
-                if let Some(row_ref) = rows.get(target) {
-                    let next_side = row_ref.unified_side();
-                    self.state.selection.side = Some(next_side);
-                    self.state.diff_panel_focus = Some(next_side);
-                    self.move_line_select(target, false, term_size);
-                }
+        if self.is_unified_cursor() && !extend_range {
+            if let Some(target) =
+                step_row_matching(self.state.active_rows(), head, delta, is_any_unified_row)
+            {
+                self.move_unified_cursor(target, term_size);
             }
             return;
         }
-        if let Some(target) = step_selectable_row(self.state.active_rows(), side, head, delta) {
+        if let Some(target) = step_row_matching(self.state.active_rows(), head, delta, |row| {
+            is_selectable_row(row, side)
+        }) {
             self.move_line_select(target, extend_range, term_size);
         }
     }
@@ -258,22 +258,15 @@ impl App<'_> {
             return;
         };
         self.state.ensure_cache();
-        let unified_cursor =
-            self.state.is_unified_view() && self.state.line_select == Some(LineSelectMode::Cursor);
         let rows = self.state.active_rows();
-        if unified_cursor {
+        if self.is_unified_cursor() {
             let target = if to_start {
                 rows.iter().position(is_any_unified_row)
             } else {
                 rows.iter().rposition(is_any_unified_row)
             };
             if let Some(row) = target {
-                if let Some(row_ref) = rows.get(row) {
-                    let next_side = row_ref.unified_side();
-                    self.state.selection.side = Some(next_side);
-                    self.state.diff_panel_focus = Some(next_side);
-                    self.move_line_select(row, false, term_size);
-                }
+                self.move_unified_cursor(row, term_size);
             }
             return;
         }

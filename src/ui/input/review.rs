@@ -13,7 +13,7 @@ use crate::ui::views::{ordered_threads_for_tab, ConfirmAction, Modal, ModalConte
 use crate::ui::App;
 
 use super::{
-    clamp_sidebar_h_scroll, ensure_sidebar_visible, find_sbs_index_for_line, lines_are_selected,
+    clamp_sidebar_h_scroll, ensure_sidebar_visible, find_row_index_for_line, lines_are_selected,
 };
 
 pub(in crate::ui) fn target_at_cursor(state: &mut AppState) -> Option<(String, AnnotationTarget)> {
@@ -149,7 +149,7 @@ pub(super) fn show_thread(state: &mut AppState, thread_id: &str) -> bool {
         AnnotationTarget::LineRange {
             side, start_line, ..
         } => {
-            if let Some(first_row) = find_sbs_index_for_line(state.active_rows(), side, start_line)
+            if let Some(first_row) = find_row_index_for_line(state.active_rows(), side, start_line)
             {
                 state.scroll = first_row as u16;
             }
