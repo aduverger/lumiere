@@ -495,11 +495,14 @@ mod tests {
     }
 
     #[test]
-    fn test_insert_paste_preserves_multiline_text_without_submitting() {
-        let mut editor = editor_with("start ");
-        assert!(editor.insert_paste("line 1\r\nline 2\rline 3\n\tindented\x07"));
-        assert_eq!(editor.content(), "start line 1\nline 2\nline 3\n\tindented");
+    fn test_insert_paste_splits_existing_line_at_cursor_without_submitting() {
+        let mut editor = editor_with("start end");
+        for _ in 0..3 {
+            editor.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
+        }
+        assert!(editor.insert_paste("line 1\r\nline 2\r\t"));
+        assert_eq!(editor.content(), "start line 1\nline 2\n\tend");
         assert!(!editor.insert_paste("\x1b\x00"));
-        assert_eq!(editor.content(), "start line 1\nline 2\nline 3\n\tindented");
+        assert_eq!(editor.content(), "start line 1\nline 2\n\tend");
     }
 }

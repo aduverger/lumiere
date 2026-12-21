@@ -1433,10 +1433,18 @@ fn test_modal_handle_paste_routes_only_to_active_query_inputs() {
     compare.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20, &[]);
     assert!(!compare.handle_paste("ignored"));
 
-    let mut agents = Modal::agent_picker(&[new_harness_target("pi")], None);
+    let mut agents = Modal::agent_picker(
+        &[new_harness_target("claude"), new_harness_target("pi")],
+        None,
+    );
     assert!(!agents.handle_paste("ignored-on-new-tab"));
     agents.handle_input(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 20, &[]);
+    assert!(!agents.handle_paste("\r\n"));
     assert!(agents.handle_paste("pi\n"));
+    assert_eq!(
+        select_modal_agent_id(&mut agents).as_deref(),
+        Some("pi:new")
+    );
 
     let mut info = Modal::info("Notice", "body");
     assert!(!info.handle_paste("ignored"));
