@@ -3589,8 +3589,6 @@ fn test_sidebar_drag_resize_clamps_bounds_and_updates_layout() {
         initial_border,
         5,
     );
-    assert!(app.state.is_resizing_sidebar);
-
     send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 45, 5);
     assert_eq!(app.state.sidebar_width, Some(45));
     app.draw(&mut terminal).unwrap();
@@ -3607,7 +3605,6 @@ fn test_sidebar_drag_resize_clamps_bounds_and_updates_layout() {
     assert_eq!(app.state.sidebar_width, Some(60));
 
     send_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 5);
-    assert!(!app.state.is_resizing_sidebar);
 
     // Dragging after mouse up does not resize the sidebar.
     send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 25, 5);

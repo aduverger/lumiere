@@ -570,9 +570,10 @@ mod tests {
             notice: None,
         };
         let mut terminal = Terminal::new(TestBackend::new(20, 1)).unwrap();
+        let mut active_hits = Vec::new();
         terminal
             .draw(|frame| {
-                render_footer(
+                active_hits = render_footer(
                     frame,
                     frame.area(),
                     &FooterData {
@@ -597,6 +598,50 @@ mod tests {
                 );
             })
             .unwrap();
+        assert!(active_hits.is_empty());
+
+        let pr_info = PrInfo {
+            number: 42,
+            repo_owner: "org".to_string(),
+            repo_name: "repo".to_string(),
+            base_repo_owner: "org".to_string(),
+            head_repo_owner: Some("org".to_string()),
+            base_ref: "main".to_string(),
+            head_ref: "feat".to_string(),
+            node_id: "PR_1".to_string(),
+        };
+        let empty_search = SearchState::default();
+        let mut pr_terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
+        let mut pr_hits = Vec::new();
+        pr_terminal
+            .draw(|frame| {
+                pr_hits = render_footer(
+                    frame,
+                    frame.area(),
+                    &FooterData {
+                        filename: "src/lib.rs",
+                        repo_name: None,
+                        commit_ref: "main",
+                        pr_info: Some(&pr_info),
+                        watching: false,
+                        current_file: 0,
+                        viewed_files: &viewed,
+                        line_stats_added: 1,
+                        line_stats_removed: 0,
+                        focus: FooterFocus::Hunks {
+                            focused: None,
+                            total: 1,
+                        },
+                        search_state: &empty_search,
+                        selection: SelectionFooter::None,
+                        area_width: 100,
+                        review: &review,
+                    },
+                );
+            })
+            .unwrap();
+        let pr_actions: Vec<Action> = pr_hits.iter().map(|h| h.action).collect();
+        assert_eq!(pr_actions, vec![Action::Help]);
     }
 
     #[test]
