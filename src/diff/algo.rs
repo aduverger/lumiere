@@ -270,7 +270,9 @@ fn emit_replace_block(
 
 /// Computes a side-by-side diff pairing consecutive deletions with following insertions.
 pub fn compute_side_by_side(old: &str, new: &str, tab_width: usize) -> Vec<DiffLine> {
-    let diff = TextDiff::from_lines(old, new);
+    let diff = TextDiff::configure()
+        .indent_heuristic(true)
+        .diff_lines(old, new);
     let mut lines = Vec::new();
     let mut old_num = 1usize;
     let mut new_num = 1usize;
@@ -750,5 +752,36 @@ mod tests {
             match_viewed_hunks(&dup_fps, &only_first),
             HashSet::from([0])
         );
+    }
+
+    #[test]
+    fn test_indent_heuristic_aligns_inserted_blocks_to_logical_boundaries() {
+        let old = "#[test]\nfn a() {}\n\n#[test]\nfn c() {}\n";
+        let new = "#[test]\nfn a() {}\n\n#[test]\nfn b() {}\n\n#[test]\nfn c() {}\n";
+        let rows = compute_side_by_side(old, new, 4);
+        let inserted: Vec<&str> = rows
+            .iter()
+            .filter(|row| row.change_type == ChangeType::Insert)
+            .filter_map(|row| row.new_line.as_ref().map(|(_, s)| s.as_str()))
+            .collect();
+        assert_eq!(inserted, vec!["#[test]", "fn b() {}", ""]);
+        assert_eq!(
+            compute_line_stats(&rows),
+            LineStats {
+                added: count_added_removed(old, new).0,
+                removed: count_added_removed(old, new).1,
+            }
+        );
+
+        let brace_old = "fn a() {\n    one();\n}\n\nfn c() {\n    three();\n}\n";
+        let brace_new =
+            "fn a() {\n    one();\n}\n\nfn b() {\n    two();\n}\n\nfn c() {\n    three();\n}\n";
+        let brace_rows = compute_side_by_side(brace_old, brace_new, 4);
+        let brace_inserted: Vec<&str> = brace_rows
+            .iter()
+            .filter(|row| row.change_type == ChangeType::Insert)
+            .filter_map(|row| row.new_line.as_ref().map(|(_, s)| s.as_str()))
+            .collect();
+        assert_eq!(brace_inserted, vec!["fn b() {", "    two();", "}", ""]);
     }
 }
