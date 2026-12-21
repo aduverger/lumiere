@@ -3814,4 +3814,28 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
     app.state.session.search_state.set_query("alpha");
     app.state.update_search_matches();
     assert_eq!(app.state.session.search_state.match_count(), 27);
+
+    // Marking a hunk viewed in unified mode stays viewed in split mode, and toggling `=` from
+    // mid-file preserves the top visible source line across split/unified row count shifts.
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    let top_line_before = 15usize;
+    let unified_row_for_15 = app
+        .state
+        .active_rows()
+        .iter()
+        .position(|r| r.line_number(DiffSide::New) == Some(top_line_before))
+        .unwrap();
+    app.state.scroll = unified_row_for_15 as u16;
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(
+        app.state.active_rows()[app.state.scroll as usize].line_number(DiffSide::New),
+        Some(top_line_before)
+    );
+    assert!(app
+        .state
+        .session
+        .viewed_hunks
+        .get("a.rs")
+        .is_some_and(|set| set.contains(&0)));
 }

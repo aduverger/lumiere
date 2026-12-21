@@ -952,6 +952,10 @@ mod tests {
             keymap.resolve(&mut pending, press(KeyCode::Char('q'), KeyModifiers::NONE)),
             Some(Action::Quit)
         );
+
+        let legacy: BTreeMap<Action, KeyBindingSpec> =
+            toml::from_str("side_by_side = \"u\"").expect("legacy side_by_side alias parses");
+        assert!(legacy.contains_key(&Action::ToggleLayout));
     }
 
     #[test]
@@ -965,9 +969,5 @@ mod tests {
         prefix_conflict.insert(Action::Compare, KeyBindingSpec::Single("g".to_string()));
         prefix_conflict.insert(Action::JumpTop, KeyBindingSpec::Single("g g".to_string()));
         assert!(KeyMap::with_overrides(&prefix_conflict).is_err());
-
-        let parsed: BTreeMap<Action, KeyBindingSpec> =
-            toml::from_str("side_by_side = \"u\"").expect("legacy side_by_side alias parses");
-        assert!(parsed.contains_key(&Action::ToggleLayout));
     }
 }

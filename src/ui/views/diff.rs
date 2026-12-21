@@ -1785,6 +1785,36 @@ mod tests {
         assert_eq!(output.annotation_rects.len(), 1);
         assert_eq!(output.annotation_rects[0].thread_id, thread_id);
 
+        // Wrapping emits multiple `VisualRow::UnifiedDiff` spans for a single long unified line.
+        let long_new = format!("let long_value = \"{}\";\n", "word ".repeat(30));
+        let mut wrapped = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/wrap.rs".into(),
+                "let long_value = \"short\";\n".into(),
+                long_new,
+            )],
+            None,
+        );
+        wrapped.set_diff_layout(crate::diff::DiffLayout::Unified);
+        wrapped.show_sidebar = false;
+        wrapped.ui_settings.wrap = true;
+        let (_, wrap_hit) = render_state(&mut wrapped, 50, 12);
+        let insert_spans: Vec<usize> = wrap_hit
+            .visual_rows
+            .iter()
+            .filter_map(|row| match row {
+                VisualRow::UnifiedDiff {
+                    line_idx: 1,
+                    side: DiffSide::New,
+                    col_span,
+                } => Some(col_span.col_start),
+                _ => None,
+            })
+            .collect();
+        assert!(insert_spans.len() >= 2);
+        assert_eq!(insert_spans[0], 0);
+        assert!(insert_spans[1] > 0);
+
         // Brand-new files still use the clean single-column `[2] New File` view.
         let mut added = AppState::new(
             vec![FileDiff::from_contents(
