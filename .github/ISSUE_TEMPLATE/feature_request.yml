@@ -1,5 +1,6 @@
 name: Feature or improvement
 description: Propose a focused feature, UX polish, or workflow improvement
+type: "Feature"
 labels: ["enhancement"]
 body:
   - type: markdown
