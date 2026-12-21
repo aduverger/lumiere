@@ -37,6 +37,29 @@ pub fn erase_word_backward(s: &mut String) {
     s.clear();
 }
 
+pub fn normalize_multiline_paste(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push('\n');
+            }
+            '\n' | '\t' => out.push(ch),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+pub fn sanitize_single_line_paste(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
 pub fn count_of(count: usize, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
@@ -169,5 +192,20 @@ mod tests {
         assert_eq!(truncated.len(), 2);
         assert!(truncated[0].style.add_modifier.contains(Modifier::BOLD));
         assert!(truncated[1].style.add_modifier.contains(Modifier::ITALIC));
+    }
+
+    #[test]
+    fn test_paste_sanitization_normalizes_line_endings_and_strips_control_chars() {
+        assert_eq!(
+            normalize_multiline_paste("a\r\nb\rc\n\td\x1b[31m\x00e"),
+            "a\nb\nc\n\td[31me"
+        );
+        assert_eq!(normalize_multiline_paste("\x1b\x07\x00"), "");
+
+        assert_eq!(
+            sanitize_single_line_paste("ui/\r\nmod.rs\x00\n"),
+            "ui/mod.rs"
+        );
+        assert_eq!(sanitize_single_line_paste("\r\n\x1b\t"), "");
     }
 }

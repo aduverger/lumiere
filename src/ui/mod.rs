@@ -23,8 +23,8 @@ use std::time::{Duration, Instant};
 use crossterm::{
     cursor,
     event::{
-        self, DisableMouseCapture, EnableMouseCapture, Event, KeyboardEnhancementFlags,
-        PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+        self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+        Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
     terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
@@ -121,11 +121,26 @@ fn attach_child_stdio_to_tty(cmd: &mut std::process::Command) {
     }
 }
 
+fn activate_terminal_modes<W: Write>(writer: &mut W) -> io::Result<()> {
+    execute!(
+        writer,
+        EnterAlternateScreen,
+        EnableMouseCapture,
+        EnableBracketedPaste
+    )?;
+    let _ = execute!(
+        writer,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    );
+    Ok(())
+}
+
 fn restore_writer<W: Write>(writer: &mut W) {
     let _ = program_status::write_clear(writer);
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
     let _ = execute!(
         writer,
+        DisableBracketedPaste,
         DisableMouseCapture,
         LeaveAlternateScreen,
         cursor::Show
@@ -138,8 +153,8 @@ fn restore_terminal_best_effort() {
     let _ = disable_raw_mode();
 }
 
-/// Owns raw mode, alternate screen, mouse capture, and kitty keyboard enhancement flags,
-/// restoring the terminal deterministically on drop or panic unwind.
+/// Owns raw mode, alternate screen, mouse capture, bracketed paste, and kitty keyboard
+/// enhancement flags, restoring the terminal deterministically on drop or panic unwind.
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Box<dyn Write + Send>>>,
 }
@@ -159,17 +174,13 @@ impl TerminalGuard {
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut tui_writer = open_tui_writer();
-        if let Err(e) = execute!(tui_writer, EnterAlternateScreen, EnableMouseCapture) {
+        if let Err(e) = activate_terminal_modes(&mut tui_writer) {
             if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
                 restore_writer(&mut tui_writer);
                 let _ = disable_raw_mode();
             }
             return Err(e);
         }
-        let _ = execute!(
-            tui_writer,
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
         let terminal = match Terminal::new(CrosstermBackend::new(tui_writer)) {
             Ok(t) => t,
             Err(e) => {
@@ -191,21 +202,13 @@ impl TerminalGuard {
     pub fn resume(&mut self) -> io::Result<()> {
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        if let Err(e) = execute!(
-            self.terminal.backend_mut(),
-            EnterAlternateScreen,
-            EnableMouseCapture
-        ) {
+        if let Err(e) = activate_terminal_modes(self.terminal.backend_mut()) {
             if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
                 restore_writer(self.terminal.backend_mut());
                 let _ = disable_raw_mode();
             }
             return Err(e);
         }
-        let _ = execute!(
-            self.terminal.backend_mut(),
-            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-        );
         reset_terminal_for_redraw(&mut self.terminal)
     }
 }

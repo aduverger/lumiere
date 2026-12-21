@@ -1358,3 +1358,94 @@ fn test_clicking_modal_tabs_switches_tabs_in_all_tabbed_modals() {
         ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions
     ));
 }
+
+#[test]
+fn test_modal_handle_paste_routes_only_to_active_query_inputs() {
+    let mut picker = Modal::file_picker(
+        "Find File",
+        vec![
+            FilePickerItem {
+                name: "alpha.rs".into(),
+                file_index: 0,
+                status: FileStatus::Modified,
+                viewed: false,
+            },
+            FilePickerItem {
+                name: "beta.rs".into(),
+                file_index: 1,
+                status: FileStatus::Modified,
+                viewed: false,
+            },
+        ],
+    );
+    assert!(picker.handle_paste("beta\r\n"));
+    assert!(matches!(
+        picker.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
+        Some(ModalResult::FileSelected(1))
+    ));
+
+    let gs = GlobalSearchModalState::new(
+        &[FileDiff::from_contents(
+            "a.rs".into(),
+            String::new(),
+            "first_line\nneedle_match\n".into(),
+        )],
+        DEFAULT_TAB_WIDTH,
+    );
+    let mut global = Modal::global_search("Search", gs);
+    assert!(global.handle_paste("needle\n"));
+    assert!(matches!(
+        global.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 24, &[]),
+        Some(ModalResult::JumpToLine {
+            file_index: 0,
+            line_no: 2,
+            side: DiffSide::New,
+        })
+    ));
+
+    let mut compare = Modal::compare(CompareModalInput {
+        current_reference: None,
+        stacked_mode: false,
+        current_commit_index: 0,
+        working_copy_spec_label: "HEAD",
+        branches: vec![BranchRef {
+            name: "main".to_string(),
+            is_current: false,
+            is_remote: false,
+        }],
+        default_base: Some("main".to_string()),
+        commits: Vec::new(),
+    });
+    compare.set_compare_error("bad ref".to_string());
+    assert!(!compare.handle_paste("\r\n"));
+    assert!(drawn_with_editor(&mut compare, &[], None, 90, 18).contains("bad ref"));
+    assert!(compare.handle_paste("main..HEAD\n"));
+    assert!(matches!(
+        compare.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
+        Some(ModalResult::CompareSelect {
+            reference: Some(CommitReference::Range {
+                from: Some(ref from),
+                to: Some(ref to),
+            })
+        }) if from == "main" && to == "HEAD"
+    ));
+
+    compare.handle_input(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), 20, &[]);
+    assert!(!compare.handle_paste("ignored"));
+
+    let mut agents = Modal::agent_picker(
+        &[new_harness_target("claude"), new_harness_target("pi")],
+        None,
+    );
+    assert!(!agents.handle_paste("ignored-on-new-tab"));
+    agents.handle_input(KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE), 20, &[]);
+    assert!(!agents.handle_paste("\r\n"));
+    assert!(agents.handle_paste("pi\n"));
+    assert_eq!(
+        select_modal_agent_id(&mut agents).as_deref(),
+        Some("pi:new")
+    );
+
+    let mut info = Modal::info("Notice", "body");
+    assert!(!info.handle_paste("ignored"));
+}

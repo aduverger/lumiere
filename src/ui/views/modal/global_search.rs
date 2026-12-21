@@ -165,6 +165,11 @@ impl GlobalSearchModalState {
         self.results = self.index.search(&self.query);
     }
 
+    pub(super) fn append_query(&mut self, text: &str) {
+        self.query.push_str(text);
+        self.refilter();
+    }
+
     pub fn handle_input(&mut self, key: KeyEvent, terminal_height: u16) -> Option<ModalResult> {
         let visible_rows = (terminal_height as usize).saturating_sub(4);
         let half_page = (visible_rows / 2).max(5);

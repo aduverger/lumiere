@@ -3932,3 +3932,104 @@ fn test_layout_transitions_clamp_vertical_and_horizontal_scroll() {
     assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
     assert_eq!(app.state.scroll, 0);
 }
+
+#[test]
+fn test_terminal_modes_toggle_bracketed_paste() {
+    let contains = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .any(|window| window == needle)
+    };
+
+    let mut enable_paste = Vec::new();
+    execute!(&mut enable_paste, EnableBracketedPaste).unwrap();
+    let mut disable_paste = Vec::new();
+    execute!(&mut disable_paste, DisableBracketedPaste).unwrap();
+
+    let mut entered = Vec::new();
+    activate_terminal_modes(&mut entered).unwrap();
+    assert!(contains(&entered, &enable_paste));
+
+    let mut restored = Vec::new();
+    restore_writer(&mut restored);
+    assert!(contains(&restored, &disable_paste));
+}
+
+#[test]
+fn test_bracketed_paste_routes_safely_across_modes() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::write(p.join("a.rs"), "alpha\nbeta\n").unwrap();
+    std::fs::write(p.join("b.rs"), "one\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("a.rs"), "alpha\ngamma\n").unwrap();
+    std::fs::write(p.join("b.rs"), "two\n").unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 140, 30);
+
+    // Normal mode ignores pasted shortcuts and clears any pending chord.
+    app.handle_event(key(KeyCode::Char('g'), KeyModifiers::NONE), screen);
+    assert!(app.state.pending_key.is_some());
+    app.dirty = false;
+    let action = app.handle_event(Event::Paste("q\nd\ns\nv\n".to_string()), screen);
+    assert!(matches!(action, LoopAction::Continue));
+    assert!(app.state.pending_key.is_none());
+    assert!(!app.dirty);
+    assert!(app.state.session.threads.is_empty());
+
+    // In-file search receives single-line sanitized paste without auto-confirming.
+    app.handle_event(key(KeyCode::Char('/'), KeyModifiers::NONE), screen);
+    assert!(app.state.session.search_state.is_active());
+    app.dirty = false;
+    app.handle_event(Event::Paste("gam\r\nma\n".to_string()), screen);
+    assert!(app.dirty);
+    assert!(app.state.session.search_state.is_active());
+    assert_eq!(app.state.session.search_state.query(), "gamma");
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
+    // Inline comment editor receives multi-line paste without submitting on embedded newlines.
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+    app.handle_event(
+        Event::Paste("first line\r\nsecond line\rq".to_string()),
+        screen,
+    );
+    let editor = app.annotation_editor.as_ref().expect("editor still open");
+    assert_eq!(editor.content(), "first line\nsecond line\nq");
+    assert!(app.state.session.threads.is_empty());
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::ALT), screen);
+    assert!(app.annotation_editor.is_none());
+    assert_eq!(app.state.session.threads.len(), 1);
+
+    // Reply editor docked inside ThreadView modal also receives multi-line paste.
+    let thread_id = app.state.session.threads[0].id.clone();
+    app.open_thread_view(thread_id, None);
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    assert!(app.annotation_editor.is_some());
+    app.handle_event(Event::Paste("\nreply line 2".to_string()), screen);
+    assert_eq!(
+        app.annotation_editor
+            .as_ref()
+            .expect("reply editor")
+            .content(),
+        "first line\nsecond line\nq\nreply line 2"
+    );
+    app.handle_event(key(KeyCode::Char('c'), KeyModifiers::CONTROL), screen);
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+    assert!(app.active_modal.is_none());
+
+    // File picker modal filters via paste.
+    app.handle_event(key(KeyCode::Char('p'), KeyModifiers::CONTROL), screen);
+    app.handle_event(Event::Paste("b.rs\n".to_string()), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(current_name(&app), "b.rs");
+}

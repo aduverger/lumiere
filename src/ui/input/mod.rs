@@ -13,7 +13,7 @@ use crate::ui::coordinates::{extract_selected_text, SelectionMode};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{AppState, DiffFocus, FocusedPanel, SidebarItem};
-use crate::ui::text::erase_word_backward;
+use crate::ui::text::{erase_word_backward, sanitize_single_line_paste};
 use crate::ui::views::{
     DiffPaneGeometry, DiffViewport, GlobalSearchModalState, Modal, PickerKind, ThreadsTab,
 };
@@ -176,10 +176,11 @@ impl App<'_> {
         }
     }
 
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "callers pass owned crossterm::event::Event dequeued from the event loop"
-    )]
+    fn editor_captures_input(&self) -> bool {
+        self.annotation_editor.is_some()
+            && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
+    }
+
     pub fn handle_event(&mut self, event: Event, term_size: Rect) -> LoopAction {
         match event {
             Event::Resize(width, height) => {
@@ -195,9 +196,7 @@ impl App<'_> {
                 if self.state.session.search_state.is_active() {
                     self.handle_search_key(key, term_size);
                     LoopAction::Continue
-                } else if self.annotation_editor.is_some()
-                    && self.active_modal.as_ref().is_none_or(Modal::is_thread_view)
-                {
+                } else if self.editor_captures_input() {
                     self.handle_editor_key(key, term_size);
                     LoopAction::Continue
                 } else if self.active_modal.is_some() {
@@ -205,6 +204,13 @@ impl App<'_> {
                 } else {
                     self.handle_normal_key(key, term_size)
                 }
+            }
+            Event::Paste(text) => {
+                self.sync_layout(term_size);
+                if self.handle_paste(&text, term_size) {
+                    self.dirty = true;
+                }
+                LoopAction::Continue
             }
             Event::Mouse(mouse) => {
                 if !matches!(mouse.kind, MouseEventKind::Moved) {
@@ -215,6 +221,34 @@ impl App<'_> {
                 LoopAction::Continue
             }
             _ => LoopAction::Continue,
+        }
+    }
+
+    fn handle_paste(&mut self, text: &str, term_size: Rect) -> bool {
+        if self.state.session.search_state.is_active() {
+            let pasted = sanitize_single_line_paste(text);
+            if pasted.is_empty() {
+                return false;
+            }
+            self.state
+                .session
+                .search_state
+                .edit_query(|query| query.push_str(&pasted));
+            true
+        } else if self.editor_captures_input() {
+            let inserted = self
+                .annotation_editor
+                .as_mut()
+                .is_some_and(|editor| editor.insert_paste(text));
+            if inserted {
+                self.ensure_editor_visible(term_size);
+            }
+            inserted
+        } else if let Some(modal) = self.active_modal.as_mut() {
+            modal.handle_paste(text)
+        } else {
+            self.state.pending_key = None;
+            false
         }
     }
 

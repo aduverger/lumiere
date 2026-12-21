@@ -225,6 +225,14 @@ impl CompareModalState {
         }
     }
 
+    pub(super) fn append_query(&mut self, text: &str) -> bool {
+        if self.active_tab != CompareTab::Branches {
+            return false;
+        }
+        self.edit_query(|query| query.push_str(text));
+        true
+    }
+
     pub fn handle_input(&mut self, key: KeyEvent) -> Option<ModalResult> {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
