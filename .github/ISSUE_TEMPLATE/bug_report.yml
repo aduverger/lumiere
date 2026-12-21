@@ -1,0 +1,79 @@
+name: Bug report
+description: Report a bug, broken build/package, or unexpected TUI or agent behavior
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! External PRs are currently closed while the codebase stabilizes ([why](https://github.com/aduverger/lumiere/blob/main/CONTRIBUTING.md)). Right now, the best way to contribute to Lumiere is by reporting bugs and suggesting improvements. Clearly defining the problem (and optionally the root cause) is 80% of the work, and you'll be credited as a co-author on the resulting commit.
+
+        Please keep this issue focused on **one bug**, and search [existing issues](https://github.com/aduverger/lumiere/issues) first.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+      placeholder: When navigating to Agents > Sessions, the search input grabs keyboard focus automatically, so I can't switch to the Live or + New tabs.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      description: Minimal command(s) and steps needed to trigger the bug.
+      placeholder: |
+        1. Run `lumiere diff`
+        2. Press `A` to open Agents
+        3. ...
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected area
+      multiple: true
+      options:
+        - Diff viewer / TUI
+        - Review threads & annotations
+        - Coding-agent integration (tmux / kitty / rex / herdr / zellij / cmux / iterm2 / headless)
+        - Pi extension (@aduverger/pi-lumiere)
+        - VCS (Git / Jujutsu)
+        - GitHub PR mode (--pr / --detect-pr)
+        - Watch mode (-w)
+        - Installation / packaging (Homebrew, Nix, Cargo, install.sh)
+        - CLI / configuration
+    validations:
+      required: false
+
+  - type: textarea
+    id: environment
+    attributes:
+      label: Environment
+      description: Share the details relevant to this bug.
+      placeholder: |
+        - Lumiere version (`lumiere --version`):
+        - OS & architecture:
+        - Terminal & multiplexer (if any):
+        - VCS (`git` / `jj`) & coding agent (if relevant):
+        - Install method (install.sh / Homebrew / Cargo / Nix / source):
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs, error output, or screenshots
+      description: Paste relevant command output or drag-and-drop screenshots/recordings.
+    validations:
+      required: false
+
+  - type: textarea
+    id: root-cause
+    attributes:
+      label: Root cause or reference fix (optional)
+      description: Not required, always appreciated. If you dug into the cause or prototyped a fix on a fork, share your notes or link the commit here.
+    validations:
+      required: false

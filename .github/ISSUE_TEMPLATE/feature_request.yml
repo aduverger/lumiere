@@ -1,0 +1,52 @@
+name: Feature or improvement
+description: Propose a focused feature, UX polish, or workflow improvement
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping shape Lumiere! External PRs are currently closed while the codebase stabilizes ([why](https://github.com/aduverger/lumiere/blob/main/CONTRIBUTING.md)). Right now, the best way to contribute to Lumiere is by reporting bugs and suggesting improvements. Clearly defining the problem and desired behavior is 80% of the work, and you'll be credited as a co-author on the resulting commit.
+
+        Please keep this issue focused on **one concrete improvement**. For open-ended brainstorming or rough ideas, start a thread in [GitHub Discussions](https://github.com/aduverger/lumiere/discussions).
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or workflow friction
+      description: What are you trying to do today, and what feels missing, confusing, or awkward?
+      placeholder: When scrolling through a large hunk with j/k, there is no visible line indicator, so it's hard to tell which line pressing `v` will select.
+    validations:
+      required: true
+
+  - type: textarea
+    id: desired-behavior
+    attributes:
+      label: Desired behavior
+      description: Describe how Lumiere should behave instead, including any edge cases, keybindings, or CLI flags you have in mind.
+      placeholder: Show a subtle highlight or marker next to the active line number while scrolling so you can see where selection starts before pressing `v`, without changing existing scroll or comment shortcuts.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      multiple: true
+      options:
+        - Diff viewer / navigation / TUI
+        - Review threads & annotations
+        - Coding-agent integration
+        - Pi extension (@aduverger/pi-lumiere)
+        - VCS (Git / Jujutsu) / GitHub PRs
+        - Configuration / keybindings / themes
+        - CLI / packaging / docs
+    validations:
+      required: false
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives, prior art, or reference notes (optional)
+      description: Other ways this could work, inspiration from other tools, or a link to a prototype/commit if you explored one.
+    validations:
+      required: false
