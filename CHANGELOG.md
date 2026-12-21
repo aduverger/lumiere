@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.5](https://github.com/aduverger/lumiere/compare/v0.4.4...v0.4.5) - 2026-12-21
+
+### Added
+
+- *(diff)* enable indent heuristic for side-by-side diffs ([#196](https://github.com/aduverger/lumiere/pull/196))
+
+### Fixed
+
+- *(ui,pi-extension)* fix editor-resume crash and keep stdout on TTY via direct Pi RPC ([#189](https://github.com/aduverger/lumiere/pull/189))
+
+### Other
+
+- *(deps)* bump the tree-sitter group across 1 directory with 2 updates ([#192](https://github.com/aduverger/lumiere/pull/192))
+- *(deps)* bump similar from 3.2.1 to 3.3.0 in the minor-and-patch group ([#193](https://github.com/aduverger/lumiere/pull/193))
+
 ## [0.4.4](https://github.com/aduverger/lumiere/compare/v0.4.3...v0.4.4) - 2026-12-20
 
 ### Added
