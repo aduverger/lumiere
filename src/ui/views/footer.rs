@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::HashSet;
 
 use ratatui::{prelude::*, widgets::Paragraph};
@@ -300,25 +301,39 @@ fn footer_right_spans<'a>(
     }
 }
 
+fn push_dot_action<'a>(
+    suffix: &mut Vec<TaggedSpan<'a>>,
+    label: impl Into<Cow<'a, str>>,
+    fg: Color,
+    bg: Color,
+    action: Action,
+) {
+    let style = Style::default().fg(fg).bg(bg);
+    suffix.push((Span::styled(" · ", style), None));
+    suffix.push((Span::styled(label, style), Some(action)));
+}
+
 fn push_review_status_spans<'a>(
     suffix: &mut Vec<TaggedSpan<'a>>,
     review: &'a ReviewStatus<'a>,
     t: &theme::Theme,
 ) {
     let bg = t.ui.bg;
-    let muted_style = Style::default().fg(t.ui.text_muted).bg(bg);
-    suffix.push((Span::styled(" · ", muted_style), None));
-    suffix.push((
-        Span::styled(review.agent, muted_style),
-        Some(Action::ChooseAgent),
-    ));
+    push_dot_action(
+        suffix,
+        review.agent,
+        t.ui.text_muted,
+        bg,
+        Action::ChooseAgent,
+    );
     if review.queued_comments > 0 {
-        let style = Style::default().fg(t.ui.modified).bg(bg);
-        suffix.push((Span::styled(" · ", style), None));
-        suffix.push((
-            Span::styled(format!("{} queued", review.queued_comments), style),
-            Some(Action::ThreadsInbox),
-        ));
+        push_dot_action(
+            suffix,
+            format!("{} queued", review.queued_comments),
+            t.ui.modified,
+            bg,
+            Action::ThreadsInbox,
+        );
     }
     if review.draft_comments > 0 {
         let noun = if review.draft_comments == 1 {
@@ -326,20 +341,22 @@ fn push_review_status_spans<'a>(
         } else {
             "drafts"
         };
-        let style = Style::default().fg(t.ui.text_secondary).bg(bg);
-        suffix.push((Span::styled(" · ", style), None));
-        suffix.push((
-            Span::styled(format!("{} {noun}", review.draft_comments), style),
-            Some(Action::ThreadsInbox),
-        ));
+        push_dot_action(
+            suffix,
+            format!("{} {noun}", review.draft_comments),
+            t.ui.text_secondary,
+            bg,
+            Action::ThreadsInbox,
+        );
     }
     if review.unread_threads > 0 {
-        let style = Style::default().fg(t.ui.accent).bg(bg);
-        suffix.push((Span::styled(" · ", style), None));
-        suffix.push((
-            Span::styled(format!("{} unread", review.unread_threads), style),
-            Some(Action::ThreadsInbox),
-        ));
+        push_dot_action(
+            suffix,
+            format!("{} unread", review.unread_threads),
+            t.ui.accent,
+            bg,
+            Action::ThreadsInbox,
+        );
     }
 }
 

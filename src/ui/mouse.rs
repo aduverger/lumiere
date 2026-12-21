@@ -207,6 +207,10 @@ impl App<'_> {
         geometry: &DiffPaneGeometry,
     ) {
         if self.state.is_resizing_sidebar {
+            if !self.state.show_sidebar {
+                self.state.is_resizing_sidebar = false;
+                return;
+            }
             self.state.sidebar_width = Some(DiffPaneGeometry::clamp_sidebar_width(
                 mouse.column,
                 term_size.width,
