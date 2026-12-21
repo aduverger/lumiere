@@ -3,9 +3,9 @@ use tree_sitter_highlight::HighlightConfiguration;
 
 use super::queries::{
     BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSHARP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS,
-    GO_HIGHLIGHTS, HTML_HIGHLIGHTS, JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS,
-    PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS, TSX_HIGHLIGHTS,
-    TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+    GO_HIGHLIGHTS, HTML_HIGHLIGHTS, JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS,
+    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS,
+    TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
 };
 
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
@@ -23,6 +23,18 @@ pub const HIGHLIGHT_NAMES: &[&str] = &[
     "function.macro",
     "keyword",
     "label",
+    "markup.code",
+    "markup.delimiter",
+    "markup.emphasis",
+    "markup.heading",
+    "markup.heading.1",
+    "markup.heading.2",
+    "markup.link",
+    "markup.link.url",
+    "markup.list",
+    "markup.quote",
+    "markup.strikethrough",
+    "markup.strong",
     "module",
     "number",
     "operator",
@@ -62,6 +74,18 @@ pub enum HighlightKind {
     Attribute,
     Label,
     Punctuation,
+    MarkupHeading1,
+    MarkupHeading2,
+    MarkupHeading,
+    MarkupStrong,
+    MarkupEmphasis,
+    MarkupStrikethrough,
+    MarkupCode,
+    MarkupLink,
+    MarkupLinkUrl,
+    MarkupQuote,
+    MarkupList,
+    MarkupDelimiter,
 }
 
 pub fn highlight_kind(index: usize) -> HighlightKind {
@@ -84,6 +108,18 @@ pub fn highlight_kind(index: usize) -> HighlightKind {
         Some(&"punctuation" | &"punctuation.bracket" | &"punctuation.delimiter") => {
             HighlightKind::Punctuation
         }
+        Some(&"markup.heading.1") => HighlightKind::MarkupHeading1,
+        Some(&"markup.heading.2") => HighlightKind::MarkupHeading2,
+        Some(&"markup.heading") => HighlightKind::MarkupHeading,
+        Some(&"markup.strong") => HighlightKind::MarkupStrong,
+        Some(&"markup.emphasis") => HighlightKind::MarkupEmphasis,
+        Some(&"markup.strikethrough") => HighlightKind::MarkupStrikethrough,
+        Some(&"markup.code") => HighlightKind::MarkupCode,
+        Some(&"markup.link") => HighlightKind::MarkupLink,
+        Some(&"markup.link.url") => HighlightKind::MarkupLinkUrl,
+        Some(&"markup.quote") => HighlightKind::MarkupQuote,
+        Some(&"markup.list") => HighlightKind::MarkupList,
+        Some(&"markup.delimiter") => HighlightKind::MarkupDelimiter,
         _ => HighlightKind::Default,
     }
 }
@@ -197,6 +233,7 @@ struct LanguageSpec {
     name: &'static str,
     grammar: fn() -> tree_sitter::Language,
     highlights: &'static str,
+    injections: &'static str,
     context_kinds: &'static [&'static str],
     config: OnceLock<Option<LanguageConfig>>,
     context: OnceLock<Option<LanguageContext>>,
@@ -210,11 +247,23 @@ impl LanguageSpec {
         highlights: &'static str,
         context_kinds: &'static [&'static str],
     ) -> Self {
+        Self::with_injections(extensions, name, grammar, highlights, "", context_kinds)
+    }
+
+    const fn with_injections(
+        extensions: &'static [&'static str],
+        name: &'static str,
+        grammar: fn() -> tree_sitter::Language,
+        highlights: &'static str,
+        injections: &'static str,
+        context_kinds: &'static [&'static str],
+    ) -> Self {
         Self {
             extensions,
             name,
             grammar,
             highlights,
+            injections,
             context_kinds,
             config: OnceLock::new(),
             context: OnceLock::new(),
@@ -224,12 +273,18 @@ impl LanguageSpec {
     fn config(&self) -> Option<&LanguageConfig> {
         self.config
             .get_or_init(|| {
-                HighlightConfiguration::new((self.grammar)(), self.name, self.highlights, "", "")
-                    .ok()
-                    .map(|mut config| {
-                        config.configure(HIGHLIGHT_NAMES);
-                        LanguageConfig { config }
-                    })
+                HighlightConfiguration::new(
+                    (self.grammar)(),
+                    self.name,
+                    self.highlights,
+                    self.injections,
+                    "",
+                )
+                .ok()
+                .map(|mut config| {
+                    config.configure(HIGHLIGHT_NAMES);
+                    LanguageConfig { config }
+                })
             })
             .as_ref()
     }
@@ -338,11 +393,12 @@ static LANGUAGES: [LanguageSpec; 19] = [
         BASH_HIGHLIGHTS,
         &[],
     ),
-    LanguageSpec::new(
+    LanguageSpec::with_injections(
         &["md", "mdx"],
         "markdown",
         || tree_sitter_md::LANGUAGE.into(),
         MD_HIGHLIGHTS,
+        MD_INJECTIONS,
         &[],
     ),
     LanguageSpec::new(
@@ -395,6 +451,21 @@ static LANGUAGES: [LanguageSpec; 19] = [
         &[],
     ),
 ];
+
+static MARKDOWN_INLINE: LanguageSpec = LanguageSpec::new(
+    &[],
+    "markdown_inline",
+    || tree_sitter_md::INLINE_LANGUAGE.into(),
+    MD_INLINE_HIGHLIGHTS,
+    &[],
+);
+
+pub fn config_for_injection(name: &str) -> Option<&'static LanguageConfig> {
+    if name == "markdown_inline" {
+        return MARKDOWN_INLINE.config();
+    }
+    config_for_language(name)
+}
 
 pub fn config_for_extension(extension: &str) -> Option<&'static LanguageConfig> {
     LANGUAGES
@@ -465,6 +536,10 @@ mod tests {
                 );
             }
         }
+        assert!(
+            config_for_injection("markdown_inline").is_some(),
+            "markdown_inline highlight query failed to compile"
+        );
     }
 
     #[test]

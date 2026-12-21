@@ -242,7 +242,7 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
                 {
                     let original_fg = span.style.fg.unwrap_or(t.syntax.default_text);
                     let boosted_fg = boost_muted_fg(original_fg, t.syntax.default_text);
-                    return Style::default().fg(boosted_fg).bg(word_bg);
+                    return span.style.fg(boosted_fg).bg(word_bg);
                 }
             }
             span.style
