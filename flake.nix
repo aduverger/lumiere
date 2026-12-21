@@ -35,6 +35,7 @@
               nativeBuildInputs = [
                 pkgs.pkg-config
               ];
+              dontCargoUseSystemLibs = true;
               doCheck = false;
             };
           default = self.packages.${system}.lumiere;
