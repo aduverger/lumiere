@@ -3732,9 +3732,30 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
     assert_eq!(app.state.diff_fullscreen, DiffFullscreen::None);
     assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
 
-    // Pressing `=` again toggles to explicit Unified.
+    // Pressing `=` again returns to Unified (what `auto` picks at this width) and restores Auto.
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Auto);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("unified view (auto)")
+    );
+    // Auto responsiveness is active again: hiding the sidebar widens past 160 -> Split, showing restores Unified.
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+
+    // When configured explicitly (not `auto`), `=` stays a strict Split <-> Unified toggle.
+    app.state.ui_settings.layout = DiffLayout::Split;
+    app.state.set_diff_layout(DiffLayout::Split);
     app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
     assert_eq!(app.state.diff_layout, DiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Split);
+    app.state.ui_settings.layout = DiffLayout::Auto;
+    app.state.diff_layout = DiffLayout::Auto;
+    app.sync_after_layout_change(screen);
     assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
 
     // Full-file unified keyboard line-select walks across `-`, `+`, and context lines.

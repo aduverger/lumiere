@@ -1832,6 +1832,37 @@ mod tests {
     }
 
     #[test]
+    fn test_render_diff_unified_editor_gutter_matches_focused_hunk_bar() {
+        let t = theme::get();
+        let mut edited = AppState::new(
+            vec![FileDiff::from_contents(
+                "src/lib.rs".into(),
+                "fn a() {}\nold();\n".into(),
+                "fn a() {}\nnew();\n".into(),
+            )],
+            None,
+        );
+        edited.set_diff_layout(crate::diff::DiffLayout::Unified);
+        edited.show_sidebar = false;
+        let editor = AnnotationEditor::new(
+            "src/lib.rs".into(),
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 2,
+                end_line: 2,
+            },
+        );
+        let buf = render_buffer_with_editor(&mut edited, Some(&editor), 80, 14);
+        // Row 1 = equal line 1, row 2 = `- old()`, row 3 = `+ new()`, row 4 = editor top border.
+        let hunk_bar = buf.cell((1, 3)).unwrap();
+        let editor_bar = buf.cell((1, 4)).unwrap();
+        assert_eq!(hunk_bar.symbol(), "▎");
+        assert_eq!(hunk_bar.fg, t.ui.accent);
+        assert_eq!(editor_bar.symbol(), "▎");
+        assert_eq!(editor_bar.fg, t.ui.accent);
+    }
+
+    #[test]
     fn test_render_diff_added_deleted_binary_and_empty_states() {
         let mut added = AppState::new(
             vec![FileDiff::from_contents(
@@ -1907,6 +1938,15 @@ mod tests {
     }
 
     fn render_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
+        render_buffer_with_editor(state, None, width, height)
+    }
+
+    fn render_buffer_with_editor(
+        state: &mut AppState,
+        editor: Option<&AnnotationEditor>,
+        width: u16,
+        height: u16,
+    ) -> Buffer {
         state.ensure_cache();
         state.get_highlighters();
         let (old_hl, new_hl) = state.session.highlighters_ref().unwrap();
@@ -1930,7 +1970,7 @@ mod tests {
                         pr_info: None,
                         old_highlighter: old_hl,
                         new_highlighter: new_hl,
-                        editor: None,
+                        editor,
                         review: &review,
                     },
                     &mut overlay_cache,

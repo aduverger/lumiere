@@ -334,17 +334,35 @@ impl App<'_> {
         if self.state.diff_fullscreen != DiffFullscreen::None {
             self.state.set_diff_fullscreen(DiffFullscreen::None);
         } else {
-            let next = match self.state.active_layout {
-                ActiveDiffLayout::Split => DiffLayout::Unified,
-                ActiveDiffLayout::Unified => DiffLayout::Split,
+            let next_active = match self.state.active_layout {
+                ActiveDiffLayout::Split => ActiveDiffLayout::Unified,
+                ActiveDiffLayout::Unified => ActiveDiffLayout::Split,
             };
-            self.state.set_diff_layout(next);
+            let main_width = DiffPaneGeometry::main_width_for(
+                term_size.width,
+                self.state.show_sidebar,
+                self.state.sidebar_width,
+            );
+            let next_layout = if self.state.ui_settings.layout == DiffLayout::Auto
+                && DiffLayout::Auto.resolve(main_width) == next_active
+            {
+                DiffLayout::Auto
+            } else {
+                match next_active {
+                    ActiveDiffLayout::Split => DiffLayout::Split,
+                    ActiveDiffLayout::Unified => DiffLayout::Unified,
+                }
+            };
+            self.state.set_diff_layout(next_layout);
         }
         self.sync_after_layout_change(term_size);
-        self.set_notice(match self.state.active_layout {
-            ActiveDiffLayout::Split => "split view",
-            ActiveDiffLayout::Unified => "unified view",
-        });
+        let notice = match (self.state.active_layout, self.state.diff_layout) {
+            (ActiveDiffLayout::Split, DiffLayout::Auto) => "split view (auto)",
+            (ActiveDiffLayout::Unified, DiffLayout::Auto) => "unified view (auto)",
+            (ActiveDiffLayout::Split, _) => "split view",
+            (ActiveDiffLayout::Unified, _) => "unified view",
+        };
+        self.set_notice(notice);
     }
 
     fn toggle_watching(&mut self) {

@@ -185,17 +185,18 @@ impl AnnotationEditor {
 
         let t = theme::get();
         let border_style = Style::default().fg(accent);
+        let gutter_style = Style::default().fg(t.ui.accent);
         let row_bg = Style::default().bg(bg);
 
         frame.render_widget(Clear, area);
 
         let box_height = area.height - 1;
         let border_width = area.width.saturating_sub(3) as usize;
-        let gutter_bar = if has_gutter { "▍" } else { " " };
+        let gutter_bar = if has_gutter { "▎" } else { " " };
 
         let horizontal_rule = |left: char, right: char| {
             Line::from(vec![
-                Span::styled(gutter_bar, border_style),
+                Span::styled(gutter_bar, gutter_style),
                 Span::styled(
                     format!("{left}{}{right}", "─".repeat(border_width)),
                     border_style,
@@ -212,7 +213,7 @@ impl AnnotationEditor {
         for row in 0..middle_rows {
             let y = area.y + 1 + row;
             let prefix = Line::from(vec![
-                Span::styled(gutter_bar, border_style),
+                Span::styled(gutter_bar, gutter_style),
                 Span::styled("│ ", border_style),
             ]);
             frame.render_widget(
