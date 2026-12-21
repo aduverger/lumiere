@@ -825,8 +825,8 @@ mod tests {
             .repo_mut()
             .new_commit(vec![base.id().clone()], empty_tree.clone())
             .set_description("side a")
-            .set_author(sig_at(2_000))
-            .set_committer(sig_at(2_000))
+            .set_author(sig_at(3_000))
+            .set_committer(sig_at(3_000))
             .write()
             .block_on()
             .expect("write side a");
@@ -834,8 +834,8 @@ mod tests {
             .repo_mut()
             .new_commit(vec![base.id().clone()], empty_tree.clone())
             .set_description("side b")
-            .set_author(sig_at(3_000))
-            .set_committer(sig_at(3_000))
+            .set_author(sig_at(2_000))
+            .set_committer(sig_at(2_000))
             .write()
             .block_on()
             .expect("write side b");
@@ -865,15 +865,15 @@ mod tests {
         let backend = JjBackend::new(dir.path()).expect("should load backend");
         let m1_hex = m1.id().hex();
         let m2_hex = m2.id().hex();
-        let side_b_hex = side_b.id().hex();
+        let side_a_hex = side_a.id().hex();
 
         assert_eq!(
             backend.get_merge_base(&m1_hex, &m2_hex).unwrap(),
-            side_b_hex
+            side_a_hex
         );
         assert_eq!(
             backend.get_merge_base(&m2_hex, &m1_hex).unwrap(),
-            side_b_hex
+            side_a_hex
         );
         assert!(backend
             .get_merge_base(&m1_hex, "nonexistent_ref_xyz")
