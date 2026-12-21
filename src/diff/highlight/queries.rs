@@ -562,20 +562,119 @@ pub const BASH_HIGHLIGHTS: &str = r"
 ";
 
 pub const MD_HIGHLIGHTS: &str = r"
-(atx_heading) @keyword
-(setext_heading) @keyword
-(thematic_break) @punctuation.delimiter
-(fenced_code_block) @string
-(indented_code_block) @string
-(block_quote) @comment
-(list_marker_plus) @punctuation
-(list_marker_minus) @punctuation
-(list_marker_star) @punctuation
-(list_marker_dot) @punctuation
-(list_marker_parenthesis) @punctuation
-(link_destination) @string
+(atx_heading
+  (atx_h1_marker) @markup.delimiter
+  heading_content: (inline) @markup.heading.1)
+
+(atx_heading
+  (atx_h2_marker) @markup.delimiter
+  heading_content: (inline) @markup.heading.2)
+
+(atx_heading
+  [
+    (atx_h3_marker)
+    (atx_h4_marker)
+    (atx_h5_marker)
+    (atx_h6_marker)
+  ] @markup.delimiter
+  heading_content: (inline) @markup.heading)
+
+(setext_heading
+  (paragraph) @markup.heading.1
+  (setext_h1_underline) @markup.delimiter)
+
+(setext_heading
+  (paragraph) @markup.heading.2
+  (setext_h2_underline) @markup.delimiter)
+
+(thematic_break) @markup.delimiter
+(fenced_code_block_delimiter) @markup.delimiter
+(info_string (language) @markup.list)
+(indented_code_block) @markup.code
+(fenced_code_block
+  (code_fence_content) @markup.code)
+(fenced_code_block
+  (info_string)
+  (code_fence_content) @none)
+
+(block_quote) @markup.quote
+(block_quote_marker) @markup.delimiter
+(block_continuation) @markup.delimiter
+
+[
+  (list_marker_plus)
+  (list_marker_minus)
+  (list_marker_star)
+  (list_marker_dot)
+  (list_marker_parenthesis)
+  (task_list_marker_checked)
+  (task_list_marker_unchecked)
+] @markup.list
+
+(pipe_table_header) @markup.heading
+(pipe_table_delimiter_row) @markup.delimiter
+
+(link_label) @markup.link
+(link_destination) @markup.link.url
 (link_title) @string
+(backslash_escape) @string.special
 ";
+
+pub const MD_INJECTIONS: &str = r#"
+(fenced_code_block
+  (info_string
+    (language) @injection.language)
+  (code_fence_content) @injection.content
+  (#set! injection.include-children))
+
+((html_block) @injection.content
+  (#set! injection.language "html")
+  (#set! injection.include-children))
+
+((plus_metadata) @injection.content
+  (#set! injection.language "toml")
+  (#set! injection.include-children))
+
+([(inline) (pipe_table_cell)] @injection.content
+  (#set! injection.language "markdown_inline")
+  (#set! injection.include-children))
+"#;
+
+pub const MD_INLINE_HIGHLIGHTS: &str = r#"
+(strong_emphasis) @markup.strong
+(emphasis) @markup.emphasis
+(strikethrough) @markup.strikethrough
+(code_span) @markup.code
+
+[
+  (link_text)
+  (link_label)
+  (image_description)
+] @markup.link
+
+[
+  (link_destination)
+  (uri_autolink)
+  (email_autolink)
+] @markup.link.url
+
+(link_title) @string
+(backslash_escape) @string.special
+
+[
+  (emphasis_delimiter)
+  (code_span_delimiter)
+] @markup.delimiter
+
+(inline_link
+  ["[" "]" "(" ")"] @markup.delimiter)
+
+(image
+  ["!" "[" "]" "(" ")"] @markup.delimiter)
+
+(shortcut_link
+  ["[" "]"] @markup.delimiter)
+"#;
 
 pub const CSHARP_HIGHLIGHTS: &str = r#"
 ; Comments

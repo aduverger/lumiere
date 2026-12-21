@@ -1,7 +1,7 @@
 use pulldown_cmark::{CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use ratatui::prelude::*;
 
-use crate::diff::highlight::highlight_code_lines;
+use crate::diff::highlight::{highlight_code_lines, HighlightKind};
 use crate::ui::text::{expand_tabs_in_spans, spans_width, str_width, truncate_spans};
 use crate::ui::theme;
 
@@ -141,7 +141,7 @@ pub fn render_code_snippet(
     let highlighted_lines = highlight_code_lines(trimmed, None, filename);
     let mut rows = Vec::new();
     for line_tokens in highlighted_lines {
-        let line_spans = t.syntax.render_styled_spans(&line_tokens, code_style);
+        let line_spans = t.render_styled_spans(&line_tokens, code_style);
         rows.extend(wrap_code_line(line_spans, &[], &[], width, tab_width, t));
     }
     rows
@@ -215,7 +215,7 @@ impl MarkdownRenderer<'_> {
 
     fn take_prefixes(&mut self) -> (Vec<Span<'static>>, Vec<Span<'static>>) {
         let muted = self.muted_style();
-        let marker_style = Style::default().fg(self.theme.ui.accent_muted);
+        let marker_style = self.theme.highlight_style(HighlightKind::MarkupList);
         let mut first = Vec::new();
         let mut cont = Vec::new();
         for container in &mut self.containers {
@@ -332,8 +332,9 @@ impl MarkdownRenderer<'_> {
                     link.label.push_str(&normalized);
                 }
                 let active = self.current_style();
-                let code_style = Style::default()
-                    .fg(self.theme.ui.inline_code_fg)
+                let code_style = self
+                    .theme
+                    .highlight_style(HighlightKind::MarkupCode)
                     .add_modifier(active.add_modifier);
                 self.inline_spans.push(Span::styled(normalized, code_style));
                 self.last_content_end = Some(range.end);
@@ -375,21 +376,18 @@ impl MarkdownRenderer<'_> {
             Tag::Paragraph | Tag::HtmlBlock => self.start_block(start),
             Tag::Heading { level, .. } => {
                 self.start_block(start);
-                let style = match level {
-                    HeadingLevel::H1 => Style::default()
-                        .fg(self.theme.ui.accent)
-                        .bold()
-                        .underlined(),
-                    HeadingLevel::H2 => Style::default().fg(self.theme.ui.accent).bold(),
-                    _ => Style::default().fg(self.theme.ui.text_primary).bold(),
+                let kind = match level {
+                    HeadingLevel::H1 => HighlightKind::MarkupHeading1,
+                    HeadingLevel::H2 => HighlightKind::MarkupHeading2,
+                    _ => HighlightKind::MarkupHeading,
                 };
-                self.style_stack.push(style);
+                self.style_stack.push(self.theme.highlight_style(kind));
             }
             Tag::BlockQuote(_) => {
                 self.start_block(start);
                 self.containers.push(Container::BlockQuote);
                 self.style_stack
-                    .push(Style::default().fg(self.theme.ui.text_muted).italic());
+                    .push(self.theme.highlight_style(HighlightKind::MarkupQuote));
             }
             Tag::CodeBlock(kind) => {
                 self.start_block(start);
@@ -442,16 +440,17 @@ impl MarkdownRenderer<'_> {
             }
             Tag::Emphasis => self.style_stack.push(Style::default().italic()),
             Tag::Strong => self.style_stack.push(Style::default().bold()),
-            Tag::Strikethrough => self
-                .style_stack
-                .push(Style::default().fg(self.theme.ui.text_muted).crossed_out()),
+            Tag::Strikethrough => self.style_stack.push(
+                self.theme
+                    .highlight_style(HighlightKind::MarkupStrikethrough),
+            ),
             Tag::Link { dest_url, .. } => {
                 self.link_stack.push(LinkState {
                     url: dest_url.into_string(),
                     label: String::new(),
                 });
                 self.style_stack
-                    .push(Style::default().fg(self.theme.ui.accent).underlined());
+                    .push(self.theme.highlight_style(HighlightKind::MarkupLink));
             }
             _ => {}
         }
@@ -503,10 +502,7 @@ impl MarkdownRenderer<'_> {
         let highlighted_lines = highlight_code_lines(code, buf.language.as_deref(), self.filename);
 
         for line_tokens in highlighted_lines {
-            let line_spans = self
-                .theme
-                .syntax
-                .render_styled_spans(&line_tokens, code_style);
+            let line_spans = self.theme.render_styled_spans(&line_tokens, code_style);
             let (first_prefix, cont_prefix) = self.take_prefixes();
             let wrapped = wrap_code_line(
                 line_spans,

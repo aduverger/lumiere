@@ -636,8 +636,7 @@ fn highlighted_spans(
             FileHighlighter::new(content, &file.filename)
         }
     });
-    t.syntax
-        .render_line_spans(highlighter.line_tokens(line_no), Some(row_bg))
+    t.render_line_spans(highlighter.line_tokens(line_no), Some(row_bg))
 }
 
 fn render_preview_pane(

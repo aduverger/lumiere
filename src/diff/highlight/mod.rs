@@ -62,7 +62,9 @@ pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
     THREAD_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
+            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |lang| {
+                config_for_language(lang).map(|c| &c.config)
+            })
         else {
             return plain_lines(code);
         };
@@ -102,11 +104,13 @@ impl FileHighlighter {
 
         THREAD_HIGHLIGHTER.with(|cell| {
             let mut highlighter = cell.borrow_mut();
-            let Ok(highlights) =
-                highlighter.highlight(&lang_config.config, content.as_bytes(), None, None, |_| {
-                    None
-                })
-            else {
+            let Ok(highlights) = highlighter.highlight(
+                &lang_config.config,
+                content.as_bytes(),
+                None,
+                None,
+                |lang| config_for_language(lang).map(|c| &c.config),
+            ) else {
                 return Self::default();
             };
 
@@ -178,7 +182,9 @@ pub fn highlight_code_lines(
     THREAD_HIGHLIGHTER.with(|cell| {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
-            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |_| None)
+            highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |lang| {
+                config_for_language(lang).map(|c| &c.config)
+            })
         else {
             return code.split('\n').map(plain_line).collect();
         };
@@ -421,6 +427,81 @@ mod tests {
                     .any(|span| span.text == token && span.kind == Some(expected_kind)),
                 "expected {token:?} as {expected_kind:?} on line {good_line} of {filename}: {:?}",
                 hl.line_tokens(good_line)
+            );
+        }
+    }
+
+    #[test]
+    fn test_markdown_inline_and_fenced_code_highlighting() {
+        let md = concat!(
+            "# Heading One\n",
+            "## Heading Two\n",
+            "### Heading Three\n",
+            "Review **bold**, *italic*, ~~old~~, `code`, and [docs](https://lumiere.computer).\n",
+            "- [x] Done item\n",
+            "> Quote with `inline` and **strong**\n",
+            "---\n",
+            "```rust\n",
+            "pub fn render(name: &str) -> String {\n",
+            "    let x = name;\n",
+            "    // comment\n",
+            "    format!(\"hi {x}\")\n",
+            "}\n",
+            "```\n",
+            "```\n",
+            "plain fenced block\n",
+            "```\n",
+            "| Name | Value |\n",
+            "| ---- | ----- |\n",
+            "| **key** | `val` |\n",
+        );
+        let hl = FileHighlighter::new(md, "README.md");
+        assert_lines_reconstruct(&hl, md, "README.md");
+
+        let expected: &[(usize, &str, Option<HighlightKind>)] = &[
+            (1, "#", Some(HighlightKind::MarkupDelimiter)),
+            (1, "Heading One", Some(HighlightKind::MarkupHeading1)),
+            (2, "Heading Two", Some(HighlightKind::MarkupHeading2)),
+            (3, "Heading Three", Some(HighlightKind::MarkupHeading)),
+            (4, "bold", Some(HighlightKind::MarkupStrong)),
+            (4, "italic", Some(HighlightKind::MarkupEmphasis)),
+            (4, "old", Some(HighlightKind::MarkupStrikethrough)),
+            (4, "code", Some(HighlightKind::MarkupCode)),
+            (4, "docs", Some(HighlightKind::MarkupLink)),
+            (
+                4,
+                "https://lumiere.computer",
+                Some(HighlightKind::MarkupLinkUrl),
+            ),
+            (5, "-", Some(HighlightKind::MarkupList)),
+            (5, "[x]", Some(HighlightKind::MarkupList)),
+            (6, ">", Some(HighlightKind::MarkupDelimiter)),
+            (6, "Quote", Some(HighlightKind::MarkupQuote)),
+            (6, "inline", Some(HighlightKind::MarkupCode)),
+            (6, "strong", Some(HighlightKind::MarkupStrong)),
+            (7, "---", Some(HighlightKind::MarkupDelimiter)),
+            (8, "```", Some(HighlightKind::MarkupDelimiter)),
+            (8, "rust", Some(HighlightKind::MarkupList)),
+            (9, "pub", Some(HighlightKind::Keyword)),
+            (9, "fn", Some(HighlightKind::Keyword)),
+            (9, "render", Some(HighlightKind::Function)),
+            (10, "let", Some(HighlightKind::Keyword)),
+            (10, "x", None),
+            (11, "// comment", Some(HighlightKind::Comment)),
+            (12, "format", Some(HighlightKind::FunctionMacro)),
+            (16, "plain fenced block", Some(HighlightKind::MarkupCode)),
+            (18, "Name", Some(HighlightKind::MarkupHeading)),
+            (20, "key", Some(HighlightKind::MarkupStrong)),
+            (20, "val", Some(HighlightKind::MarkupCode)),
+        ];
+
+        for &(line, needle, kind) in expected {
+            assert!(
+                hl.line_tokens(line)
+                    .iter()
+                    .any(|s| s.text.contains(needle) && s.kind == kind),
+                "expected {needle:?} as {kind:?} on line {line}: {:?}",
+                hl.line_tokens(line)
             );
         }
     }

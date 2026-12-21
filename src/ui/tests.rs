@@ -3387,3 +3387,67 @@ fn test_reset_terminal_for_redraw_avoids_cursor_query_and_repaints_full_frame() 
         .unwrap();
     terminal.backend().0.assert_buffer_lines(["world "]);
 }
+
+#[test]
+fn test_markdown_diff_renders_styles_modifiers_and_fenced_code() {
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+    std::fs::write(
+        p.join("README.md"),
+        "# Title\n\nReview **code** and *docs* with `git`.\n\n```rust\nfn main() {}\n```\n",
+    )
+    .unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(
+        p.join("README.md"),
+        "# Title\n\nReview **code** and *markdown* with `git`.\n\n```rust\nfn main() {}\n```\n",
+    )
+    .unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let mut app = open_session(&backend);
+    app.state.set_hunks_only(false, 25);
+    let mut terminal = Terminal::new(TestBackend::new(140, 20)).unwrap();
+    app.draw(&mut terminal).unwrap();
+
+    let t = theme::get();
+    let buf = terminal.backend().buffer();
+    let find_word_cell = |needle: &str| {
+        let chars: Vec<char> = needle.chars().collect();
+        for y in 0..buf.area.height {
+            for x in 0..buf.area.width.saturating_sub(chars.len() as u16) {
+                let matches = chars
+                    .iter()
+                    .enumerate()
+                    .all(|(i, ch)| buf[(x + i as u16, y)].symbol() == ch.to_string());
+                if matches {
+                    return Some(&buf[(x, y)]);
+                }
+            }
+        }
+        None
+    };
+
+    let title_cell = find_word_cell("Title").expect("H1 title rendered");
+    assert_eq!(title_cell.fg, t.ui.accent);
+    assert!(title_cell.modifier.contains(Modifier::BOLD));
+    assert!(title_cell.modifier.contains(Modifier::UNDERLINED));
+
+    let bold_cell = find_word_cell("code").expect("bold word rendered");
+    assert!(bold_cell.modifier.contains(Modifier::BOLD));
+
+    // Word-diff emphasis on `*markdown*` preserves ITALIC modifier.
+    let italic_cell = find_word_cell("markdown").expect("modified italic word rendered");
+    assert!(italic_cell.modifier.contains(Modifier::ITALIC));
+    assert_eq!(italic_cell.bg, t.diff.added_word_bg);
+
+    let inline_code_cell = find_word_cell("git").expect("inline code rendered");
+    assert_eq!(inline_code_cell.fg, t.ui.inline_code_fg);
+
+    let rust_fn_cell = find_word_cell("fn ").expect("fenced Rust keyword rendered");
+    assert_eq!(rust_fn_cell.fg, t.syntax.keyword);
+}

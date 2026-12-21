@@ -2,7 +2,7 @@ use std::io::IsTerminal;
 use std::str::FromStr;
 use std::sync::OnceLock;
 
-use ratatui::prelude::{Color, Span, Style};
+use ratatui::prelude::{Color, Modifier, Span, Style};
 
 use crate::diff::highlight::{HighlightKind, HighlightSpan};
 use crate::review::agent::KnownAgent;
@@ -95,72 +95,6 @@ pub struct SyntaxColors {
     pub label: Color,
     pub punctuation: Color,
     pub default_text: Color,
-}
-
-impl SyntaxColors {
-    pub const fn color(&self, kind: HighlightKind) -> Color {
-        match kind {
-            HighlightKind::Comment => self.comment,
-            HighlightKind::Keyword => self.keyword,
-            HighlightKind::String => self.string,
-            HighlightKind::Number => self.number,
-            HighlightKind::Function => self.function,
-            HighlightKind::FunctionMacro => self.function_macro,
-            HighlightKind::Type => self.r#type,
-            HighlightKind::VariableBuiltin => self.variable_builtin,
-            HighlightKind::VariableMember => self.variable_member,
-            HighlightKind::Module => self.module,
-            HighlightKind::Operator => self.operator,
-            HighlightKind::Tag => self.tag,
-            HighlightKind::Attribute => self.attribute,
-            HighlightKind::Label => self.label,
-            HighlightKind::Punctuation => self.punctuation,
-            HighlightKind::VariableParameter | HighlightKind::Default => self.default_text,
-        }
-    }
-
-    pub fn render_line_spans<'a>(
-        &self,
-        tokens: &[HighlightSpan],
-        bg: Option<Color>,
-    ) -> Vec<Span<'a>> {
-        let bg_color = bg.unwrap_or(Color::Reset);
-        let mut prev_fg = None;
-        tokens
-            .iter()
-            .map(|token| {
-                let fg = self.resolve_token_fg(token, prev_fg);
-                prev_fg = Some(fg);
-                Span::styled(token.text.clone(), Style::default().fg(fg).bg(bg_color))
-            })
-            .collect()
-    }
-
-    pub fn render_styled_spans(
-        &self,
-        tokens: &[HighlightSpan],
-        base_style: Style,
-    ) -> Vec<Span<'static>> {
-        tokens
-            .iter()
-            .map(|token| {
-                let fg = token
-                    .kind
-                    .map_or(self.default_text, |kind| self.color(kind));
-                Span::styled(token.text.clone(), base_style.fg(fg))
-            })
-            .collect()
-    }
-
-    fn resolve_token_fg(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Color {
-        match token.kind {
-            Some(kind) => self.color(kind),
-            None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
-                prev_fg.unwrap_or(self.default_text)
-            }
-            None => self.default_text,
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -271,6 +205,104 @@ const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
 }
 
 impl Theme {
+    pub const fn highlight_color(&self, kind: HighlightKind) -> Color {
+        match kind {
+            HighlightKind::Comment => self.syntax.comment,
+            HighlightKind::Keyword => self.syntax.keyword,
+            HighlightKind::String => self.syntax.string,
+            HighlightKind::Number => self.syntax.number,
+            HighlightKind::Function => self.syntax.function,
+            HighlightKind::FunctionMacro => self.syntax.function_macro,
+            HighlightKind::Type => self.syntax.r#type,
+            HighlightKind::VariableBuiltin => self.syntax.variable_builtin,
+            HighlightKind::VariableMember => self.syntax.variable_member,
+            HighlightKind::Module => self.syntax.module,
+            HighlightKind::Operator => self.syntax.operator,
+            HighlightKind::Tag => self.syntax.tag,
+            HighlightKind::Attribute => self.syntax.attribute,
+            HighlightKind::Label => self.syntax.label,
+            HighlightKind::Punctuation => self.syntax.punctuation,
+            HighlightKind::MarkupHeading1
+            | HighlightKind::MarkupHeading2
+            | HighlightKind::MarkupLink => self.ui.accent,
+            HighlightKind::MarkupHeading => self.ui.text_primary,
+            HighlightKind::MarkupCode => self.ui.inline_code_fg,
+            HighlightKind::MarkupList => self.ui.accent_muted,
+            HighlightKind::MarkupStrikethrough
+            | HighlightKind::MarkupLinkUrl
+            | HighlightKind::MarkupQuote
+            | HighlightKind::MarkupDelimiter => self.ui.text_muted,
+            HighlightKind::MarkupStrong
+            | HighlightKind::MarkupEmphasis
+            | HighlightKind::VariableParameter
+            | HighlightKind::Default => self.syntax.default_text,
+        }
+    }
+
+    pub const fn highlight_style(&self, kind: HighlightKind) -> Style {
+        let base = Style::new().fg(self.highlight_color(kind));
+        match kind {
+            HighlightKind::MarkupHeading1 => {
+                base.add_modifier(Modifier::BOLD.union(Modifier::UNDERLINED))
+            }
+            HighlightKind::MarkupHeading2
+            | HighlightKind::MarkupHeading
+            | HighlightKind::MarkupStrong => base.add_modifier(Modifier::BOLD),
+            HighlightKind::MarkupEmphasis | HighlightKind::MarkupQuote => {
+                base.add_modifier(Modifier::ITALIC)
+            }
+            HighlightKind::MarkupStrikethrough => base.add_modifier(Modifier::CROSSED_OUT),
+            HighlightKind::MarkupLink | HighlightKind::MarkupLinkUrl => {
+                base.add_modifier(Modifier::UNDERLINED)
+            }
+            _ => base,
+        }
+    }
+
+    pub fn render_line_spans<'a>(
+        &self,
+        tokens: &[HighlightSpan],
+        bg: Option<Color>,
+    ) -> Vec<Span<'a>> {
+        let bg_color = bg.unwrap_or(Color::Reset);
+        let mut prev_fg = None;
+        tokens
+            .iter()
+            .map(|token| {
+                let style = self.resolve_token_style(token, prev_fg).bg(bg_color);
+                prev_fg = style.fg;
+                Span::styled(token.text.clone(), style)
+            })
+            .collect()
+    }
+
+    pub fn render_styled_spans(
+        &self,
+        tokens: &[HighlightSpan],
+        base_style: Style,
+    ) -> Vec<Span<'static>> {
+        tokens
+            .iter()
+            .map(|token| {
+                let style = token.kind.map_or_else(
+                    || base_style.fg(self.syntax.default_text),
+                    |kind| base_style.patch(self.highlight_style(kind)),
+                );
+                Span::styled(token.text.clone(), style)
+            })
+            .collect()
+    }
+
+    fn resolve_token_style(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Style {
+        match token.kind {
+            Some(kind) => self.highlight_style(kind),
+            None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
+                Style::default().fg(prev_fg.unwrap_or(self.syntax.default_text))
+            }
+            None => Style::default().fg(self.syntax.default_text),
+        }
+    }
+
     pub fn canvas_color(&self) -> Color {
         resolve_canvas(self.ui.bg, self.mode)
     }
@@ -1478,7 +1510,7 @@ mod tests {
 
         let t = Theme::lumiere_dark();
         let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
-        let line1 = t.syntax.render_line_spans(hl.line_tokens(1), None);
+        let line1 = t.render_line_spans(hl.line_tokens(1), None);
         let def_idx = line1
             .iter()
             .position(|s| s.content == "def")
@@ -1486,5 +1518,49 @@ mod tests {
         assert_eq!(line1[def_idx].style.fg, Some(t.syntax.keyword));
         assert_eq!(line1[def_idx + 1].content, " ");
         assert_eq!(line1[def_idx + 1].style.fg, Some(t.syntax.keyword));
+    }
+
+    #[test]
+    fn test_markdown_styles_match_palette_and_do_not_bleed_modifiers_to_spaces() {
+        use crate::diff::highlight::FileHighlighter;
+
+        let t = Theme::lumiere_dark();
+        let hl = FileHighlighter::new(
+            "[docs](https://lumiere.computer) <https://example.com> **bold**\n",
+            "README.md",
+        );
+        let spans = t.render_line_spans(hl.line_tokens(1), None);
+
+        let docs = spans
+            .iter()
+            .find(|s| s.content == "docs")
+            .expect("link text");
+        assert_eq!(docs.style.fg, Some(t.ui.accent));
+        assert!(docs.style.add_modifier.contains(Modifier::UNDERLINED));
+
+        let url = spans
+            .iter()
+            .find(|s| s.content == "https://lumiere.computer")
+            .expect("link url");
+        assert_eq!(url.style.fg, Some(t.ui.text_muted));
+        assert!(url.style.add_modifier.contains(Modifier::UNDERLINED));
+
+        // Whitespace-only span immediately following an underlined autolink inherits fg
+        // without inheriting UNDERLINED.
+        let autolink_idx = spans
+            .iter()
+            .position(|s| s.content.contains("https://example.com"))
+            .expect("autolink span");
+        assert!(spans[autolink_idx]
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
+        let after_autolink = &spans[autolink_idx + 1];
+        assert_eq!(after_autolink.content, " ");
+        assert_eq!(after_autolink.style.fg, Some(t.ui.text_muted));
+        assert!(!after_autolink
+            .style
+            .add_modifier
+            .contains(Modifier::UNDERLINED));
     }
 }
