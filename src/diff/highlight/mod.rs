@@ -8,9 +8,7 @@ use std::path::Path;
 use tree_sitter_highlight::{HighlightEvent, Highlighter};
 
 pub use config::HighlightKind;
-use config::{
-    config_for_extension, config_for_injection, config_for_language, highlight_kind, LanguageConfig,
-};
+use config::{config_for_extension, config_for_language, highlight_kind, LanguageConfig};
 
 /// Above 1 MB, whole-file parsing takes long enough to be felt (~0.15s/MB per side).
 const WHOLE_FILE_PARSE_LIMIT: usize = 1024 * 1024;
@@ -65,7 +63,7 @@ pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
             highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |lang| {
-                config_for_injection(lang).map(|c| &c.config)
+                config_for_language(lang).map(|c| &c.config)
             })
         else {
             return plain_lines(code);
@@ -111,7 +109,7 @@ impl FileHighlighter {
                 content.as_bytes(),
                 None,
                 None,
-                |lang| config_for_injection(lang).map(|c| &c.config),
+                |lang| config_for_language(lang).map(|c| &c.config),
             ) else {
                 return Self::default();
             };
@@ -185,7 +183,7 @@ pub fn highlight_code_lines(
         let mut highlighter = cell.borrow_mut();
         let Ok(highlights) =
             highlighter.highlight(&lang_config.config, code.as_bytes(), None, None, |lang| {
-                config_for_injection(lang).map(|c| &c.config)
+                config_for_language(lang).map(|c| &c.config)
             })
         else {
             return code.split('\n').map(plain_line).collect();

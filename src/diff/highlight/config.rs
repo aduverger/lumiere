@@ -315,7 +315,7 @@ impl LanguageSpec {
 
 /// Unified Tree-sitter language registry initialized lazily per language so opening
 /// one file only compiles the grammar it needs.
-static LANGUAGES: [LanguageSpec; 19] = [
+static LANGUAGES: [LanguageSpec; 20] = [
     LanguageSpec::new(
         &["ts"],
         "typescript",
@@ -402,6 +402,13 @@ static LANGUAGES: [LanguageSpec; 19] = [
         &[],
     ),
     LanguageSpec::new(
+        &[],
+        "markdown_inline",
+        || tree_sitter_md::INLINE_LANGUAGE.into(),
+        MD_INLINE_HIGHLIGHTS,
+        &[],
+    ),
+    LanguageSpec::new(
         &["cs"],
         "c_sharp",
         || tree_sitter_c_sharp::LANGUAGE.into(),
@@ -452,21 +459,6 @@ static LANGUAGES: [LanguageSpec; 19] = [
     ),
 ];
 
-static MARKDOWN_INLINE: LanguageSpec = LanguageSpec::new(
-    &[],
-    "markdown_inline",
-    || tree_sitter_md::INLINE_LANGUAGE.into(),
-    MD_INLINE_HIGHLIGHTS,
-    &[],
-);
-
-pub fn config_for_injection(name: &str) -> Option<&'static LanguageConfig> {
-    if name == "markdown_inline" {
-        return MARKDOWN_INLINE.config();
-    }
-    config_for_language(name)
-}
-
 pub fn config_for_extension(extension: &str) -> Option<&'static LanguageConfig> {
     LANGUAGES
         .iter()
@@ -483,7 +475,10 @@ pub fn context_for_extension(extension: &str) -> Option<&'static LanguageContext
 
 #[cfg(test)]
 pub(crate) fn primary_extensions() -> Vec<&'static str> {
-    LANGUAGES.iter().map(|lang| lang.extensions[0]).collect()
+    LANGUAGES
+        .iter()
+        .filter_map(|lang| lang.extensions.first().copied())
+        .collect()
 }
 
 #[cfg(test)]
@@ -518,6 +513,11 @@ mod tests {
     #[test]
     fn test_every_language_has_valid_highlight_and_context_rules() {
         for language in &LANGUAGES {
+            assert!(
+                language.config().is_some(),
+                "highlight query failed to compile for {}",
+                language.name
+            );
             for extension in language.extensions {
                 assert!(
                     config_for_extension(extension).is_some(),
@@ -536,10 +536,6 @@ mod tests {
                 );
             }
         }
-        assert!(
-            config_for_injection("markdown_inline").is_some(),
-            "markdown_inline highlight query failed to compile"
-        );
     }
 
     #[test]
