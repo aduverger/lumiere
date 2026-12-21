@@ -28,22 +28,6 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: area
-    attributes:
-      label: Area
-      multiple: true
-      options:
-        - Diff viewer / navigation / TUI
-        - Review threads & annotations
-        - Coding-agent integration
-        - Pi extension (@aduverger/pi-lumiere)
-        - VCS (Git / Jujutsu) / GitHub PRs
-        - Configuration / keybindings / themes
-        - CLI / packaging / docs
-    validations:
-      required: false
-
   - type: textarea
     id: alternatives
     attributes:

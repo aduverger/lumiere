@@ -31,24 +31,6 @@ body:
     validations:
       required: true
 
-  - type: dropdown
-    id: area
-    attributes:
-      label: Affected area
-      multiple: true
-      options:
-        - Diff viewer / TUI
-        - Review threads & annotations
-        - Coding-agent integration (tmux / kitty / rex / herdr / zellij / cmux / iterm2 / headless)
-        - Pi extension (@aduverger/pi-lumiere)
-        - VCS (Git / Jujutsu)
-        - GitHub PR mode (--pr / --detect-pr)
-        - Watch mode (-w)
-        - Installation / packaging (Homebrew, Nix, Cargo, install.sh)
-        - CLI / configuration
-    validations:
-      required: false
-
   - type: textarea
     id: environment
     attributes:
