@@ -35,6 +35,7 @@ use crate::ui::views::viewport::DiffPaneGeometry;
 
 pub struct DiffRenderInput<'a> {
     pub state: &'a AppState,
+    pub repo_name: Option<&'a str>,
     pub commit_ref: &'a str,
     pub pr_info: Option<&'a PrInfo>,
     pub old_highlighter: &'a FileHighlighter,
@@ -274,6 +275,7 @@ pub fn render_diff(
         area,
         state.session.is_stacked(),
         state.show_sidebar,
+        state.sidebar_width,
         diff.effective_fullscreen(state.diff_fullscreen),
     );
     if let Some(header_area) = geometry.header {
@@ -320,7 +322,7 @@ pub fn render_diff(
         border_style,
     };
 
-    let hit_map = if diff.is_binary {
+    let mut hit_map = if diff.is_binary {
         render_binary_panel(
             frame,
             main_area,
@@ -344,11 +346,12 @@ pub fn render_diff(
         state.session.line_stats()
     };
     let selection = selection_footer_for(state, diff, input.editor.is_some());
-    render_footer(
+    hit_map.footer_hits = render_footer(
         frame,
         footer_area,
         &FooterData {
             filename: &diff.filename,
+            repo_name: input.repo_name,
             commit_ref: input.commit_ref,
             pr_info: input.pr_info,
             watching: state.session.watching,
@@ -1196,6 +1199,7 @@ fn render_diff_panes(
         visual_rows: buffers.visual_rows,
         annotation_rects,
         editor_rect,
+        footer_hits: Vec::new(),
     }
 }
 
@@ -1227,6 +1231,7 @@ mod tests {
                     frame,
                     &DiffRenderInput {
                         state,
+                        repo_name: None,
                         commit_ref: "main",
                         pr_info: None,
                         old_highlighter: old_hl,
@@ -1386,6 +1391,7 @@ mod tests {
                     frame,
                     &DiffRenderInput {
                         state,
+                        repo_name: None,
                         commit_ref: "main",
                         pr_info: None,
                         old_highlighter: old_hl,

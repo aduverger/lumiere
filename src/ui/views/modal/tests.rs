@@ -1234,3 +1234,127 @@ fn test_agent_picker_new_tab_defaults_and_empty_states() {
     let empty_new = drawn_with_editor(&mut no_harnesses, &[], None, 92, 18);
     assert!(empty_new.contains("No supported headless agent harnesses found"));
 }
+
+fn find_text_in_buffer(buf: &Buffer, needle: &str) -> (u16, u16) {
+    for y in 0..buf.area.height {
+        let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+        if let Some(byte) = row.find(needle) {
+            return (row[..byte].chars().count() as u16, y);
+        }
+    }
+    panic!("expected {needle:?} in modal buffer");
+}
+
+fn left_click(column: u16, row: u16) -> MouseEvent {
+    MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column,
+        row,
+        modifiers: KeyModifiers::NONE,
+    }
+}
+
+#[test]
+fn test_clicking_modal_tabs_switches_tabs_in_all_tabbed_modals() {
+    use crate::ui::views::modal::agent::AgentPickerTab;
+    use crate::ui::views::modal::compare::CompareTab;
+
+    // 1. KeyBindings modal: clicking another tab switches tab and resets scroll.
+    let sections = vec![
+        KeyBindSection {
+            title: "General",
+            bindings: (0..20)
+                .map(|i| KeyBind {
+                    key: format!("{i}"),
+                    description: "Action",
+                })
+                .collect(),
+        },
+        KeyBindSection {
+            title: "Diff",
+            bindings: vec![KeyBind {
+                key: "j".to_string(),
+                description: "Down",
+            }],
+        },
+    ];
+    let mut help = Modal::keybindings("Keybindings", sections, 0);
+    let mut term = Terminal::new(TestBackend::new(90, 14)).unwrap();
+    term.draw(|f| help.render(f, &[], &[], None)).unwrap();
+    help.handle_input(
+        KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE),
+        14,
+        &[],
+    );
+    let (diff_x, diff_y) = find_text_in_buffer(term.backend().buffer(), "Diff");
+    assert!(help.handle_mouse(left_click(diff_x, diff_y), 90, 14));
+    assert!(matches!(
+        help.content,
+        ModalContent::KeyBindings {
+            active_tab: 1,
+            scroll: 0,
+            ..
+        }
+    ));
+
+    // 2. Threads modal: clicking Unread and Resolved tabs switches active_tab.
+    let threads = sample_inbox_threads();
+    let mut inbox = Modal::annotations(ThreadsTab::Open, None);
+    let mut term = Terminal::new(TestBackend::new(100, 20)).unwrap();
+    term.draw(|f| inbox.render(f, &[], &threads, None)).unwrap();
+    let (unread_x, tab_y) = find_text_in_buffer(term.backend().buffer(), "Unread (1)");
+    assert!(inbox.handle_mouse(left_click(unread_x, tab_y), 100, 20));
+    assert!(matches!(
+        inbox.content,
+        ModalContent::Annotations(ref state) if state.active_tab == ThreadsTab::Unread
+    ));
+    let (resolved_x, _) = find_text_in_buffer(term.backend().buffer(), "Resolved (1)");
+    assert!(inbox.handle_mouse(left_click(resolved_x, tab_y), 100, 20));
+    assert!(matches!(
+        inbox.content,
+        ModalContent::Annotations(ref state) if state.active_tab == ThreadsTab::Resolved
+    ));
+
+    // 3. Compare modal: clicking Commits switches tab and clears error.
+    let mut compare = Modal::compare(CompareModalInput {
+        current_reference: None,
+        stacked_mode: false,
+        current_commit_index: 0,
+        working_copy_spec_label: "HEAD",
+        branches: vec![BranchRef {
+            name: "main".to_string(),
+            is_current: false,
+            is_remote: false,
+        }],
+        default_base: Some("main".to_string()),
+        commits: Vec::new(),
+    });
+    compare.set_compare_error("bad ref".to_string());
+    let mut term = Terminal::new(TestBackend::new(90, 18)).unwrap();
+    term.draw(|f| compare.render(f, &[], &[], None)).unwrap();
+    let (commits_x, cmp_y) = find_text_in_buffer(term.backend().buffer(), "Commits");
+    assert!(compare.handle_mouse(left_click(commits_x, cmp_y), 90, 18));
+    assert!(matches!(
+        compare.content,
+        ModalContent::Compare(ref state) if state.active_tab == CompareTab::Commits
+    ));
+    let after_switch = drawn_with_editor(&mut compare, &[], None, 90, 18);
+    assert!(!after_switch.contains("bad ref"));
+
+    // 4. AgentPicker modal: clicking Live and Sessions switches active_tab.
+    let mut agents = Modal::agent_picker(&[new_harness_target("pi")], None);
+    let mut term = Terminal::new(TestBackend::new(92, 18)).unwrap();
+    term.draw(|f| agents.render(f, &[], &[], None)).unwrap();
+    let (live_x, ag_y) = find_text_in_buffer(term.backend().buffer(), "Live");
+    assert!(agents.handle_mouse(left_click(live_x, ag_y), 92, 18));
+    assert!(matches!(
+        agents.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Live
+    ));
+    let (sessions_x, _) = find_text_in_buffer(term.backend().buffer(), "Sessions");
+    assert!(agents.handle_mouse(left_click(sessions_x, ag_y), 92, 18));
+    assert!(matches!(
+        agents.content,
+        ModalContent::AgentPicker(ref state) if state.active_tab == AgentPickerTab::Sessions
+    ));
+}

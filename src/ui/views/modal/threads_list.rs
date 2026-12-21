@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{Padding, Paragraph},
@@ -13,7 +13,7 @@ use crate::ui::markdown::plain_preview_line;
 use crate::ui::text::truncate_with_ellipsis;
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
-    render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult, TabBadge,
+    render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult, TabBadge, TabBarHit,
 };
 
 const CARD_HEIGHT: usize = 2;
@@ -112,6 +112,7 @@ pub struct ThreadsListState {
     pub follow_selection: bool,
     pub last_visible_cards: usize,
     pub last_max_scroll: usize,
+    tab_hits: TabBarHit,
 }
 
 impl ThreadsListState {
@@ -124,6 +125,7 @@ impl ThreadsListState {
             follow_selection: true,
             last_visible_cards: MAX_DEFAULT_CARDS,
             last_max_scroll: 0,
+            tab_hits: TabBarHit::default(),
         }
     }
 
@@ -270,6 +272,19 @@ impl ThreadsListState {
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
         let max_scroll = self.last_max_scroll;
         match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                if let Some(tab) = self
+                    .tab_hits
+                    .tab_at(mouse.column, mouse.row)
+                    .and_then(ThreadsTab::from_index)
+                {
+                    if tab != self.active_tab {
+                        self.switch_tab(tab);
+                    }
+                    return true;
+                }
+                false
+            }
             MouseEventKind::ScrollDown => {
                 self.scroll = (self.scroll + 1).min(max_scroll);
                 self.follow_selection = false;
@@ -293,6 +308,7 @@ impl ThreadsListState {
         if inner.height < 4 || inner.width < 10 {
             self.last_visible_cards = 1;
             self.last_max_scroll = 0;
+            self.tab_hits = TabBarHit::default();
             return;
         }
 
@@ -304,7 +320,8 @@ impl ThreadsListState {
                 accent: tab == ThreadsTab::Unread && count > 0,
             }
         });
-        let body_area = render_tab_header(frame, inner, &tabs, t);
+        let (body_area, tab_hits) = render_tab_header(frame, inner, &tabs, t);
+        self.tab_hits = tab_hits;
 
         let listed = ordered_threads_for_tab(threads, self.active_tab);
         let selected_idx = self.resolve_selected_index(&listed);

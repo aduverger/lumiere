@@ -29,12 +29,25 @@ pub struct DiffPaneGeometry {
 impl DiffPaneGeometry {
     pub const GUTTER_WIDTH: u16 = 5;
     pub const INDICATOR_WIDTH: u16 = 1;
+    pub const MIN_SIDEBAR_WIDTH: u16 = 12;
 
-    pub fn sidebar_width_for(term_width: u16, show_sidebar: bool) -> u16 {
-        if show_sidebar {
-            (term_width / 4).clamp(20, 35)
-        } else {
-            0
+    pub fn clamp_sidebar_width(width: u16, term_width: u16) -> u16 {
+        let max_width = term_width / 2;
+        let min_width = Self::MIN_SIDEBAR_WIDTH.min(max_width);
+        width.clamp(min_width, max_width)
+    }
+
+    pub fn sidebar_width_for(
+        term_width: u16,
+        show_sidebar: bool,
+        custom_width: Option<u16>,
+    ) -> u16 {
+        if !show_sidebar {
+            return 0;
+        }
+        match custom_width {
+            Some(width) => Self::clamp_sidebar_width(width, term_width),
+            None => (term_width / 4).clamp(20, 35),
         }
     }
 
@@ -42,6 +55,7 @@ impl DiffPaneGeometry {
         area: Rect,
         stacked_mode: bool,
         show_sidebar: bool,
+        custom_sidebar_width: Option<u16>,
         diff_fullscreen: DiffFullscreen,
     ) -> Self {
         let (header_area, content_area, footer_area) = if stacked_mode {
@@ -63,7 +77,7 @@ impl DiffPaneGeometry {
         };
 
         let (sidebar_area, main_area) = if show_sidebar {
-            let sidebar_width = Self::sidebar_width_for(area.width, true);
+            let sidebar_width = Self::sidebar_width_for(area.width, true, custom_sidebar_width);
             let main_chunks = Layout::default()
                 .direction(Direction::Horizontal)
                 .constraints([Constraint::Length(sidebar_width), Constraint::Min(0)])
@@ -112,6 +126,13 @@ impl DiffPaneGeometry {
                 a.height.saturating_sub(2),
             )
         })
+    }
+
+    pub fn is_sidebar_border(&self, column: u16, row: u16) -> bool {
+        self.sidebar.is_some()
+            && column == self.main.x
+            && row >= self.main.y
+            && row < self.main.y.saturating_add(self.main.height)
     }
 
     pub fn viewport_height(&self) -> usize {
@@ -344,6 +365,7 @@ impl<'a> DiffViewport<'a> {
             term_size,
             state.session.is_stacked(),
             state.show_sidebar,
+            state.sidebar_width,
             effective_fullscreen,
         );
         let viewport_height = geometry.viewport_height();
@@ -1103,7 +1125,7 @@ mod tests {
     #[test]
     fn test_diff_pane_geometry_excludes_shared_border_and_matches_sidebar_height() {
         let screen = Rect::new(0, 0, 121, 30);
-        let geom = DiffPaneGeometry::calculate(screen, false, true, DiffFullscreen::None);
+        let geom = DiffPaneGeometry::calculate(screen, false, true, None, DiffFullscreen::None);
 
         let sidebar_inner = geom.sidebar_inner_rect().expect("sidebar inner rect");
         assert_eq!(
@@ -1112,7 +1134,7 @@ mod tests {
         );
         assert_eq!(sidebar_inner.height as usize, geom.viewport_height());
 
-        let stacked = DiffPaneGeometry::calculate(screen, true, true, DiffFullscreen::None);
+        let stacked = DiffPaneGeometry::calculate(screen, true, true, None, DiffFullscreen::None);
         assert_eq!(
             stacked.sidebar_inner_rect().unwrap().height as usize,
             DiffPaneGeometry::sidebar_visible_height_for(screen.height, true)

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::{
     prelude::*,
     widgets::{List, ListItem, Padding, Paragraph},
@@ -11,7 +11,7 @@ use crate::ui::text::{erase_word_backward, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
     render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
-    QueryInputStyle, TabBadge,
+    QueryInputStyle, TabBadge, TabBarHit,
 };
 use crate::vcs::{BranchRef, CommitReference, StackedEntry};
 
@@ -73,6 +73,7 @@ pub struct CompareModalState {
     commit_selected: usize,
     current_reference: Option<CommitReference>,
     error: Option<String>,
+    tab_hits: TabBarHit,
 }
 
 impl CompareModalState {
@@ -106,6 +107,7 @@ impl CompareModalState {
             commit_selected,
             current_reference: input.current_reference.cloned(),
             error: None,
+            tab_hits: TabBarHit::default(),
         };
         state.rebuild_filtered_rows();
         state
@@ -184,6 +186,20 @@ impl CompareModalState {
     }
 
     pub fn handle_mouse(&mut self, mouse: MouseEvent) -> bool {
+        if matches!(mouse.kind, MouseEventKind::Down(MouseButton::Left)) {
+            if let Some(&tab) = self
+                .tab_hits
+                .tab_at(mouse.column, mouse.row)
+                .and_then(|idx| CompareTab::ALL.get(idx))
+            {
+                if tab != self.active_tab {
+                    self.active_tab = tab;
+                    self.error = None;
+                }
+                return true;
+            }
+            return false;
+        }
         let delta = match mouse.kind {
             MouseEventKind::ScrollDown => 1isize,
             MouseEventKind::ScrollUp => -1isize,
@@ -361,13 +377,14 @@ impl CompareModalState {
         }
     }
 
-    pub fn render(&self, frame: &mut Frame, area: Rect) {
+    pub fn render(&mut self, frame: &mut Frame, area: Rect) {
         let t = theme::get();
         let block = rounded_block("Compare").padding(Padding::new(1, 1, 0, 1));
         let inner = block.inner(area);
         frame.render_widget(block, area);
 
         if inner.height < 4 || inner.width == 0 {
+            self.tab_hits = TabBarHit::default();
             return;
         }
 
@@ -383,7 +400,8 @@ impl CompareModalState {
                 accent: false,
             }
         });
-        let body_area = render_tab_header(frame, inner, &tabs, t);
+        let (body_area, tab_hits) = render_tab_header(frame, inner, &tabs, t);
+        self.tab_hits = tab_hits;
 
         match self.active_tab {
             CompareTab::Branches => self.render_compare_tab(frame, body_area, t),

@@ -1,12 +1,20 @@
 use ratatui::layout::Rect;
 
 use crate::diff::{DiffLine, DiffSide};
+use crate::ui::keybindings::Action;
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThreadHitRect {
     pub thread_id: String,
     pub area: Rect,
+}
+
+/// Screen rect of a clickable footer segment (clicking triggers its paired action).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FooterHit {
+    pub area: Rect,
+    pub action: Action,
 }
 
 /// Column mapping for one rendered visual row of a possibly wrapped diff line on one side.
@@ -82,6 +90,7 @@ pub struct FrameHitMap {
     pub visual_rows: Vec<VisualRow>,
     pub annotation_rects: Vec<ThreadHitRect>,
     pub editor_rect: Option<Rect>,
+    pub footer_hits: Vec<FooterHit>,
 }
 
 impl FrameHitMap {
@@ -90,6 +99,13 @@ impl FrameHitMap {
             .iter()
             .find(|hit| rect_contains(hit.area, column, row))
             .map(|hit| hit.thread_id.as_str())
+    }
+
+    pub fn footer_action_at(&self, column: u16, row: u16) -> Option<Action> {
+        self.footer_hits
+            .iter()
+            .find(|hit| rect_contains(hit.area, column, row))
+            .map(|hit| hit.action)
     }
 
     pub fn is_in_editor(&self, column: u16, row: u16) -> bool {
