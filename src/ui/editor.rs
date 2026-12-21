@@ -128,15 +128,7 @@ impl AnnotationEditor {
         if normalized.is_empty() {
             return false;
         }
-        let mut lines = normalized.split('\n');
-        if let Some(first) = lines.next() {
-            self.textarea.insert_str(first);
-        }
-        for line in lines {
-            self.textarea.insert_newline();
-            self.textarea.insert_str(line);
-        }
-        true
+        self.textarea.insert_str(normalized)
     }
 
     pub fn handle_input(&mut self, key: KeyEvent) -> AnnotationEditorResult {

@@ -125,7 +125,16 @@ fn attach_child_stdio_to_tty(cmd: &mut std::process::Command) {
 }
 
 fn should_use_modify_other_keys() -> bool {
-    cfg!(unix) && std::env::var_os("TMUX").is_some()
+    if !cfg!(unix) || std::env::var_os("TMUX").is_none_or(|v| v.is_empty()) {
+        return false;
+    }
+    // crossterm 0.29 decodes CSI-u (CSI 13;2u) but drops tmux's default xterm format
+    // (CSI 27;2;13~), which would also swallow Shift+Space and Shift+Backspace.
+    std::process::Command::new("tmux")
+        .args(["show-options", "-sv", "extended-keys-format"])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"csi-u")
 }
 
 fn activate_terminal_modes<W: Write>(
@@ -142,7 +151,7 @@ fn activate_terminal_modes<W: Write>(
         writer,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    // tmux ignores kitty keyboard protocol unless extended-keys is active via modifyOtherKeys.
+    // tmux activates CSI-u extended-keys reporting on modifyOtherKeys when extended-keys-format is csi-u.
     let modify_other_keys = use_modify_other_keys
         && writer
             .write_all(ENABLE_MODIFY_OTHER_KEYS)
@@ -193,11 +202,12 @@ impl TerminalGuard {
             }));
         });
 
+        let use_modify_other_keys = should_use_modify_other_keys();
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut tui_writer = open_tui_writer();
         let modify_other_keys =
-            match activate_terminal_modes(&mut tui_writer, should_use_modify_other_keys()) {
+            match activate_terminal_modes(&mut tui_writer, use_modify_other_keys) {
                 Ok(enabled) => enabled,
                 Err(e) => {
                     if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
@@ -228,21 +238,20 @@ impl TerminalGuard {
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
+        let use_modify_other_keys = should_use_modify_other_keys();
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        let modify_other_keys = match activate_terminal_modes(
-            self.terminal.backend_mut(),
-            should_use_modify_other_keys(),
-        ) {
-            Ok(enabled) => enabled,
-            Err(e) => {
-                if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-                    restore_writer(self.terminal.backend_mut(), false);
-                    let _ = disable_raw_mode();
+        let modify_other_keys =
+            match activate_terminal_modes(self.terminal.backend_mut(), use_modify_other_keys) {
+                Ok(enabled) => enabled,
+                Err(e) => {
+                    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                        restore_writer(self.terminal.backend_mut(), false);
+                        let _ = disable_raw_mode();
+                    }
+                    return Err(e);
                 }
-                return Err(e);
-            }
-        };
+            };
         MODIFY_OTHER_KEYS_ACTIVE.store(modify_other_keys, Ordering::SeqCst);
         reset_terminal_for_redraw(&mut self.terminal)
     }
