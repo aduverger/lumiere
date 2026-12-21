@@ -119,13 +119,12 @@ pub fn render_context_lines(
                 Style::default().fg(t.ui.line_number).bg(context_bg),
             )];
             let hl_spans = expand_tabs_in_spans(
-                t.syntax
-                    .render_line_spans(highlighter.line_tokens(cl.line_number), Some(context_bg)),
+                t.render_line_spans(highlighter.line_tokens(cl.line_number), Some(context_bg)),
                 tab_width,
             );
             if hl_spans.is_empty() {
                 let tokens = highlight_line(&cl.content, filename);
-                spans.extend(t.syntax.render_line_spans(&tokens, Some(context_bg)));
+                spans.extend(t.render_line_spans(&tokens, Some(context_bg)));
             } else {
                 spans.extend(hl_spans);
             }
@@ -197,13 +196,13 @@ pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static
         let tokens = hl.line_tokens(line_num);
         if tokens.is_empty() {
             let fallback = highlight_line(params.text, params.filename);
-            t.syntax.render_line_spans(&fallback, params.line_bg)
+            t.render_line_spans(&fallback, params.line_bg)
         } else {
-            t.syntax.render_line_spans(tokens, params.line_bg)
+            t.render_line_spans(tokens, params.line_bg)
         }
     } else {
         let fallback = highlight_line(params.text, params.filename);
-        t.syntax.render_line_spans(&fallback, params.line_bg)
+        t.render_line_spans(&fallback, params.line_bg)
     };
     let base_spans = expand_tabs_in_spans(base_spans, params.tab_width);
 

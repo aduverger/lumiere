@@ -77,14 +77,6 @@ impl ThemeMode {
     }
 }
 
-#[derive(Debug, Clone, Copy)]
-pub struct MarkupColors {
-    pub accent: Color,
-    pub accent_muted: Color,
-    pub inline_code: Color,
-    pub muted: Color,
-}
-
 #[derive(Debug, Clone)]
 pub struct SyntaxColors {
     pub comment: Color,
@@ -103,127 +95,6 @@ pub struct SyntaxColors {
     pub label: Color,
     pub punctuation: Color,
     pub default_text: Color,
-    pub markup: MarkupColors,
-}
-
-#[derive(Clone, Copy)]
-struct SyntaxPalette {
-    comment: Color,
-    keyword: Color,
-    string: Color,
-    number: Color,
-    function: Color,
-    function_macro: Color,
-    r#type: Color,
-    variable_builtin: Color,
-    variable_member: Color,
-    module: Color,
-    operator: Color,
-    tag: Color,
-    attribute: Color,
-    label: Color,
-    punctuation: Color,
-    default_text: Color,
-}
-
-impl SyntaxColors {
-    pub const fn color(&self, kind: HighlightKind) -> Color {
-        match kind {
-            HighlightKind::Comment => self.comment,
-            HighlightKind::Keyword => self.keyword,
-            HighlightKind::String => self.string,
-            HighlightKind::Number => self.number,
-            HighlightKind::Function => self.function,
-            HighlightKind::FunctionMacro => self.function_macro,
-            HighlightKind::Type => self.r#type,
-            HighlightKind::VariableBuiltin => self.variable_builtin,
-            HighlightKind::VariableMember => self.variable_member,
-            HighlightKind::Module => self.module,
-            HighlightKind::Operator => self.operator,
-            HighlightKind::Tag => self.tag,
-            HighlightKind::Attribute => self.attribute,
-            HighlightKind::Label => self.label,
-            HighlightKind::Punctuation => self.punctuation,
-            HighlightKind::MarkupHeading1
-            | HighlightKind::MarkupHeading2
-            | HighlightKind::MarkupLink => self.markup.accent,
-            HighlightKind::MarkupCode => self.markup.inline_code,
-            HighlightKind::MarkupList => self.markup.accent_muted,
-            HighlightKind::MarkupStrikethrough
-            | HighlightKind::MarkupLinkUrl
-            | HighlightKind::MarkupQuote
-            | HighlightKind::MarkupDelimiter => self.markup.muted,
-            HighlightKind::MarkupHeading
-            | HighlightKind::MarkupStrong
-            | HighlightKind::MarkupEmphasis
-            | HighlightKind::VariableParameter
-            | HighlightKind::Default => self.default_text,
-        }
-    }
-
-    pub const fn style(&self, kind: HighlightKind) -> Style {
-        let base = Style::new().fg(self.color(kind));
-        match kind {
-            HighlightKind::MarkupHeading1 => {
-                base.add_modifier(Modifier::BOLD.union(Modifier::UNDERLINED))
-            }
-            HighlightKind::MarkupHeading2
-            | HighlightKind::MarkupHeading
-            | HighlightKind::MarkupStrong => base.add_modifier(Modifier::BOLD),
-            HighlightKind::MarkupEmphasis | HighlightKind::MarkupQuote => {
-                base.add_modifier(Modifier::ITALIC)
-            }
-            HighlightKind::MarkupStrikethrough => base.add_modifier(Modifier::CROSSED_OUT),
-            HighlightKind::MarkupLink | HighlightKind::MarkupLinkUrl => {
-                base.add_modifier(Modifier::UNDERLINED)
-            }
-            _ => base,
-        }
-    }
-
-    pub fn render_line_spans<'a>(
-        &self,
-        tokens: &[HighlightSpan],
-        bg: Option<Color>,
-    ) -> Vec<Span<'a>> {
-        let bg_color = bg.unwrap_or(Color::Reset);
-        let mut prev_fg = None;
-        tokens
-            .iter()
-            .map(|token| {
-                let style = self.resolve_token_style(token, prev_fg).bg(bg_color);
-                prev_fg = style.fg;
-                Span::styled(token.text.clone(), style)
-            })
-            .collect()
-    }
-
-    pub fn render_styled_spans(
-        &self,
-        tokens: &[HighlightSpan],
-        base_style: Style,
-    ) -> Vec<Span<'static>> {
-        tokens
-            .iter()
-            .map(|token| {
-                let style = token.kind.map_or_else(
-                    || base_style.fg(self.default_text),
-                    |kind| base_style.patch(self.style(kind)),
-                );
-                Span::styled(token.text.clone(), style)
-            })
-            .collect()
-    }
-
-    fn resolve_token_style(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Style {
-        match token.kind {
-            Some(kind) => self.style(kind),
-            None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
-                Style::default().fg(prev_fg.unwrap_or(self.default_text))
-            }
-            None => Style::default().fg(self.default_text),
-        }
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -334,6 +205,104 @@ const fn blend(base: Color, tint: Color, alpha_pct: u16) -> Color {
 }
 
 impl Theme {
+    pub const fn highlight_color(&self, kind: HighlightKind) -> Color {
+        match kind {
+            HighlightKind::Comment => self.syntax.comment,
+            HighlightKind::Keyword => self.syntax.keyword,
+            HighlightKind::String => self.syntax.string,
+            HighlightKind::Number => self.syntax.number,
+            HighlightKind::Function => self.syntax.function,
+            HighlightKind::FunctionMacro => self.syntax.function_macro,
+            HighlightKind::Type => self.syntax.r#type,
+            HighlightKind::VariableBuiltin => self.syntax.variable_builtin,
+            HighlightKind::VariableMember => self.syntax.variable_member,
+            HighlightKind::Module => self.syntax.module,
+            HighlightKind::Operator => self.syntax.operator,
+            HighlightKind::Tag => self.syntax.tag,
+            HighlightKind::Attribute => self.syntax.attribute,
+            HighlightKind::Label => self.syntax.label,
+            HighlightKind::Punctuation => self.syntax.punctuation,
+            HighlightKind::MarkupHeading1
+            | HighlightKind::MarkupHeading2
+            | HighlightKind::MarkupLink => self.ui.accent,
+            HighlightKind::MarkupHeading => self.ui.text_primary,
+            HighlightKind::MarkupCode => self.ui.inline_code_fg,
+            HighlightKind::MarkupList => self.ui.accent_muted,
+            HighlightKind::MarkupStrikethrough
+            | HighlightKind::MarkupLinkUrl
+            | HighlightKind::MarkupQuote
+            | HighlightKind::MarkupDelimiter => self.ui.text_muted,
+            HighlightKind::MarkupStrong
+            | HighlightKind::MarkupEmphasis
+            | HighlightKind::VariableParameter
+            | HighlightKind::Default => self.syntax.default_text,
+        }
+    }
+
+    pub const fn highlight_style(&self, kind: HighlightKind) -> Style {
+        let base = Style::new().fg(self.highlight_color(kind));
+        match kind {
+            HighlightKind::MarkupHeading1 => {
+                base.add_modifier(Modifier::BOLD.union(Modifier::UNDERLINED))
+            }
+            HighlightKind::MarkupHeading2
+            | HighlightKind::MarkupHeading
+            | HighlightKind::MarkupStrong => base.add_modifier(Modifier::BOLD),
+            HighlightKind::MarkupEmphasis | HighlightKind::MarkupQuote => {
+                base.add_modifier(Modifier::ITALIC)
+            }
+            HighlightKind::MarkupStrikethrough => base.add_modifier(Modifier::CROSSED_OUT),
+            HighlightKind::MarkupLink | HighlightKind::MarkupLinkUrl => {
+                base.add_modifier(Modifier::UNDERLINED)
+            }
+            _ => base,
+        }
+    }
+
+    pub fn render_line_spans<'a>(
+        &self,
+        tokens: &[HighlightSpan],
+        bg: Option<Color>,
+    ) -> Vec<Span<'a>> {
+        let bg_color = bg.unwrap_or(Color::Reset);
+        let mut prev_fg = None;
+        tokens
+            .iter()
+            .map(|token| {
+                let style = self.resolve_token_style(token, prev_fg).bg(bg_color);
+                prev_fg = style.fg;
+                Span::styled(token.text.clone(), style)
+            })
+            .collect()
+    }
+
+    pub fn render_styled_spans(
+        &self,
+        tokens: &[HighlightSpan],
+        base_style: Style,
+    ) -> Vec<Span<'static>> {
+        tokens
+            .iter()
+            .map(|token| {
+                let style = token.kind.map_or_else(
+                    || base_style.fg(self.syntax.default_text),
+                    |kind| base_style.patch(self.highlight_style(kind)),
+                );
+                Span::styled(token.text.clone(), style)
+            })
+            .collect()
+    }
+
+    fn resolve_token_style(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Style {
+        match token.kind {
+            Some(kind) => self.highlight_style(kind),
+            None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
+                Style::default().fg(prev_fg.unwrap_or(self.syntax.default_text))
+            }
+            None => Style::default().fg(self.syntax.default_text),
+        }
+    }
+
     pub fn canvas_color(&self) -> Color {
         resolve_canvas(self.ui.bg, self.mode)
     }
@@ -371,7 +340,7 @@ impl Theme {
         }
     }
 
-    fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxPalette) -> Self {
+    fn from_palette(p: Palette, diff: DiffColors, syntax: SyntaxColors) -> Self {
         let canvas = resolve_canvas(p.bg, p.mode);
         let selection_alpha = match p.mode {
             ThemeMode::Dark => 13,
@@ -399,30 +368,6 @@ impl Theme {
             search_match_fg: p.search_match_fg,
             search_current_bg: p.search_current_bg,
             search_current_fg: p.search_current_fg,
-        };
-        let syntax = SyntaxColors {
-            comment: syntax.comment,
-            keyword: syntax.keyword,
-            string: syntax.string,
-            number: syntax.number,
-            function: syntax.function,
-            function_macro: syntax.function_macro,
-            r#type: syntax.r#type,
-            variable_builtin: syntax.variable_builtin,
-            variable_member: syntax.variable_member,
-            module: syntax.module,
-            operator: syntax.operator,
-            tag: syntax.tag,
-            attribute: syntax.attribute,
-            label: syntax.label,
-            punctuation: syntax.punctuation,
-            default_text: syntax.default_text,
-            markup: MarkupColors {
-                accent: p.accent,
-                accent_muted: p.accent_muted,
-                inline_code: p.inline_code_fg,
-                muted: p.text_muted,
-            },
         };
         Self {
             mode: p.mode,
@@ -489,7 +434,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x4A2326),
                 selection_tint: rgb(0x8C6D32),
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: rgb(0x7D8590),
                 keyword: rgb(0xF27B74),
                 string: rgb(0x9ECBFF),
@@ -575,7 +520,7 @@ impl Theme {
                 deleted_word_bg: rgb(0xEBC3BE),
                 selection_tint: rgb(0xC9A45C),
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: rgb(0x6E7378),
                 keyword: rgb(0xC22E37),
                 string: rgb(0x1C4D8C),
@@ -673,7 +618,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x64323C),
                 selection_tint: blue,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: overlay0,
                 keyword: rgb(0xCBA6F7),
                 string: green,
@@ -744,7 +689,7 @@ impl Theme {
                 deleted_word_bg: rgb(0xFFB4B4),
                 selection_tint: blue,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: overlay0,
                 keyword: rgb(0x8839EF),
                 string: green,
@@ -815,7 +760,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x64323C),
                 selection_tint: purple,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment,
                 keyword: pink,
                 string: yellow,
@@ -885,7 +830,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x6E4146),
                 selection_tint: nord8,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: nord3,
                 keyword: rgb(0x81A1C1),
                 string: nord14,
@@ -954,7 +899,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x733732),
                 selection_tint: yellow,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: gray,
                 keyword: red,
                 string: green,
@@ -1023,7 +968,7 @@ impl Theme {
                 deleted_word_bg: rgb(0xFFC3B4),
                 selection_tint: yellow,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: gray,
                 keyword: red,
                 string: green,
@@ -1092,7 +1037,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x6E373C),
                 selection_tint: blue,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment,
                 keyword: rgb(0xC678DD),
                 string: green,
@@ -1161,7 +1106,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x64322D),
                 selection_tint: blue,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: base01,
                 keyword: green,
                 string: rgb(0x2AA198),
@@ -1230,7 +1175,7 @@ impl Theme {
                 deleted_word_bg: rgb(0xFFBEB9),
                 selection_tint: blue,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: base1,
                 keyword: green,
                 string: rgb(0x2AA198),
@@ -1301,7 +1246,7 @@ impl Theme {
                 deleted_word_bg: rgb(0x6C201C),
                 selection_tint: cyan,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: tx3,
                 keyword: green,
                 string: cyan,
@@ -1372,7 +1317,7 @@ impl Theme {
                 deleted_word_bg: rgb(0xF89A8A),
                 selection_tint: cyan,
             },
-            SyntaxPalette {
+            SyntaxColors {
                 comment: tx3,
                 keyword: green,
                 string: cyan,
@@ -1565,7 +1510,7 @@ mod tests {
 
         let t = Theme::lumiere_dark();
         let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
-        let line1 = t.syntax.render_line_spans(hl.line_tokens(1), None);
+        let line1 = t.render_line_spans(hl.line_tokens(1), None);
         let def_idx = line1
             .iter()
             .position(|s| s.content == "def")
@@ -1584,7 +1529,7 @@ mod tests {
             "[docs](https://lumiere.computer) <https://example.com> **bold**\n",
             "README.md",
         );
-        let spans = t.syntax.render_line_spans(hl.line_tokens(1), None);
+        let spans = t.render_line_spans(hl.line_tokens(1), None);
 
         let docs = spans
             .iter()
