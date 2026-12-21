@@ -17,28 +17,34 @@
       system:
       let
         pkgs = import nixpkgs { inherit system; };
+        manifest = (pkgs.lib.importTOML ./Cargo.toml).package;
+        mkLumiere =
+          {
+            buildType ? "release",
+          }:
+          pkgs.rustPlatform.buildRustPackage {
+            pname = "lumiere";
+            version = manifest.version;
+
+            cargoLock.lockFile = ./Cargo.lock;
+
+            src = pkgs.lib.cleanSource ./.;
+
+            nativeBuildInputs = [
+              pkgs.pkg-config
+            ];
+            dontCargoUseSystemLibs = true;
+            inherit buildType;
+            doCheck = false;
+          };
       in
       {
         packages = {
-          lumiere =
-            let
-              manifest = (pkgs.lib.importTOML ./Cargo.toml).package;
-            in
-            pkgs.rustPlatform.buildRustPackage {
-              pname = "lumiere";
-              version = manifest.version;
-
-              cargoLock.lockFile = ./Cargo.lock;
-
-              src = pkgs.lib.cleanSource ./.;
-
-              nativeBuildInputs = [
-                pkgs.pkg-config
-              ];
-              doCheck = false;
-            };
+          lumiere = mkLumiere { };
           default = self.packages.${system}.lumiere;
         };
+
+        checks.build = mkLumiere { buildType = "debug"; };
 
         devShells.default = pkgs.mkShell {
           nativeBuildInputs = [
