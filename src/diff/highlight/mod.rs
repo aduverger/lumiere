@@ -325,4 +325,103 @@ mod tests {
         assert_eq!(unknown_lines[0][0].text, "SELECT * FROM t");
         assert_eq!(unknown_lines[0][0].kind, None);
     }
+
+    fn assert_lines_reconstruct(hl: &FileHighlighter, code: &str, label: &str) {
+        for (idx, expected) in code.split('\n').enumerate() {
+            let reconstructed: String = hl
+                .line_tokens(idx + 1)
+                .iter()
+                .map(|span| span.text.as_str())
+                .collect();
+            assert_eq!(reconstructed, expected, "line {} in {label}", idx + 1);
+        }
+    }
+
+    #[test]
+    fn test_file_highlighter_covers_every_supported_language() {
+        let samples: &[(&str, &str)] = &[
+            ("ts", "const x: number = 1;\n"),
+            ("tsx", "const el = <div id=\"a\">{1}</div>;\n"),
+            ("js", "function f(x) { return x + 1; }\n"),
+            ("rs", "fn main() { let x = \"hi\"; }\n"),
+            ("json", "{\"key\": 42}\n"),
+            ("py", "def f(x):\n    return x + 1\n"),
+            ("go", "package main\nfunc f() int { return 1 }\n"),
+            ("css", "body { color: #fff; }\n"),
+            ("html", "<div class=\"a\">hi</div>\n"),
+            ("toml", "name = \"lumiere\"\n"),
+            ("sh", "echo \"ok\"\n"),
+            ("md", "# Title\n\n> quote\n"),
+            ("cs", "class C { int M() { return 1; } }\n"),
+            ("rb", "def f(x)\n  x + 1\nend\n"),
+            ("ex", "defmodule M do\n  def f(x), do: x + 1\nend\n"),
+            ("java", "class C { int m() { return 1; } }\n"),
+            ("zig", "pub fn main() void { const x = 1; }\n"),
+            ("c", "int main(void) { return 0; }\n"),
+            ("cpp", "int main() { return 0; }\n"),
+        ];
+
+        let tested: Vec<&str> = samples.iter().map(|(ext, _)| *ext).collect();
+        assert_eq!(tested, config::primary_extensions());
+
+        for &(ext, code) in samples {
+            let filename = format!("sample.{ext}");
+            let hl = FileHighlighter::new(code, &filename);
+            assert!(!hl.is_empty(), "empty highlights for {filename}");
+            assert_lines_reconstruct(&hl, code, &filename);
+
+            let has_colored_span = (1..=code.lines().count())
+                .any(|line| hl.line_tokens(line).iter().any(|span| span.kind.is_some()));
+            assert!(
+                has_colored_span,
+                "no syntax token highlighted for {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_file_highlighter_recovers_from_malformed_syntax_and_unrecognized_chars() {
+        let cases: &[(&str, &str, usize, &str, HighlightKind)] = &[
+            (
+                "broken.rs",
+                "let bad = @@@ `unrecognized;\nfn ok() -> i32 {\n    42\n}\n",
+                2,
+                "fn",
+                HighlightKind::Keyword,
+            ),
+            (
+                "broken.py",
+                "x = $$$ ???\ndef ok(v):\n    return v\n",
+                2,
+                "def",
+                HighlightKind::Keyword,
+            ),
+            (
+                "broken.json",
+                "{\"ok\": true, @@@ \"next\": 123}\n",
+                1,
+                "true",
+                HighlightKind::Number,
+            ),
+            (
+                "broken.ts",
+                "const bad = `unclosed\nfunction ok(): string { return \"hi\"; }\n",
+                2,
+                "function",
+                HighlightKind::Keyword,
+            ),
+        ];
+
+        for &(filename, code, good_line, token, expected_kind) in cases {
+            let hl = FileHighlighter::new(code, filename);
+            assert_lines_reconstruct(&hl, code, filename);
+            assert!(
+                hl.line_tokens(good_line)
+                    .iter()
+                    .any(|span| span.text == token && span.kind == Some(expected_kind)),
+                "expected {token:?} as {expected_kind:?} on line {good_line} of {filename}: {:?}",
+                hl.line_tokens(good_line)
+            );
+        }
+    }
 }

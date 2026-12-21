@@ -247,4 +247,82 @@ mod tests {
             compute_context_lines("", "test.rs", empty_tree.as_ref(), 2, &config, 4).is_empty()
         );
     }
+
+    #[test]
+    fn test_context_lines_cover_every_context_enabled_language() {
+        let cases: &[(&str, &str, usize, &[usize])] = &[
+            (
+                "ts",
+                "class A {\n  run(x: number) {\n    if (x > 0) {\n      return x;\n    }\n  }\n}\n",
+                3,
+                &[1, 2, 3],
+            ),
+            (
+                "tsx",
+                "function View() {\n  if (true) {\n    return <div />;\n  }\n}\n",
+                2,
+                &[1, 2],
+            ),
+            (
+                "js",
+                "class A {\n  run(x) {\n    for (const v of x) {\n      console.log(v);\n    }\n  }\n}\n",
+                3,
+                &[1, 2, 3],
+            ),
+            (
+                "rs",
+                "mod m {\n    fn f() {\n        let x = 1;\n    }\n}\n",
+                2,
+                &[1, 2],
+            ),
+            (
+                "py",
+                "class C:\n    def f(self):\n        return 1\n",
+                2,
+                &[1, 2],
+            ),
+            (
+                "go",
+                "package main\nfunc f(xs []int) int {\n\tfor _, x := range xs {\n\t\treturn x\n\t}\n\treturn 0\n}\n",
+                3,
+                &[2, 3],
+            ),
+            (
+                "cs",
+                "class C {\n    int M() {\n        if (true) {\n            return 1;\n        }\n    }\n}\n",
+                3,
+                &[1, 2, 3],
+            ),
+        ];
+
+        let tested: Vec<&str> = cases.iter().map(|(ext, _, _, _)| *ext).collect();
+        assert_eq!(
+            tested,
+            crate::diff::highlight::config::context_primary_extensions()
+        );
+
+        let config = ContextConfig::default();
+        for &(ext, source, scroll_row, expected_lines) in cases {
+            let filename = format!("sample.{ext}");
+            let tree = parse_tree(&filename, source).expect("parse tree");
+            let ctx = compute_context_lines(source, &filename, Some(&tree), scroll_row, &config, 4);
+            let lines: Vec<usize> = ctx.iter().map(|line| line.line_number).collect();
+            assert_eq!(lines, expected_lines, "context lines for {filename}");
+            assert_eq!(
+                count_context_lines(source, &filename, Some(&tree), scroll_row, &config),
+                expected_lines.len(),
+                "context count for {filename}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_context_lines_survive_malformed_syntax() {
+        let source = "let bad = @@@ `unrecognized;\nfn valid() {\n    if true {\n        let x = 1;\n    }\n}\n";
+        let tree = parse_tree("broken.rs", source).expect("parse tree");
+        let config = ContextConfig::default();
+        let ctx = compute_context_lines(source, "broken.rs", Some(&tree), 3, &config, 4);
+        let lines: Vec<usize> = ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(lines, vec![2, 3]);
+    }
 }

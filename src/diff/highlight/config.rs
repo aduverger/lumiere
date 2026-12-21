@@ -410,6 +410,20 @@ pub fn context_for_extension(extension: &str) -> Option<&'static LanguageContext
         .and_then(LanguageSpec::context)
 }
 
+#[cfg(test)]
+pub(crate) fn primary_extensions() -> Vec<&'static str> {
+    LANGUAGES.iter().map(|lang| lang.extensions[0]).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn context_primary_extensions() -> Vec<&'static str> {
+    LANGUAGES
+        .iter()
+        .filter(|lang| !lang.context_kinds.is_empty())
+        .map(|lang| lang.extensions[0])
+        .collect()
+}
+
 pub fn config_for_language(tag: &str) -> Option<&'static LanguageConfig> {
     let token = tag.split_whitespace().next()?.to_ascii_lowercase();
     let canonical = match token.as_str() {
