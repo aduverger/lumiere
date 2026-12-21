@@ -9,24 +9,6 @@ use crate::ui::views::DiffPaneGeometry;
 use crate::ui::App;
 
 impl App<'_> {
-    fn geometry(&self, term_size: Rect) -> DiffPaneGeometry {
-        let effective_fullscreen = self
-            .state
-            .session
-            .file_diffs
-            .get(self.state.current_file)
-            .map_or(self.state.diff_fullscreen, |d| {
-                d.effective_fullscreen(self.state.diff_fullscreen)
-            });
-        DiffPaneGeometry::calculate(
-            term_size,
-            self.state.session.is_stacked(),
-            self.state.show_sidebar,
-            self.state.sidebar_width,
-            effective_fullscreen,
-        )
-    }
-
     pub(super) fn handle_mouse(&mut self, mouse: MouseEvent, term_size: Rect) {
         if self.active_modal.is_some() {
             self.state.is_resizing_sidebar = false;
@@ -34,7 +16,7 @@ impl App<'_> {
             return;
         }
 
-        let geometry = self.geometry(term_size);
+        let geometry = DiffPaneGeometry::for_state(&self.state, term_size);
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
@@ -107,28 +89,53 @@ impl App<'_> {
     fn handle_diff_left_click(&mut self, mouse: MouseEvent, geometry: &DiffPaneGeometry) {
         self.state.focused_panel = FocusedPanel::DiffView;
         self.state.clear_selection();
-        let Some(panel) = geometry.panel_at_x(mouse.column) else {
-            return;
-        };
-        let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
-            return;
-        };
-        if hit.line_idx >= self.state.session.side_by_side_ref().len() {
-            return;
-        }
         let h_scroll = if self.state.ui_settings.wrap {
             0
         } else {
             self.state.h_scroll
         };
-        let column = geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span);
-        let mode = if geometry.is_in_gutter(mouse.column, panel) {
+
+        let (side, hit, column, in_gutter) = if geometry.is_unified() {
+            let inner = geometry.unified_inner_rect();
+            if inner.width == 0
+                || mouse.column < inner.x
+                || mouse.column >= inner.x.saturating_add(inner.width)
+            {
+                return;
+            }
+            let Some((side, hit)) = self.hit_map.unified_row_at(mouse.row) else {
+                return;
+            };
+            (
+                side,
+                hit,
+                geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span),
+                geometry.is_in_unified_gutter(mouse.column),
+            )
+        } else {
+            let Some(panel) = geometry.panel_at_x(mouse.column) else {
+                return;
+            };
+            let Some(hit) = self.hit_map.diff_row_at(mouse.row, panel) else {
+                return;
+            };
+            (
+                panel,
+                hit,
+                geometry.content_column_at(panel, mouse.column, h_scroll, hit.col_span),
+                geometry.is_in_gutter(mouse.column, panel),
+            )
+        };
+        if hit.line_idx >= self.state.active_rows().len() {
+            return;
+        }
+        let mode = if in_gutter {
             SelectionMode::Line
         } else {
             SelectionMode::Character
         };
         self.state.start_selection(
-            panel,
+            side,
             CursorPosition {
                 line: hit.line_idx,
                 column,
@@ -216,7 +223,7 @@ impl App<'_> {
                 term_size.width,
             ));
             clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-            clamp_h_scroll(&mut self.state, term_size.width);
+            self.sync_after_layout_change(term_size);
             return;
         }
         if !self.state.is_dragging || self.state.session.file_diffs.is_empty() {
@@ -228,20 +235,28 @@ impl App<'_> {
         if mouse.row < self.hit_map.diff_content_top_y {
             return;
         }
-        let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
-            return;
-        };
-        let sbs_len = self.state.session.side_by_side_ref().len();
-        if sbs_len == 0 {
+        let row_count = self.state.active_rows().len();
+        if row_count == 0 {
             return;
         }
-        let line = hit.line_idx.min(sbs_len - 1);
         let h_scroll = if self.state.ui_settings.wrap {
             0
         } else {
             self.state.h_scroll
         };
-        let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
+        let (line, column) = if geometry.is_unified() {
+            let Some(hit) = self.hit_map.unified_row_clamped(mouse.row) else {
+                return;
+            };
+            let column = geometry.unified_content_column_at(mouse.column, h_scroll, hit.col_span);
+            (hit.line_idx.min(row_count - 1), column)
+        } else {
+            let Some(hit) = self.hit_map.diff_row_clamped(mouse.row, side) else {
+                return;
+            };
+            let column = geometry.content_column_at(side, mouse.column, h_scroll, hit.col_span);
+            (hit.line_idx.min(row_count - 1), column)
+        };
         self.state.extend_selection(CursorPosition { line, column });
     }
 

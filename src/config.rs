@@ -4,8 +4,8 @@ use std::path::PathBuf;
 use dirs::home_dir;
 use serde::Deserialize;
 
-use crate::cli::{Cli, ViewMode};
-use crate::diff::{DiffSettings, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS};
+use crate::cli::{Cli, LayoutMode, ViewMode};
+use crate::diff::{DiffLayout, DiffSettings, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS};
 use crate::error::LumiereError;
 use crate::review::agent::{AgentHostKind, HeadlessPermissions};
 
@@ -17,6 +17,7 @@ pub const DEFAULT_MAX_ANCHOR_PREVIEW_LINES: usize = 8;
 #[serde(default, deny_unknown_fields)]
 pub struct DiffConfig {
     pub view: ViewMode,
+    pub layout: LayoutMode,
     pub wrap: bool,
     pub tab_width: usize,
     pub hunk_context: usize,
@@ -29,6 +30,7 @@ impl Default for DiffConfig {
     fn default() -> Self {
         Self {
             view: ViewMode::Hunks,
+            layout: LayoutMode::Auto,
             wrap: false,
             tab_width: DEFAULT_TAB_WIDTH,
             hunk_context: HUNK_CONTEXT_ROWS,
@@ -179,6 +181,14 @@ impl CoreConfig {
             hunks_only: view_cli.unwrap_or(self.diff.view) != ViewMode::Full,
         }
     }
+
+    pub fn diff_layout(&self, layout_cli: Option<LayoutMode>) -> DiffLayout {
+        match layout_cli.unwrap_or(self.diff.layout) {
+            LayoutMode::Auto => DiffLayout::Auto,
+            LayoutMode::Split => DiffLayout::Split,
+            LayoutMode::Unified => DiffLayout::Unified,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -270,6 +280,25 @@ next_file = ["}", "alt+down"]
     }
 
     #[test]
+    fn test_toml_diff_layout_defaults_and_cli_override() {
+        let default_cfg = CoreConfig::parse_toml("").expect("empty config");
+        assert_eq!(default_cfg.diff.layout, LayoutMode::Auto);
+        assert_eq!(default_cfg.diff_layout(None), DiffLayout::Auto);
+
+        let unified_cfg =
+            CoreConfig::parse_toml("[diff]\nlayout = \"unified\"").expect("unified config");
+        assert_eq!(unified_cfg.diff.layout, LayoutMode::Unified);
+        assert_eq!(unified_cfg.diff_layout(None), DiffLayout::Unified);
+        assert_eq!(
+            unified_cfg.diff_layout(Some(LayoutMode::Split)),
+            DiffLayout::Split
+        );
+
+        let split_cfg = CoreConfig::parse_toml("[diff]\nlayout = \"split\"").expect("split config");
+        assert_eq!(split_cfg.diff_layout(None), DiffLayout::Split);
+    }
+
+    #[test]
     fn test_toml_supports_agent_host_aliases() {
         for (raw, expected) in [
             ("herdr-core", AgentHostKind::HerdrCore),
@@ -298,6 +327,7 @@ next_file = ["}", "alt+down"]
             "[agent]\nheadless_permissions = \"yolo\"",
             "agent_host = \"invalid\"",
             "[diff]\nview = \"unified\"",
+            "[diff]\nlayout = \"side-by-side\"",
             "[diff]\ntab_width = 0",
             "[diff]\nscroll_lines = 0",
             "[annotations]\nmax_inline_rows = 2",

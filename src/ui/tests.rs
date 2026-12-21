@@ -1022,6 +1022,7 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
         root: p.to_path_buf(),
     });
     let mut app = test_app(&backend, host, p);
+    app.state.set_diff_layout(DiffLayout::Split);
     let screen = Rect::new(0, 0, 120, 24); // diff inner rows: y = 1..22 (height 21)
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
     let diff_inner_bottom = screen.height - 2; // row 22 is bottom border, row 23 is footer
@@ -1782,6 +1783,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
         root: p.to_path_buf(),
     });
     let mut app = test_app(&backend, host, p);
+    app.state.set_diff_layout(DiffLayout::Split);
     let screen = Rect::new(0, 0, 120, 24);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
@@ -2778,12 +2780,7 @@ max_anchor_preview_lines = 2
     assert!(hidden_text.contains("note"));
 }
 
-#[test]
-fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
-    use crate::diff::{DiffFullscreen, DiffSide};
-    use crate::ui::coordinates::{SelectionMode, VisualRow};
-    use crate::ui::views::DiffPaneGeometry;
-
+fn init_wrap_repo() -> (TempDir, GitBackend) {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
     git(p, &["init"]);
@@ -2795,12 +2792,23 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     git(p, &["add", "."]);
     git(p, &["commit", "-m", "init"]);
     std::fs::write(p.join("wrap.rs"), new).unwrap();
-
     let backend = GitBackend::new(p).unwrap();
+    (dir, backend)
+}
+
+#[test]
+fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
+    use crate::diff::{DiffFullscreen, DiffSide};
+    use crate::ui::coordinates::{SelectionMode, VisualRow};
+    use crate::ui::views::DiffPaneGeometry;
+
+    let (dir, backend) = init_wrap_repo();
+    let p = dir.path();
     let host: Arc<dyn AgentHost> = Arc::new(StubHost {
         root: p.to_path_buf(),
     });
     let mut app = test_app(&backend, host, p);
+    app.state.set_diff_layout(DiffLayout::Split);
     app.state.show_sidebar = false;
     app.state.ui_settings.wrap = true;
     app.state.session.diff_settings.hunks_only = false;
@@ -2819,7 +2827,14 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
 
     let screen = Rect::new(0, 0, 70, 24);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
-    let geom = DiffPaneGeometry::calculate(screen, false, false, None, DiffFullscreen::None);
+    let geom = DiffPaneGeometry::calculate(
+        screen,
+        false,
+        false,
+        None,
+        DiffFullscreen::None,
+        DiffLayout::Split,
+    );
     let new_inner = geom.panel_inner_rect(DiffSide::New).unwrap();
     let new_code_x = new_inner.x + geom.panel_prefix_width(DiffSide::New) + 2;
 
@@ -2837,28 +2852,28 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
         .enumerate()
         .filter_map(|(v, r)| matches!(r, VisualRow::Diff { line_idx: 0, .. }).then_some(v))
         .collect();
-    assert!(line0_rows.len() >= 2);
     let line1_visual = app
         .hit_map
         .visual_rows
         .iter()
         .position(|r| matches!(r, VisualRow::Diff { line_idx: 1, .. }))
         .unwrap();
-    assert!(line1_visual > line0_rows.len());
+    assert!(line0_rows.len() >= 2 && line1_visual > line0_rows.len());
 
     let send_mouse = |app: &mut App<'_>, kind, column, row| {
-        let ev = Event::Mouse(MouseEvent {
+        let ev = MouseEvent {
             kind,
             column,
             row,
             modifiers: KeyModifiers::NONE,
-        });
-        app.handle_event(ev, screen);
+        };
+        app.handle_event(Event::Mouse(ev), screen);
     };
-
-    let down = MouseEventKind::Down(MouseButton::Left);
-    let drag = MouseEventKind::Drag(MouseButton::Left);
-    let up = MouseEventKind::Up(MouseButton::Left);
+    let (down, drag, up) = (
+        MouseEventKind::Down(MouseButton::Left),
+        MouseEventKind::Drag(MouseButton::Left),
+        MouseEventKind::Up(MouseButton::Left),
+    );
 
     // Trailing blank cells on word-wrapped row 0 clamp to row 0's end ("alpha beta"), not row 1.
     let row0_right_x = new_inner.x + new_inner.width - 1;
@@ -2866,7 +2881,10 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     send_mouse(&mut app, drag, row0_right_x, top_y);
     send_mouse(&mut app, up, row0_right_x, top_y);
     let rows = app.state.session.side_by_side_ref();
-    let selected = coordinates::extract_selected_text(&app.state.selection, rows);
+    let selected = coordinates::extract_selected_text(
+        &app.state.selection,
+        crate::diff::DiffRows::Split(rows),
+    );
     assert_eq!(selected.as_deref(), Some("pha beta"));
 
     send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
@@ -3617,6 +3635,300 @@ fn test_sidebar_drag_resize_clamps_bounds_and_updates_layout() {
         true,
         app.state.sidebar_width,
         DiffFullscreen::None,
+        DiffLayout::Auto,
     );
     assert_eq!(narrow_geom.sidebar.unwrap().width, 15);
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    clippy::cognitive_complexity,
+    reason = "end-to-end unified layout, auto threshold, sidebar resize, search, and selection scenario"
+)]
+fn test_unified_layout_auto_resize_toggle_selection_and_search() {
+    use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffSide};
+    use crate::ui::state::LineSelectMode;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base = numbered_lines("alpha line", 40);
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    std::fs::write(p.join("b.rs"), "one\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let updated = base
+        .replace("alpha line 5\n", "alpha line 5 edited\n")
+        .replace("alpha line 12\n", "alpha line 12 edited\n");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+    std::fs::write(p.join("b.rs"), "two\n").unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    assert_eq!(app.state.diff_layout, DiffLayout::Auto);
+
+    // 190 cols with default 35-col sidebar -> diff pane is 155 (< 160) -> auto picks Unified.
+    let screen = Rect::new(0, 0, 190, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    assert!(terminal_text(&terminal).contains("[2] Diff"));
+
+    // Toggling sidebar off expands diff pane to 190 (>= 160) -> auto flips to Split.
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("[2] Old"));
+
+    // Re-opening sidebar shrinks diff pane back to 155 -> auto flips back to Unified.
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+
+    // Dragging the sidebar border to 25 cols makes diff pane 165 (>= 160) -> auto flips to Split.
+    let send_mouse = |app: &mut App<'_>, kind, column, row| {
+        app.handle_event(
+            Event::Mouse(MouseEvent {
+                kind,
+                column,
+                row,
+                modifiers: KeyModifiers::NONE,
+            }),
+            screen,
+        );
+    };
+    let border_x = DiffPaneGeometry::sidebar_width_for(screen.width, true, app.state.sidebar_width);
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        border_x,
+        5,
+    );
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 25, 5);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    send_mouse(&mut app, MouseEventKind::Drag(MouseButton::Left), 40, 5);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    send_mouse(&mut app, MouseEventKind::Up(MouseButton::Left), 40, 5);
+
+    // Pressing `=` toggles to an explicit Split override that persists across file switches.
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Split);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    app.handle_event(key(KeyCode::Char('}'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Split);
+    app.handle_event(key(KeyCode::Char('{'), KeyModifiers::NONE), screen);
+
+    // Pressing `0` enters OldOnly; pressing `=` exits fullscreen back to Split without flipping.
+    app.handle_event(key(KeyCode::Char('0'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_fullscreen, DiffFullscreen::OldOnly);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_fullscreen, DiffFullscreen::None);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+
+    // Pressing `=` again returns to Unified (what `auto` picks at this width) and restores Auto.
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Auto);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    assert_eq!(
+        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
+        Some("unified view (auto)")
+    );
+    // Auto responsiveness is active again: hiding the sidebar widens past 160 -> Split, showing restores Unified.
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    app.handle_event(key(KeyCode::Tab, KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+
+    // When configured explicitly (not `auto`), `=` stays a strict Split <-> Unified toggle.
+    app.state.ui_settings.layout = DiffLayout::Split;
+    app.state.set_diff_layout(DiffLayout::Split);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.diff_layout, DiffLayout::Split);
+    app.state.ui_settings.layout = DiffLayout::Auto;
+    app.state.diff_layout = DiffLayout::Auto;
+    app.sync_after_layout_change(screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+
+    // Full-file unified keyboard line-select walks across `-`, `+`, and context lines.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.state.scroll = 0;
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.line_select, Some(LineSelectMode::Cursor));
+    app.draw(&mut terminal).unwrap();
+    let footer = terminal_text(&terminal);
+    assert!(footer.contains("v range · i comment"));
+    assert!(!footer.contains("tab side"));
+
+    // Focused hunk 0 starts at unified row 4 (`- alpha line 5` -> Old), next row 5 (`+ alpha line 5 edited` -> New).
+    assert_eq!(app.state.selection.head.line, 4);
+    assert_eq!(app.state.selection.side, Some(DiffSide::Old));
+    app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.selection.head.line, 5);
+    assert_eq!(app.state.selection.side, Some(DiffSide::New));
+
+    // Extending range on New includes `+ alpha line 5 edited` (line 5) and unchanged line 6.
+    app.handle_event(key(KeyCode::Char('J'), KeyModifiers::SHIFT), screen);
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    let editor = app.annotation_editor.as_ref().expect("editor open");
+    assert_eq!(
+        editor.target,
+        AnnotationTarget::LineRange {
+            side: DiffSide::New,
+            start_line: 5,
+            end_line: 6,
+        }
+    );
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
+    // Mouse gutter click on `-` row (row 4) selects Old; dragging down across `+` (row 5) to context (row 6)
+    // stays on Old (lines 5..=6 in old file).
+    app.state.scroll = 0;
+    app.draw(&mut terminal).unwrap();
+    let geom = DiffPaneGeometry::calculate(
+        screen,
+        false,
+        app.state.show_sidebar,
+        app.state.sidebar_width,
+        DiffFullscreen::None,
+        app.state.diff_layout,
+    );
+    let gutter_x = geom.unified_inner_rect().x + 2;
+    let top_y = app.hit_map.diff_content_top_y;
+    send_mouse(
+        &mut app,
+        MouseEventKind::Down(MouseButton::Left),
+        gutter_x,
+        top_y + 4,
+    );
+    assert_eq!(app.state.selection.side, Some(DiffSide::Old));
+    send_mouse(
+        &mut app,
+        MouseEventKind::Drag(MouseButton::Left),
+        gutter_x,
+        top_y + 6,
+    );
+    send_mouse(
+        &mut app,
+        MouseEventKind::Up(MouseButton::Left),
+        gutter_x,
+        top_y + 6,
+    );
+    app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
+    let old_editor = app.annotation_editor.as_ref().expect("old editor open");
+    assert_eq!(
+        old_editor.target,
+        AnnotationTarget::LineRange {
+            side: DiffSide::Old,
+            start_line: 5,
+            end_line: 6,
+        }
+    );
+    app.handle_event(key(KeyCode::Esc, KeyModifiers::NONE), screen);
+
+    // Unified search counts each unchanged line once plus deleted and inserted lines (38 + 2 + 2 = 42).
+    app.state.session.search_state.set_query("alpha");
+    app.state.update_search_matches();
+    assert_eq!(app.state.session.search_state.match_count(), 42);
+
+    // Marking a hunk viewed in unified mode stays viewed in split mode, and toggling `=` from
+    // mid-file preserves the top visible source line across split/unified row count shifts.
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    let top_line_before = 15usize;
+    let unified_row_for_15 = app
+        .state
+        .active_rows()
+        .iter()
+        .position(|r| r.line_number(DiffSide::New) == Some(top_line_before))
+        .unwrap();
+    app.state.scroll = unified_row_for_15 as u16;
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(
+        app.state
+            .active_rows()
+            .get(app.state.scroll as usize)
+            .and_then(|r| r.line_number(DiffSide::New)),
+        Some(top_line_before)
+    );
+    assert!(app
+        .state
+        .session
+        .viewed_hunks
+        .get("a.rs")
+        .is_some_and(|set| set.contains(&0)));
+}
+
+#[test]
+fn test_layout_transitions_clamp_vertical_and_horizontal_scroll() {
+    use crate::diff::{ActiveDiffLayout, DiffLayout};
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let long_suffix = "x".repeat(110);
+    let old = numbered_lines(&format!("old {long_suffix}"), 15);
+    let new = numbered_lines(&format!("new {long_suffix}"), 15);
+    std::fs::write(p.join("a.rs"), &old).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("a.rs"), &new).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+
+    // 1. Jumping to bottom (`G`) on a 15-line modified file in Unified (30 rows) and toggling `=`
+    //    to Split (15 rows, fits inside 24-row screen) clamps `scroll` to 0 instead of leaving 14.
+    let screen = Rect::new(0, 0, 180, 24);
+    app.state.set_diff_layout(DiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::SHIFT), screen);
+    assert!(app.state.scroll > 0);
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(app.state.scroll, 0);
+
+    // 2. In `Auto` mode with hidden sidebar on 180-col screen (Split -> ~89 cols/panel), scrolling
+    //    horizontally and pressing `1` (`FocusSidebar`) opens the sidebar (diff pane = 145 < 160),
+    //    switches to Unified, and clamps `h_scroll` so the unified gutter isn't clipped.
+    app.state.diff_layout = DiffLayout::Auto;
+    app.state.show_sidebar = false;
+    app.sync_layout(screen);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    for _ in 0..8 {
+        app.handle_event(key(KeyCode::Char('l'), KeyModifiers::NONE), screen);
+    }
+    assert!(app.state.h_scroll > 0);
+    app.handle_event(key(KeyCode::Char('1'), KeyModifiers::NONE), screen);
+    assert!(app.state.show_sidebar);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    assert_eq!(app.state.h_scroll, 0);
+
+    // 3. A layout flip first detected inside `App::draw` (e.g. terminal resized while in `$EDITOR`
+    //    without a queued `Event::Resize`) clamps both `scroll` and `h_scroll`.
+    app.state.focused_panel = state::FocusedPanel::DiffView;
+    app.state.show_sidebar = false;
+    app.state.diff_layout = DiffLayout::Auto;
+    let narrow = Rect::new(0, 0, 140, 24);
+    app.sync_after_layout_change(narrow);
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Unified);
+    app.handle_event(key(KeyCode::Char('G'), KeyModifiers::SHIFT), narrow);
+    assert!(app.state.scroll > 0);
+    let mut wide_term = Terminal::new(TestBackend::new(180, 24)).unwrap();
+    app.draw(&mut wide_term).unwrap();
+    assert_eq!(app.state.active_layout, ActiveDiffLayout::Split);
+    assert_eq!(app.state.scroll, 0);
 }

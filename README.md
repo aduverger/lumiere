@@ -100,11 +100,11 @@ How Lumiere compares to other interactive terminal code-review tools on features
 | Watch mode (live auto-reload) | ✅ | ❌² | ❌ | ❌ | ✅ |
 | Git & Jujutsu (`jj`) support | ✅ | Git only | ✅³ | Git only | ✅³ |
 | Hunks-only & full-file toggle | ✅ | ❌ | ✅ | ✅ | ✅ |
-| Split & unified / auto layouts | Side-by-side⁴ | ✅ | Unified | ✅ | ✅ |
+| Split & unified / auto layouts | ✅ | ✅ | Unified | ✅ | ✅ |
 | Git pager / stdin patch mode | ❌ | ❌ | ✅ | ❌ | ✅ |
 | Markdown / plan review & gate | ❌ | App only | ✅ | ✅ | ❌ |
 
-<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`). ⁴ Lumiere renders side-by-side and lets you focus one panel (`0` old, `-` new, `=` both).</sup>
+<sup>¹ `codiff` supports one-off Q&A (`a`) and LLM walkthroughs, not persistent two-way agent threads in the diff. ² `codiff` polls for changes and prompts for manual reload (`r`). ³ `revdiff` also supports Mercurial (`hg`); `hunk` also supports Sapling (`sl`).</sup>
 
 ### Performance
 
@@ -148,6 +148,7 @@ Use `A...-` on a feature branch so you keep seeing only your branch's changes ev
 | `--pr N`, `--detect-pr` | Review a GitHub PR, or auto-detect the current branch's PR |
 | `--wrap` | Soft-wrap long diff lines |
 | `--view hunks\|full` | Start in hunks-only (default) or full-file view |
+| `--layout auto\|split\|unified` | Diff layout: `auto` (default, switches at 160 diff-pane cols), `split`, or `unified` |
 | `--theme NAME`, `-t` | Override the color theme |
 | `--agent-host HOST` | Terminal or multiplexer host for agent discovery (`auto`, `rex`, `herdr`, `herdr-core`/`hc`, `tmux`, `zellij`, `cmux`, `kitty`, `iterm2`, `none`) |
 | `--agent-target TARGET` | Target pane or terminal ID of the coding agent (alias: `--agent-block`) |
@@ -267,7 +268,7 @@ Press `?` inside Lumiere for the full keybinding sheet.
 | `/`, `Ctrl+F` | Search in current file, or across every file |
 | `Tab` | Toggle the file sidebar |
 | `Space` | Mark file as viewed and advance |
-| `0` / `-` / `=` | Old side only, new side only, both |
+| `0` / `-` / `=` | Old side only, new side only, toggle split/unified |
 | `w` | Toggle watch mode |
 | `z` | Toggle hunks-only / full file |
 | `e` | Open current file in `EDITOR` |
@@ -290,6 +291,7 @@ sidebar = true
 
 [diff]
 view = "hunks"
+layout = "auto" # "auto", "split", or "unified"
 wrap = false
 tab_width = 4
 hunk_context = 3

@@ -8,7 +8,7 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, Mou
 use ratatui::layout::Rect;
 
 use crate::diff::watcher::setup_watcher;
-use crate::diff::{DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRows, DiffSide};
 use crate::ui::coordinates::{extract_selected_text, SelectionMode};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
@@ -47,22 +47,23 @@ fn max_h_scroll(state: &mut AppState, term_width: u16) -> u16 {
     if state.ui_settings.wrap || state.session.file_diffs.is_empty() {
         return 0;
     }
-    let diff = &state.session.file_diffs[state.current_file];
-    if diff.is_binary {
+    if state.session.file_diffs[state.current_file].is_binary {
         return 0;
     }
 
-    let effective_fullscreen = diff.effective_fullscreen(state.diff_fullscreen);
-    let geometry = DiffPaneGeometry::calculate(
-        Rect::new(0, 0, term_width, 10),
-        state.session.is_stacked(),
-        state.show_sidebar,
-        state.sidebar_width,
-        effective_fullscreen,
-    );
+    let geometry = DiffPaneGeometry::for_state(state, Rect::new(0, 0, term_width, 10));
 
     state.ensure_cache();
     let (max_old, max_new) = state.session.max_line_widths();
+
+    if geometry.is_unified() {
+        let target_width = geometry.unified_row_target_width();
+        let max_line = max_old.max(max_new);
+        let overhead = DiffPaneGeometry::UNIFIED_PREFIX_WIDTH as usize;
+        return (max_line + overhead)
+            .saturating_sub(target_width)
+            .min(u16::MAX as usize) as u16;
+    }
 
     let old_width = geometry.old_row_target_width();
     let new_width = geometry.new_row_target_width();
@@ -117,13 +118,12 @@ pub(in crate::ui) fn clamp_sidebar_h_scroll(state: &mut AppState, term_width: u1
     }
 }
 
-pub(super) fn find_sbs_index_for_line(
-    side_by_side: &[DiffLine],
+pub(super) fn find_row_index_for_line(
+    rows: DiffRows<'_>,
     side: DiffSide,
     line_num: usize,
 ) -> Option<usize> {
-    side_by_side
-        .iter()
+    rows.iter()
         .position(|dl| dl.line_number(side) == Some(line_num))
 }
 
@@ -160,6 +160,12 @@ impl App<'_> {
             .min(u16::MAX as usize) as u16
     }
 
+    pub(in crate::ui) fn sync_after_layout_change(&mut self, term_size: Rect) {
+        self.sync_layout(term_size);
+        clamp_h_scroll(&mut self.state, term_size.width);
+        self.state.scroll = self.clamp_scroll(self.state.scroll as usize, term_size);
+    }
+
     pub(super) fn ensure_editor_visible(&mut self, term_size: Rect) {
         if self.inline_editor().is_none() {
             return;
@@ -177,11 +183,14 @@ impl App<'_> {
     pub fn handle_event(&mut self, event: Event, term_size: Rect) -> LoopAction {
         match event {
             Event::Resize(width, height) => {
-                self.ensure_editor_visible(Rect::new(0, 0, width, height));
+                let resized = Rect::new(0, 0, width, height);
+                self.sync_after_layout_change(resized);
+                self.ensure_editor_visible(resized);
                 self.dirty = true;
                 LoopAction::Continue
             }
             Event::Key(key) if key.kind == KeyEventKind::Press => {
+                self.sync_layout(term_size);
                 self.dirty = true;
                 if self.state.session.search_state.is_active() {
                     self.handle_search_key(key, term_size);
@@ -199,6 +208,7 @@ impl App<'_> {
             }
             Event::Mouse(mouse) => {
                 if !matches!(mouse.kind, MouseEventKind::Moved) {
+                    self.sync_layout(term_size);
                     self.dirty = true;
                     self.handle_mouse(mouse, term_size);
                 }
@@ -273,9 +283,13 @@ impl App<'_> {
         }
     }
 
-    fn focus_sidebar_panel(&mut self) {
+    fn focus_sidebar_panel(&mut self, term_size: Rect) {
+        let was_shown = self.state.show_sidebar;
         self.state.focused_panel = FocusedPanel::Sidebar;
         self.state.show_sidebar = true;
+        if !was_shown {
+            self.sync_after_layout_change(term_size);
+        }
         let on_file = matches!(
             self.state
                 .sidebar_item_at_visible(self.state.sidebar_selected),
@@ -292,7 +306,7 @@ impl App<'_> {
         }
     }
 
-    fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen) {
+    fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen, term_size: Rect) {
         let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
         };
@@ -304,14 +318,51 @@ impl App<'_> {
         if !has_side {
             return;
         }
-        self.state.diff_fullscreen = if self.state.diff_fullscreen == target {
+        let next = if self.state.diff_fullscreen == target {
             DiffFullscreen::None
         } else {
             target
         };
+        self.state.set_diff_fullscreen(next);
         if self.state.diff_fullscreen == target && self.state.selection.side == Some(hidden_side) {
             self.state.clear_selection();
         }
+        self.sync_after_layout_change(term_size);
+    }
+
+    fn toggle_diff_layout(&mut self, term_size: Rect) {
+        if self.state.diff_fullscreen != DiffFullscreen::None {
+            self.state.set_diff_fullscreen(DiffFullscreen::None);
+        } else {
+            let next_active = match self.state.active_layout {
+                ActiveDiffLayout::Split => ActiveDiffLayout::Unified,
+                ActiveDiffLayout::Unified => ActiveDiffLayout::Split,
+            };
+            let main_width = DiffPaneGeometry::main_width_for(
+                term_size.width,
+                self.state.show_sidebar,
+                self.state.sidebar_width,
+            );
+            let next_layout = if self.state.ui_settings.layout == DiffLayout::Auto
+                && DiffLayout::Auto.resolve(main_width) == next_active
+            {
+                DiffLayout::Auto
+            } else {
+                match next_active {
+                    ActiveDiffLayout::Split => DiffLayout::Split,
+                    ActiveDiffLayout::Unified => DiffLayout::Unified,
+                }
+            };
+            self.state.set_diff_layout(next_layout);
+        }
+        self.sync_after_layout_change(term_size);
+        let notice = match (self.state.active_layout, self.state.diff_layout) {
+            (ActiveDiffLayout::Split, DiffLayout::Auto) => "split view (auto)",
+            (ActiveDiffLayout::Unified, DiffLayout::Auto) => "unified view (auto)",
+            (ActiveDiffLayout::Split, _) => "split view",
+            (ActiveDiffLayout::Unified, _) => "unified view",
+        };
+        self.set_notice(notice);
     }
 
     fn toggle_watching(&mut self) {
@@ -380,7 +431,7 @@ impl App<'_> {
         if self.state.selection.is_active() {
             self.state.ensure_cache();
             if let Some(text) =
-                extract_selected_text(&self.state.selection, self.state.session.side_by_side_ref())
+                extract_selected_text(&self.state.selection, self.state.active_rows())
             {
                 if let Ok(mut clipboard) = arboard::Clipboard::new() {
                     let _ = clipboard.set_text(&text);
@@ -519,20 +570,23 @@ impl App<'_> {
         term_size: Rect,
     ) -> bool {
         match action {
-            Action::FocusSidebar => self.focus_sidebar_panel(),
+            Action::FocusSidebar => self.focus_sidebar_panel(term_size),
             Action::FocusDiff => self.state.focused_panel = FocusedPanel::DiffView,
             Action::ToggleSidebar => {
                 self.state.show_sidebar = !self.state.show_sidebar;
                 if !self.state.show_sidebar {
                     self.state.focused_panel = FocusedPanel::DiffView;
                 }
+                self.sync_after_layout_change(term_size);
             }
             Action::FilePicker => self.open_file_picker(),
-            Action::NewOnly => self.toggle_diff_fullscreen(DiffFullscreen::NewOnly),
-            Action::OldOnly => self.toggle_diff_fullscreen(DiffFullscreen::OldOnly),
-            Action::SideBySide => {
-                self.state.diff_fullscreen = DiffFullscreen::None;
+            Action::NewOnly => {
+                self.toggle_diff_fullscreen(DiffFullscreen::NewOnly, term_size);
             }
+            Action::OldOnly => {
+                self.toggle_diff_fullscreen(DiffFullscreen::OldOnly, term_size);
+            }
+            Action::ToggleLayout => self.toggle_diff_layout(term_size),
             Action::ToggleHunksOnly => {
                 let hunks_only = !self.state.session.diff_settings.hunks_only;
                 self.state.set_hunks_only(hunks_only, visible_height);

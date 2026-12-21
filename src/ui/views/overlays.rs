@@ -6,7 +6,7 @@ use ratatui::{
     widgets::{Clear, Paragraph},
 };
 
-use crate::diff::{DiffLine, DiffSide};
+use crate::diff::{DiffRows, DiffSide};
 use crate::review::{AnnotationTarget, Author, Comment, CommentState, Thread};
 use crate::ui::coordinates::ThreadHitRect;
 use crate::ui::editor::AnnotationEditor;
@@ -539,7 +539,7 @@ fn thread_rows(
 
 pub fn compute_target_index_ranges(
     slots: &[OverlaySlot],
-    side_by_side: &[DiffLine],
+    rows: DiffRows<'_>,
 ) -> Vec<(usize, usize, DiffSide)> {
     let mut ranges = Vec::new();
     for slot in slots {
@@ -553,7 +553,7 @@ pub fn compute_target_index_ranges(
         };
         let mut first_idx = None;
         let mut last_idx = None;
-        for (idx, dl) in side_by_side.iter().enumerate() {
+        for (idx, dl) in rows.iter().enumerate() {
             if dl
                 .line_number(*side)
                 .is_some_and(|n| n >= *start_line && n <= *end_line)

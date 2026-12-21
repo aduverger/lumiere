@@ -9,8 +9,8 @@ use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
     count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
     load_lazy_file_diffs_with_warning, load_lazy_stacked_entry_diffs, load_selected_file_contents,
-    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffSettings, DiffSide, DiffSource,
-    FileDiff, LineStats, PrInfo,
+    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
+    DiffSource, FileDiff, LineStats, PrInfo,
 };
 use crate::review::{
     resolve_review_target, AnnotationTarget, ReviewStore, StoreStamp, Thread, ViewedScope,
@@ -397,10 +397,26 @@ impl RepoSession {
         self.cached_diff.as_ref().map_or(&[], |c| c.rows.as_slice())
     }
 
+    pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
+        self.cached_diff
+            .as_ref()
+            .map_or(DiffRows::EMPTY, |c| c.rows_for(unified))
+    }
+
     pub fn hunks_ref(&self) -> &[usize] {
         self.cached_diff
             .as_ref()
             .map_or(&[], |c| c.hunks.as_slice())
+    }
+
+    pub fn hunks_for(&self, unified: bool) -> &[usize] {
+        self.cached_diff.as_ref().map_or(&[], |c| {
+            if unified {
+                c.unified().hunks.as_slice()
+            } else {
+                c.hunks.as_slice()
+            }
+        })
     }
 
     pub fn line_stats(&self) -> LineStats {
@@ -415,12 +431,12 @@ impl RepoSession {
             .map_or((0, 0), |c| (c.max_old_width, c.max_new_width))
     }
 
-    pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen) {
-        let sbs = self
+    pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen, unified: bool) {
+        let rows = self
             .cached_diff
             .as_ref()
-            .map_or(&[][..], |c| c.rows.as_slice());
-        self.search_state.sync(sbs, fullscreen);
+            .map_or(DiffRows::EMPTY, |c| c.rows_for(unified));
+        self.search_state.sync(rows, fullscreen, unified);
     }
 
     pub fn get_highlighters(&mut self, file_index: usize) -> (&FileHighlighter, &FileHighlighter) {

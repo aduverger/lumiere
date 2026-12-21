@@ -2,7 +2,7 @@ use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line, FileHighlighter};
-use crate::diff::{expand_tabs, ChangeType, DiffLine, DiffSide, InlineSegment};
+use crate::diff::{expand_tabs, ChangeType, DiffRows, DiffSide, InlineSegment};
 use crate::search::LineSearchMatches;
 use crate::ui::coordinates::{Selection, SelectionMode, VisualColumnSpan};
 use crate::ui::text::expand_tabs_in_spans;
@@ -86,7 +86,7 @@ pub fn hidden_lines_label(hidden_lines: usize) -> String {
     format!("⋯ {hidden_lines} unchanged lines")
 }
 
-pub fn top_line_position(rows: &[DiffLine], scroll: usize, side: DiffSide) -> usize {
+pub fn top_line_position(rows: DiffRows<'_>, scroll: usize, side: DiffSide) -> usize {
     rows.iter()
         .skip(scroll)
         .find_map(|row| row.line_number(side))
@@ -108,12 +108,50 @@ pub fn render_context_lines(
     highlighter: &FileHighlighter,
     tab_width: usize,
 ) {
+    render_context_lines_padded(
+        context,
+        total_count,
+        "",
+        lines,
+        filename,
+        highlighter,
+        tab_width,
+    );
+}
+
+pub fn render_unified_context_lines(
+    context: &[ContextLine],
+    lines: &mut Vec<Line<'static>>,
+    filename: &str,
+    highlighter: &FileHighlighter,
+    tab_width: usize,
+) {
+    render_context_lines_padded(
+        context,
+        context.len(),
+        "      ",
+        lines,
+        filename,
+        highlighter,
+        tab_width,
+    );
+}
+
+fn render_context_lines_padded(
+    context: &[ContextLine],
+    total_count: usize,
+    leading_pad: &str,
+    lines: &mut Vec<Line<'static>>,
+    filename: &str,
+    highlighter: &FileHighlighter,
+    tab_width: usize,
+) {
     let t = theme::get();
     let context_bg = t.diff.context_bg;
 
     for i in 0..total_count {
         if let Some(cl) = context.get(i) {
-            let prefix = format!("{:4} ~ ", cl.line_number);
+            let prefix = format!("{leading_pad}{:4} ~ ", cl.line_number);
             let mut spans: Vec<Span<'static>> = vec![Span::styled(
                 prefix,
                 Style::default().fg(t.ui.line_number).bg(context_bg),
@@ -131,7 +169,7 @@ pub fn render_context_lines(
             lines.push(Line::from(spans));
         } else {
             lines.push(Line::from(vec![Span::styled(
-                "     ~".to_string(),
+                format!("{leading_pad}     ~"),
                 Style::default().fg(t.ui.line_number).bg(context_bg),
             )]));
         }

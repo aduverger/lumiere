@@ -1,7 +1,7 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::Rect;
 
-use crate::diff::{hunk_comment_lines, DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{hunk_comment_lines, DiffFullscreen, DiffRowRef, DiffRows, DiffSide};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::CursorPosition;
 use crate::ui::keybindings::Action;
@@ -9,24 +9,32 @@ use crate::ui::state::{thread_row_span, DiffFocus, LineSelectMode};
 use crate::ui::views::DiffViewport;
 use crate::ui::{inline_editor_for, App};
 
-fn is_selectable_row(row: &DiffLine, side: DiffSide) -> bool {
-    row.hidden_lines == 0 && row.line_number(side).is_some()
+fn is_selectable_row(row: DiffRowRef<'_>, side: DiffSide) -> bool {
+    row.hidden_lines() == 0 && row.line_number(side).is_some()
 }
 
-fn nearest_selectable_row(rows: &[DiffLine], side: DiffSide, from: usize) -> Option<usize> {
+fn is_any_unified_row(row: DiffRowRef<'_>) -> bool {
+    row.hidden_lines() == 0 && (row.old_line().is_some() || row.new_line().is_some())
+}
+
+fn nearest_row_matching(
+    rows: DiffRows<'_>,
+    from: usize,
+    matches_row: impl Fn(DiffRowRef<'_>) -> bool,
+) -> Option<usize> {
     if rows.is_empty() {
         return None;
     }
     let start = from.min(rows.len() - 1);
-    if is_selectable_row(&rows[start], side) {
+    if rows.get(start).is_some_and(&matches_row) {
         return Some(start);
     }
     for offset in 1..rows.len() {
-        if start + offset < rows.len() && is_selectable_row(&rows[start + offset], side) {
+        if start + offset < rows.len() && rows.get(start + offset).is_some_and(&matches_row) {
             return Some(start + offset);
         }
         if let Some(prev) = start.checked_sub(offset) {
-            if is_selectable_row(&rows[prev], side) {
+            if rows.get(prev).is_some_and(&matches_row) {
                 return Some(prev);
             }
         }
@@ -34,11 +42,15 @@ fn nearest_selectable_row(rows: &[DiffLine], side: DiffSide, from: usize) -> Opt
     None
 }
 
-fn step_selectable_row(
-    rows: &[DiffLine],
-    side: DiffSide,
+fn nearest_selectable_row(rows: DiffRows<'_>, side: DiffSide, from: usize) -> Option<usize> {
+    nearest_row_matching(rows, from, |row| is_selectable_row(row, side))
+}
+
+fn step_row_matching(
+    rows: DiffRows<'_>,
     current: usize,
     delta: isize,
+    matches_row: impl Fn(DiffRowRef<'_>) -> bool,
 ) -> Option<usize> {
     if rows.is_empty() || delta == 0 {
         return None;
@@ -46,27 +58,27 @@ fn step_selectable_row(
     let len = rows.len();
     if delta.abs() == 1 {
         if delta > 0 {
-            ((current + 1)..len).find(|&i| is_selectable_row(&rows[i], side))
+            ((current + 1)..len).find(|&i| rows.get(i).is_some_and(&matches_row))
         } else {
             (0..current)
                 .rev()
-                .find(|&i| is_selectable_row(&rows[i], side))
+                .find(|&i| rows.get(i).is_some_and(&matches_row))
         }
     } else if delta > 0 {
         let target = current.saturating_add(delta as usize).min(len - 1);
         (target..len)
-            .find(|&i| is_selectable_row(&rows[i], side))
+            .find(|&i| rows.get(i).is_some_and(&matches_row))
             .or_else(|| {
                 ((current + 1)..=target)
                     .rev()
-                    .find(|&i| is_selectable_row(&rows[i], side))
+                    .find(|&i| rows.get(i).is_some_and(&matches_row))
             })
     } else {
         let target = current.saturating_sub(delta.unsigned_abs());
         (0..=target)
             .rev()
-            .find(|&i| is_selectable_row(&rows[i], side))
-            .or_else(|| (target..current).find(|&i| is_selectable_row(&rows[i], side)))
+            .find(|&i| rows.get(i).is_some_and(&matches_row))
+            .or_else(|| (target..current).find(|&i| rows.get(i).is_some_and(&matches_row)))
     }
 }
 
@@ -86,8 +98,9 @@ impl App<'_> {
             return;
         }
         let effective_fullscreen = diff.effective_fullscreen(self.state.diff_fullscreen);
+        let unified = self.state.is_unified_view();
         self.state.ensure_cache();
-        let rows = self.state.session.side_by_side_ref();
+        let rows = self.state.active_rows();
         if rows.is_empty() {
             return;
         }
@@ -99,8 +112,7 @@ impl App<'_> {
         let preferred = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => self
                 .state
-                .session
-                .hunks_ref()
+                .active_hunks()
                 .get(*hunk_idx)
                 .copied()
                 .filter(|&row| viewport.is_row_visible(row, scroll))
@@ -125,11 +137,6 @@ impl App<'_> {
             None => None,
         };
 
-        let default_side = match effective_fullscreen {
-            DiffFullscreen::OldOnly => DiffSide::Old,
-            DiffFullscreen::NewOnly => DiffSide::New,
-            DiffFullscreen::None => preferred.map_or(DiffSide::New, |(side, _)| side),
-        };
         let target_row = preferred.map_or_else(
             || {
                 viewport
@@ -139,14 +146,34 @@ impl App<'_> {
             |(_, row)| row,
         );
 
-        let picked = nearest_selectable_row(rows, default_side, target_row)
-            .map(|row| (default_side, row))
-            .or_else(|| {
-                (effective_fullscreen == DiffFullscreen::None).then(|| {
-                    let other = default_side.other();
-                    nearest_selectable_row(rows, other, target_row).map(|row| (other, row))
-                })?
-            });
+        let picked = if unified {
+            nearest_row_matching(rows, target_row, is_any_unified_row).and_then(|row| {
+                let row_ref = rows.get(row)?;
+                let side = match preferred {
+                    Some((pref_side, pref_row))
+                        if pref_row == row && row_ref.line_number(pref_side).is_some() =>
+                    {
+                        pref_side
+                    }
+                    _ => row_ref.unified_side(),
+                };
+                Some((side, row))
+            })
+        } else {
+            let default_side = match effective_fullscreen {
+                DiffFullscreen::OldOnly => DiffSide::Old,
+                DiffFullscreen::NewOnly => DiffSide::New,
+                DiffFullscreen::None => preferred.map_or(DiffSide::New, |(side, _)| side),
+            };
+            nearest_selectable_row(rows, default_side, target_row)
+                .map(|row| (default_side, row))
+                .or_else(|| {
+                    (effective_fullscreen == DiffFullscreen::None).then(|| {
+                        let other = default_side.other();
+                        nearest_selectable_row(rows, other, target_row).map(|row| (other, row))
+                    })?
+                })
+        };
 
         if let Some((side, row)) = picked {
             self.state.start_keyboard_line_select(side, row);
@@ -174,10 +201,7 @@ impl App<'_> {
     }
 
     fn switch_line_select_panel(&mut self, target_side: DiffSide, term_size: Rect) -> bool {
-        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
-            return false;
-        };
-        if diff.effective_fullscreen(self.state.diff_fullscreen) != DiffFullscreen::None {
+        if !self.state.is_side_by_side_view() {
             return false;
         }
         if self.state.selection.side == Some(target_side) {
@@ -185,16 +209,27 @@ impl App<'_> {
         }
         self.state.ensure_cache();
         let head_line = self.state.selection.head.line;
-        let Some(row) = nearest_selectable_row(
-            self.state.session.side_by_side_ref(),
-            target_side,
-            head_line,
-        ) else {
+        let Some(row) = nearest_selectable_row(self.state.active_rows(), target_side, head_line)
+        else {
             return false;
         };
         self.state.start_keyboard_line_select(target_side, row);
         self.scroll_to_line_select_row(row, term_size);
         true
+    }
+
+    fn is_unified_cursor(&self) -> bool {
+        self.state.is_unified_view() && self.state.line_select == Some(LineSelectMode::Cursor)
+    }
+
+    fn move_unified_cursor(&mut self, target: usize, term_size: Rect) {
+        let Some(row_ref) = self.state.active_rows().get(target) else {
+            return;
+        };
+        let next_side = row_ref.unified_side();
+        self.state.selection.side = Some(next_side);
+        self.state.diff_panel_focus = Some(next_side);
+        self.move_line_select(target, false, term_size);
     }
 
     fn step_line_select(&mut self, delta: isize, extend_range: bool, term_size: Rect) {
@@ -203,9 +238,17 @@ impl App<'_> {
         };
         let head = self.state.selection.head.line;
         self.state.ensure_cache();
-        if let Some(target) =
-            step_selectable_row(self.state.session.side_by_side_ref(), side, head, delta)
-        {
+        if self.is_unified_cursor() && !extend_range {
+            if let Some(target) =
+                step_row_matching(self.state.active_rows(), head, delta, is_any_unified_row)
+            {
+                self.move_unified_cursor(target, term_size);
+            }
+            return;
+        }
+        if let Some(target) = step_row_matching(self.state.active_rows(), head, delta, |row| {
+            is_selectable_row(row, side)
+        }) {
             self.move_line_select(target, extend_range, term_size);
         }
     }
@@ -215,7 +258,18 @@ impl App<'_> {
             return;
         };
         self.state.ensure_cache();
-        let rows = self.state.session.side_by_side_ref();
+        let rows = self.state.active_rows();
+        if self.is_unified_cursor() {
+            let target = if to_start {
+                rows.iter().position(is_any_unified_row)
+            } else {
+                rows.iter().rposition(is_any_unified_row)
+            };
+            if let Some(row) = target {
+                self.move_unified_cursor(row, term_size);
+            }
+            return;
+        }
         let target = if to_start {
             rows.iter().position(|row| is_selectable_row(row, side))
         } else {

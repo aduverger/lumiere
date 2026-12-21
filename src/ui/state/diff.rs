@@ -1,5 +1,7 @@
 use crate::diff::highlight::FileHighlighter;
-use crate::diff::{hunk_lines_on, DiffFullscreen, DiffLine, DiffSide};
+use crate::diff::{
+    hunk_lines_on, ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRowRef, DiffRows, DiffSide,
+};
 use crate::review::{AnnotationTarget, Thread};
 use crate::session::{find_thread_anchor_row, thread_row_span};
 use crate::ui::coordinates::{CursorPosition, Selection, SelectionMode};
@@ -26,7 +28,7 @@ pub enum HunkThreads<'a> {
 }
 
 fn thread_overlaps_hunk(
-    rows: &[DiffLine],
+    rows: DiffRows<'_>,
     hunk_start: usize,
     filename: &str,
     thread: &Thread,
@@ -45,7 +47,117 @@ fn thread_overlaps_hunk(
     })
 }
 
+fn row_anchor_line(row: DiffRowRef<'_>) -> Option<(DiffSide, usize)> {
+    row.line_number(DiffSide::New)
+        .map(|line| (DiffSide::New, line))
+        .or_else(|| {
+            row.line_number(DiffSide::Old)
+                .map(|line| (DiffSide::Old, line))
+        })
+}
+
+fn anchor_at(
+    rows: DiffRows<'_>,
+    from_row: usize,
+    scroll: usize,
+) -> Option<(usize, (DiffSide, usize))> {
+    rows.iter()
+        .enumerate()
+        .skip(from_row)
+        .find_map(|(row, shown)| Some((row.saturating_sub(scroll), row_anchor_line(shown)?)))
+}
+
+fn find_scroll_for_anchor(rows: DiffRows<'_>, anchor: (usize, (DiffSide, usize))) -> usize {
+    let (rows_below_top, (side, line)) = anchor;
+    rows.iter()
+        .position(|row| row.line_number(side).is_some_and(|shown| shown >= line))
+        .unwrap_or(rows.len().saturating_sub(1))
+        .saturating_sub(rows_below_top)
+}
+
 impl AppState {
+    pub fn effective_fullscreen(&self) -> DiffFullscreen {
+        self.session
+            .file_diffs
+            .get(self.current_file)
+            .map_or(self.diff_fullscreen, |d| {
+                d.effective_fullscreen(self.diff_fullscreen)
+            })
+    }
+
+    pub fn is_unified_view(&self) -> bool {
+        self.active_layout == ActiveDiffLayout::Unified
+            && self.effective_fullscreen() == DiffFullscreen::None
+    }
+
+    pub fn is_side_by_side_view(&self) -> bool {
+        self.active_layout == ActiveDiffLayout::Split
+            && self.effective_fullscreen() == DiffFullscreen::None
+    }
+
+    pub fn active_rows(&self) -> DiffRows<'_> {
+        self.session.rows_for(self.is_unified_view())
+    }
+
+    pub fn active_hunks(&self) -> &[usize] {
+        self.session.hunks_for(self.is_unified_view())
+    }
+
+    pub fn set_diff_layout(&mut self, layout: DiffLayout) {
+        self.diff_layout = layout;
+        match layout {
+            DiffLayout::Split => {
+                self.set_active_layout(ActiveDiffLayout::Split);
+            }
+            DiffLayout::Unified => {
+                self.set_active_layout(ActiveDiffLayout::Unified);
+            }
+            DiffLayout::Auto => {}
+        }
+    }
+
+    pub fn set_active_layout(&mut self, next: ActiveDiffLayout) -> bool {
+        if self.active_layout == next {
+            return false;
+        }
+        let was_unified = self.is_unified_view();
+        self.active_layout = next;
+        let now_unified = self.is_unified_view();
+        if was_unified != now_unified {
+            self.reanchor_scroll_across_views(was_unified, now_unified);
+        }
+        true
+    }
+
+    pub fn set_diff_fullscreen(&mut self, next: DiffFullscreen) {
+        if self.diff_fullscreen == next {
+            return;
+        }
+        let was_unified = self.is_unified_view();
+        self.diff_fullscreen = next;
+        let now_unified = self.is_unified_view();
+        if was_unified != now_unified {
+            self.reanchor_scroll_across_views(was_unified, now_unified);
+        }
+    }
+
+    fn reanchor_scroll_across_views(&mut self, was_unified: bool, now_unified: bool) {
+        self.clear_selection();
+        if !self.session.has_cached_diff() {
+            return;
+        }
+        let scroll = self.scroll as usize;
+        if scroll > 0 {
+            let anchor = anchor_at(self.session.rows_for(was_unified), scroll, scroll);
+            let new_rows = self.session.rows_for(now_unified);
+            let next_scroll = match anchor {
+                Some(anchor) if !new_rows.is_empty() => find_scroll_for_anchor(new_rows, anchor),
+                _ => scroll.min(new_rows.len().saturating_sub(1)),
+            };
+            self.scroll = next_scroll.min(u16::MAX as usize) as u16;
+        }
+    }
+
     pub fn focused_hunk(&self) -> Option<usize> {
         match self.diff_focus {
             Some(DiffFocus::Hunk(idx)) => Some(idx),
@@ -83,7 +195,7 @@ impl AppState {
 
     pub fn get_hunks(&mut self) -> &[usize] {
         self.ensure_cache();
-        self.session.hunks_ref()
+        self.active_hunks()
     }
 
     pub fn get_nav_stops(&mut self) -> Vec<DiffNavStop> {
@@ -95,7 +207,7 @@ impl AppState {
         &'a self,
         filename: &str,
     ) -> Vec<(usize, &'a Thread, Option<usize>)> {
-        let rows = self.session.side_by_side_ref();
+        let rows = self.active_rows();
         self.session
             .threads
             .iter()
@@ -125,15 +237,14 @@ impl AppState {
         match &thread.target {
             AnnotationTarget::File => Some((0, 0, 0, thread_idx)),
             AnnotationTarget::LineRange { .. } => {
-                let (start_row, _) =
-                    thread_row_span(self.session.side_by_side_ref(), &thread.target)?;
+                let (start_row, _) = thread_row_span(self.active_rows(), &thread.target)?;
                 Some((1, start_row, 1, thread_idx))
             }
         }
     }
 
     fn has_displayed_open_threads(&self, filename: &str) -> bool {
-        let rows = self.session.side_by_side_ref();
+        let rows = self.active_rows();
         self.session.threads.iter().any(|thread| {
             thread.filename == filename
                 && !thread.resolved
@@ -155,8 +266,8 @@ impl AppState {
         else {
             return Vec::new();
         };
-        let rows = self.session.side_by_side_ref();
-        let hunks = self.session.hunks_ref();
+        let rows = self.active_rows();
+        let hunks = self.active_hunks();
         let open_threads = self.displayed_open_threads(&diff.filename);
         if open_threads.is_empty() {
             return hunks
@@ -231,10 +342,10 @@ impl AppState {
         else {
             return HunkThreads::None;
         };
-        let Some(&hunk_start) = self.session.hunks_ref().get(hunk_idx) else {
+        let Some(&hunk_start) = self.active_hunks().get(hunk_idx) else {
             return HunkThreads::None;
         };
-        let rows = self.session.side_by_side_ref();
+        let rows = self.active_rows();
         let mut matches = self.session.threads.iter().filter(|thread| {
             thread.filename == diff.filename
                 && !thread.resolved
@@ -269,7 +380,7 @@ impl AppState {
             .session
             .thread_by_id(thread_id)
             .filter(|t| t.filename == diff.filename)?;
-        let rows = self.session.side_by_side_ref();
+        let rows = self.active_rows();
         let displayed = match &thread.target {
             AnnotationTarget::File => true,
             AnnotationTarget::LineRange { .. } => {
@@ -280,7 +391,7 @@ impl AppState {
             return None;
         }
         if !thread.resolved {
-            if let Some(hunk_idx) = (0..self.session.hunks_ref().len()).find(|&h_idx| {
+            if let Some(hunk_idx) = (0..self.active_hunks().len()).find(|&h_idx| {
                 self.linked_thread_for_hunk(h_idx)
                     .is_some_and(|t| t.id == thread.id)
             }) {
@@ -316,7 +427,7 @@ impl AppState {
                 if let Some(focus) = self.focus_for_thread(&id) {
                     self.diff_focus = Some(focus);
                 } else {
-                    let hunk_count = self.session.hunks_ref().len();
+                    let hunk_count = self.active_hunks().len();
                     self.diff_focus = if whole_file_single_hunk && has_open_threads {
                         None
                     } else if hunk_count > 0 {
@@ -327,7 +438,7 @@ impl AppState {
                 }
             }
             Some(DiffFocus::Hunk(idx)) => {
-                let hunk_count = self.session.hunks_ref().len();
+                let hunk_count = self.active_hunks().len();
                 self.diff_focus = if hunk_count == 0 || (whole_file_single_hunk && has_open_threads)
                 {
                     None
@@ -352,30 +463,17 @@ impl AppState {
     }
 
     fn rebuild_rows_keeping_in_place(&mut self, anchor_row: usize) {
-        let line_of = |row: &DiffLine| {
-            let line_on = |side: DiffSide| row.line_number(side).map(|line| (side, line));
-            line_on(DiffSide::New).or_else(|| line_on(DiffSide::Old))
-        };
         let scroll = self.scroll as usize;
-        let previous_rows = self.session.side_by_side_ref();
+        let previous_rows = self.active_rows();
         let previous_row_count = previous_rows.len();
-        let anchor = previous_rows
-            .iter()
-            .enumerate()
-            .skip(anchor_row)
-            .find_map(|(row, shown)| Some((row.saturating_sub(scroll), line_of(shown)?)));
+        let anchor = anchor_at(previous_rows, anchor_row, scroll);
 
         self.session.build_rows(self.current_file);
-        let rows = self.session.side_by_side_ref();
+        let rows = self.active_rows();
         if rows.len() == previous_row_count {
             return;
         }
-        let scroll_keeping_anchor = anchor.map(|(rows_below_top, (side, line))| {
-            rows.iter()
-                .position(|row| row.line_number(side).is_some_and(|shown| shown >= line))
-                .unwrap_or(rows.len().saturating_sub(1))
-                .saturating_sub(rows_below_top)
-        });
+        let scroll_keeping_anchor = anchor.map(|anchor| find_scroll_for_anchor(rows, anchor));
         if let Some(scroll) = scroll_keeping_anchor {
             self.scroll = scroll.min(u16::MAX as usize) as u16;
         }
@@ -392,11 +490,11 @@ impl AppState {
         }
         let scroll = self.scroll as usize;
         let focused_row = match self.diff_focus.as_ref() {
-            Some(DiffFocus::Hunk(hunk)) => self.session.hunks_ref().get(*hunk).copied(),
+            Some(DiffFocus::Hunk(hunk)) => self.active_hunks().get(*hunk).copied(),
             Some(DiffFocus::Thread(id)) => self
                 .session
                 .thread_by_id(id)
-                .and_then(|t| thread_row_span(self.session.side_by_side_ref(), &t.target))
+                .and_then(|t| thread_row_span(self.active_rows(), &t.target))
                 .map(|(start, _)| start),
             None => None,
         }
@@ -406,12 +504,14 @@ impl AppState {
 
     pub fn update_search_matches(&mut self) {
         self.ensure_cache();
-        self.session.update_search_matches(self.diff_fullscreen);
+        let fullscreen = self.effective_fullscreen();
+        let unified = self.is_unified_view();
+        self.session.update_search_matches(fullscreen, unified);
     }
 
     pub fn total_lines(&mut self) -> usize {
         self.ensure_cache();
-        self.session.side_by_side_ref().len()
+        self.active_rows().len()
     }
 
     pub fn get_highlighters(&mut self) -> (&FileHighlighter, &FileHighlighter) {
@@ -467,7 +567,7 @@ impl AppState {
         self.session.invalidate_cache();
 
         self.ensure_cache();
-        let hunks = self.session.hunks_ref().to_vec();
+        let first_hunk = self.active_hunks().first().copied();
         let whole_file_single_hunk = self
             .session
             .file_diffs
@@ -483,7 +583,7 @@ impl AppState {
         if whole_file_single_hunk && has_open_threads {
             self.scroll = 0;
             self.diff_focus = None;
-        } else if let Some(&first_hunk) = hunks.first() {
+        } else if let Some(first_hunk) = first_hunk {
             self.scroll = (first_hunk as u16).saturating_sub(5);
             self.diff_focus = Some(DiffFocus::Hunk(0));
         } else {

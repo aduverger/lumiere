@@ -1,6 +1,6 @@
 use ratatui::layout::Rect;
 
-use crate::diff::{DiffLine, DiffSide};
+use crate::diff::{DiffRows, DiffSide};
 use crate::ui::keybindings::Action;
 
 /// Screen rect of a rendered inline thread overlay (clicking opens the thread modal).
@@ -60,6 +60,12 @@ pub enum VisualRow {
         old: VisualColumnSpan,
         new: VisualColumnSpan,
     },
+    /// Rendered visual row belonging to `unified[line_idx]`.
+    UnifiedDiff {
+        line_idx: usize,
+        side: DiffSide,
+        col_span: VisualColumnSpan,
+    },
 }
 
 impl VisualRow {
@@ -72,7 +78,18 @@ impl VisualRow {
                     DiffSide::New => new,
                 },
             }),
-            Self::NonDiff { .. } => None,
+            Self::NonDiff { .. } | Self::UnifiedDiff { .. } => None,
+        }
+    }
+
+    fn unified_hit(self) -> Option<(DiffSide, DiffRowHit)> {
+        match self {
+            Self::UnifiedDiff {
+                line_idx,
+                side,
+                col_span,
+            } => Some((side, DiffRowHit { line_idx, col_span })),
+            Self::NonDiff { .. } | Self::Diff { .. } => None,
         }
     }
 }
@@ -118,26 +135,44 @@ impl FrameHitMap {
         self.visual_rows.get(visual_idx)?.diff_hit(side)
     }
 
-    pub fn diff_row_clamped(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+    fn clamp_visual_row(
+        &self,
+        screen_row: u16,
+        extract: impl Fn(VisualRow) -> Option<DiffRowHit>,
+    ) -> Option<DiffRowHit> {
         if self.visual_rows.is_empty() {
             return None;
         }
         let visual_idx = screen_row.saturating_sub(self.diff_content_top_y) as usize;
         if let Some(&row) = self.visual_rows.get(visual_idx) {
-            return match row {
-                VisualRow::Diff { .. } => row.diff_hit(side),
-                VisualRow::NonDiff {
-                    preceding_diff_row: Some(line_idx),
-                } => Some(DiffRowHit {
+            if let Some(hit) = extract(row) {
+                return Some(hit);
+            }
+            if let VisualRow::NonDiff {
+                preceding_diff_row: Some(line_idx),
+            } = row
+            {
+                return Some(DiffRowHit {
                     line_idx,
                     col_span: VisualColumnSpan::PADDING,
-                }),
-                VisualRow::NonDiff {
-                    preceding_diff_row: None,
-                } => self.visual_rows.iter().find_map(|r| r.diff_hit(side)),
-            };
+                });
+            }
+            return self.visual_rows.iter().copied().find_map(&extract);
         }
-        self.visual_rows.iter().rev().find_map(|r| r.diff_hit(side))
+        self.visual_rows.iter().rev().copied().find_map(&extract)
+    }
+
+    pub fn diff_row_clamped(&self, screen_row: u16, side: DiffSide) -> Option<DiffRowHit> {
+        self.clamp_visual_row(screen_row, |r| r.diff_hit(side))
+    }
+
+    pub fn unified_row_at(&self, screen_row: u16) -> Option<(DiffSide, DiffRowHit)> {
+        let visual_idx = screen_row.checked_sub(self.diff_content_top_y)? as usize;
+        self.visual_rows.get(visual_idx)?.unified_hit()
+    }
+
+    pub fn unified_row_clamped(&self, screen_row: u16) -> Option<DiffRowHit> {
+        self.clamp_visual_row(screen_row, |r| r.unified_hit().map(|(_, hit)| hit))
     }
 }
 
@@ -210,7 +245,7 @@ fn slice_by_char_columns(text: &str, start_col: usize, end_col: usize) -> &str {
     &text[start_byte..end_byte.max(start_byte)]
 }
 
-pub fn extract_selected_text(selection: &Selection, side_by_side: &[DiffLine]) -> Option<String> {
+pub fn extract_selected_text(selection: &Selection, rows: DiffRows<'_>) -> Option<String> {
     if !selection.is_active() {
         return None;
     }
@@ -218,19 +253,8 @@ pub fn extract_selected_text(selection: &Selection, side_by_side: &[DiffLine]) -
     let (start, end) = selection.normalized_range();
     let mut result = String::new();
 
-    for (line_idx, diff_line) in side_by_side
-        .iter()
-        .enumerate()
-        .take(end.line + 1)
-        .skip(start.line)
-    {
-        let line_content = match selection.side {
-            Some(DiffSide::Old) => diff_line.old_line.as_ref().map(|(_, text)| text.as_str()),
-            Some(DiffSide::New) => diff_line.new_line.as_ref().map(|(_, text)| text.as_str()),
-            None => None,
-        };
-
-        let Some(text) = line_content else {
+    for (line_idx, diff_line) in rows.iter().enumerate().take(end.line + 1).skip(start.line) {
+        let Some((_, text)) = selection.side.and_then(|side| diff_line.line(side)) else {
             continue;
         };
 
@@ -279,7 +303,7 @@ mod tests {
             mode: SelectionMode::Character,
         };
         assert_eq!(
-            extract_selected_text(&single_line, &rows).as_deref(),
+            extract_selected_text(&single_line, DiffRows::Split(&rows)).as_deref(),
             Some("é → 世界")
         );
 
@@ -293,7 +317,7 @@ mod tests {
             mode: SelectionMode::Character,
         };
         assert_eq!(
-            extract_selected_text(&reversed_multiline, &rows).as_deref(),
+            extract_selected_text(&reversed_multiline, DiffRows::Split(&rows)).as_deref(),
             Some("→ 世界\nsecond résumé")
         );
 
@@ -304,7 +328,7 @@ mod tests {
             mode: SelectionMode::Line,
         };
         assert_eq!(
-            extract_selected_text(&line_mode, &rows).as_deref(),
+            extract_selected_text(&line_mode, DiffRows::Split(&rows)).as_deref(),
             Some("café → 世界\nsecond résumé line")
         );
     }

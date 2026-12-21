@@ -67,7 +67,8 @@ pub enum Action {
     ToggleWatch,
     OldOnly,
     NewOnly,
-    SideBySide,
+    #[serde(alias = "side_by_side")]
+    ToggleLayout,
     Clear,
     Open,
     Search,
@@ -121,7 +122,7 @@ impl Action {
             Self::ToggleWatch => "toggle_watch",
             Self::OldOnly => "old_only",
             Self::NewOnly => "new_only",
-            Self::SideBySide => "side_by_side",
+            Self::ToggleLayout => "toggle_layout",
             Self::Clear => "clear",
             Self::Open => "open",
             Self::Search => "search",
@@ -453,7 +454,7 @@ const DEFAULT_BINDINGS: &[(Action, &[KeyBinding])] = &[
     (Action::ToggleWatch, &[single_char('w')]),
     (Action::OldOnly, &[single_char('0')]),
     (Action::NewOnly, &[single_char('-')]),
-    (Action::SideBySide, &[single_char('=')]),
+    (Action::ToggleLayout, &[single_char('=')]),
     (Action::Clear, &[single_code(KeyCode::Esc)]),
     (Action::Open, &[single_code(KeyCode::Enter)]),
     (Action::Search, &[single_char('/')]),
@@ -756,8 +757,12 @@ impl KeyMap {
                 self.help_one(Action::ToggleHunksOnly, "Hunks only / full file"),
                 self.help_one(Action::ToggleWatch, "Toggle watch mode"),
                 KeyBind {
-                    key: self.display_triple(Action::OldOnly, Action::NewOnly, Action::SideBySide),
-                    description: "Old only / new only / side-by-side",
+                    key: self.display_triple(
+                        Action::OldOnly,
+                        Action::NewOnly,
+                        Action::ToggleLayout,
+                    ),
+                    description: "Old only / new only / toggle split-unified",
                 },
                 self.help_one(Action::Clear, "Clear selection or search"),
             ],
@@ -947,6 +952,10 @@ mod tests {
             keymap.resolve(&mut pending, press(KeyCode::Char('q'), KeyModifiers::NONE)),
             Some(Action::Quit)
         );
+
+        let legacy: BTreeMap<Action, KeyBindingSpec> =
+            toml::from_str("side_by_side = \"u\"").expect("legacy side_by_side alias parses");
+        assert!(legacy.contains_key(&Action::ToggleLayout));
     }
 
     #[test]

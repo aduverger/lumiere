@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use tree_sitter::Tree;
 
-use crate::diff::{DiffLine, DiffQuery, PrInfo};
+use crate::diff::{DiffQuery, DiffRows, PrInfo};
 use crate::review::AnnotationTarget;
 use crate::vcs::{StackedCommitInfo, StackedEntry};
 
@@ -129,7 +129,7 @@ pub struct TreeCache {
     pub new_file_trees: HashMap<String, Tree>,
 }
 
-pub fn find_thread_anchor_row(rows: &[DiffLine], target: &AnnotationTarget) -> Option<usize> {
+pub fn find_thread_anchor_row(rows: DiffRows<'_>, target: &AnnotationTarget) -> Option<usize> {
     let AnnotationTarget::LineRange { side, end_line, .. } = target else {
         return None;
     };
@@ -137,7 +137,7 @@ pub fn find_thread_anchor_row(rows: &[DiffLine], target: &AnnotationTarget) -> O
         .position(|dl| dl.line_number(*side) == Some(*end_line))
 }
 
-pub fn thread_row_span(rows: &[DiffLine], target: &AnnotationTarget) -> Option<(usize, usize)> {
+pub fn thread_row_span(rows: DiffRows<'_>, target: &AnnotationTarget) -> Option<(usize, usize)> {
     let AnnotationTarget::LineRange {
         side,
         start_line,
@@ -147,8 +147,9 @@ pub fn thread_row_span(rows: &[DiffLine], target: &AnnotationTarget) -> Option<(
         return None;
     };
     let end_row = find_thread_anchor_row(rows, target)?;
-    let start_row = rows[..=end_row]
+    let start_row = rows
         .iter()
+        .take(end_row + 1)
         .position(|dl| {
             dl.line_number(*side)
                 .is_some_and(|n| n >= *start_line && n <= *end_line)

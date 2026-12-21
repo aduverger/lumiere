@@ -42,7 +42,8 @@ use crate::diff::github::{
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
     load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
-    validate_reference, ContextConfig, DiffQuery, DiffSettings, DiffSource, FileDiff, StatsUpdate,
+    validate_reference, ContextConfig, DiffLayout, DiffQuery, DiffSettings, DiffSource, FileDiff,
+    StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -59,8 +60,8 @@ use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
 use crate::ui::theme::ThemePreset;
 use crate::ui::views::{
-    render_diff, render_empty_state, DiffRenderInput, Modal, ModalContent, OverlayCache,
-    ReviewStatus,
+    render_diff, render_empty_state, DiffPaneGeometry, DiffRenderInput, Modal, ModalContent,
+    OverlayCache, ReviewStatus,
 };
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
@@ -222,6 +223,7 @@ impl Drop for TerminalGuard {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiSettings {
     pub context: ContextConfig,
+    pub layout: DiffLayout,
     pub wrap: bool,
     pub scroll_lines: usize,
     pub max_inline_thread_rows: usize,
@@ -232,6 +234,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         Self {
             context: ContextConfig::default(),
+            layout: DiffLayout::default(),
             wrap: false,
             scroll_lines: DEFAULT_SCROLL_LINES,
             max_inline_thread_rows: DEFAULT_MAX_INLINE_THREAD_ROWS,
@@ -266,6 +269,7 @@ impl TuiConfig {
                 enabled: core.diff.sticky_context,
                 max_lines: core.diff.sticky_context_max_lines,
             },
+            layout: core.diff_layout(None),
             wrap: wrap_cli || core.diff.wrap,
             scroll_lines: core.diff.scroll_lines,
             max_inline_thread_rows: core.annotations.max_inline_rows,
@@ -488,6 +492,16 @@ impl<'a> App<'a> {
     pub fn with_keymap(mut self, keymap: KeyMap) -> Self {
         self.keymap = keymap;
         self
+    }
+
+    pub(in crate::ui) fn sync_layout(&mut self, term_size: Rect) -> bool {
+        let main_width = DiffPaneGeometry::main_width_for(
+            term_size.width,
+            self.state.show_sidebar,
+            self.state.sidebar_width,
+        );
+        let effective = self.state.diff_layout.resolve(main_width);
+        self.state.set_active_layout(effective)
     }
 
     pub fn start_stats_job(&mut self) {
@@ -804,6 +818,10 @@ impl<'a> App<'a> {
             return Ok(());
         }
 
+        let term_size = Rect::from((Position::ORIGIN, terminal.size()?));
+        if self.sync_layout(term_size) {
+            self.sync_after_layout_change(term_size);
+        }
         self.state.update_search_matches();
         self.state.get_highlighters();
         let Some((old_hl, new_hl)) = self.state.session.highlighters_ref() else {
