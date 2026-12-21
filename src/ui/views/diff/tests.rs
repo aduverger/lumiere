@@ -448,12 +448,12 @@ fn test_render_diff_shows_selection_hint_in_footer_only_for_visible_selection() 
     state.start_selection(DiffSide::New, pos, SelectionMode::Character);
     state.end_drag();
     let (click_screen, _) = render_state(&mut state, 120, 12);
-    assert!(!click_screen.contains("i comment · y copy · esc clear"));
+    assert!(!click_screen.contains("i comment · esc clear"));
 
     state.start_selection(DiffSide::New, pos, SelectionMode::Line);
     state.end_drag();
     let (line_screen, _) = render_state(&mut state, 120, 12);
-    assert!(line_screen.contains("i comment · y copy · esc clear"));
+    assert!(line_screen.contains("i comment · esc clear"));
     assert!(line_screen.contains("fn keep() {}"));
 }
 

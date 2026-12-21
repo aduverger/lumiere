@@ -9,7 +9,7 @@ use ratatui::layout::Rect;
 
 use crate::diff::watcher::setup_watcher;
 use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRows, DiffSide};
-use crate::ui::coordinates::{extract_selected_text, SelectionMode};
+use crate::ui::coordinates::SelectionMode;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{AppState, DiffFocus, FocusedPanel, SidebarItem};
@@ -458,26 +458,6 @@ impl App<'_> {
         }
     }
 
-    fn handle_copy_key(&mut self) {
-        if self.state.session.file_diffs.is_empty() {
-            return;
-        }
-        if self.state.selection.is_active() {
-            self.state.ensure_cache();
-            if let Some(text) =
-                extract_selected_text(&self.state.selection, self.state.active_rows())
-            {
-                if let Ok(mut clipboard) = arboard::Clipboard::new() {
-                    let _ = clipboard.set_text(&text);
-                }
-            }
-            self.state.clear_selection();
-        } else if let Ok(mut clipboard) = arboard::Clipboard::new() {
-            let _ = clipboard
-                .set_text(&self.state.session.file_diffs[self.state.current_file].filename);
-        }
-    }
-
     fn open_current_file_in_pr(&self) {
         let (Some(pr), Some(diff)) = (
             self.state.session.pr_info(),
@@ -783,7 +763,6 @@ impl App<'_> {
             },
             Action::Refresh => self.state.session.needs_reload = true,
             Action::SendComments => self.handle_send_key(),
-            Action::Copy => self.handle_copy_key(),
             Action::EditFile if !self.state.session.file_diffs.is_empty() => {
                 return LoopAction::OpenExternalEditor;
             }

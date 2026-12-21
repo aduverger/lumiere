@@ -1797,7 +1797,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
 
     app.draw(&mut terminal).unwrap();
     let footer_cursor = terminal_text(&terminal);
-    assert!(footer_cursor.contains("v range · tab side · i comment · y copy · esc clear"));
+    assert!(footer_cursor.contains("v range · tab side · i comment · esc clear"));
 
     // Move down to unchanged line 18 (skipping the Old-only deleted line 12 row on the New panel).
     for _ in 0..13 {
@@ -1817,7 +1817,7 @@ fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
     assert_eq!(app.state.line_select, Some(LineSelectMode::Range));
     app.draw(&mut terminal).unwrap();
     let footer_range = terminal_text(&terminal);
-    assert!(footer_range.contains("v single · tab side · i comment · y copy · esc clear"));
+    assert!(footer_range.contains("v single · tab side · i comment · esc clear"));
 
     // Pressing `i` opens comment editor targeting unchanged lines 18..=20 on New and clears selection.
     app.handle_event(key(KeyCode::Char('i'), KeyModifiers::NONE), screen);
@@ -2880,12 +2880,11 @@ fn test_wrapped_mouse_hit_testing_and_shared_overlay_cache() {
     send_mouse(&mut app, down, new_code_x, top_y);
     send_mouse(&mut app, drag, row0_right_x, top_y);
     send_mouse(&mut app, up, row0_right_x, top_y);
-    let rows = app.state.session.side_by_side_ref();
-    let selected = coordinates::extract_selected_text(
-        &app.state.selection,
-        crate::diff::DiffRows::Split(rows),
+    let (start, end) = app.state.selection.normalized_range();
+    assert_eq!(
+        (start.line, start.column, end.line, end.column),
+        (0, 2, 0, 10)
     );
-    assert_eq!(selected.as_deref(), Some("pha beta"));
 
     send_mouse(&mut app, down, new_code_x, top_y + line0_rows[1] as u16);
     assert_eq!(app.state.selection.side, Some(DiffSide::New));
