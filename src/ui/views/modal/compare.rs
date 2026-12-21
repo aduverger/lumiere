@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::search::fuzzy_filter_multi;
-use crate::ui::text::{append_single_line_paste, erase_word_backward, truncate_with_ellipsis};
+use crate::ui::text::{erase_word_backward, sanitize_single_line_paste, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
     render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
@@ -226,14 +226,14 @@ impl CompareModalState {
     }
 
     pub fn handle_paste(&mut self, text: &str) -> bool {
-        if self.active_tab != CompareTab::Branches
-            || !append_single_line_paste(&mut self.query, text)
-        {
+        if self.active_tab != CompareTab::Branches {
             return false;
         }
-        self.error = None;
-        self.compare_selected = 0;
-        self.rebuild_filtered_rows();
+        let pasted = sanitize_single_line_paste(text);
+        if pasted.is_empty() {
+            return false;
+        }
+        self.edit_query(|query| query.push_str(&pasted));
         true
     }
 

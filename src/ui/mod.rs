@@ -66,11 +66,8 @@ use crate::ui::views::{
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
 const LARGE_FILE_NOTICE: &str = "large file: colours are approximate";
-const ENABLE_MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;1m";
-const RESET_MODIFY_OTHER_KEYS: &[u8] = b"\x1b[>4;0m";
 
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
-static MODIFY_OTHER_KEYS_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
 fn open_tui_writer() -> Box<dyn Write + Send> {
@@ -124,23 +121,7 @@ fn attach_child_stdio_to_tty(cmd: &mut std::process::Command) {
     }
 }
 
-fn should_use_modify_other_keys() -> bool {
-    if !cfg!(unix) || std::env::var_os("TMUX").is_none_or(|v| v.is_empty()) {
-        return false;
-    }
-    // crossterm 0.29 decodes CSI-u (CSI 13;2u) but drops tmux's default xterm format
-    // (CSI 27;2;13~), which would also swallow Shift+Space and Shift+Backspace.
-    std::process::Command::new("tmux")
-        .args(["show-options", "-sv", "extended-keys-format"])
-        .stdin(std::process::Stdio::null())
-        .output()
-        .is_ok_and(|out| out.status.success() && out.stdout.trim_ascii() == b"csi-u")
-}
-
-fn activate_terminal_modes<W: Write>(
-    writer: &mut W,
-    use_modify_other_keys: bool,
-) -> io::Result<bool> {
+fn activate_terminal_modes<W: Write>(writer: &mut W) -> io::Result<()> {
     execute!(
         writer,
         EnterAlternateScreen,
@@ -151,23 +132,12 @@ fn activate_terminal_modes<W: Write>(
         writer,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     );
-    // tmux activates CSI-u extended-keys reporting on modifyOtherKeys when extended-keys-format is csi-u.
-    let modify_other_keys = use_modify_other_keys
-        && writer
-            .write_all(ENABLE_MODIFY_OTHER_KEYS)
-            .and_then(|()| writer.flush())
-            .is_ok();
-    Ok(modify_other_keys)
+    Ok(())
 }
 
-fn restore_writer<W: Write>(writer: &mut W, reset_modify_other_keys: bool) {
+fn restore_writer<W: Write>(writer: &mut W) {
     let _ = program_status::write_clear(writer);
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
-    if reset_modify_other_keys {
-        let _ = writer
-            .write_all(RESET_MODIFY_OTHER_KEYS)
-            .and_then(|()| writer.flush());
-    }
     let _ = execute!(
         writer,
         DisableBracketedPaste,
@@ -178,14 +148,13 @@ fn restore_writer<W: Write>(writer: &mut W, reset_modify_other_keys: bool) {
 }
 
 fn restore_terminal_best_effort() {
-    let reset_modify_other_keys = MODIFY_OTHER_KEYS_ACTIVE.swap(false, Ordering::SeqCst);
     let mut writer = open_tui_writer();
-    restore_writer(&mut writer, reset_modify_other_keys);
+    restore_writer(&mut writer);
     let _ = disable_raw_mode();
 }
 
-/// Owns raw mode, alternate screen, mouse capture, bracketed paste, and keyboard enhancement
-/// modes, restoring the terminal deterministically on drop or panic unwind.
+/// Owns raw mode, alternate screen, mouse capture, bracketed paste, and kitty keyboard
+/// enhancement flags, restoring the terminal deterministically on drop or panic unwind.
 pub struct TerminalGuard {
     terminal: Terminal<CrosstermBackend<Box<dyn Write + Send>>>,
 }
@@ -202,22 +171,16 @@ impl TerminalGuard {
             }));
         });
 
-        let use_modify_other_keys = should_use_modify_other_keys();
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
         let mut tui_writer = open_tui_writer();
-        let modify_other_keys =
-            match activate_terminal_modes(&mut tui_writer, use_modify_other_keys) {
-                Ok(enabled) => enabled,
-                Err(e) => {
-                    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-                        restore_writer(&mut tui_writer, false);
-                        let _ = disable_raw_mode();
-                    }
-                    return Err(e);
-                }
-            };
-        MODIFY_OTHER_KEYS_ACTIVE.store(modify_other_keys, Ordering::SeqCst);
+        if let Err(e) = activate_terminal_modes(&mut tui_writer) {
+            if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                restore_writer(&mut tui_writer);
+                let _ = disable_raw_mode();
+            }
+            return Err(e);
+        }
         let terminal = match Terminal::new(CrosstermBackend::new(tui_writer)) {
             Ok(t) => t,
             Err(e) => {
@@ -232,27 +195,20 @@ impl TerminalGuard {
 
     pub fn suspend(&mut self) -> io::Result<()> {
         TERMINAL_ACTIVE.store(false, Ordering::SeqCst);
-        let reset_modify_other_keys = MODIFY_OTHER_KEYS_ACTIVE.swap(false, Ordering::SeqCst);
-        restore_writer(self.terminal.backend_mut(), reset_modify_other_keys);
+        restore_writer(self.terminal.backend_mut());
         disable_raw_mode()
     }
 
     pub fn resume(&mut self) -> io::Result<()> {
-        let use_modify_other_keys = should_use_modify_other_keys();
         enable_raw_mode()?;
         TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
-        let modify_other_keys =
-            match activate_terminal_modes(self.terminal.backend_mut(), use_modify_other_keys) {
-                Ok(enabled) => enabled,
-                Err(e) => {
-                    if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-                        restore_writer(self.terminal.backend_mut(), false);
-                        let _ = disable_raw_mode();
-                    }
-                    return Err(e);
-                }
-            };
-        MODIFY_OTHER_KEYS_ACTIVE.store(modify_other_keys, Ordering::SeqCst);
+        if let Err(e) = activate_terminal_modes(self.terminal.backend_mut()) {
+            if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
+                restore_writer(self.terminal.backend_mut());
+                let _ = disable_raw_mode();
+            }
+            return Err(e);
+        }
         reset_terminal_for_redraw(&mut self.terminal)
     }
 }
@@ -260,8 +216,7 @@ impl TerminalGuard {
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
         if TERMINAL_ACTIVE.swap(false, Ordering::SeqCst) {
-            let reset_modify_other_keys = MODIFY_OTHER_KEYS_ACTIVE.swap(false, Ordering::SeqCst);
-            restore_writer(self.terminal.backend_mut(), reset_modify_other_keys);
+            restore_writer(self.terminal.backend_mut());
             let _ = disable_raw_mode();
         }
     }

@@ -13,7 +13,7 @@ use crate::ui::coordinates::{extract_selected_text, SelectionMode};
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
 use crate::ui::state::{AppState, DiffFocus, FocusedPanel, SidebarItem};
-use crate::ui::text::{append_single_line_paste, erase_word_backward};
+use crate::ui::text::{erase_word_backward, sanitize_single_line_paste};
 use crate::ui::views::{
     DiffPaneGeometry, DiffViewport, GlobalSearchModalState, Modal, PickerKind, ThreadsTab,
 };
@@ -226,8 +226,8 @@ impl App<'_> {
 
     fn handle_paste(&mut self, text: &str, term_size: Rect) -> bool {
         if self.state.session.search_state.is_active() {
-            let mut pasted = String::new();
-            if !append_single_line_paste(&mut pasted, text) {
+            let pasted = sanitize_single_line_paste(text);
+            if pasted.is_empty() {
                 return false;
             }
             self.state

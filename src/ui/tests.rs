@@ -2298,7 +2298,7 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
 
     // Terminal restoration emits OSC 7501 clear.
     let mut restored = Vec::new();
-    restore_writer(&mut restored, false);
+    restore_writer(&mut restored);
     assert!(
         restored
             .windows(b"\x1b]7501;state=clear\x1b\\".len())
@@ -3934,7 +3934,7 @@ fn test_layout_transitions_clamp_vertical_and_horizontal_scroll() {
 }
 
 #[test]
-fn test_terminal_modes_toggle_bracketed_paste_and_conditional_modify_other_keys() {
+fn test_terminal_modes_toggle_bracketed_paste() {
     let contains = |haystack: &[u8], needle: &[u8]| {
         haystack
             .windows(needle.len())
@@ -3946,25 +3946,13 @@ fn test_terminal_modes_toggle_bracketed_paste_and_conditional_modify_other_keys(
     let mut disable_paste = Vec::new();
     execute!(&mut disable_paste, DisableBracketedPaste).unwrap();
 
-    let mut plain_enter = Vec::new();
-    assert!(!activate_terminal_modes(&mut plain_enter, false).unwrap());
-    assert!(contains(&plain_enter, &enable_paste));
-    assert!(!contains(&plain_enter, ENABLE_MODIFY_OTHER_KEYS));
+    let mut entered = Vec::new();
+    activate_terminal_modes(&mut entered).unwrap();
+    assert!(contains(&entered, &enable_paste));
 
-    let mut plain_exit = Vec::new();
-    restore_writer(&mut plain_exit, false);
-    assert!(contains(&plain_exit, &disable_paste));
-    assert!(!contains(&plain_exit, RESET_MODIFY_OTHER_KEYS));
-
-    let mut tmux_enter = Vec::new();
-    assert!(activate_terminal_modes(&mut tmux_enter, true).unwrap());
-    assert!(contains(&tmux_enter, &enable_paste));
-    assert!(contains(&tmux_enter, ENABLE_MODIFY_OTHER_KEYS));
-
-    let mut tmux_exit = Vec::new();
-    restore_writer(&mut tmux_exit, true);
-    assert!(contains(&tmux_exit, &disable_paste));
-    assert!(contains(&tmux_exit, RESET_MODIFY_OTHER_KEYS));
+    let mut restored = Vec::new();
+    restore_writer(&mut restored);
+    assert!(contains(&restored, &disable_paste));
 }
 
 #[test]

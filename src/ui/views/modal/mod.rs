@@ -23,7 +23,7 @@ use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
-use crate::ui::text::{append_single_line_paste, erase_word_backward};
+use crate::ui::text::{erase_word_backward, sanitize_single_line_paste};
 use crate::ui::theme::{self, Theme};
 use crate::ui::UiSettings;
 
@@ -753,12 +753,13 @@ impl Modal {
                 selected,
                 ..
             } => {
-                if append_single_line_paste(query, text) {
-                    update_filtered_indices(items, query, filtered_indices, selected);
-                    true
-                } else {
-                    false
+                let pasted = sanitize_single_line_paste(text);
+                if pasted.is_empty() {
+                    return false;
                 }
+                query.push_str(&pasted);
+                update_filtered_indices(items, query, filtered_indices, selected);
+                true
             }
             ModalContent::GlobalSearch { state, .. } => state.handle_paste(text),
             ModalContent::Compare(state) => state.handle_paste(text),

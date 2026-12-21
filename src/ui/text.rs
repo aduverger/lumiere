@@ -56,10 +56,8 @@ pub fn normalize_multiline_paste(text: &str) -> String {
     out
 }
 
-pub fn append_single_line_paste(target: &mut String, text: &str) -> bool {
-    let before = target.len();
-    target.extend(text.chars().filter(|c| !c.is_control()));
-    target.len() > before
+pub fn sanitize_single_line_paste(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
 }
 
 pub fn count_of(count: usize, noun: &str) -> String {
@@ -204,10 +202,10 @@ mod tests {
         );
         assert_eq!(normalize_multiline_paste("\x1b\x07\x00"), "");
 
-        let mut query = String::from("src/");
-        assert!(append_single_line_paste(&mut query, "ui/\r\nmod.rs\x00\n"));
-        assert_eq!(query, "src/ui/mod.rs");
-        assert!(!append_single_line_paste(&mut query, "\r\n\x1b\t"));
-        assert_eq!(query, "src/ui/mod.rs");
+        assert_eq!(
+            sanitize_single_line_paste("ui/\r\nmod.rs\x00\n"),
+            "ui/mod.rs"
+        );
+        assert_eq!(sanitize_single_line_paste("\r\n\x1b\t"), "");
     }
 }
