@@ -1,0 +1,49 @@
+name: Nix
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "build.rs"
+      - ".cargo/config.toml"
+      - ".github/workflows/nix.yml"
+  pull_request:
+    paths:
+      - "flake.nix"
+      - "flake.lock"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "build.rs"
+      - ".cargo/config.toml"
+      - ".github/workflows/nix.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: nix-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  nix:
+    name: Nix Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: cachix/install-nix-action@v32
+        with:
+          github_access_token: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build (release)
+        if: ${{ github.event_name != 'pull_request' }}
+        run: nix build
+      - name: Build (debug)
+        if: ${{ github.event_name == 'pull_request' }}
+        run: nix build .#checks.x86_64-linux.build
+      - name: Smoke test binary
+        run: ./result/bin/lumiere --version
+      - name: Check flake evaluation
+        run: nix flake check --no-build
