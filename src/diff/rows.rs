@@ -1,4 +1,90 @@
-use super::{ChangeType, DiffLine, DiffSide, InlineSegment};
+use std::ops::RangeInclusive;
+use std::sync::OnceLock;
+
+use super::{
+    compute_line_stats, compute_side_by_side, find_hunk_starts, hide_unchanged_rows,
+    project_unified_rows, DiffSettings, FileDiff,
+};
+
+#[derive(Clone, Debug)]
+pub struct InlineSegment {
+    pub text: String,
+    pub emphasized: bool,
+}
+
+/// Which side of a side-by-side diff (`old` = left/base, `new` = right/target).
+/// Serialized as `"old"` / `"new"` in stored review JSON files.
+#[derive(
+    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
+pub enum DiffSide {
+    Old,
+    New,
+}
+
+impl DiffSide {
+    #[must_use]
+    pub const fn other(self) -> Self {
+        match self {
+            Self::Old => Self::New,
+            Self::New => Self::Old,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct DiffLine {
+    pub old_line: Option<(usize, String)>,
+    pub new_line: Option<(usize, String)>,
+    pub change_type: ChangeType,
+    pub old_segments: Option<Vec<InlineSegment>>,
+    pub new_segments: Option<Vec<InlineSegment>>,
+    /// Above zero on a separator row standing for folded unchanged lines.
+    pub hidden_lines: usize,
+}
+
+impl DiffLine {
+    pub fn separator(hidden_lines: usize) -> Self {
+        Self {
+            old_line: None,
+            new_line: None,
+            change_type: ChangeType::Equal,
+            old_segments: None,
+            new_segments: None,
+            hidden_lines,
+        }
+    }
+
+    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
+        match side {
+            DiffSide::Old => self.old_line.as_ref().map(|(n, _)| *n),
+            DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChangeType {
+    Equal,
+    Delete,
+    Insert,
+    Modified,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LineStats {
+    pub added: usize,
+    pub removed: usize,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub enum DiffFullscreen {
+    #[default]
+    None,
+    OldOnly,
+    NewOnly,
+}
 
 /// Configured diff layout policy.
 #[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
@@ -198,103 +284,91 @@ impl<'a> DiffRows<'a> {
     }
 }
 
-/// Lazily projected zero-copy unified representation derived from a canonical [`super::ComputedDiff`].
+/// Lazily projected zero-copy unified representation derived from a canonical [`ComputedDiff`].
 pub struct UnifiedDiff {
     pub entries: Vec<UnifiedRow>,
     pub hunks: Vec<usize>,
 }
 
-/// Projects canonical side-by-side rows into zero-copy unified row entries
-/// (`-` lines then `+` lines per hunk), preserving word-diff emphasis and 1:1 hunk indexing.
-pub fn project_unified_rows(rows: &[DiffLine]) -> (Vec<UnifiedRow>, Vec<usize>) {
-    let mut unified = Vec::with_capacity(rows.len());
-    let mut hunks = Vec::new();
-    let mut i = 0;
+/// Cached computed representation of one `FileDiff` for fast rendering, hunk navigation,
+/// and horizontal scrolling without rescanning large files every frame.
+pub struct ComputedDiff {
+    pub file_index: usize,
+    pub rows: Vec<DiffLine>,
+    pub hunks: Vec<usize>,
+    pub stats: LineStats,
+    pub max_old_width: usize,
+    pub max_new_width: usize,
+    pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    unified: OnceLock<UnifiedDiff>,
+}
 
-    while i < rows.len() {
-        if matches!(rows[i].change_type, ChangeType::Equal) {
-            unified.push(UnifiedRow::Equal(i as u32));
-            i += 1;
-            continue;
-        }
+impl ComputedDiff {
+    pub fn unified(&self) -> &UnifiedDiff {
+        self.unified.get_or_init(|| {
+            let (entries, hunks) = project_unified_rows(&self.rows);
+            UnifiedDiff { entries, hunks }
+        })
+    }
 
-        let hunk_start = i;
-        while i < rows.len() && !matches!(rows[i].change_type, ChangeType::Equal) {
-            i += 1;
-        }
-
-        hunks.push(unified.len());
-        for (offset, row) in rows[hunk_start..i].iter().enumerate() {
-            if row.old_line.is_some() {
-                unified.push(UnifiedRow::Delete((hunk_start + offset) as u32));
+    pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
+        if unified {
+            DiffRows::Unified {
+                split: self.rows.as_slice(),
+                entries: self.unified().entries.as_slice(),
             }
-        }
-        for (offset, row) in rows[hunk_start..i].iter().enumerate() {
-            if row.new_line.is_some() {
-                unified.push(UnifiedRow::Insert((hunk_start + offset) as u32));
-            }
+        } else {
+            DiffRows::Split(self.rows.as_slice())
         }
     }
 
-    (unified, hunks)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::diff::{compute_side_by_side, find_hunk_starts, hunk_lines_on};
-
-    #[test]
-    fn test_project_unified_rows_groups_hunks_and_preserves_word_segments() {
-        let old = "keep 1\nlet a = 1;\nlet b = 2;\nkeep 2\nremoved only\nkeep 3\n";
-        let new = "keep 1\nlet a = 10;\nlet b = 20;\nlet c = 30;\nkeep 2\nkeep 3\n";
-        let split = compute_side_by_side(old, new, 4);
-        let split_hunks = find_hunk_starts(&split);
-        let (entries, unified_hunks) = project_unified_rows(&split);
-        let unified = DiffRows::Unified {
-            split: &split,
-            entries: &entries,
-        };
-
-        assert_eq!(unified_hunks.len(), split_hunks.len());
-        assert_eq!(unified_hunks, vec![1, 7]);
-
-        let kinds: Vec<(ChangeType, Option<usize>, Option<usize>)> = unified
-            .iter()
-            .map(|r| {
-                (
-                    r.change_type(),
-                    r.line_number(DiffSide::Old),
-                    r.line_number(DiffSide::New),
-                )
-            })
-            .collect();
-        assert_eq!(
-            kinds,
-            vec![
-                (ChangeType::Equal, Some(1), Some(1)),
-                (ChangeType::Delete, Some(2), None),
-                (ChangeType::Delete, Some(3), None),
-                (ChangeType::Insert, None, Some(2)),
-                (ChangeType::Insert, None, Some(3)),
-                (ChangeType::Insert, None, Some(4)),
-                (ChangeType::Equal, Some(4), Some(5)),
-                (ChangeType::Delete, Some(5), None),
-                (ChangeType::Equal, Some(6), Some(6)),
-            ]
-        );
-
-        assert!(unified.get(1).unwrap().old_segments().is_some());
-        assert!(unified.get(3).unwrap().new_segments().is_some());
-        assert!(unified.get(5).unwrap().new_segments().is_none());
-
-        assert_eq!(
-            hunk_lines_on(unified, unified_hunks[0], DiffSide::Old),
-            hunk_lines_on(DiffRows::Split(&split), split_hunks[0], DiffSide::Old)
-        );
-        assert_eq!(
-            hunk_lines_on(unified, unified_hunks[0], DiffSide::New),
-            hunk_lines_on(DiffRows::Split(&split), split_hunks[0], DiffSide::New)
-        );
+    pub fn build(
+        file_index: usize,
+        diff: &FileDiff,
+        settings: &DiffSettings,
+        pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    ) -> Self {
+        let mut rows =
+            compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
+        let stats = compute_line_stats(&rows);
+        if settings.hunks_only {
+            rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
+                pinned_ranges.iter().any(|(side, lines)| {
+                    row.line_number(*side)
+                        .is_some_and(|line| lines.contains(&line))
+                })
+            });
+        }
+        let hunks = find_hunk_starts(&rows);
+        let mut max_old_width = 0usize;
+        let mut max_new_width = 0usize;
+        for row in &rows {
+            if let Some((_, text)) = &row.old_line {
+                let width = if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.chars().count()
+                };
+                max_old_width = max_old_width.max(width);
+            }
+            if let Some((_, text)) = &row.new_line {
+                let width = if text.is_ascii() {
+                    text.len()
+                } else {
+                    text.chars().count()
+                };
+                max_new_width = max_new_width.max(width);
+            }
+        }
+        Self {
+            file_index,
+            rows,
+            hunks,
+            stats,
+            max_old_width,
+            max_new_width,
+            pinned_ranges,
+            unified: OnceLock::new(),
+        }
     }
 }

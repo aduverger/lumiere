@@ -2,14 +2,12 @@ pub mod algo;
 pub mod context;
 pub mod github;
 pub mod highlight;
-mod unified;
+mod rows;
 pub mod watcher;
 
 use std::collections::HashSet;
-use std::ops::RangeInclusive;
 use std::path::Path;
 use std::sync::mpsc::Sender;
-use std::sync::OnceLock;
 use std::thread;
 
 use crate::vcs::{ChangedFile, CommitReference, StackedEntry, TreeRef, VcsBackend};
@@ -18,12 +16,13 @@ pub use crate::vcs::FileStatus;
 pub use algo::{
     compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, count_added_removed,
     find_hunk_starts, hide_unchanged_rows, hunk_comment_lines, hunk_lines_on, match_viewed_hunks,
-    HunkFingerprint, HUNK_CONTEXT_ROWS,
+    project_unified_rows, HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
 pub use github::PrInfo;
-pub use unified::{
-    project_unified_rows, ActiveDiffLayout, DiffLayout, DiffRowRef, DiffRows, UnifiedDiff,
+pub use rows::{
+    ActiveDiffLayout, ChangeType, ComputedDiff, DiffFullscreen, DiffLayout, DiffLine, DiffRowRef,
+    DiffRows, DiffSide, InlineSegment, LineStats, UnifiedRow,
 };
 
 /// Pure VCS diff selection query (independent of UI, theme, or agent settings).
@@ -171,169 +170,6 @@ impl Default for DiffSettings {
             tab_width: DEFAULT_TAB_WIDTH,
             hunk_context: HUNK_CONTEXT_ROWS,
             hunks_only: true,
-        }
-    }
-}
-
-#[derive(Clone, Debug)]
-pub struct InlineSegment {
-    pub text: String,
-    pub emphasized: bool,
-}
-
-/// Which side of a side-by-side diff (`old` = left/base, `new` = right/target).
-/// Serialized as `"old"` / `"new"` in stored review JSON files.
-#[derive(
-    Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, serde::Serialize, serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum DiffSide {
-    Old,
-    New,
-}
-
-impl DiffSide {
-    #[must_use]
-    pub const fn other(self) -> Self {
-        match self {
-            Self::Old => Self::New,
-            Self::New => Self::Old,
-        }
-    }
-}
-
-#[derive(Debug)]
-pub struct DiffLine {
-    pub old_line: Option<(usize, String)>,
-    pub new_line: Option<(usize, String)>,
-    pub change_type: ChangeType,
-    pub old_segments: Option<Vec<InlineSegment>>,
-    pub new_segments: Option<Vec<InlineSegment>>,
-    /// Above zero on a separator row standing for folded unchanged lines.
-    pub hidden_lines: usize,
-}
-
-impl DiffLine {
-    pub fn separator(hidden_lines: usize) -> Self {
-        Self {
-            old_line: None,
-            new_line: None,
-            change_type: ChangeType::Equal,
-            old_segments: None,
-            new_segments: None,
-            hidden_lines,
-        }
-    }
-
-    pub fn line_number(&self, side: DiffSide) -> Option<usize> {
-        match side {
-            DiffSide::Old => self.old_line.as_ref().map(|(n, _)| *n),
-            DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
-        }
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ChangeType {
-    Equal,
-    Delete,
-    Insert,
-    Modified,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct LineStats {
-    pub added: usize,
-    pub removed: usize,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
-pub enum DiffFullscreen {
-    #[default]
-    None,
-    OldOnly,
-    NewOnly,
-}
-
-/// Cached computed representation of one `FileDiff` for fast rendering, hunk navigation,
-/// and horizontal scrolling without rescanning large files every frame.
-pub struct ComputedDiff {
-    pub file_index: usize,
-    pub rows: Vec<DiffLine>,
-    pub hunks: Vec<usize>,
-    pub stats: LineStats,
-    pub max_old_width: usize,
-    pub max_new_width: usize,
-    pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
-    unified: OnceLock<UnifiedDiff>,
-}
-
-impl ComputedDiff {
-    pub fn unified(&self) -> &UnifiedDiff {
-        self.unified.get_or_init(|| {
-            let (entries, hunks) = project_unified_rows(&self.rows);
-            UnifiedDiff { entries, hunks }
-        })
-    }
-
-    pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
-        if unified {
-            DiffRows::Unified {
-                split: self.rows.as_slice(),
-                entries: self.unified().entries.as_slice(),
-            }
-        } else {
-            DiffRows::Split(self.rows.as_slice())
-        }
-    }
-
-    pub fn build(
-        file_index: usize,
-        diff: &FileDiff,
-        settings: &DiffSettings,
-        pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
-    ) -> Self {
-        let mut rows =
-            compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
-        let stats = compute_line_stats(&rows);
-        if settings.hunks_only {
-            rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
-                pinned_ranges.iter().any(|(side, lines)| {
-                    row.line_number(*side)
-                        .is_some_and(|line| lines.contains(&line))
-                })
-            });
-        }
-        let hunks = find_hunk_starts(&rows);
-        let mut max_old_width = 0usize;
-        let mut max_new_width = 0usize;
-        for row in &rows {
-            if let Some((_, text)) = &row.old_line {
-                let width = if text.is_ascii() {
-                    text.len()
-                } else {
-                    text.chars().count()
-                };
-                max_old_width = max_old_width.max(width);
-            }
-            if let Some((_, text)) = &row.new_line {
-                let width = if text.is_ascii() {
-                    text.len()
-                } else {
-                    text.chars().count()
-                };
-                max_new_width = max_new_width.max(width);
-            }
-        }
-        Self {
-            file_index,
-            rows,
-            hunks,
-            stats,
-            max_old_width,
-            max_new_width,
-            pinned_ranges,
-            unified: OnceLock::new(),
         }
     }
 }
