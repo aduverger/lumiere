@@ -1581,7 +1581,7 @@ mod tests {
 
         let t = Theme::lumiere_dark();
         let hl = FileHighlighter::new(
-            "[docs](https://lumiere.computer) <https://example.com> plain\n",
+            "[docs](https://lumiere.computer) <https://example.com> **bold**\n",
             "README.md",
         );
         let spans = t.syntax.render_line_spans(hl.line_tokens(1), None);
@@ -1600,7 +1600,8 @@ mod tests {
         assert_eq!(url.style.fg, Some(t.ui.text_muted));
         assert!(url.style.add_modifier.contains(Modifier::UNDERLINED));
 
-        // Plain whitespace immediately following an underlined autolink must not inherit UNDERLINED.
+        // Whitespace-only span immediately following an underlined autolink inherits fg
+        // without inheriting UNDERLINED.
         let autolink_idx = spans
             .iter()
             .position(|s| s.content.contains("https://example.com"))
@@ -1610,7 +1611,8 @@ mod tests {
             .add_modifier
             .contains(Modifier::UNDERLINED));
         let after_autolink = &spans[autolink_idx + 1];
-        assert!(after_autolink.content.starts_with(' '));
+        assert_eq!(after_autolink.content, " ");
+        assert_eq!(after_autolink.style.fg, Some(t.ui.text_muted));
         assert!(!after_autolink
             .style
             .add_modifier
