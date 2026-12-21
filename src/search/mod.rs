@@ -234,17 +234,17 @@ impl SearchState {
 
         for (i, line) in lines.iter().enumerate() {
             if unified {
-                if line.hidden_lines > 0 {
+                if line.hidden_lines() > 0 {
                     continue;
                 }
                 let side = line.unified_side();
                 self.push_line_matches(i, line.line(side), side, &query_lower);
             } else {
                 if !matches!(fullscreen, DiffFullscreen::NewOnly) {
-                    self.push_line_matches(i, line.old_line, DiffSide::Old, &query_lower);
+                    self.push_line_matches(i, line.old_line(), DiffSide::Old, &query_lower);
                 }
                 if !matches!(fullscreen, DiffFullscreen::OldOnly) {
-                    self.push_line_matches(i, line.new_line, DiffSide::New, &query_lower);
+                    self.push_line_matches(i, line.new_line(), DiffSide::New, &query_lower);
                 }
             }
         }

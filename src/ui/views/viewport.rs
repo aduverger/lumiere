@@ -662,15 +662,15 @@ impl<'a> DiffViewport<'a> {
         let Some(diff_line) = self.rows().get(row_idx) else {
             return 1;
         };
-        if diff_line.hidden_lines > 0 {
+        if diff_line.hidden_lines() > 0 {
             return 1;
         }
 
         let tab_width = self.state.session.diff_settings.tab_width;
         if self.geometry.unified {
             let text = diff_line
-                .new_line
-                .or(diff_line.old_line)
+                .new_line()
+                .or(diff_line.old_line())
                 .map_or("", |(_, s)| s.as_str());
             return wrapped_line_row_count(
                 text,
@@ -683,7 +683,7 @@ impl<'a> DiffViewport<'a> {
         let old_rows = self
             .geometry
             .old
-            .and(diff_line.old_line)
+            .and(diff_line.old_line())
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
                     text,
@@ -695,7 +695,7 @@ impl<'a> DiffViewport<'a> {
         let new_rows = self
             .geometry
             .new
-            .and(diff_line.new_line)
+            .and(diff_line.new_line())
             .map_or(1, |(_, text)| {
                 wrapped_line_row_count(
                     text,

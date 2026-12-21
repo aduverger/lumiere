@@ -10,11 +10,11 @@ use crate::ui::views::DiffViewport;
 use crate::ui::{inline_editor_for, App};
 
 fn is_selectable_row(row: DiffRowRef<'_>, side: DiffSide) -> bool {
-    row.hidden_lines == 0 && row.line_number(side).is_some()
+    row.hidden_lines() == 0 && row.line_number(side).is_some()
 }
 
 fn is_any_unified_row(row: DiffRowRef<'_>) -> bool {
-    row.hidden_lines == 0 && (row.old_line.is_some() || row.new_line.is_some())
+    row.hidden_lines() == 0 && (row.old_line().is_some() || row.new_line().is_some())
 }
 
 fn nearest_row_matching(
