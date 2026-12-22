@@ -917,12 +917,13 @@ mod tests {
         assert!(over_limit_rows[0].new_segments.is_none());
 
         let block_old = format!("{over_limit_old}\nlet count = 1;\n");
-        let block_new = format!("{over_limit_new}\nlet count = 2;\n");
+        let block_new = format!("let inserted = 1;\n{over_limit_new}\nlet count = 2;\n");
         let block_rows = compute_side_by_side(&block_old, &block_new, 4);
-        assert_eq!(block_rows.len(), 2);
+        assert_eq!(block_rows.len(), 3);
         assert_eq!(block_rows[0].change_type, ChangeType::Modified);
         assert!(block_rows[0].old_segments.is_none());
-        assert_eq!(block_rows[1].change_type, ChangeType::Modified);
-        assert!(block_rows[1].old_segments.is_some());
+        assert_eq!(block_rows[1].change_type, ChangeType::Insert);
+        assert_eq!(block_rows[2].change_type, ChangeType::Modified);
+        assert!(block_rows[2].old_segments.is_some());
     }
 }
