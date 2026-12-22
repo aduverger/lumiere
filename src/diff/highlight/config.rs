@@ -585,6 +585,14 @@ mod tests {
                     "unknown context node kind in {}",
                     language.name
                 );
+                for extension in language.extensions {
+                    assert!(
+                        context_for_file(&format!("sample.{extension}")).is_some(),
+                        "no context for .{} ({})",
+                        extension,
+                        language.name
+                    );
+                }
             }
         }
     }

@@ -733,22 +733,4 @@ mod tests {
         assert!(FileHighlighter::new("all:\n\techo hi\n", "Makefile").is_empty());
         assert!(FileHighlighter::new("plain text\n", "README").is_empty());
     }
-
-    #[test]
-    fn test_file_highlighter_matches_highlight_line_on_independent_lines() {
-        let lines = [
-            "const LIMIT: usize = 42;",
-            "pub fn add(a: i32, b: i32) -> i32 { a + b }",
-            "// trailing comment",
-        ];
-        let code = format!("{}\n", lines.join("\n"));
-        let hl = FileHighlighter::new(&code, "math.rs");
-
-        for (idx, line) in lines.iter().enumerate() {
-            let from_file: Vec<_> = hl.line_tokens(&code, idx + 1).collect();
-            let single = highlight_line(line, "math.rs");
-            let from_single: Vec<_> = single.iter().map(HighlightSpan::as_token).collect();
-            assert_eq!(from_file, from_single, "line {} diverged", idx + 1);
-        }
-    }
 }

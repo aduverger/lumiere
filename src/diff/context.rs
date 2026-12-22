@@ -322,14 +322,4 @@ mod tests {
         let lines: Vec<usize> = ctx.iter().map(|line| line.line_number).collect();
         assert_eq!(lines, vec![2, 3]);
     }
-
-    #[test]
-    fn test_context_resolves_module_js_ts_extensions() {
-        for filename in ["src/a.mts", "src/a.cts", "src/a.mjs", "src/a.cjs"] {
-            assert!(
-                get_language_context(filename).is_some(),
-                "expected context language for {filename}"
-            );
-        }
-    }
 }
