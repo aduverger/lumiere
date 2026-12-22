@@ -104,7 +104,8 @@ impl GitBackend {
         opts.include_untracked(true)
             .recurse_untracked_dirs(true)
             .exclude_submodules(true)
-            .include_ignored(false);
+            .include_ignored(false)
+            .update_index(false);
 
         let statuses = self
             .repo
@@ -154,7 +155,8 @@ impl GitBackend {
         let mut opts = GitDiffOptions::new();
         opts.ignore_submodules(true)
             .include_untracked(true)
-            .recurse_untracked_dirs(true);
+            .recurse_untracked_dirs(true)
+            .update_index(false);
         let diff = self
             .repo
             .diff_tree_to_workdir_with_index(from_tree, Some(&mut opts))
@@ -315,7 +317,7 @@ fn compute_git_diff_stats(
         }
         opts.disable_pathspec_match(true);
         for path in filter {
-            opts.pathspec(path);
+            opts.pathspec(path).ok()?;
         }
     }
 
@@ -347,7 +349,9 @@ fn compute_workdir_diff_stats(
     opts: &mut GitDiffOptions,
 ) -> Option<(usize, usize)> {
     let workdir = repo.workdir()?;
-    opts.include_untracked(true).recurse_untracked_dirs(true);
+    opts.include_untracked(true)
+        .recurse_untracked_dirs(true)
+        .update_index(false);
     let diff = repo
         .diff_tree_to_workdir_with_index(old_tree, Some(opts))
         .ok()?;
@@ -599,7 +603,7 @@ impl VcsBackend for GitBackend {
             if kind == BranchType::Remote && branch.get().kind() == Some(ReferenceType::Symbolic) {
                 continue;
             }
-            let Ok(Some(name)) = branch.name() else {
+            let Ok(name) = branch.name() else {
                 continue;
             };
             if kind == BranchType::Remote && name.ends_with("/HEAD") {
@@ -1186,7 +1190,7 @@ mod tests {
         let dir = TempDir::new().expect("temp dir");
         let p = dir.path();
         let mut init_opts = git2::RepositoryInitOptions::new();
-        init_opts.initial_head("main");
+        init_opts.initial_head("main").expect("set initial head");
         let repo = Repository::init_opts(p, &init_opts).expect("init repo");
         git(p, &["config", "user.email", "test@example.com"]);
         git(p, &["config", "user.name", "Test User"]);
@@ -1337,5 +1341,47 @@ mod tests {
             path: "nested/file.txt".to_string(),
             status: FileStatus::Deleted,
         }));
+    }
+
+    #[test]
+    fn test_working_tree_queries_do_not_rewrite_index() {
+        use std::time::{Duration, SystemTime};
+
+        let dir = init_repo();
+        let p = dir.path();
+        let index_path = p.join(".git/index");
+        let index_before = fs::read(&index_path).unwrap();
+
+        let stale_time = SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000);
+        fs::File::options()
+            .write(true)
+            .open(p.join("README.md"))
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+
+        let backend = GitBackend::new(p).expect("open repo");
+        assert!(backend
+            .changed_files(&head_ref(), &TreeRef::WorkingTree)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            backend
+                .changed_files(&TreeRef::Empty, &TreeRef::WorkingTree)
+                .unwrap(),
+            vec![ChangedFile {
+                path: "README.md".to_string(),
+                status: FileStatus::Added,
+            }]
+        );
+        assert_eq!(
+            compute_git_diff_stats(p, &head_ref(), &TreeRef::WorkingTree, None),
+            Some((0, 0))
+        );
+        assert_eq!(
+            fs::read(&index_path).unwrap(),
+            index_before,
+            "read-only working-tree queries should not refresh or rewrite .git/index"
+        );
     }
 }
