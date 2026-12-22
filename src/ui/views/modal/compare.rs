@@ -10,8 +10,8 @@ use crate::search::fuzzy_filter_multi;
 use crate::ui::text::{erase_word_backward, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
-    render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
-    QueryInputStyle, TabBadge, TabBarHit,
+    render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block,
+    tab_step_for_key, ModalResult, QueryInputStyle, TabBadge, TabBarHit,
 };
 use crate::vcs::{BranchRef, CommitReference, StackedEntry};
 
@@ -240,7 +240,7 @@ impl CompareModalState {
         if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && ctrl) {
             return Some(ModalResult::Dismissed);
         }
-        if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+        if tab_step_for_key(key).is_some() {
             self.active_tab = self.active_tab.toggle();
             self.error = None;
             return None;
@@ -324,7 +324,7 @@ impl CompareModalState {
     ) -> Option<ModalResult> {
         match key.code {
             KeyCode::Char('q') if !ctrl && !alt => return Some(ModalResult::Dismissed),
-            KeyCode::Left | KeyCode::Right | KeyCode::Char('h' | 'l') if !ctrl && !alt => {
+            KeyCode::Char('h' | 'l') if !ctrl && !alt => {
                 self.active_tab = self.active_tab.toggle();
                 self.error = None;
                 return None;

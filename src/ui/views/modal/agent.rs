@@ -12,8 +12,8 @@ use crate::search::fuzzy_filter_multi;
 use crate::ui::text::{erase_word_backward, str_width, truncate_with_ellipsis};
 use crate::ui::theme::{self, Theme};
 use crate::ui::views::modal::{
-    render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block, ModalResult,
-    QueryInputStyle, TabBadge, TabBarHit,
+    render_query_input, render_tab_header, render_vertical_scrollbar, rounded_block,
+    tab_step_for_key, ModalResult, QueryInputStyle, TabBadge, TabBarHit, TabStep,
 };
 
 const MODAL_MAX_WIDTH: u16 = 88;
@@ -315,12 +315,11 @@ impl AgentPickerState {
         if key.code == KeyCode::Esc || (key.code == KeyCode::Char('c') && ctrl) {
             return Some(ModalResult::Dismissed);
         }
-        if key.code == KeyCode::Tab {
-            self.active_tab = self.active_tab.next();
-            return None;
-        }
-        if key.code == KeyCode::BackTab {
-            self.active_tab = self.active_tab.prev();
+        if let Some(step) = tab_step_for_key(key) {
+            self.active_tab = match step {
+                TabStep::Next => self.active_tab.next(),
+                TabStep::Prev => self.active_tab.prev(),
+            };
             return None;
         }
 
@@ -662,8 +661,8 @@ fn handle_list_tab_nav(
     }
     match key.code {
         KeyCode::Char('q') => return Some(ModalResult::Dismissed),
-        KeyCode::Left | KeyCode::Char('h') => *active_tab = active_tab.prev(),
-        KeyCode::Right | KeyCode::Char('l') => *active_tab = active_tab.next(),
+        KeyCode::Char('h') => *active_tab = active_tab.prev(),
+        KeyCode::Char('l') => *active_tab = active_tab.next(),
         KeyCode::Char('1') => *active_tab = AgentPickerTab::Live,
         KeyCode::Char('2') => *active_tab = AgentPickerTab::Sessions,
         KeyCode::Char('3') => *active_tab = AgentPickerTab::New,

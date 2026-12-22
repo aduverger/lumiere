@@ -1449,3 +1449,91 @@ fn test_modal_handle_paste_routes_only_to_active_query_inputs() {
     let mut info = Modal::info("Notice", "body");
     assert!(!info.handle_paste("ignored"));
 }
+
+#[test]
+fn test_left_right_arrows_switch_tabs_from_filter_inputs_in_agent_and_compare_modals() {
+    use std::path::PathBuf;
+
+    use crate::review::agent::{
+        AgentState, AgentStatus, AgentTarget, AgentTargetKind, ForkStatus, SessionTargetInfo,
+    };
+    use crate::ui::views::modal::agent::AgentPickerTab;
+    use crate::ui::views::modal::compare::CompareTab;
+
+    let session = AgentTarget {
+        id: "pi:s1".to_string(),
+        location: "Refactor query planner".to_string(),
+        cwd: PathBuf::from("/work"),
+        status: AgentStatus::new("pi", AgentState::Idle),
+        kind: AgentTargetKind::Session(SessionTargetInfo {
+            summary: "Refactor query planner".to_string(),
+            updated_at: Some(1_700_000_000),
+            is_new: false,
+            fork_status: ForkStatus::None,
+            parent_id: None,
+        }),
+    };
+    let mut agents = Modal::agent_picker(&[session, new_harness_target("pi")], None);
+    let agent_tab = |m: &Modal| match &m.content {
+        ModalContent::AgentPicker(state) => state.active_tab,
+        _ => unreachable!(),
+    };
+    assert_eq!(agent_tab(&agents), AgentPickerTab::Sessions);
+
+    type_modal_query(&mut agents, "pi");
+    agents.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::CONTROL), 24, &[]);
+    agents.handle_input(KeyEvent::new(KeyCode::Right, KeyModifiers::ALT), 24, &[]);
+    assert_eq!(agent_tab(&agents), AgentPickerTab::Sessions);
+
+    agents.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), 24, &[]);
+    assert_eq!(agent_tab(&agents), AgentPickerTab::Live);
+    agents.handle_input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 24, &[]);
+    assert_eq!(agent_tab(&agents), AgentPickerTab::Sessions);
+    agents.handle_input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 24, &[]);
+    assert_eq!(agent_tab(&agents), AgentPickerTab::New);
+    agents.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), 24, &[]);
+    assert_eq!(agent_tab(&agents), AgentPickerTab::Sessions);
+    assert_eq!(select_modal_agent_id(&mut agents).as_deref(), Some("pi:s1"));
+
+    let mut compare = Modal::compare(CompareModalInput {
+        current_reference: None,
+        stacked_mode: false,
+        current_commit_index: 0,
+        working_copy_spec_label: "HEAD",
+        branches: vec![BranchRef {
+            name: "main".to_string(),
+            is_current: false,
+            is_remote: false,
+        }],
+        default_base: Some("main".to_string()),
+        commits: Vec::new(),
+    });
+    let compare_tab = |m: &Modal| match &m.content {
+        ModalContent::Compare(state) => state.active_tab,
+        _ => unreachable!(),
+    };
+    assert_eq!(compare_tab(&compare), CompareTab::Branches);
+
+    type_modal_query(&mut compare, "main");
+    compare.set_compare_error("bad ref".to_string());
+    compare.handle_input(
+        KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL),
+        20,
+        &[],
+    );
+    compare.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::ALT), 20, &[]);
+    assert_eq!(compare_tab(&compare), CompareTab::Branches);
+
+    compare.handle_input(KeyEvent::new(KeyCode::Right, KeyModifiers::NONE), 20, &[]);
+    assert_eq!(compare_tab(&compare), CompareTab::Commits);
+    assert!(!drawn_with_editor(&mut compare, &[], None, 90, 18).contains("bad ref"));
+
+    compare.handle_input(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE), 20, &[]);
+    assert_eq!(compare_tab(&compare), CompareTab::Branches);
+    assert!(matches!(
+        compare.handle_input(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), 20, &[]),
+        Some(ModalResult::CompareSelect {
+            reference: Some(CommitReference::MergeBaseToWorkingTree { ref from })
+        }) if from.as_deref() == Some("main")
+    ));
+}
