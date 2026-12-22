@@ -739,9 +739,7 @@ impl<'a> DiffViewport<'a> {
                 &diff.new_content,
                 self.state
                     .session
-                    .cached_trees
-                    .new_file_trees
-                    .get(&diff.filename),
+                    .syntax_tree(self.state.current_file, DiffSide::New),
             );
         }
 
@@ -751,9 +749,7 @@ impl<'a> DiffViewport<'a> {
                 &diff.old_content,
                 self.state
                     .session
-                    .cached_trees
-                    .old_file_trees
-                    .get(&diff.filename),
+                    .syntax_tree(self.state.current_file, DiffSide::Old),
             )
         } else {
             0
@@ -764,9 +760,7 @@ impl<'a> DiffViewport<'a> {
                 &diff.new_content,
                 self.state
                     .session
-                    .cached_trees
-                    .new_file_trees
-                    .get(&diff.filename),
+                    .syntax_tree(self.state.current_file, DiffSide::New),
             )
         } else {
             0

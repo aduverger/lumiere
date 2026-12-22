@@ -460,45 +460,21 @@ fn test_large_files_skip_whole_file_parsing_and_drop_stale_trees() {
 
     assert!(!state.session.file_is_too_large_to_parse(state.current_file));
     assert!(!state.get_highlighters().1.is_empty());
-    assert!(state
-        .session
-        .cached_trees
-        .new_file_trees
-        .contains_key("a_small.py"));
+    assert!(state.session.syntax_tree(0, DiffSide::New).is_some());
 
     state.select_file(1);
     assert!(state.session.file_is_too_large_to_parse(state.current_file));
     let (old_hl, new_hl) = state.get_highlighters();
     assert!(old_hl.is_empty() && new_hl.is_empty());
-    assert!(!state
-        .session
-        .cached_trees
-        .old_file_trees
-        .contains_key("b_large.py"));
-    assert!(!state
-        .session
-        .cached_trees
-        .new_file_trees
-        .contains_key("b_large.py"));
+    assert!(state.session.syntax_tree(1, DiffSide::Old).is_none());
+    assert!(state.session.syntax_tree(1, DiffSide::New).is_none());
 
     let mut growing = AppState::new(vec![python_file_diff("a.py", &small_python_source())], None);
-    assert!(growing
-        .session
-        .cached_trees
-        .new_file_trees
-        .contains_key("a.py"));
+    assert!(growing.session.syntax_tree(0, DiffSide::New).is_some());
     growing.reload(vec![python_file_diff("a.py", &large_python_source())], None);
     growing.ensure_cache();
-    assert!(!growing
-        .session
-        .cached_trees
-        .old_file_trees
-        .contains_key("a.py"));
-    assert!(!growing
-        .session
-        .cached_trees
-        .new_file_trees
-        .contains_key("a.py"));
+    assert!(growing.session.syntax_tree(0, DiffSide::Old).is_none());
+    assert!(growing.session.syntax_tree(0, DiffSide::New).is_none());
 }
 
 #[test]
@@ -831,4 +807,51 @@ fn test_nav_stops_links_single_hunk_thread_and_exposes_standalone_outdated_multi
         stop_focuses(&mut state),
         vec![DiffFocus::Thread(added_t1), DiffFocus::Thread(added_t2)]
     );
+}
+
+#[test]
+fn test_switching_files_reuses_cache_and_hunks_only_rebuilds_diff_only() {
+    let f0_old = "fn a() {\n    let x = 1;\n}\n".to_string() + &"// pad\n".repeat(20);
+    let f0_new = "fn a() {\n    let x = 2;\n}\n".to_string() + &"// pad\n".repeat(20);
+    let f1_old = "fn b() {\n    let y = 1;\n}\n".to_string() + &"// pad\n".repeat(20);
+    let f1_new = "fn b() {\n    let y = 2;\n}\n".to_string() + &"// pad\n".repeat(20);
+    let mut state = AppState::new(
+        vec![
+            FileDiff::from_contents("a.rs".into(), f0_old, f0_new),
+            FileDiff::from_contents("b.rs".into(), f1_old, f1_new),
+        ],
+        None,
+    );
+
+    assert!(!state.get_highlighters().1.is_empty());
+    assert_eq!(state.session.file_cache_presence(0), (true, true, true));
+    let folded_rows_f0 = state.active_rows().len();
+
+    // Switching to file 1 keeps file 0 cached; switching back reuses file 0.
+    state.select_file(1);
+    assert!(!state.get_highlighters().1.is_empty());
+    assert_eq!(state.session.file_cache_presence(0), (true, true, true));
+    assert_eq!(state.session.file_cache_presence(1), (true, true, true));
+
+    // Toggle `hunks_only` on file 1: file 0's cached diff now has stale settings,
+    // so switching back rebuilds its diff rows while keeping highlighters and trees.
+    state.set_hunks_only(false, 20);
+    assert!(!state.session.cached_diff_for(0));
+    state.select_file(0);
+    assert!(state.session.cached_diff_for(0));
+    assert!(state.active_rows().len() > folded_rows_f0);
+    assert_eq!(state.session.file_cache_presence(0), (true, true, true));
+    assert!(state.session.highlighters_ref().is_some());
+    assert!(state.session.syntax_tree(0, DiffSide::New).is_some());
+
+    // Reload clears cached entries for all files.
+    state.reload(
+        vec![FileDiff::from_contents(
+            "a.rs".into(),
+            "fn a() {}\n".into(),
+            "fn a2() {}\n".into(),
+        )],
+        None,
+    );
+    assert_eq!(state.session.file_cache_presence(1), (false, false, false));
 }

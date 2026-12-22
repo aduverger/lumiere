@@ -454,12 +454,13 @@ impl AppState {
         if self.session.file_diffs.is_empty() {
             return;
         }
+        self.session.activate_file_cache(self.current_file);
         if !self.session.cached_diff_for(self.current_file) {
             self.session.build_rows(self.current_file);
-            self.session.parse_syntax_trees(self.current_file);
         } else if self.session.pinned_ranges_changed(self.current_file) {
             self.rebuild_rows_keeping_in_place(self.scroll as usize);
         }
+        self.session.ensure_syntax_trees(self.current_file);
     }
 
     fn rebuild_rows_keeping_in_place(&mut self, anchor_row: usize) {
@@ -564,7 +565,7 @@ impl AppState {
         self.current_file = file_index;
         self.diff_fullscreen = DiffFullscreen::None;
         self.clear_selection();
-        self.session.invalidate_cache();
+        self.session.activate_file_cache(file_index);
 
         self.ensure_cache();
         let first_hunk = self.active_hunks().first().copied();

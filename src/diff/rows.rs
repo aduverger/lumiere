@@ -1,3 +1,4 @@
+use std::mem::size_of;
 use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
@@ -293,17 +294,29 @@ pub struct UnifiedDiff {
 /// Cached computed representation of one `FileDiff` for fast rendering, hunk navigation,
 /// and horizontal scrolling without rescanning large files every frame.
 pub struct ComputedDiff {
-    pub file_index: usize,
+    pub settings: DiffSettings,
     pub rows: Vec<DiffLine>,
     pub hunks: Vec<usize>,
     pub stats: LineStats,
     pub max_old_width: usize,
     pub max_new_width: usize,
     pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    estimated_bytes: usize,
     unified: OnceLock<UnifiedDiff>,
 }
 
+fn inline_segments_bytes(segments: Option<&Vec<InlineSegment>>) -> usize {
+    segments.map_or(0, |segs| {
+        segs.capacity() * size_of::<InlineSegment>()
+            + segs.iter().map(|s| s.text.capacity()).sum::<usize>()
+    })
+}
+
 impl ComputedDiff {
+    pub const fn estimated_bytes(&self) -> usize {
+        self.estimated_bytes
+    }
+
     pub fn unified(&self) -> &UnifiedDiff {
         self.unified.get_or_init(|| {
             let (entries, hunks) = project_unified_rows(&self.rows);
@@ -323,7 +336,6 @@ impl ComputedDiff {
     }
 
     pub fn build(
-        file_index: usize,
         diff: &FileDiff,
         settings: &DiffSettings,
         pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
@@ -342,8 +354,11 @@ impl ComputedDiff {
         let hunks = find_hunk_starts(&rows);
         let mut max_old_width = 0usize;
         let mut max_new_width = 0usize;
+        let mut estimated_bytes =
+            rows.capacity() * size_of::<DiffLine>() + hunks.capacity() * size_of::<usize>();
         for row in &rows {
             if let Some((_, text)) = &row.old_line {
+                estimated_bytes += text.capacity();
                 let width = if text.is_ascii() {
                     text.len()
                 } else {
@@ -352,6 +367,7 @@ impl ComputedDiff {
                 max_old_width = max_old_width.max(width);
             }
             if let Some((_, text)) = &row.new_line {
+                estimated_bytes += text.capacity();
                 let width = if text.is_ascii() {
                     text.len()
                 } else {
@@ -359,15 +375,18 @@ impl ComputedDiff {
                 };
                 max_new_width = max_new_width.max(width);
             }
+            estimated_bytes += inline_segments_bytes(row.old_segments.as_ref());
+            estimated_bytes += inline_segments_bytes(row.new_segments.as_ref());
         }
         Self {
-            file_index,
+            settings: settings.clone(),
             rows,
             hunks,
             stats,
             max_old_width,
             max_new_width,
             pinned_ranges,
+            estimated_bytes,
             unified: OnceLock::new(),
         }
     }

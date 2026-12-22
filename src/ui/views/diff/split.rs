@@ -558,11 +558,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
         compute_context_lines(
             &diff.old_content,
             &diff.filename,
-            state
-                .session
-                .cached_trees
-                .old_file_trees
-                .get(&diff.filename),
+            state.session.syntax_tree(state.current_file, DiffSide::Old),
             top_line_position(DiffRows::Split(side_by_side), scroll_usize, DiffSide::Old),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,
@@ -574,11 +570,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
         compute_context_lines(
             &diff.new_content,
             &diff.filename,
-            state
-                .session
-                .cached_trees
-                .new_file_trees
-                .get(&diff.filename),
+            state.session.syntax_tree(state.current_file, DiffSide::New),
             top_line_position(DiffRows::Split(side_by_side), scroll_usize, DiffSide::New),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,

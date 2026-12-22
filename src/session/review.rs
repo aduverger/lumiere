@@ -69,9 +69,9 @@ impl RepoSession {
 
     fn hunk_fingerprints_for_file(&self, file_index: usize) -> Vec<HunkFingerprint> {
         if let Some(cached) = self
-            .cached_diff
-            .as_ref()
-            .filter(|c| c.file_index == file_index)
+            .file_cache
+            .diff(file_index)
+            .filter(|c| c.settings.tab_width == self.diff_settings.tab_width)
         {
             return compute_hunk_fingerprints(&cached.rows, &cached.hunks);
         }

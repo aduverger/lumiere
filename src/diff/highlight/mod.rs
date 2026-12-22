@@ -2,6 +2,7 @@ pub(crate) mod config;
 mod queries;
 
 use std::cell::RefCell;
+use std::mem::size_of;
 
 use tree_sitter_highlight::{HighlightEvent, Highlighter};
 
@@ -230,6 +231,11 @@ impl FileHighlighter {
             return &[];
         };
         self.spans.get(start as usize..end as usize).unwrap_or(&[])
+    }
+
+    pub fn estimated_bytes(&self) -> usize {
+        self.spans.capacity() * size_of::<ByteSpan>()
+            + self.line_offsets.capacity() * size_of::<u32>()
     }
 
     #[cfg(test)]

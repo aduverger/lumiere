@@ -78,11 +78,7 @@ fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
         let context = compute_context_lines(
             &diff.new_content,
             &diff.filename,
-            state
-                .session
-                .cached_trees
-                .new_file_trees
-                .get(&diff.filename),
+            state.session.syntax_tree(state.current_file, DiffSide::New),
             top_line_position(unified_rows, scroll_usize, DiffSide::New),
             &state.ui_settings.context,
             state.session.diff_settings.tab_width,
