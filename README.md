@@ -108,7 +108,7 @@ How Lumiere compares to other interactive terminal code-review tools on features
 
 ### Performance
 
-Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`benches/tui/bench.py`](benches/tui/bench.py) (`lumiere 0.3.1`, `codiff 1.23.1` TUI, `revdiff 1.15.0`, `plannotator-tui 0.23.0`, `hunk 0.25.0`):
+Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`benches/tui/bench.py`](benches/tui/bench.py) (`lumiere 0.4.8`, `codiff 1.23.1` TUI, `revdiff 1.15.0`, `plannotator-tui 0.23.0`, `hunk 0.25.0`):
 
 <p align="center">
   <picture>
@@ -118,7 +118,7 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU) using [`benches/tui/bench.py`](ben
   </picture>
 </p>
 
-<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>135.5 ms</strong> (193.9× faster than revdiff, skipped by hunk), and toggles full-file view in <strong>93.3 ms</strong> (patch-hunks only in codiff and plannotator-tui). See the full 21-metric breakdown (including <code>diffnav</code> and <code>lumen</code>) and reproduction steps in <a href="benches/tui/README.md#measured-results">benches/tui/README.md</a>.</sub>
+<sub>Lumiere also hits <strong>0.0% idle watch CPU</strong>, opens the 360k-line file in <strong>131.2 ms</strong> (200.3× faster than revdiff, skipped by hunk), and toggles full-file view in <strong>89.3 ms</strong> (patch-hunks only in codiff and plannotator-tui). See the full 21-metric breakdown (including <code>diffnav</code> and <code>lumen</code>) and reproduction steps in <a href="benches/tui/README.md#measured-results">benches/tui/README.md</a>.</sub>
 
 ---
 
