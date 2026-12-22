@@ -201,6 +201,24 @@ pub(super) struct TabBadge<'a> {
     pub accent: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum TabStep {
+    Next,
+    Prev,
+}
+
+pub(super) fn tab_step_for_key(key: KeyEvent) -> Option<TabStep> {
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    match key.code {
+        KeyCode::Tab => Some(TabStep::Next),
+        KeyCode::BackTab => Some(TabStep::Prev),
+        KeyCode::Right if !ctrl && !alt => Some(TabStep::Next),
+        KeyCode::Left if !ctrl && !alt => Some(TabStep::Prev),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TabBarHit {
     y: u16,
