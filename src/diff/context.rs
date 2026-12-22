@@ -1,9 +1,7 @@
-use std::path::Path;
-
 use tree_sitter::{Point, Tree, TreeCursor};
 
 use super::expand_tabs;
-use super::highlight::config::context_for_extension;
+use super::highlight::config::context_for_file;
 pub use super::highlight::config::LanguageContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +26,7 @@ pub struct ContextLine {
 }
 
 pub fn get_language_context(filename: &str) -> Option<&'static LanguageContext> {
-    let ext = Path::new(filename).extension().and_then(|e| e.to_str())?;
-    context_for_extension(ext)
+    context_for_file(filename)
 }
 
 /// Returns the full source line containing `byte_offset` in O(line length).

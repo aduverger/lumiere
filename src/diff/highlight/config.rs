@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::OnceLock;
 use tree_sitter_highlight::HighlightConfiguration;
 
@@ -230,6 +231,7 @@ impl LanguageContext {
 
 struct LanguageSpec {
     extensions: &'static [&'static str],
+    filenames: &'static [&'static str],
     name: &'static str,
     grammar: fn() -> tree_sitter::Language,
     highlights: &'static str,
@@ -247,27 +249,27 @@ impl LanguageSpec {
         highlights: &'static str,
         context_kinds: &'static [&'static str],
     ) -> Self {
-        Self::with_injections(extensions, name, grammar, highlights, "", context_kinds)
-    }
-
-    const fn with_injections(
-        extensions: &'static [&'static str],
-        name: &'static str,
-        grammar: fn() -> tree_sitter::Language,
-        highlights: &'static str,
-        injections: &'static str,
-        context_kinds: &'static [&'static str],
-    ) -> Self {
         Self {
             extensions,
+            filenames: &[],
             name,
             grammar,
             highlights,
-            injections,
+            injections: "",
             context_kinds,
             config: OnceLock::new(),
             context: OnceLock::new(),
         }
+    }
+
+    const fn with_filenames(mut self, filenames: &'static [&'static str]) -> Self {
+        self.filenames = filenames;
+        self
+    }
+
+    const fn with_injections(mut self, injections: &'static str) -> Self {
+        self.injections = injections;
+        self
     }
 
     fn config(&self) -> Option<&LanguageConfig> {
@@ -317,7 +319,7 @@ impl LanguageSpec {
 /// one file only compiles the grammar it needs.
 static LANGUAGES: [LanguageSpec; 20] = [
     LanguageSpec::new(
-        &["ts"],
+        &["ts", "mts", "cts"],
         "typescript",
         || tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
         TS_HIGHLIGHTS,
@@ -331,7 +333,7 @@ static LANGUAGES: [LanguageSpec; 20] = [
         TYPESCRIPT_CONTEXT_KINDS,
     ),
     LanguageSpec::new(
-        &["js", "jsx"],
+        &["js", "jsx", "mjs", "cjs"],
         "javascript",
         || tree_sitter_javascript::LANGUAGE.into(),
         JS_HIGHLIGHTS,
@@ -350,7 +352,14 @@ static LANGUAGES: [LanguageSpec; 20] = [
         || tree_sitter_json::LANGUAGE.into(),
         JSON_HIGHLIGHTS,
         &[],
-    ),
+    )
+    .with_filenames(&[
+        ".eslintrc",
+        ".prettierrc",
+        ".babelrc",
+        ".swcrc",
+        "flake.lock",
+    ]),
     LanguageSpec::new(
         &["py"],
         "python",
@@ -385,22 +394,36 @@ static LANGUAGES: [LanguageSpec; 20] = [
         || tree_sitter_toml_ng::LANGUAGE.into(),
         TOML_HIGHLIGHTS,
         &[],
-    ),
+    )
+    .with_filenames(&["Cargo.lock", "poetry.lock", "uv.lock", "Pipfile"]),
     LanguageSpec::new(
-        &["sh", "bash"],
+        &["sh", "bash", "zsh"],
         "bash",
         || tree_sitter_bash::LANGUAGE.into(),
         BASH_HIGHLIGHTS,
         &[],
-    ),
-    LanguageSpec::with_injections(
+    )
+    .with_filenames(&[
+        ".bashrc",
+        ".bash_profile",
+        ".bash_login",
+        ".bash_logout",
+        ".profile",
+        ".zshrc",
+        ".zshenv",
+        ".zprofile",
+        ".zlogin",
+        ".zlogout",
+        ".envrc",
+    ]),
+    LanguageSpec::new(
         &["md", "mdx"],
         "markdown",
         || tree_sitter_md::LANGUAGE.into(),
         MD_HIGHLIGHTS,
-        MD_INJECTIONS,
         &[],
-    ),
+    )
+    .with_injections(MD_INJECTIONS),
     LanguageSpec::new(
         &[],
         "markdown_inline",
@@ -421,7 +444,17 @@ static LANGUAGES: [LanguageSpec; 20] = [
         || tree_sitter_ruby::LANGUAGE.into(),
         RUBY_HIGHLIGHTS,
         &[],
-    ),
+    )
+    .with_filenames(&[
+        "Gemfile",
+        "Rakefile",
+        "Guardfile",
+        "Brewfile",
+        "Podfile",
+        "Fastfile",
+        "Vagrantfile",
+        "Dangerfile",
+    ]),
     LanguageSpec::new(
         &["ex", "exs"],
         "elixir",
@@ -459,18 +492,28 @@ static LANGUAGES: [LanguageSpec; 20] = [
     ),
 ];
 
-pub fn config_for_extension(extension: &str) -> Option<&'static LanguageConfig> {
+fn spec_for_file(filename: &str) -> Option<&'static LanguageSpec> {
+    let path = Path::new(filename);
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        if let Some(spec) = LANGUAGES
+            .iter()
+            .find(|language| language.filenames.contains(&name))
+        {
+            return Some(spec);
+        }
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
     LANGUAGES
         .iter()
-        .find(|language| language.extensions.contains(&extension))
-        .and_then(LanguageSpec::config)
+        .find(|language| language.extensions.contains(&ext))
 }
 
-pub fn context_for_extension(extension: &str) -> Option<&'static LanguageContext> {
-    LANGUAGES
-        .iter()
-        .find(|language| language.extensions.contains(&extension))
-        .and_then(LanguageSpec::context)
+pub fn config_for_file(filename: &str) -> Option<&'static LanguageConfig> {
+    spec_for_file(filename).and_then(LanguageSpec::config)
+}
+
+pub fn context_for_file(filename: &str) -> Option<&'static LanguageContext> {
+    spec_for_file(filename).and_then(LanguageSpec::context)
 }
 
 #[cfg(test)]
@@ -495,7 +538,7 @@ pub fn config_for_language(tag: &str) -> Option<&'static LanguageConfig> {
     let canonical = match token.as_str() {
         "c++" => "cpp",
         "c#" | "csharp" => "c_sharp",
-        "shell" | "zsh" => "bash",
+        "shell" => "bash",
         "python3" | "py3" => "python",
         "golang" => "go",
         other => other,
@@ -520,9 +563,17 @@ mod tests {
             );
             for extension in language.extensions {
                 assert!(
-                    config_for_extension(extension).is_some(),
+                    config_for_file(&format!("sample.{extension}")).is_some(),
                     "no highlighting for .{} ({})",
                     extension,
+                    language.name
+                );
+            }
+            for filename in language.filenames {
+                assert!(
+                    config_for_file(filename).is_some(),
+                    "no highlighting for {} ({})",
+                    filename,
                     language.name
                 );
             }
@@ -534,6 +585,14 @@ mod tests {
                     "unknown context node kind in {}",
                     language.name
                 );
+                for extension in language.extensions {
+                    assert!(
+                        context_for_file(&format!("sample.{extension}")).is_some(),
+                        "no context for .{} ({})",
+                        extension,
+                        language.name
+                    );
+                }
             }
         }
     }

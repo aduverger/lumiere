@@ -6,7 +6,7 @@ use ratatui::{
 };
 
 use crate::diff::context::compute_context_lines;
-use crate::diff::highlight::FileHighlighter;
+use crate::diff::highlight::HighlightedFile;
 use crate::diff::{ChangeType, DiffRowRef, DiffRows, DiffSide, InlineSegment};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, VisualColumnSpan, VisualRow};
@@ -60,6 +60,8 @@ struct UnifiedRowCtx<'a> {
     viewed_hunks: &'a HashSet<usize>,
     ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
+    old_highlighted: HighlightedFile<'a>,
+    new_highlighted: HighlightedFile<'a>,
     filename: &'a str,
 }
 
@@ -90,7 +92,7 @@ fn prepare_unified_header_rows<'s, 'c, 'a, 'e>(
                 &context,
                 &mut buffers.lines,
                 &diff.filename,
-                ctx.input.new_highlighter,
+                ctx.input.new_highlighter.for_source(&diff.new_content),
                 state.session.diff_settings.tab_width,
             );
             buffers.visual_rows.resize(
@@ -123,14 +125,14 @@ struct UnifiedRowStyle<'a> {
     sign: &'static str,
     word_bg: Color,
     segments: Option<&'a [InlineSegment]>,
-    highlighter: &'a FileHighlighter,
+    highlighted: HighlightedFile<'a>,
     line_ref: Option<&'a (usize, String)>,
 }
 
 fn resolve_unified_row_style<'a>(
     diff_line: DiffRowRef<'a>,
     hunk_viewed: bool,
-    input: &'a DiffRenderInput<'a>,
+    row_ctx: &UnifiedRowCtx<'a>,
     t: &theme::Theme,
 ) -> UnifiedRowStyle<'a> {
     let bg = t.ui.bg;
@@ -142,7 +144,7 @@ fn resolve_unified_row_style<'a>(
             sign: "- ",
             word_bg: t.diff.deleted_word_bg,
             segments: diff_line.old_segments(),
-            highlighter: input.old_highlighter,
+            highlighted: row_ctx.old_highlighted,
             line_ref: diff_line.old_line(),
         },
         ChangeType::Insert => UnifiedRowStyle {
@@ -152,19 +154,25 @@ fn resolve_unified_row_style<'a>(
             sign: "+ ",
             word_bg: t.diff.added_word_bg,
             segments: diff_line.new_segments(),
-            highlighter: input.new_highlighter,
+            highlighted: row_ctx.new_highlighted,
             line_ref: diff_line.new_line(),
         },
-        ChangeType::Equal | ChangeType::Modified => UnifiedRowStyle {
-            line_bg: bg,
-            raw_gutter_bg: bg,
-            gutter_fg: t.ui.line_number,
-            sign: "  ",
-            word_bg: bg,
-            segments: None,
-            highlighter: input.new_highlighter,
-            line_ref: diff_line.new_line().or(diff_line.old_line()),
-        },
+        ChangeType::Equal | ChangeType::Modified => {
+            let (highlighted, line_ref) = match diff_line.new_line() {
+                Some(line) => (row_ctx.new_highlighted, Some(line)),
+                None => (row_ctx.old_highlighted, diff_line.old_line()),
+            };
+            UnifiedRowStyle {
+                line_bg: bg,
+                raw_gutter_bg: bg,
+                gutter_fg: t.ui.line_number,
+                sign: "  ",
+                word_bg: bg,
+                segments: None,
+                highlighted,
+                line_ref,
+            }
+        }
     }
 }
 
@@ -254,7 +262,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
 
     let state = row_ctx.input.state;
     let flags = resolve_unified_row_flags(diff_line, line_idx, row_ctx);
-    let style = resolve_unified_row_style(diff_line, flags.hunk_viewed, row_ctx.input, t);
+    let style = resolve_unified_row_style(diff_line, flags.hunk_viewed, row_ctx, t);
     let Some((num, text)) = style.line_ref else {
         return;
     };
@@ -304,7 +312,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
             line_idx,
             line_selected: flags.line_selected,
             selection_range: flags.selection_range,
-            highlighter: style.highlighter,
+            highlighted: style.highlighted,
             row_target_width: row_ctx.row_target_width,
         },
         state,
@@ -379,6 +387,8 @@ pub(super) fn render_unified_diff_pane(
         viewed_hunks,
         ann_index_ranges: &ann_index_ranges,
         input: ctx.input,
+        old_highlighted: ctx.input.old_highlighter.for_source(&diff.old_content),
+        new_highlighted: ctx.input.new_highlighter.for_source(&diff.new_content),
         filename: &diff.filename,
     };
 

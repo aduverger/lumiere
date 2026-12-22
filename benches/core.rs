@@ -166,7 +166,7 @@ fn bench_highlight_rust(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/lib.rs");
     black_box(
         theme::get()
-            .render_line_spans(hl.line_tokens(10), None)
+            .render_tokens(hl.line_tokens(&source, 10), None)
             .len(),
     )
 }
@@ -177,7 +177,7 @@ fn bench_highlight_go(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/main.go");
     black_box(
         theme::get()
-            .render_line_spans(hl.line_tokens(10), None)
+            .render_tokens(hl.line_tokens(&source, 10), None)
             .len(),
     )
 }
@@ -188,7 +188,7 @@ fn bench_highlight_javascript(source: String) -> usize {
     let hl = FileHighlighter::new(black_box(&source), "src/index.js");
     black_box(
         theme::get()
-            .render_line_spans(hl.line_tokens(10), None)
+            .render_tokens(hl.line_tokens(&source, 10), None)
             .len(),
     )
 }
