@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.8](https://github.com/aduverger/lumiere/compare/v0.4.7...v0.4.8) - 2026-12-22
+
+### Fixed
+
+- *(ui)* allow left/right arrows to switch tabs in Agents and Compare modals ([#215](https://github.com/aduverger/lumiere/pull/215))
+- *(deps)* upgrade git2 to 0.22.0 for RUSTSEC-2026-0706 ([#213](https://github.com/aduverger/lumiere/pull/213))
+- *(diff)* guard word-diff and line-similarity against huge lines ([#211](https://github.com/aduverger/lumiere/pull/211))
+
+### Other
+
+- *(highlight)* store compact byte-range spans and match exact filenames ([#216](https://github.com/aduverger/lumiere/pull/216))
+- *(watcher)* use trailing quiet debounce with max wait cap ([#214](https://github.com/aduverger/lumiere/pull/214))
+
 ## [0.4.7](https://github.com/aduverger/lumiere/compare/v0.4.6...v0.4.7) - 2026-12-22
 
 ### Added
