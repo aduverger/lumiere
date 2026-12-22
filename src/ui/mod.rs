@@ -26,8 +26,11 @@ use crossterm::{
         self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
         Event, KeyboardEnhancementFlags, PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
-    execute,
-    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+    execute, queue,
+    terminal::{
+        disable_raw_mode, enable_raw_mode, BeginSynchronizedUpdate, EndSynchronizedUpdate,
+        EnterAlternateScreen, LeaveAlternateScreen,
+    },
 };
 use ratatui::prelude::*;
 
@@ -136,6 +139,7 @@ fn activate_terminal_modes<W: Write>(writer: &mut W) -> io::Result<()> {
 }
 
 fn restore_writer<W: Write>(writer: &mut W) {
+    let _ = execute!(writer, EndSynchronizedUpdate);
     let _ = program_status::write_clear(writer);
     let _ = execute!(writer, PopKeyboardEnhancementFlags);
     let _ = execute!(
@@ -145,6 +149,20 @@ fn restore_writer<W: Write>(writer: &mut W) {
         LeaveAlternateScreen,
         cursor::Show
     );
+}
+
+fn draw_synchronized<W, F>(
+    terminal: &mut Terminal<CrosstermBackend<W>>,
+    draw_fn: F,
+) -> io::Result<()>
+where
+    W: Write,
+    F: FnOnce(&mut Terminal<CrosstermBackend<W>>) -> io::Result<()>,
+{
+    queue!(terminal.backend_mut(), BeginSynchronizedUpdate)?;
+    let draw_result = draw_fn(terminal);
+    let end_result = execute!(terminal.backend_mut(), EndSynchronizedUpdate);
+    draw_result.and(end_result)
 }
 
 fn restore_terminal_best_effort() {
@@ -993,7 +1011,7 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
         app.poll_background_updates();
 
         if app.dirty {
-            app.draw(&mut guard.terminal)?;
+            draw_synchronized(&mut guard.terminal, |terminal| app.draw(terminal))?;
             app.dirty = false;
         }
 
