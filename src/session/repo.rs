@@ -253,15 +253,31 @@ impl RepoSession {
         loaded
     }
 
-    pub fn ensure_files_loaded(&mut self, indices: &[usize], backend: &dyn VcsBackend) -> bool {
-        let loaded =
-            load_selected_file_contents(&mut self.file_diffs, indices, &self.diff_source, backend);
+    fn load_unloaded_indices(&mut self, unloaded: Vec<usize>, backend: &dyn VcsBackend) -> bool {
+        if unloaded.is_empty() {
+            return false;
+        }
+        let loaded = load_selected_file_contents(
+            &mut self.file_diffs,
+            &unloaded,
+            &self.diff_source,
+            backend,
+        );
         if loaded {
-            for &idx in indices {
+            for idx in unloaded {
                 self.file_cache.remove(idx);
             }
         }
         loaded
+    }
+
+    pub fn ensure_files_loaded(&mut self, indices: &[usize], backend: &dyn VcsBackend) -> bool {
+        let unloaded: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| self.file_diffs.get(i).is_some_and(|d| !d.loaded))
+            .collect();
+        self.load_unloaded_indices(unloaded, backend)
     }
 
     pub fn ensure_all_loaded(&mut self, backend: &dyn VcsBackend) {
@@ -271,9 +287,7 @@ impl RepoSession {
             .enumerate()
             .filter_map(|(i, d)| (!d.loaded).then_some(i))
             .collect();
-        if !unloaded.is_empty() {
-            self.ensure_files_loaded(&unloaded, backend);
-        }
+        self.load_unloaded_indices(unloaded, backend);
     }
 
     pub fn ensure_loaded_for_threads(&mut self, backend: &dyn VcsBackend) -> bool {

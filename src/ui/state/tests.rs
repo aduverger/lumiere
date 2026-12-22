@@ -855,3 +855,55 @@ fn test_switching_files_reuses_cache_and_hunks_only_rebuilds_diff_only() {
     );
     assert_eq!(state.session.file_cache_presence(1), (false, false, false));
 }
+
+#[test]
+fn test_ensure_files_loaded_preserves_cache_for_already_loaded_files() {
+    use crate::diff::{load_lazy_file_diffs, DiffQuery};
+    use crate::vcs::test_utils::git;
+    use crate::vcs::GitBackend;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test"]);
+    std::fs::write(p.join("a.rs"), "fn a() { let x = 1; }\n").unwrap();
+    std::fs::write(p.join("b.rs"), "fn b() { let y = 1; }\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+    std::fs::write(p.join("a.rs"), "fn a() { let x = 2; }\n").unwrap();
+    std::fs::write(p.join("b.rs"), "fn b() { let y = 2; }\n").unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let query = DiffQuery::default();
+    let (file_diffs, diff_source) = load_lazy_file_diffs(&query, &backend);
+    let session = RepoSession::for_repo_lazy(
+        query,
+        DiffSettings::default(),
+        file_diffs,
+        diff_source,
+        &backend,
+    );
+    let mut state =
+        AppState::from_session_loaded(session, UiSettings::default(), true, None, &backend);
+    let loaded_idx = state.current_file;
+    let unloaded_idx = 1 - loaded_idx;
+    assert!(state.session.file_diffs[loaded_idx].loaded);
+    assert!(!state.session.file_diffs[unloaded_idx].loaded);
+
+    assert!(!state.get_highlighters().1.is_empty());
+    assert_eq!(
+        state.session.file_cache_presence(loaded_idx),
+        (true, true, true)
+    );
+
+    assert!(state
+        .session
+        .ensure_files_loaded(&[loaded_idx, unloaded_idx], &backend));
+    assert!(state.session.file_diffs[unloaded_idx].loaded);
+    assert!(state.session.has_cached_diff());
+    assert_eq!(
+        state.session.file_cache_presence(loaded_idx),
+        (true, true, true)
+    );
+}
