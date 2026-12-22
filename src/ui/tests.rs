@@ -2385,7 +2385,7 @@ fn init_feature_branch_repo() -> (TempDir, GitBackend) {
     let dir = TempDir::new().unwrap();
     let p = dir.path();
     let mut init_opts = git2::RepositoryInitOptions::new();
-    init_opts.initial_head("main");
+    init_opts.initial_head("main").unwrap();
     git2::Repository::init_opts(p, &init_opts).unwrap();
     git(p, &["config", "user.email", "test@example.com"]);
     git(p, &["config", "user.name", "Test User"]);
