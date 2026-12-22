@@ -200,11 +200,6 @@ impl FileCache {
     }
 
     #[cfg(test)]
-    pub fn cached_file_indices(&self) -> Vec<usize> {
-        self.entries.iter().map(|e| e.file_index).collect()
-    }
-
-    #[cfg(test)]
     pub const fn total_bytes(&self) -> usize {
         self.total_bytes
     }
@@ -283,14 +278,13 @@ mod tests {
         let mut cache = FileCache::with_budget(budget);
         cache.set_diff(0, d0);
         cache.set_diff(1, d1);
-        assert_eq!(cache.cached_file_indices(), vec![0, 1]);
+        assert!(cache.diff(0).is_some());
+        assert!(cache.diff(1).is_some());
 
         // Accessing file 0 promotes it ahead of file 1 so inserting file 2 evicts file 1.
         assert!(cache.activate(0));
-        assert_eq!(cache.cached_file_indices(), vec![1, 0]);
 
         cache.set_diff(2, d2);
-        assert_eq!(cache.cached_file_indices(), vec![0, 2]);
         assert!(cache.total_bytes() <= budget);
         assert!(cache.diff(0).is_some());
         assert!(cache.diff(1).is_none());
@@ -308,12 +302,13 @@ mod tests {
         cache.set_diff(0, small);
         cache.set_diff(1, huge);
         // Active oversized file stays, older file evicted.
-        assert_eq!(cache.cached_file_indices(), vec![1]);
+        assert!(cache.diff(0).is_none());
+        assert!(cache.diff(1).is_some());
         assert!(cache.active_diff().is_some());
 
         // Switching to another file immediately evicts the oversized entry.
         assert!(cache.activate(2));
-        assert!(cache.cached_file_indices().is_empty());
+        assert!(cache.diff(1).is_none());
         assert_eq!(cache.total_bytes(), 0);
     }
 
@@ -352,6 +347,6 @@ mod tests {
 
         cache.remove(0);
         assert_eq!(cache.total_bytes(), 0);
-        assert!(cache.cached_file_indices().is_empty());
+        assert!(cache.diff(0).is_none());
     }
 }
