@@ -269,6 +269,7 @@ mod tests {
     #[test]
     fn test_gather_batch_coalesces_burst_until_quiet() {
         let (tx, rx) = mpsc::channel();
+        let _keep_open = tx.clone();
         let sender = thread::spawn(move || {
             for name in ["b.rs", "c.rs", "d.rs", "e.rs"] {
                 thread::sleep(Duration::from_millis(35));
