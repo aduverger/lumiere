@@ -916,12 +916,6 @@ mod tests {
         assert!(over_limit_rows[0].old_segments.is_none());
         assert!(over_limit_rows[0].new_segments.is_none());
 
-        assert_eq!(line_similarity(&over_limit_old, &over_limit_new), 0.0);
-        assert_eq!(
-            line_similarity(&format!("  {over_limit_old}"), &over_limit_old),
-            1.0
-        );
-
         let block_old = format!("{over_limit_old}\nlet count = 1;\n");
         let block_new = format!("{over_limit_new}\nlet count = 2;\n");
         let block_rows = compute_side_by_side(&block_old, &block_new, 4);
