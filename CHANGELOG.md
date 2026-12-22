@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.7](https://github.com/aduverger/lumiere/compare/v0.4.6...v0.4.7) - 2026-12-22
+
+### Added
+
+- add unified diff view with auto layout and = toggle ([#205](https://github.com/aduverger/lumiere/pull/205))
+- make footer actions, modal tabs, and sidebar resize mouse-interactive ([#203](https://github.com/aduverger/lumiere/pull/203))
+
+### Fixed
+
+- *(ui)* scope OSC 7501 record id and bracket frames in DEC synchronized output ([#209](https://github.com/aduverger/lumiere/pull/209))
+- *(ui)* enable bracketed paste and route paste events safely ([#207](https://github.com/aduverger/lumiere/pull/207))
+- *(vcs)* read symlink targets directly and stabilize jj merge-base ([#206](https://github.com/aduverger/lumiere/pull/206))
+
+### Other
+
+- *(ui)* remove clipboard copy action and arboard dependency ([#208](https://github.com/aduverger/lumiere/pull/208))
+
 ## [0.4.6](https://github.com/aduverger/lumiere/compare/v0.4.5...v0.4.6) - 2026-12-21
 
 ### Added
