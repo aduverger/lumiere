@@ -2258,7 +2258,7 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
 
     // Starts idle with no unread replies.
     tracker.sync(&mut tty, app.program_status()).unwrap();
-    assert_eq!(tty, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+    assert_eq!(tty, b"\x1b]7501;state=idle:id=lumiere:app=lumiere\x1b\\");
 
     // Agent reply persisted out-of-band flips status to done after background reload.
     let add_reply = |body: &str| {
@@ -2279,7 +2279,7 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
     tracker.sync(&mut tty, app.program_status()).unwrap();
     assert_eq!(
         tty,
-        b"\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
+        b"\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
     );
 
     // Opening the thread via `I` -> Enter marks it read and transitions back to idle.
@@ -2287,7 +2287,7 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     tty.clear();
     tracker.sync(&mut tty, app.program_status()).unwrap();
-    assert_eq!(tty, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+    assert_eq!(tty, b"\x1b]7501;state=idle:id=lumiere:app=lumiere\x1b\\");
 
     // A follow-up reply while the ThreadView modal is open stays idle (auto-read).
     add_reply("Follow-up note");
@@ -2296,15 +2296,83 @@ fn test_program_status_tracks_unread_replies_and_clears_on_restore() {
     tracker.sync(&mut tty, app.program_status()).unwrap();
     assert!(tty.is_empty());
 
-    // Terminal restoration emits OSC 7501 clear.
+    // Terminal restoration ends any active synchronized update before emitting scoped OSC 7501 clear.
     let mut restored = Vec::new();
     restore_writer(&mut restored);
+    let end_sync = b"\x1b[?2026l";
+    let osc_clear = b"\x1b]7501;state=clear:id=lumiere\x1b\\";
+    let end_sync_pos = restored
+        .windows(end_sync.len())
+        .position(|window| window == end_sync)
+        .expect("expected EndSynchronizedUpdate during terminal restore");
+    let osc_clear_pos = restored
+        .windows(osc_clear.len())
+        .position(|window| window == osc_clear)
+        .expect("expected scoped OSC 7501 clear sequence during terminal restore");
     assert!(
-        restored
-            .windows(b"\x1b]7501;state=clear\x1b\\".len())
-            .any(|window| window == b"\x1b]7501;state=clear\x1b\\"),
-        "expected OSC 7501 clear sequence during terminal restore"
+        end_sync_pos < osc_clear_pos,
+        "EndSynchronizedUpdate must precede OSC 7501 clear on restore"
     );
+}
+
+#[test]
+fn test_draw_synchronized_brackets_frames_and_closes_on_error() {
+    use ratatui::{TerminalOptions, Viewport};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    #[derive(Clone, Default)]
+    struct SharedWriter(Rc<RefCell<Vec<u8>>>);
+    impl Write for SharedWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.borrow_mut().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let writer = SharedWriter::default();
+    let options = TerminalOptions {
+        viewport: Viewport::Fixed(Rect::new(0, 0, 20, 4)),
+    };
+    let mut terminal =
+        Terminal::with_options(CrosstermBackend::new(writer.clone()), options).unwrap();
+
+    draw_synchronized(&mut terminal, |term| {
+        term.draw(|frame| {
+            frame.render_widget(ratatui::widgets::Paragraph::new("hello"), frame.area());
+        })?;
+        Ok(())
+    })
+    .unwrap();
+
+    {
+        let output = writer.0.borrow();
+        assert!(
+            output.starts_with(b"\x1b[?2026h"),
+            "expected BeginSynchronizedUpdate prefix, got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            output.ends_with(b"\x1b[?2026l"),
+            "expected EndSynchronizedUpdate suffix, got {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
+            output.windows(b"hello".len()).any(|w| w == b"hello"),
+            "expected rendered frame content inside synchronized update"
+        );
+    }
+
+    writer.0.borrow_mut().clear();
+    let err = draw_synchronized(&mut terminal, |_term| {
+        Err(io::Error::other("simulated draw failure"))
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "simulated draw failure");
+    assert_eq!(writer.0.borrow().as_slice(), b"\x1b[?2026h\x1b[?2026l");
 }
 
 fn type_text(app: &mut App<'_>, text: &str, screen: Rect) {

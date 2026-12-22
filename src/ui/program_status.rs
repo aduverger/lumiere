@@ -3,7 +3,8 @@
 use std::io::{self, Write};
 
 const APP_NAME: &str = "lumiere";
-const OSC_CLEAR: &[u8] = b"\x1b]7501;state=clear\x1b\\";
+const RECORD_ID: &str = APP_NAME;
+const OSC_CLEAR: &[u8] = b"\x1b]7501;state=clear:id=lumiere\x1b\\";
 const BASE64_TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -23,12 +24,12 @@ impl ProgramStatus {
 
     pub fn format_osc_7501(self) -> String {
         match self {
-            Self::Idle => format!("\x1b]7501;state=idle:app={APP_NAME}\x1b\\"),
+            Self::Idle => format!("\x1b]7501;state=idle:id={RECORD_ID}:app={APP_NAME}\x1b\\"),
             Self::UnreadReplies(count) => {
                 let noun = if count == 1 { "reply" } else { "replies" };
                 let msg = format!("{count} unread {noun}");
                 let encoded = encode_base64(msg.as_bytes());
-                format!("\x1b]7501;state=done:app={APP_NAME}:msg={encoded}\x1b\\")
+                format!("\x1b]7501;state=done:id={RECORD_ID}:app={APP_NAME}:msg={encoded}\x1b\\")
             }
         }
     }
@@ -96,25 +97,25 @@ mod tests {
     fn test_format_osc_7501_wire_sequences() {
         assert_eq!(
             ProgramStatus::from_unread_count(0).format_osc_7501(),
-            "\x1b]7501;state=idle:app=lumiere\x1b\\"
+            "\x1b]7501;state=idle:id=lumiere:app=lumiere\x1b\\"
         );
         // Covers all three RFC 4648 base64 padding remainders (len % 3 == 2, 1, 0).
         assert_eq!(
             ProgramStatus::from_unread_count(1).format_osc_7501(),
-            "\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
+            "\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
         );
         assert_eq!(
             ProgramStatus::from_unread_count(3).format_osc_7501(),
-            "\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
+            "\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
         );
         assert_eq!(
             ProgramStatus::from_unread_count(100).format_osc_7501(),
-            "\x1b]7501;state=done:app=lumiere:msg=MTAwIHVucmVhZCByZXBsaWVz\x1b\\"
+            "\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MTAwIHVucmVhZCByZXBsaWVz\x1b\\"
         );
 
         let mut buf = Vec::new();
         write_clear(&mut buf).unwrap();
-        assert_eq!(buf, b"\x1b]7501;state=clear\x1b\\");
+        assert_eq!(buf, b"\x1b]7501;state=clear:id=lumiere\x1b\\");
     }
 
     #[test]
@@ -137,7 +138,7 @@ mod tests {
         let mut buf = Vec::new();
         // A failed write must not suppress the subsequent retry.
         tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
-        assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+        assert_eq!(buf, b"\x1b]7501;state=idle:id=lumiere:app=lumiere\x1b\\");
 
         // Repeating the same state writes nothing.
         buf.clear();
@@ -150,7 +151,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             buf,
-            b"\x1b]7501;state=done:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
+            b"\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MSB1bnJlYWQgcmVwbHk=\x1b\\"
         );
 
         buf.clear();
@@ -164,7 +165,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             buf,
-            b"\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
+            b"\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
         );
 
         // Resetting (after $EDITOR suspend/resume) forces re-emission of the same status.
@@ -175,11 +176,11 @@ mod tests {
             .unwrap();
         assert_eq!(
             buf,
-            b"\x1b]7501;state=done:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
+            b"\x1b]7501;state=done:id=lumiere:app=lumiere:msg=MyB1bnJlYWQgcmVwbGllcw==\x1b\\"
         );
 
         buf.clear();
         tracker.sync(&mut buf, ProgramStatus::Idle).unwrap();
-        assert_eq!(buf, b"\x1b]7501;state=idle:app=lumiere\x1b\\");
+        assert_eq!(buf, b"\x1b]7501;state=idle:id=lumiere:app=lumiere\x1b\\");
     }
 }
