@@ -270,8 +270,8 @@ mod tests {
     fn test_gather_batch_coalesces_burst_until_quiet() {
         let (tx, rx) = mpsc::channel();
         let sender = thread::spawn(move || {
-            for name in ["b.rs", "c.rs", "d.rs"] {
-                thread::sleep(Duration::from_millis(20));
+            for name in ["b.rs", "c.rs", "d.rs", "e.rs"] {
+                thread::sleep(Duration::from_millis(35));
                 if tx.send(PathBuf::from(name)).is_err() {
                     break;
                 }
@@ -284,7 +284,7 @@ mod tests {
             PathBuf::from("a.rs"),
             &rx,
             Duration::from_millis(80),
-            Duration::from_millis(500),
+            Duration::from_millis(600),
             |path| paths.push(path),
         );
         sender.join().expect("sender thread");
@@ -296,9 +296,10 @@ mod tests {
                 PathBuf::from("b.rs"),
                 PathBuf::from("c.rs"),
                 PathBuf::from("d.rs"),
+                PathBuf::from("e.rs"),
             ]
         );
-        assert!(start.elapsed() < Duration::from_millis(450));
+        assert!(start.elapsed() < Duration::from_millis(500));
     }
 
     #[test]
@@ -313,15 +314,17 @@ mod tests {
             }
         });
 
+        let start = Instant::now();
         let mut paths = Vec::new();
         gather_batch(
             PathBuf::from("first.rs"),
             &rx,
             Duration::from_millis(120),
-            Duration::from_millis(160),
+            Duration::from_millis(200),
             |path| paths.push(path),
         );
 
+        assert!(start.elapsed() >= Duration::from_millis(180));
         assert!(paths.len() >= 2, "expected coalesced paths, got {paths:?}");
         assert!(
             paths.len() < 41,
