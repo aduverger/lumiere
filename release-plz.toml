@@ -3,3 +3,4 @@ release_always = false
 semver_check = false
 git_tag_name = "v{{ version }}"
 git_release_enable = true
+git_release_draft = true

@@ -1,0 +1,93 @@
+name: Retry Release
+
+on:
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+
+concurrency:
+  group: release-retry-${{ github.event.workflow_run.id }}
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  retry:
+    name: Retry Unacquired Release Jobs
+    if: ${{ github.event.workflow_run.conclusion == 'failure' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      actions: write
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      MAX_RETRIES: "5"
+    steps:
+      - name: Retry runner-acquisition failures
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          is_unacquired_only() {
+            local attempt="$1"
+            local jobs_json non_ok unacquired
+            jobs_json=$(gh api --paginate "repos/${REPO}/actions/runs/${RUN_ID}/attempts/${attempt}/jobs?per_page=100" | jq -s '[.[].jobs[]]')
+            non_ok=$(printf '%s' "$jobs_json" | jq '[.[] | select(.conclusion != "success" and .conclusion != "skipped")] | length')
+            unacquired=$(printf '%s' "$jobs_json" | jq '[.[] | select(.conclusion == "cancelled" and ((.runner_id // 0) == 0) and ((.steps | length) == 0))] | length')
+            echo "Attempt ${attempt}: non_ok=${non_ok}, unacquired=${unacquired}"
+            [ "$non_ok" -gt 0 ] && [ "$non_ok" -eq "$unacquired" ]
+          }
+
+          attempt=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}" --jq '.run_attempt')
+
+          for retry in $(seq 1 "$MAX_RETRIES"); do
+            if ! is_unacquired_only "$attempt"; then
+              echo "Failure on attempt ${attempt} was not solely due to unacquired runners; skipping retry."
+              exit 0
+            fi
+
+            echo "Retry ${retry}/${MAX_RETRIES}: waiting 60s before rerunning failed jobs of run ${RUN_ID}..."
+            sleep 60
+
+            run_json=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}")
+            status=$(printf '%s' "$run_json" | jq -r '.status')
+            cur_attempt=$(printf '%s' "$run_json" | jq -r '.run_attempt')
+            if [ "$status" = "completed" ] && [ "$cur_attempt" -eq "$attempt" ]; then
+              gh api -X POST "repos/${REPO}/actions/runs/${RUN_ID}/rerun-failed-jobs"
+              next_attempt=$((attempt + 1))
+            else
+              next_attempt="$cur_attempt"
+            fi
+
+            while true; do
+              sleep 30
+              run_json=$(gh api "repos/${REPO}/actions/runs/${RUN_ID}")
+              cur_attempt=$(printf '%s' "$run_json" | jq -r '.run_attempt')
+              status=$(printf '%s' "$run_json" | jq -r '.status')
+              conclusion=$(printf '%s' "$run_json" | jq -r '.conclusion // ""')
+              echo "Run ${RUN_ID}: attempt=${cur_attempt} status=${status} conclusion=${conclusion}"
+
+              if [ "$cur_attempt" -ge "$next_attempt" ] && [ "$status" = "completed" ]; then
+                attempt="$cur_attempt"
+                if [ "$conclusion" = "success" ]; then
+                  echo "Run ${RUN_ID} succeeded on attempt ${attempt}."
+                  exit 0
+                fi
+                if [ "$conclusion" != "failure" ]; then
+                  echo "Run ${RUN_ID} ended with conclusion '${conclusion}'; stopping retries."
+                  exit 1
+                fi
+                break
+              fi
+            done
+          done
+
+          if ! is_unacquired_only "$attempt"; then
+            echo "Failure on attempt ${attempt} was not solely due to unacquired runners; stopping retries."
+            exit 0
+          fi
+
+          echo "::error::Release run ${RUN_ID} still had unacquired runners after ${MAX_RETRIES} retries."
+          exit 1
