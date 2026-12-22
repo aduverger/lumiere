@@ -13,7 +13,7 @@
   <rect width="920" height="1028" rx="12" fill="#f5f3ed"/>
   <text x="28" y="38" class="title" fill="#292d30">Lumiere Benchmark Comparison</text>
   <rect x="28" y="52" width="11" height="11" rx="2" fill="#b67b15" fill-opacity="1"/>
-  <text x="45" y="62" class="legend" fill="#54585b">Lumiere (0.3.1)</text>
+  <text x="45" y="62" class="legend" fill="#54585b">Lumiere (0.4.8)</text>
   <rect x="179" y="52" width="11" height="11" rx="2" fill="#0f7b8a" fill-opacity="0.78"/>
   <text x="196" y="62" class="legend" fill="#54585b">codiff (1.23.1)</text>
   <rect x="330" y="52" width="11" height="11" rx="2" fill="#c05621" fill-opacity="0.78"/>
@@ -34,49 +34,49 @@
   <line x1="785.0" y1="110" x2="785.0" y2="464" stroke="#e5e0d4" stroke-width="1"/>
   <text x="785.0" y="479" text-anchor="middle" class="axis" fill="#707375">800 ms</text>
   <text x="191" y="153.5" text-anchor="end" class="label" fill="#292d30">Start (small, 3 files)</text>
-  <rect x="205" y="114" width="14.7" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="226.7" y="123.0" class="val-strong" fill="#292d30">20.3 ms</text>
+  <rect x="205" y="114" width="12.2" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="224.2" y="123.0" class="val-strong" fill="#292d30">16.8 ms</text>
   <rect x="205" y="129" width="28.0" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="240.0" y="138.0" class="val" fill="#54585b">38.6 ms<tspan dx="5" fill="#707375" font-weight="400">(1.9×)</tspan></text>
+  <text x="240.0" y="138.0" class="val" fill="#54585b">38.6 ms<tspan dx="5" fill="#707375" font-weight="400">(2.3×)</tspan></text>
   <rect x="205" y="144" width="37.5" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="249.5" y="153.0" class="val" fill="#54585b">51.7 ms<tspan dx="5" fill="#707375" font-weight="400">(2.5×)</tspan></text>
+  <text x="249.5" y="153.0" class="val" fill="#54585b">51.7 ms<tspan dx="5" fill="#707375" font-weight="400">(3.1×)</tspan></text>
   <rect x="205" y="159" width="39.9" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="251.9" y="168.0" class="val" fill="#54585b">55.0 ms<tspan dx="5" fill="#707375" font-weight="400">(2.7×)</tspan></text>
+  <text x="251.9" y="168.0" class="val" fill="#54585b">55.0 ms<tspan dx="5" fill="#707375" font-weight="400">(3.3×)</tspan></text>
   <rect x="205" y="174" width="342.8" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="554.8" y="183.0" class="val" fill="#54585b">473 ms<tspan dx="5" fill="#707375" font-weight="400">(23.3×)</tspan></text>
+  <text x="554.8" y="183.0" class="val" fill="#54585b">473 ms<tspan dx="5" fill="#707375" font-weight="400">(28.1×)</tspan></text>
   <text x="191" y="242.5" text-anchor="end" class="label" fill="#292d30">Start (many, 300 files)</text>
-  <rect x="205" y="203" width="14.2" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="226.2" y="212.0" class="val-strong" fill="#292d30">19.6 ms</text>
+  <rect x="205" y="203" width="15.2" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="227.2" y="212.0" class="val-strong" fill="#292d30">20.9 ms</text>
   <rect x="205" y="218" width="88.4" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="300.4" y="227.0" class="val" fill="#54585b">122 ms<tspan dx="5" fill="#707375" font-weight="400">(6.2×)</tspan></text>
+  <text x="300.4" y="227.0" class="val" fill="#54585b">122 ms<tspan dx="5" fill="#707375" font-weight="400">(5.8×)</tspan></text>
   <rect x="205" y="233" width="47.9" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="259.9" y="242.0" class="val" fill="#54585b">66.0 ms<tspan dx="5" fill="#707375" font-weight="400">(3.4×)</tspan></text>
+  <text x="259.9" y="242.0" class="val" fill="#54585b">66.0 ms<tspan dx="5" fill="#707375" font-weight="400">(3.2×)</tspan></text>
   <rect x="205" y="248" width="149.1" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="361.1" y="257.0" class="val" fill="#54585b">206 ms<tspan dx="5" fill="#707375" font-weight="400">(10.5×)</tspan></text>
+  <text x="361.1" y="257.0" class="val" fill="#54585b">206 ms<tspan dx="5" fill="#707375" font-weight="400">(9.8×)</tspan></text>
   <rect x="205" y="263" width="538.0" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="750.0" y="272.0" class="val" fill="#54585b">742 ms<tspan dx="5" fill="#707375" font-weight="400">(37.9×)</tspan></text>
+  <text x="750.0" y="272.0" class="val" fill="#54585b">742 ms<tspan dx="5" fill="#707375" font-weight="400">(35.5×)</tspan></text>
   <text x="191" y="331.5" text-anchor="end" class="label" fill="#292d30">Start (large, 360k lines)</text>
-  <rect x="205" y="292" width="16.8" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="228.8" y="301.0" class="val-strong" fill="#292d30">23.2 ms</text>
+  <rect x="205" y="292" width="11.8" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="223.8" y="301.0" class="val-strong" fill="#292d30">16.3 ms</text>
   <rect x="205" y="307" width="86.8" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="298.8" y="316.0" class="val" fill="#54585b">120 ms<tspan dx="5" fill="#707375" font-weight="400">(5.2×)</tspan></text>
+  <text x="298.8" y="316.0" class="val" fill="#54585b">120 ms<tspan dx="5" fill="#707375" font-weight="400">(7.3×)</tspan></text>
   <rect x="205" y="322" width="35.9" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="247.9" y="331.0" class="val" fill="#54585b">49.5 ms<tspan dx="5" fill="#707375" font-weight="400">(2.1×)</tspan></text>
+  <text x="247.9" y="331.0" class="val" fill="#54585b">49.5 ms<tspan dx="5" fill="#707375" font-weight="400">(3.0×)</tspan></text>
   <rect x="205" y="337" width="78.6" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="290.6" y="346.0" class="val" fill="#54585b">108 ms<tspan dx="5" fill="#707375" font-weight="400">(4.7×)</tspan></text>
+  <text x="290.6" y="346.0" class="val" fill="#54585b">108 ms<tspan dx="5" fill="#707375" font-weight="400">(6.7×)</tspan></text>
   <rect x="205" y="352" width="356.8" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="568.8" y="361.0" class="val" fill="#54585b">492 ms<tspan dx="5" fill="#707375" font-weight="400">(21.2×)</tspan></text>
+  <text x="568.8" y="361.0" class="val" fill="#54585b">492 ms<tspan dx="5" fill="#707375" font-weight="400">(30.2×)</tspan></text>
   <text x="191" y="420.5" text-anchor="end" class="label" fill="#292d30">Start (8k ignored dirs)</text>
-  <rect x="205" y="381" width="22.3" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="234.3" y="390.0" class="val" fill="#54585b">30.8 ms</text>
+  <rect x="205" y="381" width="11.1" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="223.1" y="390.0" class="val-strong" fill="#292d30">15.3 ms</text>
   <rect x="205" y="396" width="21.5" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="233.5" y="405.0" class="val-strong" fill="#292d30">29.7 ms</text>
+  <text x="233.5" y="405.0" class="val" fill="#54585b">29.7 ms<tspan dx="5" fill="#707375" font-weight="400">(1.9×)</tspan></text>
   <rect x="205" y="411" width="35.5" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="247.5" y="420.0" class="val" fill="#54585b">49.0 ms<tspan dx="5" fill="#707375" font-weight="400">(1.6×)</tspan></text>
+  <text x="247.5" y="420.0" class="val" fill="#54585b">49.0 ms<tspan dx="5" fill="#707375" font-weight="400">(3.2×)</tspan></text>
   <rect x="205" y="426" width="33.7" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="245.7" y="435.0" class="val" fill="#54585b">46.5 ms<tspan dx="5" fill="#707375" font-weight="400">(1.5×)</tspan></text>
+  <text x="245.7" y="435.0" class="val" fill="#54585b">46.5 ms<tspan dx="5" fill="#707375" font-weight="400">(3.0×)</tspan></text>
   <rect x="205" y="441" width="326.6" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="538.6" y="450.0" class="val" fill="#54585b">450 ms<tspan dx="5" fill="#707375" font-weight="400">(14.6×)</tspan></text>
+  <text x="538.6" y="450.0" class="val" fill="#54585b">450 ms<tspan dx="5" fill="#707375" font-weight="400">(29.4×)</tspan></text>
   <line x1="28" y1="498" x2="892" y2="498" stroke="#d6d0c3" stroke-width="1"/>
   <text x="28" y="526" class="section" fill="#292d30">Interactive UI Latency<tspan dx="10" class="legend" font-weight="400" fill="#54585b">· in-session response time (lower is better)</tspan></text>
   <line x1="205.0" y1="540" x2="205.0" y2="805" stroke="#e5e0d4" stroke-width="1"/>
@@ -98,38 +98,38 @@
   <line x1="785.0" y1="540" x2="785.0" y2="805" stroke="#e5e0d4" stroke-width="1"/>
   <text x="785.0" y="820" text-anchor="middle" class="axis" fill="#707375">160 ms</text>
   <text x="191" y="583.5" text-anchor="end" class="label" fill="#292d30">Scroll p95 (6k-line file)</text>
-  <rect x="205" y="544" width="5.4" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="217.4" y="553.0" class="val" fill="#54585b">1.5 ms</text>
+  <rect x="205" y="544" width="4.7" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="216.7" y="553.0" class="val" fill="#54585b">1.3 ms</text>
   <rect x="205" y="559" width="4.0" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
   <text x="216.0" y="568.0" class="val-strong" fill="#292d30">0.9 ms</text>
   <rect x="205" y="574" width="81.9" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="293.9" y="583.0" class="val" fill="#54585b">22.6 ms<tspan dx="5" fill="#707375" font-weight="400">(15.1×)</tspan></text>
+  <text x="293.9" y="583.0" class="val" fill="#54585b">22.6 ms<tspan dx="5" fill="#707375" font-weight="400">(17.4×)</tspan></text>
   <rect x="205" y="589" width="4.3" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
   <text x="216.3" y="598.0" class="val" fill="#54585b">1.2 ms</text>
   <rect x="205" y="604" width="80.1" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="292.1" y="613.0" class="val" fill="#54585b">22.1 ms<tspan dx="5" fill="#707375" font-weight="400">(14.7×)</tspan></text>
+  <text x="292.1" y="613.0" class="val" fill="#54585b">22.1 ms<tspan dx="5" fill="#707375" font-weight="400">(17.0×)</tspan></text>
   <text x="191" y="672.5" text-anchor="end" class="label" fill="#292d30">Sidebar toggle (300 files)</text>
-  <rect x="205" y="633" width="5.1" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="217.1" y="642.0" class="val" fill="#54585b">1.4 ms</text>
+  <rect x="205" y="633" width="4.0" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="216.0" y="642.0" class="val" fill="#54585b">1.1 ms</text>
   <rect x="205" y="648" width="6.2" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="218.2" y="657.0" class="val" fill="#54585b">1.7 ms<tspan dx="5" fill="#707375" font-weight="400">(1.2×)</tspan></text>
+  <text x="218.2" y="657.0" class="val" fill="#54585b">1.7 ms<tspan dx="5" fill="#707375" font-weight="400">(1.5×)</tspan></text>
   <rect x="205" y="663" width="57.3" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="269.3" y="672.0" class="val" fill="#54585b">15.8 ms<tspan dx="5" fill="#707375" font-weight="400">(11.3×)</tspan></text>
+  <text x="269.3" y="672.0" class="val" fill="#54585b">15.8 ms<tspan dx="5" fill="#707375" font-weight="400">(14.4×)</tspan></text>
   <rect x="205" y="678" width="4.0" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
   <text x="216.0" y="687.0" class="val-strong" fill="#292d30">1.0 ms</text>
   <rect x="205" y="693" width="526.7" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="738.7" y="702.0" class="val" fill="#54585b">145 ms<tspan dx="5" fill="#707375" font-weight="400">(103.8×)</tspan></text>
+  <text x="738.7" y="702.0" class="val" fill="#54585b">145 ms<tspan dx="5" fill="#707375" font-weight="400">(132.1×)</tspan></text>
   <text x="191" y="761.5" text-anchor="end" class="label" fill="#292d30">Terminal resize</text>
   <rect x="205" y="722" width="4.0" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="216.0" y="731.0" class="val-strong" fill="#292d30">0.8 ms</text>
+  <text x="216.0" y="731.0" class="val-strong" fill="#292d30">0.9 ms</text>
   <rect x="205" y="737" width="4.0" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
-  <text x="216.0" y="746.0" class="val" fill="#54585b">1.1 ms<tspan dx="5" fill="#707375" font-weight="400">(1.4×)</tspan></text>
+  <text x="216.0" y="746.0" class="val" fill="#54585b">1.1 ms<tspan dx="5" fill="#707375" font-weight="400">(1.2×)</tspan></text>
   <rect x="205" y="752" width="157.7" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
-  <text x="369.7" y="761.0" class="val" fill="#54585b">43.5 ms<tspan dx="5" fill="#707375" font-weight="400">(54.4×)</tspan></text>
+  <text x="369.7" y="761.0" class="val" fill="#54585b">43.5 ms<tspan dx="5" fill="#707375" font-weight="400">(48.3×)</tspan></text>
   <rect x="205" y="767" width="4.0" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="216.0" y="776.0" class="val" fill="#54585b">1.1 ms<tspan dx="5" fill="#707375" font-weight="400">(1.4×)</tspan></text>
+  <text x="216.0" y="776.0" class="val" fill="#54585b">1.1 ms<tspan dx="5" fill="#707375" font-weight="400">(1.2×)</tspan></text>
   <rect x="205" y="782" width="373.7" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="585.7" y="791.0" class="val" fill="#54585b">103 ms<tspan dx="5" fill="#707375" font-weight="400">(128.9×)</tspan></text>
+  <text x="585.7" y="791.0" class="val" fill="#54585b">103 ms<tspan dx="5" fill="#707375" font-weight="400">(114.6×)</tspan></text>
   <line x1="28" y1="839" x2="892" y2="839" stroke="#d6d0c3" stroke-width="1"/>
   <text x="28" y="867" class="section" fill="#292d30">Baseline Memory<tspan dx="10" class="legend" font-weight="400" fill="#54585b">· peak RSS on small repo (lower is better)</tspan></text>
   <line x1="205.0" y1="881" x2="205.0" y2="968" stroke="#e5e0d4" stroke-width="1"/>
@@ -145,15 +145,15 @@
   <line x1="785.0" y1="881" x2="785.0" y2="968" stroke="#e5e0d4" stroke-width="1"/>
   <text x="785.0" y="983" text-anchor="middle" class="axis" fill="#707375">250 MB</text>
   <text x="191" y="924.5" text-anchor="end" class="label" fill="#292d30">Peak memory (small)</text>
-  <rect x="205" y="885" width="47.3" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
-  <text x="259.3" y="894.0" class="val" fill="#54585b">20.4 MB</text>
+  <rect x="205" y="885" width="45.2" height="11" rx="2.5" fill="#b67b15" fill-opacity="1"/>
+  <text x="257.2" y="894.0" class="val" fill="#54585b">19.5 MB</text>
   <rect x="205" y="900" width="46.2" height="11" rx="2.5" fill="#0f7b8a" fill-opacity="0.78"/>
   <text x="258.2" y="909.0" class="val" fill="#54585b">19.9 MB</text>
   <rect x="205" y="915" width="39.7" height="11" rx="2.5" fill="#c05621" fill-opacity="0.78"/>
   <text x="251.7" y="924.0" class="val-strong" fill="#292d30">17.1 MB</text>
   <rect x="205" y="930" width="89.6" height="11" rx="2.5" fill="#7546c7" fill-opacity="0.75"/>
-  <text x="301.6" y="939.0" class="val" fill="#54585b">38.6 MB<tspan dx="5" fill="#707375" font-weight="400">(1.9×)</tspan></text>
+  <text x="301.6" y="939.0" class="val" fill="#54585b">38.6 MB<tspan dx="5" fill="#707375" font-weight="400">(2.0×)</tspan></text>
   <rect x="205" y="945" width="516.4" height="11" rx="2.5" fill="#2e7239" fill-opacity="0.75"/>
-  <text x="728.4" y="954.0" class="val" fill="#54585b">223 MB<tspan dx="5" fill="#707375" font-weight="400">(10.9×)</tspan></text>
+  <text x="728.4" y="954.0" class="val" fill="#54585b">223 MB<tspan dx="5" fill="#707375" font-weight="400">(11.4×)</tspan></text>
   <text x="28" y="1006" class="footer" fill="#707375">140×40 PTY · median of 5 runs · Linux aarch64 (2 vCPU) · Data from benches/tui/bench.py</text>
 </svg>

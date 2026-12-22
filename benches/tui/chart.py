@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 ASSET_DIRS = [ROOT / "assets"]
 
 SERIES = [
-    ("lumiere", "Lumiere (0.3.1)"),
+    ("lumiere", "Lumiere (0.4.8)"),
     ("codiff", "codiff (1.23.1)"),
     ("revdiff", "revdiff (1.15.0)"),
     ("plannotator-tui", "plannotator-tui (0.23.0)"),
