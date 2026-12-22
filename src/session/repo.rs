@@ -48,6 +48,28 @@ pub struct RepoSession {
     pub search_state: SearchState,
 }
 
+fn parse_file_trees(diff: &FileDiff) -> (Option<Tree>, Option<Tree>, usize) {
+    if too_large_to_parse(&diff.old_content, &diff.new_content) {
+        return (None, None, 0);
+    }
+    let Some(lang_ctx) = get_language_context(&diff.filename) else {
+        return (None, None, 0);
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang_ctx.language).is_err() {
+        return (None, None, 0);
+    }
+    let old_tree = parser.parse(&diff.old_content, None);
+    let new_tree = parser.parse(&diff.new_content, None);
+    let bytes = estimate_trees_bytes(
+        old_tree.as_ref(),
+        diff.old_content.len(),
+        new_tree.as_ref(),
+        diff.new_content.len(),
+    );
+    (old_tree, new_tree, bytes)
+}
+
 fn compute_total_line_stats(file_diffs: &[FileDiff]) -> (usize, usize) {
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -368,28 +390,7 @@ impl RepoSession {
         if self.file_cache.has_trees(file_index) {
             return;
         }
-        let diff = &self.file_diffs[file_index];
-        if self.file_is_too_large_to_parse(file_index) {
-            self.file_cache.set_trees(file_index, None, None, 0);
-            return;
-        }
-        let Some(lang_ctx) = get_language_context(&diff.filename) else {
-            self.file_cache.set_trees(file_index, None, None, 0);
-            return;
-        };
-        let mut parser = Parser::new();
-        if parser.set_language(&lang_ctx.language).is_err() {
-            self.file_cache.set_trees(file_index, None, None, 0);
-            return;
-        }
-        let old_tree = parser.parse(&diff.old_content, None);
-        let new_tree = parser.parse(&diff.new_content, None);
-        let bytes = estimate_trees_bytes(
-            old_tree.as_ref(),
-            diff.old_content.len(),
-            new_tree.as_ref(),
-            diff.new_content.len(),
-        );
+        let (old_tree, new_tree, bytes) = parse_file_trees(&self.file_diffs[file_index]);
         self.file_cache
             .set_trees(file_index, old_tree, new_tree, bytes);
     }
