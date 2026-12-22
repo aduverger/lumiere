@@ -538,7 +538,7 @@ pub fn config_for_language(tag: &str) -> Option<&'static LanguageConfig> {
     let canonical = match token.as_str() {
         "c++" => "cpp",
         "c#" | "csharp" => "c_sharp",
-        "shell" | "zsh" => "bash",
+        "shell" => "bash",
         "python3" | "py3" => "python",
         "golang" => "go",
         other => other,

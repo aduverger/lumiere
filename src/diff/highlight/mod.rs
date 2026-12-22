@@ -169,7 +169,7 @@ pub struct FileHighlighter {
 
 impl FileHighlighter {
     pub fn new(content: &str, filename: &str) -> Self {
-        if u32::try_from(content.len()).is_err() {
+        if content.is_empty() || u32::try_from(content.len()).is_err() {
             return Self::default();
         }
         let Some(lang_config) = config_for_file(filename) else {
