@@ -9,17 +9,23 @@ use super::{
     LineStats, UnifiedRow,
 };
 
+const MAX_INLINE_DIFF_BYTES: usize = 8_192;
+
 fn has_meaningful_content(s: &str) -> bool {
     s.chars().any(|c| !c.is_whitespace())
 }
 
-/// Word-level diff segments for a modified line pair, suppressed when less than
-/// 20% of non-whitespace content is unchanged (Git's diff-highlight heuristic).
+/// Word-level diff segments for a modified line pair, suppressed when either
+/// line exceeds `MAX_INLINE_DIFF_BYTES` or less than 20% of non-whitespace
+/// content is unchanged (Git's diff-highlight heuristic).
 fn compute_word_diff(
     old_text: &str,
     new_text: &str,
 ) -> Option<(Vec<InlineSegment>, Vec<InlineSegment>)> {
     const MIN_UNCHANGED_RATIO: f64 = 0.20;
+    if old_text.len() > MAX_INLINE_DIFF_BYTES || new_text.len() > MAX_INLINE_DIFF_BYTES {
+        return None;
+    }
     let diff = TextDiff::configure().diff_unicode_words(old_text, new_text);
 
     let mut old_segments = Vec::new();
@@ -108,6 +114,9 @@ fn line_similarity(a: &str, b: &str) -> f64 {
     }
     if a == b {
         return 1.0;
+    }
+    if a.len() > MAX_INLINE_DIFF_BYTES || b.len() > MAX_INLINE_DIFF_BYTES {
+        return 0.0;
     }
 
     let a_len = a.chars().count();
@@ -862,5 +871,59 @@ mod tests {
             hunk_lines_on(unified, unified_hunks[0], DiffSide::New),
             hunk_lines_on(DiffRows::Split(&split), split_hunks[0], DiffSide::New)
         );
+    }
+
+    #[test]
+    fn test_long_line_guard_skips_inline_word_diff_without_truncating() {
+        let prefix = "a ".repeat(MAX_INLINE_DIFF_BYTES / 2 - 2);
+        let at_limit_old = format!("{prefix}old!");
+        let at_limit_new = format!("{prefix}new!");
+        assert_eq!(at_limit_old.len(), MAX_INLINE_DIFF_BYTES);
+        let at_limit_rows = compute_side_by_side(
+            &format!("{at_limit_old}\n"),
+            &format!("{at_limit_new}\n"),
+            4,
+        );
+        assert_eq!(at_limit_rows.len(), 1);
+        assert_eq!(at_limit_rows[0].change_type, ChangeType::Modified);
+        assert!(at_limit_rows[0].old_segments.is_some());
+        assert!(at_limit_rows[0].new_segments.is_some());
+
+        let over_limit_old = format!("{at_limit_old}x");
+        let over_limit_new = format!("{at_limit_new}x");
+        assert_eq!(over_limit_old.len(), MAX_INLINE_DIFF_BYTES + 1);
+        let over_limit_rows = compute_side_by_side(
+            &format!("{over_limit_old}\n"),
+            &format!("{over_limit_new}\n"),
+            4,
+        );
+        assert_eq!(over_limit_rows.len(), 1);
+        assert_eq!(over_limit_rows[0].change_type, ChangeType::Modified);
+        assert_eq!(
+            over_limit_rows[0]
+                .old_line
+                .as_ref()
+                .map(|(_, s)| s.as_str()),
+            Some(over_limit_old.as_str())
+        );
+        assert_eq!(
+            over_limit_rows[0]
+                .new_line
+                .as_ref()
+                .map(|(_, s)| s.as_str()),
+            Some(over_limit_new.as_str())
+        );
+        assert!(over_limit_rows[0].old_segments.is_none());
+        assert!(over_limit_rows[0].new_segments.is_none());
+
+        let block_old = format!("{over_limit_old}\nlet count = 1;\n");
+        let block_new = format!("let inserted = 1;\n{over_limit_new}\nlet count = 2;\n");
+        let block_rows = compute_side_by_side(&block_old, &block_new, 4);
+        assert_eq!(block_rows.len(), 3);
+        assert_eq!(block_rows[0].change_type, ChangeType::Modified);
+        assert!(block_rows[0].old_segments.is_none());
+        assert_eq!(block_rows[1].change_type, ChangeType::Insert);
+        assert_eq!(block_rows[2].change_type, ChangeType::Modified);
+        assert!(block_rows[2].old_segments.is_some());
     }
 }
