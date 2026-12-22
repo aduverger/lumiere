@@ -395,7 +395,7 @@ static LANGUAGES: [LanguageSpec; 20] = [
         TOML_HIGHLIGHTS,
         &[],
     )
-    .with_filenames(&["Cargo.lock", "Poetry.lock", "uv.lock", "Pipfile"]),
+    .with_filenames(&["Cargo.lock", "poetry.lock", "uv.lock", "Pipfile"]),
     LanguageSpec::new(
         &["sh", "bash", "zsh"],
         "bash",

@@ -687,6 +687,12 @@ mod tests {
                 HighlightKind::String,
             ),
             (
+                "poetry.lock",
+                "name = \"pytest\"\nversion = \"8.0.0\"\n",
+                "\"pytest\"",
+                HighlightKind::String,
+            ),
+            (
                 "nix/flake.lock",
                 "{\"version\": 7}\n",
                 "7",
