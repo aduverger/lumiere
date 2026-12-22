@@ -4,7 +4,7 @@ use std::sync::OnceLock;
 
 use ratatui::prelude::{Color, Modifier, Span, Style};
 
-use crate::diff::highlight::{HighlightKind, HighlightSpan};
+use crate::diff::highlight::{HighlightKind, HighlightSpan, HighlightToken};
 use crate::review::agent::KnownAgent;
 
 static THEME: OnceLock<Theme> = OnceLock::new();
@@ -259,21 +259,29 @@ impl Theme {
         }
     }
 
-    pub fn render_line_spans<'a>(
+    pub fn render_tokens<'a>(
+        &self,
+        tokens: impl IntoIterator<Item = HighlightToken<'a>>,
+        bg: Option<Color>,
+    ) -> Vec<Span<'static>> {
+        let iter = tokens.into_iter();
+        let mut spans = Vec::with_capacity(iter.size_hint().1.unwrap_or(0));
+        let bg_color = bg.unwrap_or(Color::Reset);
+        let mut prev_fg = None;
+        for token in iter {
+            let style = self.resolve_token_style(token, prev_fg).bg(bg_color);
+            prev_fg = style.fg;
+            spans.push(Span::styled(token.text.to_string(), style));
+        }
+        spans
+    }
+
+    pub fn render_line_spans(
         &self,
         tokens: &[HighlightSpan],
         bg: Option<Color>,
-    ) -> Vec<Span<'a>> {
-        let bg_color = bg.unwrap_or(Color::Reset);
-        let mut prev_fg = None;
-        tokens
-            .iter()
-            .map(|token| {
-                let style = self.resolve_token_style(token, prev_fg).bg(bg_color);
-                prev_fg = style.fg;
-                Span::styled(token.text.clone(), style)
-            })
-            .collect()
+    ) -> Vec<Span<'static>> {
+        self.render_tokens(tokens.iter().map(HighlightSpan::as_token), bg)
     }
 
     pub fn render_styled_spans(
@@ -293,7 +301,7 @@ impl Theme {
             .collect()
     }
 
-    fn resolve_token_style(&self, token: &HighlightSpan, prev_fg: Option<Color>) -> Style {
+    fn resolve_token_style(&self, token: HighlightToken<'_>, prev_fg: Option<Color>) -> Style {
         match token.kind {
             Some(kind) => self.highlight_style(kind),
             None if token.text.bytes().all(|b| b == b' ' || b == b'\t') => {
@@ -1509,8 +1517,9 @@ mod tests {
         use crate::diff::highlight::FileHighlighter;
 
         let t = Theme::lumiere_dark();
-        let hl = FileHighlighter::new("def compute(x):\n    return x * 2 + 1\n", "test.py");
-        let line1 = t.render_line_spans(hl.line_tokens(1), None);
+        let source = "def compute(x):\n    return x * 2 + 1\n";
+        let hl = FileHighlighter::new(source, "test.py");
+        let line1 = t.render_tokens(hl.line_tokens(source, 1), None);
         let def_idx = line1
             .iter()
             .position(|s| s.content == "def")
@@ -1525,11 +1534,9 @@ mod tests {
         use crate::diff::highlight::FileHighlighter;
 
         let t = Theme::lumiere_dark();
-        let hl = FileHighlighter::new(
-            "[docs](https://lumiere.computer) <https://example.com> **bold**\n",
-            "README.md",
-        );
-        let spans = t.render_line_spans(hl.line_tokens(1), None);
+        let source = "[docs](https://lumiere.computer) <https://example.com> **bold**\n";
+        let hl = FileHighlighter::new(source, "README.md");
+        let spans = t.render_tokens(hl.line_tokens(source, 1), None);
 
         let docs = spans
             .iter()

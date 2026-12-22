@@ -6,7 +6,7 @@ use ratatui::{
 };
 
 use crate::diff::context::compute_context_lines;
-use crate::diff::highlight::FileHighlighter;
+use crate::diff::highlight::HighlightedFile;
 use crate::diff::{hunk_comment_lines, ChangeType, DiffLine, DiffRows, DiffSide, InlineSegment};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, VisualColumnSpan, VisualRow};
@@ -43,7 +43,7 @@ struct PanelRowParams<'a> {
     word_bg: Color,
     side: DiffSide,
     line_idx: usize,
-    highlighter: &'a FileHighlighter,
+    highlighted: HighlightedFile<'a>,
     row_target_width: usize,
 }
 
@@ -126,7 +126,7 @@ fn render_panel_row(
             line_idx: params.line_idx,
             line_selected: params.line_selected,
             selection_range: params.selection_range,
-            highlighter: params.highlighter,
+            highlighted: params.highlighted,
             row_target_width: params.row_target_width,
         },
         state,
@@ -146,6 +146,8 @@ struct DiffRowCtx<'a> {
     viewed_hunks: &'a HashSet<usize>,
     ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
+    old_highlighted: HighlightedFile<'a>,
+    new_highlighted: HighlightedFile<'a>,
     filename: &'a str,
 }
 
@@ -264,7 +266,7 @@ fn render_diff_panel_pair(
                 word_bg: t.diff.deleted_word_bg,
                 side: DiffSide::Old,
                 line_idx,
-                highlighter: row_ctx.input.old_highlighter,
+                highlighted: row_ctx.old_highlighted,
                 row_target_width: row_ctx.old_row_target_width,
             },
             row_ctx.filename,
@@ -294,7 +296,7 @@ fn render_diff_panel_pair(
                 word_bg: t.diff.added_word_bg,
                 side: DiffSide::New,
                 line_idx,
-                highlighter: row_ctx.input.new_highlighter,
+                highlighted: row_ctx.new_highlighted,
                 row_target_width: row_ctx.new_row_target_width,
             },
             row_ctx.filename,
@@ -593,7 +595,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 context_count,
                 &mut buffers.old_lines,
                 &diff.filename,
-                ctx.input.old_highlighter,
+                ctx.input.old_highlighter.for_source(&diff.old_content),
                 state.session.diff_settings.tab_width,
             );
         }
@@ -603,7 +605,7 @@ fn prepare_header_rows<'s, 'c, 'a, 'e>(
                 context_count,
                 &mut buffers.new_lines,
                 &diff.filename,
-                ctx.input.new_highlighter,
+                ctx.input.new_highlighter.for_source(&diff.new_content),
                 state.session.diff_settings.tab_width,
             );
         }
@@ -744,6 +746,8 @@ pub(super) fn render_diff_panes(
         viewed_hunks,
         ann_index_ranges: &ann_index_ranges,
         input: ctx.input,
+        old_highlighted: ctx.input.old_highlighter.for_source(&diff.old_content),
+        new_highlighted: ctx.input.new_highlighter.for_source(&diff.new_content),
         filename: &diff.filename,
     };
 

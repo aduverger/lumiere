@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 
-use crate::diff::highlight::FileHighlighter;
+use crate::diff::highlight::{FileHighlighter, HighlightedFile};
 use crate::diff::{ChangeType, DiffSide, FileDiff, InlineSegment, PrInfo};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, ThreadHitRect, VisualColumnSpan};
@@ -421,7 +421,7 @@ struct HighlightedRowParams<'a> {
     line_idx: usize,
     line_selected: bool,
     selection_range: Option<(usize, usize)>,
-    highlighter: &'a FileHighlighter,
+    highlighted: HighlightedFile<'a>,
     row_target_width: usize,
 }
 
@@ -447,7 +447,7 @@ fn push_highlighted_diff_row(
         line_bg: params.line_bg,
         word_emphasis,
         search_matches,
-        highlighter: Some(params.highlighter),
+        highlighted: Some(params.highlighted),
         line_number: Some(params.line_num),
         tab_width: state.session.diff_settings.tab_width,
     });

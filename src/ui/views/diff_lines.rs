@@ -1,7 +1,7 @@
 use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
-use crate::diff::highlight::{highlight_line, FileHighlighter};
+use crate::diff::highlight::{highlight_line, HighlightedFile};
 use crate::diff::{expand_tabs, ChangeType, DiffRows, DiffSide, InlineSegment};
 use crate::search::LineSearchMatches;
 use crate::ui::coordinates::{Selection, SelectionMode, VisualColumnSpan};
@@ -105,7 +105,7 @@ pub fn render_context_lines(
     total_count: usize,
     lines: &mut Vec<Line<'static>>,
     filename: &str,
-    highlighter: &FileHighlighter,
+    highlighted: HighlightedFile<'_>,
     tab_width: usize,
 ) {
     render_context_lines_padded(
@@ -114,7 +114,7 @@ pub fn render_context_lines(
         "",
         lines,
         filename,
-        highlighter,
+        highlighted,
         tab_width,
     );
 }
@@ -123,7 +123,7 @@ pub fn render_unified_context_lines(
     context: &[ContextLine],
     lines: &mut Vec<Line<'static>>,
     filename: &str,
-    highlighter: &FileHighlighter,
+    highlighted: HighlightedFile<'_>,
     tab_width: usize,
 ) {
     render_context_lines_padded(
@@ -132,7 +132,7 @@ pub fn render_unified_context_lines(
         "      ",
         lines,
         filename,
-        highlighter,
+        highlighted,
         tab_width,
     );
 }
@@ -143,7 +143,7 @@ fn render_context_lines_padded(
     leading_pad: &str,
     lines: &mut Vec<Line<'static>>,
     filename: &str,
-    highlighter: &FileHighlighter,
+    highlighted: HighlightedFile<'_>,
     tab_width: usize,
 ) {
     let t = theme::get();
@@ -156,15 +156,15 @@ fn render_context_lines_padded(
                 prefix,
                 Style::default().fg(t.ui.line_number).bg(context_bg),
             )];
-            let hl_spans = expand_tabs_in_spans(
-                t.render_line_spans(highlighter.line_tokens(cl.line_number), Some(context_bg)),
-                tab_width,
-            );
-            if hl_spans.is_empty() {
-                let tokens = highlight_line(&cl.content, filename);
-                spans.extend(t.render_line_spans(&tokens, Some(context_bg)));
+            let tokens = highlighted.line_tokens(cl.line_number);
+            if tokens.is_empty() {
+                let fallback = highlight_line(&cl.content, filename);
+                spans.extend(t.render_line_spans(&fallback, Some(context_bg)));
             } else {
-                spans.extend(hl_spans);
+                spans.extend(expand_tabs_in_spans(
+                    t.render_tokens(tokens, Some(context_bg)),
+                    tab_width,
+                ));
             }
             lines.push(Line::from(spans));
         } else {
@@ -221,7 +221,7 @@ pub struct LineHighlightParams<'a> {
     pub line_bg: Option<Color>,
     pub word_emphasis: Option<(Color, &'a [(usize, usize)])>,
     pub search_matches: LineSearchMatches<'a>,
-    pub highlighter: Option<&'a FileHighlighter>,
+    pub highlighted: Option<HighlightedFile<'a>>,
     pub line_number: Option<usize>,
     pub tab_width: usize,
 }
@@ -230,17 +230,17 @@ pub struct LineHighlightParams<'a> {
 /// using UTF-8 char-boundary iteration.
 pub fn highlight_diff_line(params: &LineHighlightParams<'_>) -> Vec<Span<'static>> {
     let t = theme::get();
-    let base_spans = if let (Some(hl), Some(line_num)) = (params.highlighter, params.line_number) {
-        let tokens = hl.line_tokens(line_num);
-        if tokens.is_empty() {
+    let cached_tokens = params
+        .highlighted
+        .zip(params.line_number)
+        .map(|(hl, line_num)| hl.line_tokens(line_num))
+        .filter(|tokens| !tokens.is_empty());
+    let base_spans = match cached_tokens {
+        Some(tokens) => t.render_tokens(tokens, params.line_bg),
+        None => {
             let fallback = highlight_line(params.text, params.filename);
             t.render_line_spans(&fallback, params.line_bg)
-        } else {
-            t.render_line_spans(tokens, params.line_bg)
         }
-    } else {
-        let fallback = highlight_line(params.text, params.filename);
-        t.render_line_spans(&fallback, params.line_bg)
     };
     let base_spans = expand_tabs_in_spans(base_spans, params.tab_width);
 
@@ -657,5 +657,103 @@ pub fn push_wrapped_diff_line(
         }
         start += next_start_delta;
         first = false;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::highlight::FileHighlighter;
+
+    #[test]
+    fn test_highlight_diff_line_matches_fallback_with_tabs_and_word_emphasis() {
+        theme::init(Some("default-dark"));
+        let t = theme::get();
+        let source = "fn main() {\n\tlet value = 42;\n}\n";
+        let expanded_line = expand_tabs("\tlet value = 42;", 4);
+        let hl = FileHighlighter::new(source, "src/main.rs");
+        let emphasis = [(16usize, 18usize)];
+
+        let from_file = highlight_diff_line(&LineHighlightParams {
+            text: &expanded_line,
+            filename: "src/main.rs",
+            line_bg: Some(t.diff.added_bg),
+            word_emphasis: Some((t.diff.added_word_bg, &emphasis)),
+            search_matches: LineSearchMatches::default(),
+            highlighted: Some(hl.for_source(source)),
+            line_number: Some(2),
+            tab_width: 4,
+        });
+        let from_fallback = highlight_diff_line(&LineHighlightParams {
+            text: &expanded_line,
+            filename: "src/main.rs",
+            line_bg: Some(t.diff.added_bg),
+            word_emphasis: Some((t.diff.added_word_bg, &emphasis)),
+            search_matches: LineSearchMatches::default(),
+            highlighted: None,
+            line_number: None,
+            tab_width: 4,
+        });
+
+        assert_eq!(from_file, from_fallback);
+        assert!(from_file
+            .iter()
+            .any(|s| s.content == "let" && s.style.fg == Some(t.syntax.keyword)));
+        assert!(from_file
+            .iter()
+            .any(|s| s.content == "42" && s.style.bg == Some(t.diff.added_word_bg)));
+    }
+
+    #[test]
+    fn test_render_context_lines_uses_precomputed_and_fallback_highlighting() {
+        theme::init(Some("default-dark"));
+        let t = theme::get();
+        let source = "fn outer() {\n\tlet x = 1;\n}\n";
+        let context = vec![ContextLine {
+            line_number: 1,
+            content: "fn outer() {".to_string(),
+        }];
+
+        let precomputed = FileHighlighter::new(source, "src/lib.rs");
+        let mut precomputed_lines = Vec::new();
+        render_context_lines(
+            &context,
+            1,
+            &mut precomputed_lines,
+            "src/lib.rs",
+            precomputed.for_source(source),
+            4,
+        );
+        // Whole-file highlighting resolves `outer` as a function because it sees the closing `}`.
+        assert!(precomputed_lines[0]
+            .spans
+            .iter()
+            .any(|s| s.content == "outer" && s.style.fg == Some(t.syntax.function)));
+
+        let empty = FileHighlighter::default();
+        let mut fallback_lines = Vec::new();
+        render_context_lines(
+            &context,
+            1,
+            &mut fallback_lines,
+            "src/lib.rs",
+            empty.for_source(source),
+            4,
+        );
+        let precomputed_text: String = precomputed_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        let fallback_text: String = fallback_lines[0]
+            .spans
+            .iter()
+            .map(|s| s.content.as_ref())
+            .collect();
+        assert_eq!(precomputed_text, fallback_text);
+        assert!(fallback_lines[0]
+            .spans
+            .iter()
+            .any(|s| s.content == "fn" && s.style.fg == Some(t.syntax.keyword)));
     }
 }

@@ -630,18 +630,18 @@ fn highlighted_spans(
     let Some(file) = file_diffs.get(file_index) else {
         return Vec::new();
     };
+    let content = match side {
+        DiffSide::Old => &file.old_content,
+        DiffSide::New => &file.new_content,
+    };
     let highlighter = cache.entry((file_index, side)).or_insert_with(|| {
-        let content = match side {
-            DiffSide::Old => &file.old_content,
-            DiffSide::New => &file.new_content,
-        };
         if too_large_to_parse(&file.old_content, &file.new_content) {
             FileHighlighter::default()
         } else {
             FileHighlighter::new(content, &file.filename)
         }
     });
-    t.render_line_spans(highlighter.line_tokens(line_no), Some(row_bg))
+    t.render_tokens(highlighter.line_tokens(content, line_no), Some(row_bg))
 }
 
 fn render_preview_pane(

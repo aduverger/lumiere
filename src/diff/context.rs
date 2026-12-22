@@ -1,9 +1,7 @@
-use std::path::Path;
-
 use tree_sitter::{Point, Tree, TreeCursor};
 
 use super::expand_tabs;
-use super::highlight::config::context_for_extension;
+use super::highlight::config::context_for_file;
 pub use super::highlight::config::LanguageContext;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,8 +26,7 @@ pub struct ContextLine {
 }
 
 pub fn get_language_context(filename: &str) -> Option<&'static LanguageContext> {
-    let ext = Path::new(filename).extension().and_then(|e| e.to_str())?;
-    context_for_extension(ext)
+    context_for_file(filename)
 }
 
 /// Returns the full source line containing `byte_offset` in O(line length).
@@ -324,5 +321,15 @@ mod tests {
         let ctx = compute_context_lines(source, "broken.rs", Some(&tree), 3, &config, 4);
         let lines: Vec<usize> = ctx.iter().map(|line| line.line_number).collect();
         assert_eq!(lines, vec![2, 3]);
+    }
+
+    #[test]
+    fn test_context_resolves_module_js_ts_extensions() {
+        for filename in ["src/a.mts", "src/a.cts", "src/a.mjs", "src/a.cjs"] {
+            assert!(
+                get_language_context(filename).is_some(),
+                "expected context language for {filename}"
+            );
+        }
     }
 }

@@ -2,13 +2,11 @@ pub(crate) mod config;
 mod queries;
 
 use std::cell::RefCell;
-use std::collections::HashMap;
-use std::path::Path;
 
 use tree_sitter_highlight::{HighlightEvent, Highlighter};
 
 pub use config::HighlightKind;
-use config::{config_for_extension, config_for_language, highlight_kind, LanguageConfig};
+use config::{config_for_file, config_for_language, highlight_kind};
 
 /// Above 1 MB, whole-file parsing takes long enough to be felt (~0.15s/MB per side).
 const WHOLE_FILE_PARSE_LIMIT: usize = 1024 * 1024;
@@ -17,16 +15,87 @@ pub fn too_large_to_parse(old_content: &str, new_content: &str) -> bool {
     old_content.len().max(new_content.len()) > WHOLE_FILE_PARSE_LIMIT
 }
 
-/// A single source text slice with its optional syntax category (`None` = unhighlighted).
+/// A single owned source text slice with its optional syntax category (`None` = unhighlighted).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HighlightSpan {
     pub text: String,
     pub kind: Option<HighlightKind>,
 }
 
-fn get_config_for_file(filename: &str) -> Option<&'static LanguageConfig> {
-    let ext = Path::new(filename).extension().and_then(|e| e.to_str())?;
-    config_for_extension(ext)
+impl HighlightSpan {
+    pub fn as_token(&self) -> HighlightToken<'_> {
+        HighlightToken {
+            text: &self.text,
+            kind: self.kind,
+        }
+    }
+}
+
+/// A borrowed source text slice with its optional syntax category (`None` = unhighlighted).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HighlightToken<'a> {
+    pub text: &'a str,
+    pub kind: Option<HighlightKind>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ByteSpan {
+    start: u32,
+    end: u32,
+    kind: Option<HighlightKind>,
+}
+
+/// Borrowed iterator over the pre-computed syntax tokens of a single line.
+#[derive(Clone)]
+pub struct LineTokens<'a> {
+    source: &'a str,
+    spans: std::slice::Iter<'a, ByteSpan>,
+}
+
+impl LineTokens<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.spans.as_slice().is_empty()
+    }
+}
+
+impl<'a> Iterator for LineTokens<'a> {
+    type Item = HighlightToken<'a>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        for span in self.spans.by_ref() {
+            if let Some(text) = self.source.get(span.start as usize..span.end as usize) {
+                return Some(HighlightToken {
+                    text,
+                    kind: span.kind,
+                });
+            }
+        }
+        None
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        (0, Some(self.spans.len()))
+    }
+}
+
+/// Pairs a pre-computed `FileHighlighter` with the source text its byte ranges slice into.
+#[derive(Clone, Copy)]
+pub struct HighlightedFile<'a> {
+    highlighter: &'a FileHighlighter,
+    source: &'a str,
+}
+
+impl<'a> HighlightedFile<'a> {
+    pub const fn new(highlighter: &'a FileHighlighter, source: &'a str) -> Self {
+        Self {
+            highlighter,
+            source,
+        }
+    }
+
+    pub fn line_tokens(self, line_number: usize) -> LineTokens<'a> {
+        self.highlighter.line_tokens(self.source, line_number)
+    }
 }
 
 thread_local! {
@@ -55,7 +124,7 @@ fn plain_lines(code: &str) -> Vec<HighlightSpan> {
 
 /// Highlights a single line or short fragment using `filename` to select the grammar.
 pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
-    let Some(lang_config) = get_config_for_file(filename) else {
+    let Some(lang_config) = config_for_file(filename) else {
         return plain_lines(code);
     };
 
@@ -90,15 +159,20 @@ pub fn highlight_line(code: &str, filename: &str) -> Vec<HighlightSpan> {
     })
 }
 
-/// Pre-computed syntax tokens for an entire file, organized by 1-based line number.
+/// Pre-computed syntax tokens for an entire file, stored as compact byte ranges
+/// into the original file text and indexed by 1-based line number.
 #[derive(Default)]
 pub struct FileHighlighter {
-    line_highlights: HashMap<usize, Vec<HighlightSpan>>,
+    spans: Vec<ByteSpan>,
+    line_offsets: Vec<u32>,
 }
 
 impl FileHighlighter {
     pub fn new(content: &str, filename: &str) -> Self {
-        let Some(lang_config) = get_config_for_file(filename) else {
+        if u32::try_from(content.len()).is_err() {
+            return Self::default();
+        }
+        let Some(lang_config) = config_for_file(filename) else {
             return Self::default();
         };
 
@@ -114,32 +188,14 @@ impl FileHighlighter {
                 return Self::default();
             };
 
-            let mut line_starts = vec![0usize];
-            for (i, b) in content.bytes().enumerate() {
-                if b == b'\n' {
-                    line_starts.push(i + 1);
-                }
-            }
-
-            let byte_to_line = |byte_offset: usize| -> usize {
-                match line_starts.binary_search(&byte_offset) {
-                    Ok(line) => line + 1,
-                    Err(line) => line,
-                }
-            };
-
-            let mut line_highlights: HashMap<usize, Vec<HighlightSpan>> = HashMap::new();
+            let bytes = content.as_bytes();
+            let mut builder = FileSpanBuilder::new();
             let mut stack: Vec<HighlightKind> = Vec::new();
 
             for event in highlights.flatten() {
                 match event {
                     HighlightEvent::Source { start, end } => {
-                        append_file_source_spans(
-                            &mut line_highlights,
-                            &content[start..end],
-                            stack.last().copied(),
-                            byte_to_line(start),
-                        );
+                        builder.push_range(bytes, start, end, stack.last().copied());
                     }
                     HighlightEvent::HighlightStart(h) => stack.push(highlight_kind(h.0)),
                     HighlightEvent::HighlightEnd => {
@@ -148,20 +204,37 @@ impl FileHighlighter {
                 }
             }
 
-            Self { line_highlights }
+            builder.finish()
         })
     }
 
-    /// Borrow pre-computed syntax spans for 1-based `line_number`.
-    pub fn line_tokens(&self, line_number: usize) -> &[HighlightSpan] {
-        self.line_highlights
-            .get(&line_number)
-            .map_or(&[], Vec::as_slice)
+    pub const fn for_source<'a>(&'a self, source: &'a str) -> HighlightedFile<'a> {
+        HighlightedFile::new(self, source)
+    }
+
+    /// Borrow pre-computed syntax tokens for 1-based `line_number`.
+    pub fn line_tokens<'a>(&'a self, source: &'a str, line_number: usize) -> LineTokens<'a> {
+        LineTokens {
+            source,
+            spans: self.line_spans(line_number).iter(),
+        }
+    }
+
+    fn line_spans(&self, line_number: usize) -> &[ByteSpan] {
+        let Some(idx) = line_number.checked_sub(1) else {
+            return &[];
+        };
+        let (Some(&start), Some(&end)) =
+            (self.line_offsets.get(idx), self.line_offsets.get(idx + 1))
+        else {
+            return &[];
+        };
+        self.spans.get(start as usize..end as usize).unwrap_or(&[])
     }
 
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
-        self.line_highlights.is_empty()
+        self.spans.is_empty()
     }
 }
 
@@ -173,7 +246,7 @@ pub fn highlight_code_lines(
 ) -> Vec<Vec<HighlightSpan>> {
     let lang_config = match language.map(str::trim).filter(|tag| !tag.is_empty()) {
         Some(tag) => config_for_language(tag),
-        None => get_config_for_file(fallback_filename),
+        None => config_for_file(fallback_filename),
     };
     let Some(lang_config) = lang_config else {
         return code.split('\n').map(plain_line).collect();
@@ -211,25 +284,58 @@ pub fn highlight_code_lines(
     })
 }
 
-fn append_file_source_spans(
-    line_highlights: &mut HashMap<usize, Vec<HighlightSpan>>,
-    text: &str,
-    kind: Option<HighlightKind>,
-    start_line: usize,
-) {
-    let mut current_line = start_line;
-    for (part_idx, part) in text.split('\n').enumerate() {
-        if part_idx > 0 {
-            current_line += 1;
+struct FileSpanBuilder {
+    spans: Vec<ByteSpan>,
+    line_offsets: Vec<u32>,
+    cursor: usize,
+}
+
+impl FileSpanBuilder {
+    fn new() -> Self {
+        Self {
+            spans: Vec::new(),
+            line_offsets: vec![0u32],
+            cursor: 0,
         }
-        if !part.is_empty() {
-            line_highlights
-                .entry(current_line)
-                .or_default()
-                .push(HighlightSpan {
-                    text: part.to_string(),
-                    kind,
-                });
+    }
+
+    fn push_range(&mut self, bytes: &[u8], start: usize, end: usize, kind: Option<HighlightKind>) {
+        if start < self.cursor || end < start || end > bytes.len() {
+            return;
+        }
+        for &byte in &bytes[self.cursor..start] {
+            if byte == b'\n' {
+                self.line_offsets.push(self.spans.len() as u32);
+            }
+        }
+        let mut seg_start = start;
+        for (rel, &byte) in bytes[start..end].iter().enumerate() {
+            if byte == b'\n' {
+                let nl_pos = start + rel;
+                self.push_non_empty(seg_start, nl_pos, kind);
+                self.line_offsets.push(self.spans.len() as u32);
+                seg_start = nl_pos + 1;
+            }
+        }
+        self.push_non_empty(seg_start, end, kind);
+        self.cursor = end;
+    }
+
+    fn push_non_empty(&mut self, start: usize, end: usize, kind: Option<HighlightKind>) {
+        if end > start {
+            self.spans.push(ByteSpan {
+                start: start as u32,
+                end: end as u32,
+                kind,
+            });
+        }
+    }
+
+    fn finish(mut self) -> FileHighlighter {
+        self.line_offsets.push(self.spans.len() as u32);
+        FileHighlighter {
+            spans: self.spans,
+            line_offsets: self.line_offsets,
         }
     }
 }
@@ -281,16 +387,18 @@ mod tests {
         let code = "/**\n * Line 2\n * Line 3\n */\nfunction foo() {}";
         let highlighter = FileHighlighter::new(code, "test.ts");
         assert!(!highlighter.is_empty());
+        let file = highlighter.for_source(code);
 
         for line_num in 1..=4 {
-            let tokens = highlighter.line_tokens(line_num);
+            let tokens: Vec<_> = file.line_tokens(line_num).collect();
             assert!(!tokens.is_empty());
             assert!(tokens
                 .iter()
                 .all(|s| s.kind == Some(HighlightKind::Comment)));
         }
-        let line5 = highlighter.line_tokens(5);
-        assert!(line5.iter().any(|s| s.text.contains("function")));
+        assert!(file
+            .line_tokens(5)
+            .any(|s| s.text.contains("function") && s.kind == Some(HighlightKind::Keyword)));
     }
 
     #[test]
@@ -333,12 +441,9 @@ mod tests {
     }
 
     fn assert_lines_reconstruct(hl: &FileHighlighter, code: &str, label: &str) {
+        let file = hl.for_source(code);
         for (idx, expected) in code.split('\n').enumerate() {
-            let reconstructed: String = hl
-                .line_tokens(idx + 1)
-                .iter()
-                .map(|span| span.text.as_str())
-                .collect();
+            let reconstructed: String = file.line_tokens(idx + 1).map(|span| span.text).collect();
             assert_eq!(reconstructed, expected, "line {} in {label}", idx + 1);
         }
     }
@@ -377,7 +482,7 @@ mod tests {
             assert_lines_reconstruct(&hl, code, &filename);
 
             let has_colored_span = (1..=code.lines().count())
-                .any(|line| hl.line_tokens(line).iter().any(|span| span.kind.is_some()));
+                .any(|line| hl.line_tokens(code, line).any(|span| span.kind.is_some()));
             assert!(
                 has_colored_span,
                 "no syntax token highlighted for {filename}"
@@ -421,12 +526,12 @@ mod tests {
         for &(filename, code, good_line, token, expected_kind) in cases {
             let hl = FileHighlighter::new(code, filename);
             assert_lines_reconstruct(&hl, code, filename);
+            let tokens: Vec<_> = hl.line_tokens(code, good_line).collect();
             assert!(
-                hl.line_tokens(good_line)
+                tokens
                     .iter()
                     .any(|span| span.text == token && span.kind == Some(expected_kind)),
-                "expected {token:?} as {expected_kind:?} on line {good_line} of {filename}: {:?}",
-                hl.line_tokens(good_line)
+                "expected {token:?} as {expected_kind:?} on line {good_line} of {filename}: {tokens:?}",
             );
         }
     }
@@ -496,13 +601,154 @@ mod tests {
         ];
 
         for &(line, needle, kind) in expected {
+            let tokens: Vec<_> = hl.line_tokens(md, line).collect();
             assert!(
-                hl.line_tokens(line)
+                tokens
                     .iter()
                     .any(|s| s.text.contains(needle) && s.kind == kind),
-                "expected {needle:?} as {kind:?} on line {line}: {:?}",
-                hl.line_tokens(line)
+                "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
             );
+        }
+    }
+
+    #[test]
+    fn test_file_highlighter_blank_lines_multibyte_utf8_tabs_and_crlf() {
+        let code = "\n\n// café 🚀 日本語\n\tlet greeting = \"héllo\\n🌍\";\n\n\nfn last() -> usize { 42 }";
+        let hl = FileHighlighter::new(code, "utf8.rs");
+        assert_lines_reconstruct(&hl, code, "utf8.rs");
+        assert!(hl.line_tokens(code, 1).is_empty());
+        assert!(hl.line_tokens(code, 2).is_empty());
+        assert!(hl
+            .line_tokens(code, 3)
+            .any(|t| t.text.contains("🚀") && t.kind == Some(HighlightKind::Comment)));
+        assert!(hl
+            .line_tokens(code, 4)
+            .any(|t| t.text == "let" && t.kind == Some(HighlightKind::Keyword)));
+        assert!(hl.line_tokens(code, 5).is_empty());
+        assert!(hl.line_tokens(code, 6).is_empty());
+        assert!(hl
+            .line_tokens(code, 7)
+            .any(|t| t.text == "42" && t.kind == Some(HighlightKind::Number)));
+
+        let crlf = "fn a() {\r\n    let x = 1;\r\n}\r\n";
+        let crlf_hl = FileHighlighter::new(crlf, "crlf.rs");
+        assert_lines_reconstruct(&crlf_hl, crlf, "crlf.rs");
+        assert!(crlf_hl
+            .line_tokens(crlf, 2)
+            .any(|t| t.text == "let" && t.kind == Some(HighlightKind::Keyword)));
+    }
+
+    #[test]
+    fn test_file_highlighter_edge_inputs_and_mismatched_source_are_safe() {
+        for empty in ["", "\n\n\n"] {
+            let hl = FileHighlighter::new(empty, "empty.rs");
+            assert!(hl.is_empty());
+            assert!(hl.line_tokens(empty, 0).is_empty());
+            assert!(hl.line_tokens(empty, 1).is_empty());
+        }
+
+        let code = "fn main() {\n    let x = \"🚀\";\n}\n";
+        let hl = FileHighlighter::new(code, "main.rs");
+        assert!(hl.line_tokens(code, 0).is_empty());
+        assert!(hl.line_tokens(code, 4).is_empty());
+        assert!(hl.line_tokens(code, 999).is_empty());
+        assert!(hl.line_tokens(code, usize::MAX).is_empty());
+
+        // Passing a shorter or differently-aligned UTF-8 buffer never panics.
+        let mismatched = "🚀";
+        let _tokens: Vec<_> = hl.line_tokens(mismatched, 2).collect();
+    }
+
+    #[test]
+    fn test_file_highlighter_matches_exact_filenames_and_module_extensions() {
+        let cases: &[(&str, &str, &str, HighlightKind)] = &[
+            (
+                ".bashrc",
+                "export PATH=\"/usr/bin\"\n",
+                "\"/usr/bin\"",
+                HighlightKind::String,
+            ),
+            (
+                "dotfiles/.zshrc",
+                "if [ -f a ]; then echo ok; fi\n",
+                "echo",
+                HighlightKind::Function,
+            ),
+            (
+                "Gemfile",
+                "def helper\n  1\nend\n",
+                "def",
+                HighlightKind::Keyword,
+            ),
+            (
+                "nested/Cargo.lock",
+                "name = \"lumiere\"\nversion = \"0.4.7\"\n",
+                "\"lumiere\"",
+                HighlightKind::String,
+            ),
+            (
+                "nix/flake.lock",
+                "{\"version\": 7}\n",
+                "7",
+                HighlightKind::Number,
+            ),
+            (
+                "config/.prettierrc",
+                "{\"semi\": true}\n",
+                "true",
+                HighlightKind::Number,
+            ),
+            (
+                "src/mod.mts",
+                "const x: number = 1;\n",
+                "const",
+                HighlightKind::Keyword,
+            ),
+            (
+                "src/mod.mjs",
+                "export function f() { return 1; }\n",
+                "export",
+                HighlightKind::Keyword,
+            ),
+            (
+                "scripts/init.zsh",
+                "echo \"hello\"\n",
+                "\"hello\"",
+                HighlightKind::String,
+            ),
+        ];
+
+        for &(filename, code, token, expected_kind) in cases {
+            let hl = FileHighlighter::new(code, filename);
+            assert!(!hl.is_empty(), "expected highlights for {filename}");
+            assert_lines_reconstruct(&hl, code, filename);
+            assert!(
+                hl.line_tokens(code, 1)
+                    .any(|t| t.text == token && t.kind == Some(expected_kind)),
+                "expected {token:?} as {expected_kind:?} in {filename}: {:?}",
+                hl.line_tokens(code, 1).collect::<Vec<_>>()
+            );
+        }
+
+        assert!(FileHighlighter::new("all:\n\techo hi\n", "Makefile").is_empty());
+        assert!(FileHighlighter::new("plain text\n", "README").is_empty());
+    }
+
+    #[test]
+    fn test_file_highlighter_matches_highlight_line_on_independent_lines() {
+        let lines = [
+            "const LIMIT: usize = 42;",
+            "pub fn add(a: i32, b: i32) -> i32 { a + b }",
+            "// trailing comment",
+        ];
+        let code = format!("{}\n", lines.join("\n"));
+        let hl = FileHighlighter::new(&code, "math.rs");
+
+        for (idx, line) in lines.iter().enumerate() {
+            let from_file: Vec<_> = hl.line_tokens(&code, idx + 1).collect();
+            let single = highlight_line(line, "math.rs");
+            let from_single: Vec<_> = single.iter().map(HighlightSpan::as_token).collect();
+            assert_eq!(from_file, from_single, "line {} diverged", idx + 1);
         }
     }
 }
