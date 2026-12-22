@@ -1,10 +1,7 @@
+mod cache;
 mod repo;
 mod review;
 mod workspace;
-
-use std::collections::HashMap;
-
-use tree_sitter::Tree;
 
 use crate::diff::{DiffQuery, DiffRows, PrInfo};
 use crate::review::AnnotationTarget;
@@ -121,12 +118,6 @@ pub struct ReloadOutcome {
     pub warning: Option<String>,
     pub should_start_stats: bool,
     pub files_reloaded: bool,
-}
-
-#[derive(Debug, Default)]
-pub struct TreeCache {
-    pub old_file_trees: HashMap<String, Tree>,
-    pub new_file_trees: HashMap<String, Tree>,
 }
 
 pub fn find_thread_anchor_row(rows: DiffRows<'_>, target: &AnnotationTarget) -> Option<usize> {

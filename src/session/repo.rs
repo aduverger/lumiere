@@ -1,16 +1,15 @@
 use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
-use tree_sitter::Parser;
+use tree_sitter::{Parser, Tree};
 
 use crate::diff::context::get_language_context;
 use crate::diff::github::{fetch_viewed_files, load_pr_file_diffs};
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
-    count_added_removed, get_current_branch, load_all_file_contents, load_file_content,
-    load_lazy_file_diffs_with_warning, load_lazy_stacked_entry_diffs, load_selected_file_contents,
-    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
-    DiffSource, FileDiff, LineStats, PrInfo,
+    count_added_removed, get_current_branch, load_file_content, load_lazy_file_diffs_with_warning,
+    load_lazy_stacked_entry_diffs, load_selected_file_contents, ComputedDiff, DiffFullscreen,
+    DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide, DiffSource, FileDiff, LineStats, PrInfo,
 };
 use crate::review::{
     resolve_review_target, AnnotationTarget, ReviewStore, StoreStamp, Thread, ViewedScope,
@@ -18,7 +17,8 @@ use crate::review::{
 use crate::search::SearchState;
 use crate::vcs::{CommitReference, StackedCommitInfo, StackedEntry, VcsBackend};
 
-use super::{ReloadOutcome, ReviewSource, StackedState, TreeCache};
+use super::cache::{estimate_trees_bytes, FileCache};
+use super::{ReloadOutcome, ReviewSource, StackedState};
 
 /// Headless per-repository review session state (files, diff/syntax caches,
 /// review persistence, threads, viewed state, stacked commits, and reload).
@@ -44,10 +44,30 @@ pub struct RepoSession {
     pub(super) review_store_stamp: Option<StoreStamp>,
     pub review_store_error: Option<String>,
     pub(super) last_seen_head: Option<String>,
-    pub(super) cached_diff: Option<ComputedDiff>,
-    cached_highlighters: Option<(usize, FileHighlighter, FileHighlighter)>,
-    pub cached_trees: TreeCache,
+    pub(super) file_cache: FileCache,
     pub search_state: SearchState,
+}
+
+fn parse_file_trees(diff: &FileDiff) -> (Option<Tree>, Option<Tree>, usize) {
+    if too_large_to_parse(&diff.old_content, &diff.new_content) {
+        return (None, None, 0);
+    }
+    let Some(lang_ctx) = get_language_context(&diff.filename) else {
+        return (None, None, 0);
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&lang_ctx.language).is_err() {
+        return (None, None, 0);
+    }
+    let old_tree = parser.parse(&diff.old_content, None);
+    let new_tree = parser.parse(&diff.new_content, None);
+    let bytes = estimate_trees_bytes(
+        old_tree.as_ref(),
+        diff.old_content.len(),
+        new_tree.as_ref(),
+        diff.new_content.len(),
+    );
+    (old_tree, new_tree, bytes)
 }
 
 fn compute_total_line_stats(file_diffs: &[FileDiff]) -> (usize, usize) {
@@ -111,9 +131,7 @@ impl RepoSession {
             review_store_stamp: None,
             review_store_error: None,
             last_seen_head: None,
-            cached_diff: None,
-            cached_highlighters: None,
-            cached_trees: TreeCache::default(),
+            file_cache: FileCache::default(),
             search_state: SearchState::default(),
         }
     }
@@ -228,15 +246,48 @@ impl RepoSession {
         let Some(diff) = self.file_diffs.get_mut(file_index) else {
             return false;
         };
-        load_file_content(diff, &self.diff_source, backend)
+        let loaded = load_file_content(diff, &self.diff_source, backend);
+        if loaded {
+            self.file_cache.remove(file_index);
+        }
+        loaded
+    }
+
+    fn load_unloaded_indices(&mut self, unloaded: Vec<usize>, backend: &dyn VcsBackend) -> bool {
+        if unloaded.is_empty() {
+            return false;
+        }
+        let loaded = load_selected_file_contents(
+            &mut self.file_diffs,
+            &unloaded,
+            &self.diff_source,
+            backend,
+        );
+        if loaded {
+            for idx in unloaded {
+                self.file_cache.remove(idx);
+            }
+        }
+        loaded
     }
 
     pub fn ensure_files_loaded(&mut self, indices: &[usize], backend: &dyn VcsBackend) -> bool {
-        load_selected_file_contents(&mut self.file_diffs, indices, &self.diff_source, backend)
+        let unloaded: Vec<usize> = indices
+            .iter()
+            .copied()
+            .filter(|&i| self.file_diffs.get(i).is_some_and(|d| !d.loaded))
+            .collect();
+        self.load_unloaded_indices(unloaded, backend)
     }
 
     pub fn ensure_all_loaded(&mut self, backend: &dyn VcsBackend) {
-        load_all_file_contents(&mut self.file_diffs, &self.diff_source, backend);
+        let unloaded: Vec<usize> = self
+            .file_diffs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, d)| (!d.loaded).then_some(i))
+            .collect();
+        self.load_unloaded_indices(unloaded, backend);
     }
 
     pub fn ensure_loaded_for_threads(&mut self, backend: &dyn VcsBackend) -> bool {
@@ -319,57 +370,47 @@ impl RepoSession {
         true
     }
 
+    pub fn activate_file_cache(&mut self, file_index: usize) {
+        if self.file_cache.activate(file_index) {
+            self.search_state.invalidate();
+        }
+    }
+
     pub fn cached_diff_for(&self, file_index: usize) -> bool {
-        self.cached_diff
-            .as_ref()
-            .is_some_and(|c| c.file_index == file_index)
+        self.file_cache
+            .diff(file_index)
+            .is_some_and(|c| c.settings == self.diff_settings)
     }
 
     pub fn has_cached_diff(&self) -> bool {
-        self.cached_diff.is_some()
+        self.file_cache.active_diff().is_some()
     }
 
     pub fn pinned_ranges_changed(&self, file_index: usize) -> bool {
-        self.cached_diff
-            .as_ref()
+        self.file_cache
+            .diff(file_index)
             .is_some_and(|c| c.pinned_ranges != self.thread_line_ranges(file_index))
     }
 
     pub fn build_rows(&mut self, file_index: usize) {
         let diff = &self.file_diffs[file_index];
         let pinned_ranges = self.thread_line_ranges(file_index);
-        self.cached_diff = Some(ComputedDiff::build(
-            file_index,
-            diff,
-            &self.diff_settings,
-            pinned_ranges,
-        ));
+        let computed = ComputedDiff::build(diff, &self.diff_settings, pinned_ranges);
+        self.file_cache.set_diff(file_index, computed);
         self.search_state.invalidate();
     }
 
-    pub fn parse_syntax_trees(&mut self, file_index: usize) {
-        let diff = &self.file_diffs[file_index];
-        if self.file_is_too_large_to_parse(file_index) {
-            self.cached_trees.old_file_trees.remove(&diff.filename);
-            self.cached_trees.new_file_trees.remove(&diff.filename);
+    pub fn ensure_syntax_trees(&mut self, file_index: usize) {
+        if self.file_cache.has_trees(file_index) {
             return;
         }
-        let Some(lang_ctx) = get_language_context(&diff.filename) else {
-            return;
-        };
-        let mut parser = Parser::new();
-        if parser.set_language(&lang_ctx.language).is_err() {
-            return;
-        }
-        let filename = diff.filename.clone();
-        if let Some(tree) = parser.parse(&diff.old_content, None) {
-            self.cached_trees
-                .old_file_trees
-                .insert(filename.clone(), tree);
-        }
-        if let Some(tree) = parser.parse(&diff.new_content, None) {
-            self.cached_trees.new_file_trees.insert(filename, tree);
-        }
+        let (old_tree, new_tree, bytes) = parse_file_trees(&self.file_diffs[file_index]);
+        self.file_cache
+            .set_trees(file_index, old_tree, new_tree, bytes);
+    }
+
+    pub fn syntax_tree(&self, file_index: usize, side: DiffSide) -> Option<&Tree> {
+        self.file_cache.syntax_tree(file_index, side)
     }
 
     pub fn thread_line_ranges(&self, file_index: usize) -> Vec<(DiffSide, RangeInclusive<usize>)> {
@@ -394,23 +435,25 @@ impl RepoSession {
     }
 
     pub fn side_by_side_ref(&self) -> &[DiffLine] {
-        self.cached_diff.as_ref().map_or(&[], |c| c.rows.as_slice())
+        self.file_cache
+            .active_diff()
+            .map_or(&[], |c| c.rows.as_slice())
     }
 
     pub fn rows_for(&self, unified: bool) -> DiffRows<'_> {
-        self.cached_diff
-            .as_ref()
+        self.file_cache
+            .active_diff()
             .map_or(DiffRows::EMPTY, |c| c.rows_for(unified))
     }
 
     pub fn hunks_ref(&self) -> &[usize] {
-        self.cached_diff
-            .as_ref()
+        self.file_cache
+            .active_diff()
             .map_or(&[], |c| c.hunks.as_slice())
     }
 
     pub fn hunks_for(&self, unified: bool) -> &[usize] {
-        self.cached_diff.as_ref().map_or(&[], |c| {
+        self.file_cache.active_diff().map_or(&[], |c| {
             if unified {
                 c.unified().hunks.as_slice()
             } else {
@@ -420,43 +463,38 @@ impl RepoSession {
     }
 
     pub fn line_stats(&self) -> LineStats {
-        self.cached_diff
-            .as_ref()
+        self.file_cache
+            .active_diff()
             .map_or_else(LineStats::default, |c| c.stats)
     }
 
     pub fn max_line_widths(&self) -> (usize, usize) {
-        self.cached_diff
-            .as_ref()
+        self.file_cache
+            .active_diff()
             .map_or((0, 0), |c| (c.max_old_width, c.max_new_width))
     }
 
     pub fn update_search_matches(&mut self, fullscreen: DiffFullscreen, unified: bool) {
         let rows = self
-            .cached_diff
-            .as_ref()
+            .file_cache
+            .active_diff()
             .map_or(DiffRows::EMPTY, |c| c.rows_for(unified));
         self.search_state.sync(rows, fullscreen, unified);
     }
 
     pub fn get_highlighters(&mut self, file_index: usize) -> (&FileHighlighter, &FileHighlighter) {
-        if !matches!(&self.cached_highlighters, Some((f, _, _)) if *f == file_index) {
-            self.cached_highlighters = None;
-        }
         let too_large = self.file_is_too_large_to_parse(file_index);
         let diff = &self.file_diffs[file_index];
-        let (_, old_hl, new_hl) = self.cached_highlighters.get_or_insert_with(|| {
-            let (old_hl, new_hl) = if too_large {
+        self.file_cache.get_or_insert_highlighters(file_index, || {
+            if too_large {
                 (FileHighlighter::default(), FileHighlighter::default())
             } else {
                 (
                     FileHighlighter::new(&diff.old_content, &diff.filename),
                     FileHighlighter::new(&diff.new_content, &diff.filename),
                 )
-            };
-            (file_index, old_hl, new_hl)
-        });
-        (old_hl, new_hl)
+            }
+        })
     }
 
     pub fn file_is_too_large_to_parse(&self, file_index: usize) -> bool {
@@ -466,15 +504,21 @@ impl RepoSession {
     }
 
     pub fn highlighters_ref(&self) -> Option<(&FileHighlighter, &FileHighlighter)> {
-        self.cached_highlighters
-            .as_ref()
-            .map(|(_, old_hl, new_hl)| (old_hl, new_hl))
+        self.file_cache.active_highlighters()
     }
 
     pub fn invalidate_cache(&mut self) {
-        self.cached_diff = None;
-        self.cached_highlighters = None;
+        self.file_cache.clear();
         self.search_state.invalidate();
+    }
+
+    #[cfg(test)]
+    pub fn file_cache_presence(&self, file_index: usize) -> (bool, bool, bool) {
+        (
+            self.file_cache.diff(file_index).is_some(),
+            self.file_cache.has_highlighters(file_index),
+            self.file_cache.has_trees(file_index),
+        )
     }
 
     /// Unified reload path for watch reloads, manual refreshes, compare target changes,
@@ -715,8 +759,6 @@ impl RepoSession {
         }
 
         self.needs_reload = false;
-        self.cached_trees.old_file_trees.clear();
-        self.cached_trees.new_file_trees.clear();
         self.refresh_thread_anchors();
 
         next_file
