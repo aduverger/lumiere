@@ -1460,20 +1460,27 @@ fn test_left_right_arrows_switch_tabs_from_filter_inputs_in_agent_and_compare_mo
     use crate::ui::views::modal::agent::AgentPickerTab;
     use crate::ui::views::modal::compare::CompareTab;
 
-    let session = AgentTarget {
-        id: "pi:s1".to_string(),
-        location: "Refactor query planner".to_string(),
+    let session = |id: &str, app: &str, summary: &str| AgentTarget {
+        id: id.to_string(),
+        location: summary.to_string(),
         cwd: PathBuf::from("/work"),
-        status: AgentStatus::new("pi", AgentState::Idle),
+        status: AgentStatus::new(app, AgentState::Idle),
         kind: AgentTargetKind::Session(SessionTargetInfo {
-            summary: "Refactor query planner".to_string(),
+            summary: summary.to_string(),
             updated_at: Some(1_700_000_000),
             is_new: false,
             fork_status: ForkStatus::None,
             parent_id: None,
         }),
     };
-    let mut agents = Modal::agent_picker(&[session, new_harness_target("pi")], None);
+    let mut agents = Modal::agent_picker(
+        &[
+            session("claude:c1", "claude", "Fix auth redirect"),
+            session("pi:s1", "pi", "Refactor query planner"),
+            new_harness_target("pi"),
+        ],
+        None,
+    );
     let agent_tab = |m: &Modal| match &m.content {
         ModalContent::AgentPicker(state) => state.active_tab,
         _ => unreachable!(),
