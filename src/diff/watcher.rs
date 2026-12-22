@@ -10,7 +10,31 @@ use notify::{Config, EventKindMask, RecommendedWatcher, RecursiveMode, Watcher};
 
 use crate::vcs::WatchSpec;
 
-const GATHERING_TIME: Duration = Duration::from_millis(500);
+const QUIET_TIME: Duration = Duration::from_millis(150);
+const MAX_GATHERING_TIME: Duration = Duration::from_millis(1000);
+
+fn gather_batch(
+    first: PathBuf,
+    rx: &Receiver<PathBuf>,
+    quiet: Duration,
+    max_wait: Duration,
+    mut on_path: impl FnMut(PathBuf),
+) {
+    on_path(first);
+    let now = Instant::now();
+    let max_deadline = now + max_wait;
+    let mut quiet_deadline = (now + quiet).min(max_deadline);
+    while let Some(wait) = quiet_deadline
+        .checked_duration_since(Instant::now())
+        .filter(|duration| !duration.is_zero())
+    {
+        let Ok(path) = rx.recv_timeout(wait) else {
+            break;
+        };
+        on_path(path);
+        quiet_deadline = (Instant::now() + quiet).min(max_deadline);
+    }
+}
 
 pub struct WatchEvent {
     pub changed_files: HashSet<String>,
@@ -131,15 +155,17 @@ pub fn setup_watcher(spec: WatchSpec) -> Option<(WatchHandle, Receiver<WatchEven
     };
     thread::spawn(move || {
         while let Ok(first_path) = changed_path_rx.recv() {
-            watch_if_new_folder(&first_path);
-            let mut changed_files = HashSet::from([relative_to_root(first_path)]);
-            let gathered_until = Instant::now() + GATHERING_TIME;
-            while let Ok(path) = changed_path_rx
-                .recv_timeout(gathered_until.saturating_duration_since(Instant::now()))
-            {
-                watch_if_new_folder(&path);
-                changed_files.insert(relative_to_root(path));
-            }
+            let mut changed_files = HashSet::new();
+            gather_batch(
+                first_path,
+                &changed_path_rx,
+                QUIET_TIME,
+                MAX_GATHERING_TIME,
+                |path| {
+                    watch_if_new_folder(&path);
+                    changed_files.insert(relative_to_root(path));
+                },
+            );
             if event_tx.send(WatchEvent { changed_files }).is_err() {
                 break;
             }
@@ -195,7 +221,7 @@ mod tests {
         fs::read_dir(root_path.join("src"))
             .expect("list the directory")
             .count();
-        if let Ok(event) = events.recv_timeout(GATHERING_TIME * 3) {
+        if let Ok(event) = events.recv_timeout(MAX_GATHERING_TIME) {
             panic!("a read was reported: {:?}", event.changed_files);
         }
 
@@ -219,9 +245,92 @@ mod tests {
 
     fn changed_files(events: &Receiver<WatchEvent>) -> Option<HashSet<String>> {
         events
-            .recv_timeout(GATHERING_TIME * 4)
+            .recv_timeout(MAX_GATHERING_TIME * 2)
             .ok()
             .map(|event| event.changed_files)
+    }
+
+    #[test]
+    fn test_gather_batch_flushes_after_quiet_time() {
+        let (_tx, rx) = mpsc::channel();
+        let start = Instant::now();
+        let mut paths = Vec::new();
+        gather_batch(
+            PathBuf::from("a.rs"),
+            &rx,
+            Duration::from_millis(30),
+            Duration::from_millis(500),
+            |path| paths.push(path),
+        );
+        assert_eq!(paths, vec![PathBuf::from("a.rs")]);
+        assert!(start.elapsed() < Duration::from_millis(350));
+    }
+
+    #[test]
+    fn test_gather_batch_coalesces_burst_until_quiet() {
+        let (tx, rx) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            for name in ["b.rs", "c.rs", "d.rs"] {
+                thread::sleep(Duration::from_millis(20));
+                if tx.send(PathBuf::from(name)).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let start = Instant::now();
+        let mut paths = Vec::new();
+        gather_batch(
+            PathBuf::from("a.rs"),
+            &rx,
+            Duration::from_millis(80),
+            Duration::from_millis(500),
+            |path| paths.push(path),
+        );
+        sender.join().expect("sender thread");
+
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("a.rs"),
+                PathBuf::from("b.rs"),
+                PathBuf::from("c.rs"),
+                PathBuf::from("d.rs"),
+            ]
+        );
+        assert!(start.elapsed() < Duration::from_millis(450));
+    }
+
+    #[test]
+    fn test_gather_batch_flushes_at_max_wait_under_continuous_events() {
+        let (tx, rx) = mpsc::channel();
+        let sender = thread::spawn(move || {
+            for index in 0..40 {
+                thread::sleep(Duration::from_millis(15));
+                if tx.send(PathBuf::from(format!("f{index}.rs"))).is_err() {
+                    break;
+                }
+            }
+        });
+
+        let mut paths = Vec::new();
+        gather_batch(
+            PathBuf::from("first.rs"),
+            &rx,
+            Duration::from_millis(120),
+            Duration::from_millis(160),
+            |path| paths.push(path),
+        );
+
+        assert!(paths.len() >= 2, "expected coalesced paths, got {paths:?}");
+        assert!(
+            paths.len() < 41,
+            "expected flush at max_wait before stream ended"
+        );
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+
+        drop(rx);
+        sender.join().expect("sender thread");
     }
 
     #[test]

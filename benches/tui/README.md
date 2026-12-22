@@ -42,7 +42,7 @@ The script builds five Git repositories in a temporary folder, identical on ever
 | idle processor use, watch | | share of one processor over 4 seconds |
 | peak memory | | highest memory in use so far |
 
-Lumiere gathers file changes for 500 ms before reloading, so `file change to screen` cannot be lower than 500 ms.
+Lumiere waits for 150 ms of filesystem quiet (capped at 1000 ms for continuous writes) before reloading, so `file change to screen` cannot be lower than 150 ms.
 
 ## Limits
 
@@ -102,6 +102,6 @@ Median of 5 runs on Linux (`aarch64`, 2 vCPU, 140×40 PTY, warm page cache) agai
 1. **`hunk`** prints `File too large to render automatically.` on the 5.3 MiB file.
 2. **`codiff`**, **`plannotator-tui`**, and **`diffnav`** render only patch hunks on the 5.3 MiB file (`codiff` and `plannotator-tui` stream `z_large.py`'s first hunk at start, `plannotator-tui` caps whole-file view at 5 MiB, and `diffnav` pipes only the file's patch hunks to `delta`).
 3. **`revdiff`** opens in full-file view by default (no separate unfold step), highlighting all 360k lines on open.
-4. **Lumiere** intentionally gathers filesystem events for a 500 ms debounce window (`GATHERING_TIME`) before reloading.
+4. **Lumiere 0.3.1** gathered filesystem events for a fixed 500 ms window before reloading.
 5. **`diffnav --watch`** polls `git diff` every 2 s by default (`--watch-interval`); the 495.9 ms reading reflects the harness's fixed 1.5 s settle window landing ~0.5 s before the first 2 s poll tick (expected edit-to-screen latency is ~1 s on average, up to ~2.1 s).
 6. **`lumen 2.32.0`** reloads continuously on `EventKind::Access` events in `--watch` mode.
