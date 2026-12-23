@@ -87,12 +87,16 @@ fn find_sent_thread<'a>(review: &'a Review, thread_id: &str) -> Option<&'a Threa
 fn visible_threads(
     repository: &ReviewRepository,
     awaiting: bool,
+    target_query: Option<&str>,
     all_reviews: bool,
 ) -> Result<Vec<(ReviewTarget, Thread)>, String> {
-    let reviews = if all_reviews {
-        let mut all = ReviewStore::list_for_repository(&repository.common_dir)?;
-        sort_reviews_active_first(&mut all, &repository.active_target);
-        all
+    let reviews = if all_reviews || target_query.is_some() {
+        let mut listed = ReviewStore::list_for_repository(&repository.common_dir)?;
+        if let Some(query) = target_query.filter(|_| !all_reviews) {
+            listed.retain(|review| review.target.matches_query(query));
+        }
+        sort_reviews_active_first(&mut listed, &repository.active_target);
+        listed
     } else {
         let review =
             ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
@@ -262,13 +266,17 @@ pub fn show(
 pub fn list(
     repositories: &[ReviewRepository],
     awaiting: bool,
+    target_query: Option<&str>,
     all_reviews: bool,
     json: bool,
 ) -> Result<String, String> {
+    if target_query.is_some_and(|query| query.trim().is_empty()) {
+        return Err("--target cannot be empty".to_string());
+    }
     let mut json_threads = Vec::new();
     let mut sections = Vec::new();
     for repository in repositories {
-        let threads = visible_threads(repository, awaiting, all_reviews)?;
+        let threads = visible_threads(repository, awaiting, target_query, all_reviews)?;
         if threads.is_empty() {
             continue;
         }
@@ -702,9 +710,9 @@ mod tests {
         store_thread(&root, "wip draft", CommentState::Draft);
         let repositories = repositories_at(&root, None).unwrap();
 
-        let text = list(&repositories, true, false, false).unwrap();
+        let text = list(&repositories, true, None, false, false).unwrap();
         let json: Value =
-            serde_json::from_str(&list(&repositories, false, false, true).unwrap()).unwrap();
+            serde_json::from_str(&list(&repositories, false, None, false, true).unwrap()).unwrap();
 
         assert_eq!(
             text,
@@ -791,7 +799,7 @@ mod tests {
             .starts_with("no thread nope here"));
         assert!(show(&repositories, &unsent_id, false).is_err());
 
-        let list_text = list(&repositories, true, false, false).unwrap();
+        let list_text = list(&repositories, true, None, false, false).unwrap();
         assert!(!list_text.contains("/)"));
         assert!(list_text.contains("# Repository: api ("));
         assert!(!list_text.contains("# Repository: web ("));
@@ -869,12 +877,12 @@ mod tests {
         let repos = repositories_at(&root, None).unwrap();
 
         // Default `thread list` shows only current branch (`feat/beta`).
-        let active_only = list(&repos, false, false, false).unwrap();
+        let active_only = list(&repos, false, None, false, false).unwrap();
         assert!(active_only.contains("beta note"));
         assert!(!active_only.contains("alpha note"));
 
         // `thread list --all` shows both branches.
-        let all_threads = list(&repos, false, true, false).unwrap();
+        let all_threads = list(&repos, false, None, true, false).unwrap();
         assert!(all_threads.contains("beta note"));
         assert!(all_threads.contains("alpha note"));
 
@@ -1040,5 +1048,74 @@ mod tests {
 
         // All-or-nothing validation leaves the valid thread untouched.
         assert!(!stored_threads(&root)[0].resolved);
+    }
+
+    #[test]
+    fn test_list_with_target_finds_branch_threads_from_detached_worktree() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+
+        git(&root, &["checkout", "-b", "pr-123"]);
+        let awaiting_id = store_thread(&root, "pr question", CommentState::Sent);
+        let replied_id = store_thread(&root, "already answered", CommentState::Sent);
+        let main_repos = repositories_at(&root, None).unwrap();
+        reply(&main_repos, &replied_id, "done", Some("claude"), false).unwrap();
+
+        git(&root, &["checkout", "-b", "feat/other"]);
+        store_thread(&root, "other branch note", CommentState::Sent);
+
+        let worktree = parent.path().join("detached-wt");
+        let main_git = git2::Repository::open(&root).unwrap();
+        main_git.worktree("detached-wt", &worktree, None).unwrap();
+        let wt_git = git2::Repository::open(&worktree).unwrap();
+        let head_oid = wt_git.head().unwrap().peel_to_commit().unwrap().id();
+        wt_git.set_head_detached(head_oid).unwrap();
+        let wt_repos = repositories_at(&worktree, None).unwrap();
+
+        // Without --target, detached HEAD has no threads of its own.
+        assert_eq!(
+            list(&wt_repos, false, None, false, false).unwrap(),
+            "No threads."
+        );
+
+        // `--target pr-123` and `--target branch:pr-123` return only pr-123 threads without `[branch:...]`.
+        for query in ["pr-123", "branch:pr-123"] {
+            let text = list(&wt_repos, false, Some(query), false, false).unwrap();
+            assert!(!text.contains("[branch:pr-123]"));
+            assert!(text.contains("pr question"));
+            assert!(text.contains("already answered"));
+            assert!(!text.contains("other branch note"));
+        }
+
+        // `--target` composes with `--awaiting` and `--json`.
+        let awaiting_json: Value =
+            serde_json::from_str(&list(&wt_repos, true, Some("pr-123"), false, true).unwrap())
+                .unwrap();
+        let items = awaiting_json.as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], awaiting_id.as_str());
+        assert_eq!(items[0]["review_target"], "branch:pr-123");
+
+        // Blank `--target` fails fast instead of silently returning no threads.
+        for blank in ["", "   "] {
+            assert_eq!(
+                list(&wt_repos, false, Some(blank), false, false).unwrap_err(),
+                "--target cannot be empty"
+            );
+        }
+
+        // Non-existent target returns an empty result rather than failing.
+        assert_eq!(
+            list(&wt_repos, false, Some("missing"), false, false).unwrap(),
+            "No threads."
+        );
+        assert_eq!(
+            list(&wt_repos, true, Some("missing"), false, false).unwrap(),
+            "No thread is awaiting a reply."
+        );
+        assert_eq!(
+            list(&wt_repos, false, Some("missing"), false, true).unwrap(),
+            "[]"
+        );
     }
 }
