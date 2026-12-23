@@ -90,17 +90,13 @@ fn visible_threads(
     target_query: Option<&str>,
     all_reviews: bool,
 ) -> Result<Vec<(ReviewTarget, Thread)>, String> {
-    let reviews = if all_reviews {
-        let mut all = ReviewStore::list_for_repository(&repository.common_dir)?;
-        sort_reviews_active_first(&mut all, &repository.active_target);
-        all
-    } else if let Some(query) = target_query {
-        let mut matching: Vec<Review> = ReviewStore::list_for_repository(&repository.common_dir)?
-            .into_iter()
-            .filter(|review| review.target.matches_query(query))
-            .collect();
-        sort_reviews_active_first(&mut matching, &repository.active_target);
-        matching
+    let reviews = if all_reviews || target_query.is_some() {
+        let mut listed = ReviewStore::list_for_repository(&repository.common_dir)?;
+        if let Some(query) = target_query.filter(|_| !all_reviews) {
+            listed.retain(|review| review.target.matches_query(query));
+        }
+        sort_reviews_active_first(&mut listed, &repository.active_target);
+        listed
     } else {
         let review =
             ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
