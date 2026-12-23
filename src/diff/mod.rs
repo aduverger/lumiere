@@ -302,6 +302,28 @@ pub fn get_changed_files(query: &DiffQuery, backend: &dyn VcsBackend) -> Vec<Str
         .collect()
 }
 
+pub fn load_single_file_diff(
+    reference: Option<&CommitReference>,
+    file_paths: &[String],
+    backend: &dyn VcsBackend,
+) -> Result<Option<FileDiff>, String> {
+    validate_reference(reference, backend)?;
+    let (from, to, _) = resolve_tree_pair(reference, backend);
+    let mut files = backend
+        .changed_files(&from, &to)
+        .map_err(|error| error.to_string())?;
+    let Some(idx) = file_paths
+        .iter()
+        .find_map(|candidate| files.iter().position(|file| file.path == *candidate))
+    else {
+        return Ok(None);
+    };
+    let changed = files.swap_remove(idx);
+    let mut diff = FileDiff::pending(changed.path, changed.status);
+    load_file_content(&mut diff, &DiffSource::Vcs { from, to }, backend);
+    Ok(Some(diff))
+}
+
 pub fn load_file_content(
     diff: &mut FileDiff,
     source: &DiffSource,

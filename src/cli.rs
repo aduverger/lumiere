@@ -1,9 +1,55 @@
 use std::path::PathBuf;
+use std::str::FromStr;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::review::agent::{AgentHostKind, HeadlessPermissions};
 use crate::vcs::{CommitReference, VcsKind};
+
+/// Which side of the diff a line-anchored CLI thread attaches to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum ThreadSide {
+    /// Left / base side
+    Old,
+    /// Right / target side
+    New,
+}
+
+/// Parsed 1-based line or inclusive line range (`N` or `N-M`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LineRangeArg {
+    pub start: usize,
+    pub end: usize,
+}
+
+impl FromStr for LineRangeArg {
+    type Err = String;
+
+    fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        let parse_line = |part: &str| -> Result<usize, String> {
+            let line = part
+                .parse::<usize>()
+                .map_err(|_| format!("invalid line number '{part}' (expected N or N-M)"))?;
+            if line == 0 {
+                return Err("line numbers start at 1".to_string());
+            }
+            Ok(line)
+        };
+        let (start, end) = match raw.split_once('-') {
+            Some((start_str, end_str)) => (parse_line(start_str)?, parse_line(end_str)?),
+            None => {
+                let line = parse_line(raw)?;
+                (line, line)
+            }
+        };
+        if start > end {
+            return Err(format!(
+                "line range start ({start}) must not exceed end ({end})"
+            ));
+        }
+        Ok(Self { start, end })
+    }
+}
 
 /// How much of each changed file the diff shows.
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, serde::Deserialize)]
@@ -116,7 +162,7 @@ pub enum Commands {
         #[arg(value_enum, long = "headless-permissions")]
         headless_permissions: Option<HeadlessPermissions>,
     },
-    /// Inspect, reply to, resolve, and reopen review threads
+    /// Inspect, create, reply to, resolve, and reopen review threads
     Thread {
         #[command(subcommand)]
         action: ThreadAction,
@@ -188,6 +234,49 @@ pub enum ThreadAction {
         /// Repository, or folder of repositories (default: current directory)
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start a new review thread on a file or line range in a diff
+    New {
+        /// Revision or range (e.g. HEAD~3..HEAD, origin/main...pr-123, origin/main...-)
+        #[arg(value_parser = clap::value_parser!(CommitReference))]
+        reference: Option<CommitReference>,
+
+        /// Path of the file in the diff
+        #[arg(long, value_name = "PATH")]
+        file: String,
+
+        /// 1-based line or inclusive line range (`N` or `N-M`); omit for a file-level thread
+        #[arg(long, value_name = "N[-M]")]
+        line: Option<LineRangeArg>,
+
+        /// Diff side for `--line` (`new` = right/target, `old` = left/base) [default: new]
+        #[arg(value_enum, long, requires = "line")]
+        side: Option<ThreadSide>,
+
+        /// Text of the comment
+        #[arg(
+            long,
+            value_name = "TEXT",
+            conflicts_with = "stdin",
+            required_unless_present = "stdin"
+        )]
+        body: Option<String>,
+
+        /// Read the comment from standard input
+        #[arg(long)]
+        stdin: bool,
+
+        /// Repository path (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+
+        /// Name shown as the author of the comment (auto-detected from the calling agent if omitted)
+        #[arg(long, value_name = "NAME")]
+        author: Option<String>,
 
         /// Print JSON instead of text
         #[arg(long)]
@@ -540,5 +629,99 @@ mod tests {
                 }
             } if thread_ids == &["a1b2"]
         ));
+    }
+
+    #[test]
+    fn test_thread_new_parsing_and_line_range_validation() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["lumiere", "thread", "new"], args].concat());
+
+        // File-level thread on working tree.
+        let file_level = parse(&["--file", "src/a.rs", "--body", "overview"]).unwrap();
+        assert!(matches!(
+            file_level.command,
+            Commands::Thread {
+                action: ThreadAction::New {
+                    reference: None,
+                    ref file,
+                    line: None,
+                    side: None,
+                    body: Some(ref body),
+                    stdin: false,
+                    repo: None,
+                    author: None,
+                    json: false,
+                }
+            } if file == "src/a.rs" && body == "overview"
+        ));
+
+        // Reference + line range + old side + stdin + author + json + repo.
+        let full = parse(&[
+            "origin/main...pr-123",
+            "--file",
+            "src/a.rs",
+            "--line",
+            "10-14",
+            "--side",
+            "old",
+            "--stdin",
+            "--author",
+            "pi",
+            "--json",
+            "--repo",
+            "/tmp/repo",
+        ])
+        .unwrap();
+        assert!(matches!(
+            full.command,
+            Commands::Thread {
+                action: ThreadAction::New {
+                    reference: Some(CommitReference::TripleDots {
+                        from: Some(ref from),
+                        to: Some(ref to),
+                    }),
+                    ref file,
+                    line: Some(LineRangeArg { start: 10, end: 14 }),
+                    side: Some(ThreadSide::Old),
+                    body: None,
+                    stdin: true,
+                    repo: Some(ref repo),
+                    author: Some(ref author),
+                    json: true,
+                }
+            } if from == "origin/main"
+                && to == "pr-123"
+                && file == "src/a.rs"
+                && repo == &PathBuf::from("/tmp/repo")
+                && author == "pi"
+        ));
+
+        // Single line parses as start == end.
+        let single = parse(&["--file", "a.rs", "--line", "7", "--body", "hi"]).unwrap();
+        assert!(matches!(
+            single.command,
+            Commands::Thread {
+                action: ThreadAction::New {
+                    line: Some(LineRangeArg { start: 7, end: 7 }),
+                    side: None,
+                    ..
+                }
+            }
+        ));
+
+        // Invalid combinations and malformed line ranges.
+        for bad in [
+            &["--body", "missing file"][..],
+            &["--file", "a.rs"][..],
+            &["--file", "a.rs", "--body", "x", "--stdin"][..],
+            &["--file", "a.rs", "--side", "old", "--body", "x"][..],
+            &["--file", "a.rs", "--line", "0", "--body", "x"][..],
+            &["--file", "a.rs", "--line", "0-2", "--body", "x"][..],
+            &["--file", "a.rs", "--line", "5-3", "--body", "x"][..],
+            &["--file", "a.rs", "--line", "abc", "--body", "x"][..],
+            &["--file", "a.rs", "--line", "1-2-3", "--body", "x"][..],
+        ] {
+            assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
+        }
     }
 }

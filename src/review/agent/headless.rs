@@ -419,7 +419,7 @@ pub(super) fn expand_tilde(raw: &str) -> PathBuf {
 }
 
 /// Validates that a shell command string is strictly a single safe `lumiere` CLI
-/// invocation (`thread list|show|reply|resolve|reopen` or `review list`) with no shell
+/// invocation (`thread list|show|new|reply|resolve|reopen` or `review list`) with no shell
 /// chaining, redirection, or command substitution.
 pub(super) fn is_allowed_lumiere_command(raw_command: &str, lumiere_exe: Option<&Path>) -> bool {
     if !has_no_shell_metacharacters(raw_command) {
@@ -441,7 +441,7 @@ pub(super) fn is_allowed_lumiere_argv(argv: &[String], lumiere_exe: Option<&Path
     match argv[1].as_str() {
         "thread" => matches!(
             argv[2].as_str(),
-            "list" | "show" | "reply" | "resolve" | "reopen"
+            "list" | "show" | "new" | "reply" | "resolve" | "reopen"
         ),
         "review" => argv[2] == "list",
         _ => false,
