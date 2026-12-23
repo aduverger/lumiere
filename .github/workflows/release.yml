@@ -76,25 +76,25 @@ jobs:
           echo "tag_name=$tag_name" >> "$GITHUB_OUTPUT"
 
   build:
-    name: Build (${{ matrix.target }})
+    name: Build (${{ matrix.name }})
     needs: [release-plz-release]
     if: ${{ always() && !cancelled() && (github.event_name == 'workflow_dispatch' || (needs.release-plz-release.result == 'success' && needs.release-plz-release.outputs.releases_created == 'true')) }}
     strategy:
       fail-fast: false
       matrix:
         include:
-          - os: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            native: true
-          - os: ubuntu-22.04-arm
-            target: aarch64-unknown-linux-gnu
-            native: true
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            native: true
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            native: false
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            targets: x86_64-unknown-linux-gnu
+            smoke_target: x86_64-unknown-linux-gnu
+          - name: linux-aarch64
+            os: ubuntu-22.04-arm
+            targets: aarch64-unknown-linux-gnu
+            smoke_target: aarch64-unknown-linux-gnu
+          - name: macos
+            os: macos-latest
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
+            smoke_target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
     permissions:
       contents: read
@@ -106,38 +106,41 @@ jobs:
           ref: refs/tags/${{ env.RELEASE_TAG }}
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
-      - name: Build release binary
+          targets: ${{ matrix.targets }}
+      - name: Build, smoke test, and package
         shell: bash
+        env:
+          TARGETS: ${{ matrix.targets }}
+          SMOKE_TARGET: ${{ matrix.smoke_target }}
         run: |
+          set -euo pipefail
           export LUMIERE_VERSION="${RELEASE_TAG#v}"
-          cargo build --release --locked --target ${{ matrix.target }}
-      - name: Smoke test binary
-        if: ${{ matrix.native }}
-        shell: bash
-        run: |
-          out=$("./target/${{ matrix.target }}/release/lumiere" --version)
-          echo "$out"
-          echo "$out" | grep -qF "${RELEASE_TAG#v}" || {
-            echo "::error::Binary version '$out' does not match '${RELEASE_TAG#v}'"
-            exit 1
-          }
-      - name: Package archive and checksum
-        shell: bash
-        run: |
-          archive="lumiere-${RELEASE_TAG}-${{ matrix.target }}.tar.gz"
-          stage="$(mktemp -d)"
-          cp "target/${{ matrix.target }}/release/lumiere" "$stage/"
-          cp LICENSE README.md "$stage/"
-          tar -czf "$archive" -C "$stage" .
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$archive" > "${archive}.sha256"
-          else
-            shasum -a 256 "$archive" > "${archive}.sha256"
-          fi
+          IFS=',' read -ra target_list <<< "$TARGETS"
+          for target in "${target_list[@]}"; do
+            cargo build --release --locked --target "$target"
+            if [ "$target" = "$SMOKE_TARGET" ]; then
+              out=$("./target/${target}/release/lumiere" --version)
+              echo "$out"
+              echo "$out" | grep -qF "${RELEASE_TAG#v}" || {
+                echo "::error::Binary version '$out' does not match '${RELEASE_TAG#v}'"
+                exit 1
+              }
+            fi
+            archive="lumiere-${RELEASE_TAG}-${target}.tar.gz"
+            stage="$(mktemp -d)"
+            cp "target/${target}/release/lumiere" "$stage/"
+            cp LICENSE README.md "$stage/"
+            tar -czf "$archive" -C "$stage" .
+            rm -rf "$stage"
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$archive" > "${archive}.sha256"
+            else
+              shasum -a 256 "$archive" > "${archive}.sha256"
+            fi
+          done
       - uses: actions/upload-artifact@v7
         with:
-          name: lumiere-${{ matrix.target }}
+          name: lumiere-${{ matrix.name }}
           path: |
             lumiere-*.tar.gz
             lumiere-*.tar.gz.sha256
@@ -163,17 +166,32 @@ jobs:
           pattern: lumiere-*
           path: dist
           merge-multiple: true
-      - name: Upload assets to release
+      - name: Upload assets and publish release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+        run: |
+          set -euo pipefail
+          gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
+          is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
+          if [ "$is_draft" = "true" ]; then
+            current_latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
+            latest_flag="--latest=true"
+            if [ -n "$current_latest" ] && [ "$current_latest" != "$RELEASE_TAG" ]; then
+              highest=$(printf '%s\n%s\n' "${RELEASE_TAG#v}" "${current_latest#v}" | sort -V | tail -n1)
+              if [ "$highest" != "${RELEASE_TAG#v}" ]; then
+                latest_flag="--latest=false"
+              fi
+            fi
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false "$latest_flag"
+          fi
 
   homebrew:
     name: Update Homebrew Tap
     needs: [upload]
     runs-on: ubuntu-latest
     environment: release
-    permissions: {}
+    permissions:
+      contents: read
     env:
       RELEASE_TAG: ${{ needs.upload.outputs.tag_name }}
       HAS_TAP_TOKEN: ${{ secrets.TAP_GITHUB_TOKEN != '' }}
@@ -182,8 +200,23 @@ jobs:
         if: ${{ env.HAS_TAP_TOKEN != 'true' }}
         run: echo "::warning::TAP_GITHUB_TOKEN not set — skipping Homebrew tap update"
 
-      - name: Checkout Homebrew tap
+      - name: Check if release is latest
+        id: latest
         if: ${{ env.HAS_TAP_TOKEN == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          latest_tag=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName')
+          if [ "$RELEASE_TAG" = "$latest_tag" ]; then
+            echo "is_latest=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::notice::Skipping Homebrew tap update: ${RELEASE_TAG} is not the latest release (${latest_tag})"
+            echo "is_latest=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout Homebrew tap
+        if: ${{ env.HAS_TAP_TOKEN == 'true' && steps.latest.outputs.is_latest == 'true' }}
         uses: actions/checkout@v7
         with:
           repository: aduverger/homebrew-tap
@@ -191,7 +224,7 @@ jobs:
           persist-credentials: true
 
       - name: Download release checksums
-        if: ${{ env.HAS_TAP_TOKEN == 'true' }}
+        if: ${{ env.HAS_TAP_TOKEN == 'true' && steps.latest.outputs.is_latest == 'true' }}
         uses: actions/download-artifact@v8
         with:
           pattern: lumiere-*
@@ -199,7 +232,7 @@ jobs:
           merge-multiple: true
 
       - name: Update Formula/lumiere.rb
-        if: ${{ env.HAS_TAP_TOKEN == 'true' }}
+        if: ${{ env.HAS_TAP_TOKEN == 'true' && steps.latest.outputs.is_latest == 'true' }}
         run: |
           version="${RELEASE_TAG#v}"
           sha() { awk '{print $1}' "${RUNNER_TEMP}/dist/lumiere-${RELEASE_TAG}-$1.tar.gz.sha256"; }
