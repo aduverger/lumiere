@@ -5,7 +5,7 @@ mod workspace;
 
 use crate::diff::{DiffQuery, DiffRows, PrInfo};
 use crate::review::AnnotationTarget;
-use crate::vcs::{StackedCommitInfo, StackedEntry};
+use crate::vcs::{CommitReference, StackedCommitInfo, StackedEntry};
 
 pub use repo::RepoSession;
 pub use workspace::WorkspaceSession;
@@ -109,6 +109,31 @@ impl ReviewSource {
             )),
         }
     }
+
+    /// Reference label for diffs that do not target the local working tree.
+    pub fn non_working_tree_diff_label(&self) -> Option<String> {
+        match self {
+            Self::GitHubPr(_) => self.display_reference(),
+            Self::Vcs {
+                query,
+                stacked: Some(stacked),
+            } => match stacked.current()? {
+                StackedEntry::Commit(commit) => Some(match &query.reference {
+                    Some(reference) => format!("commit {} ({reference})", commit.short_id),
+                    None => format!("commit {}", commit.short_id),
+                }),
+                StackedEntry::WorkingTree => None,
+            },
+            Self::Vcs {
+                query,
+                stacked: None,
+            } => match query.reference.as_ref()? {
+                CommitReference::RangeToWorkingTree { .. }
+                | CommitReference::MergeBaseToWorkingTree { .. } => None,
+                reference => Some(reference.to_string()),
+            },
+        }
+    }
 }
 
 /// Outcome returned by [`RepoSession::reload_from_source`].
@@ -147,4 +172,96 @@ pub fn thread_row_span(rows: DiffRows<'_>, target: &AnnotationTarget) -> Option<
         })
         .unwrap_or(end_row);
     Some((start_row, end_row))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::diff::{DiffSettings, DiffSide, DiffSource, FileDiff};
+
+    fn session_for(source: ReviewSource) -> RepoSession {
+        let diff =
+            FileDiff::from_contents("a.rs".to_string(), String::new(), "fn a() {}\n".to_string());
+        RepoSession::build(
+            vec![diff],
+            DiffSettings::default(),
+            DiffSource::Eager,
+            source,
+        )
+    }
+
+    #[test]
+    fn test_queued_text_includes_diff_line_only_for_non_working_tree_sources() {
+        let range: CommitReference = "origin/main...pr-123".parse().unwrap();
+        let mut session = session_for(ReviewSource::vcs(
+            DiffQuery {
+                reference: Some(range),
+                file_filter: None,
+            },
+            None,
+        ));
+        // No queued comments -> stays empty (no dangling `Diff:` line).
+        assert_eq!(session.queued_text_for_agent(None), (String::new(), false));
+
+        session.add_thread(
+            "a.rs".to_string(),
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            "check this".to_string(),
+        );
+        let (text, _) = session.queued_text_for_agent(None);
+        assert!(text.starts_with("Diff: origin/main...pr-123\n\n## Thread "));
+
+        // Stacked commit includes commit short id + range; trailing working-tree step omits `Diff:`.
+        let entries = vec![
+            StackedEntry::Commit(StackedCommitInfo {
+                commit_id: "a1b2c3d4e5f6".to_string(),
+                short_id: "a1b2c3d".to_string(),
+                change_id: None,
+                summary: "commit".to_string(),
+            }),
+            StackedEntry::WorkingTree,
+        ];
+        session.enter_stacked_mode(entries, 0);
+        assert!(session
+            .queued_text_for_agent(None)
+            .0
+            .starts_with("Diff: commit a1b2c3d (origin/main...pr-123)\n\n## Thread "));
+        session.set_stacked_index(1);
+        assert!(session
+            .queued_text_for_agent(None)
+            .0
+            .starts_with("## Thread "));
+
+        // Working-tree references omit `Diff:`.
+        session.set_compare_reference(Some("origin/main...-".parse().unwrap()));
+        assert!(session
+            .queued_text_for_agent(None)
+            .0
+            .starts_with("## Thread "));
+
+        // GitHub PR includes the PR summary.
+        let mut pr_session = session_for(ReviewSource::GitHubPr(PrInfo {
+            number: 123,
+            node_id: "PR_kwDO123".to_string(),
+            repo_owner: "aduverger".to_string(),
+            repo_name: "lumiere".to_string(),
+            base_ref: "main".to_string(),
+            head_ref: "feat".to_string(),
+            base_repo_owner: "aduverger".to_string(),
+            head_repo_owner: Some("aduverger".to_string()),
+        }));
+        pr_session.add_thread(
+            "a.rs".to_string(),
+            AnnotationTarget::File,
+            "lgtm?".to_string(),
+        );
+        assert!(pr_session
+            .queued_text_for_agent(None)
+            .0
+            .starts_with("Diff: PR #123 (main...feat)\n\n## Thread "));
+    }
 }

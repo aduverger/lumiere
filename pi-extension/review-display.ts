@@ -40,6 +40,7 @@ const REVIEW_TRAILING_TEXT_PATTERN = /^(?:<\/[\w-]+>)?\s*$/;
 const OPENING_FENCE_PATTERN = /^(`{3,})$/;
 const THREAD_HEADER_PATTERN = /^## Thread ([a-zA-Z0-9_-]+) · (.+)$/;
 const REPO_HEADER_PATTERN = /^# Repository: (.+?) \((.+)\)$/;
+const DIFF_HEADER_PATTERN = /^Diff: .+$/;
 const LINE_REF_PATTERN = /^(.+?)\s+(lines?\s+\d+(?:-\d+)?)\s+\((LEFT|RIGHT)\)$/;
 const ANSI_STYLE_PATTERN = /\x1b\[[0-9;]*m/g;
 const ANSI_CSI_PATTERN = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
@@ -201,6 +202,13 @@ export function formatNaturalReviewMarkdown(
 			out.push(`### ${repoMatch[1]}`);
 			afterBlankOrHeader = true;
 			hasThreadInSection = false;
+			continue;
+		}
+
+		if (!hasThreadInSection && afterBlankOrHeader && DIFF_HEADER_PATTERN.test(line)) {
+			if (lines[i + 1] === "") {
+				i += 1;
+			}
 			continue;
 		}
 

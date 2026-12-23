@@ -496,6 +496,11 @@ impl RepoSession {
             has_earlier_comments |= has_earlier;
             sections.push(text);
         }
+        if !sections.is_empty() {
+            if let Some(diff_label) = self.source.non_working_tree_diff_label() {
+                sections.insert(0, format!("Diff: {diff_label}"));
+            }
+        }
         (sections.join("\n\n"), has_earlier_comments)
     }
 

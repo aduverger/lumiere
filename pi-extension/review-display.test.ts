@@ -151,13 +151,15 @@ test("parseLumiereReviewPrompt parses versioned trailer, preserves embedded back
 	assert.equal(roParsed.naturalMarkdown, "**src/lib.rs:7**\n\nCheck this invariant.");
 });
 
-test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level threads", () => {
+test("formatNaturalReviewMarkdown handles multi-repo workspaces, Diff headers, and file-level threads", () => {
 	const workspace = [
 		"# Repository: api (/work/api)",
 		"",
+		"Diff: origin/main...pr-123",
+		"",
 		"## Thread a1b2c3d4 · Cargo.toml · awaiting your reply",
 		"",
-		"you: Bump MSRV here too.",
+		"you: Diff: keep user comment lines starting with Diff:",
 		"",
 		"# Repository: web (/work/web)",
 		"",
@@ -173,8 +175,19 @@ test("formatNaturalReviewMarkdown handles multi-repo workspaces and file-level t
 	]);
 	assert.equal(
 		naturalMarkdown,
-		"### api\n\n**Cargo.toml**\n\nBump MSRV here too.\n\n### web\n\n**src/app.ts:4**\n\nRename this prop.",
+		"### api\n\n**Cargo.toml**\n\nDiff: keep user comment lines starting with Diff:\n\n### web\n\n**src/app.ts:4**\n\nRename this prop.",
 	);
+
+	// Single-repo prompt: `Diff:` reaches the LLM via `buildToolPromptContent`, hidden in `naturalMarkdown`.
+	const withDiffPrompt = SAMPLE_LIVE_PROMPT.replace(
+		"\n\n## Thread cd21bcf3",
+		"\n\nDiff: origin/main...pr-123\n\n## Thread cd21bcf3",
+	);
+	const parsed = parseLumiereReviewPrompt(withDiffPrompt);
+	assert.ok(parsed);
+	assert.ok(buildToolPromptContent(parsed).includes("\n\nDiff: origin/main...pr-123\n\n## Thread cd21bcf3"));
+	assert.ok(!parsed.naturalMarkdown.includes("Diff: origin/main...pr-123"));
+	assert.ok(parsed.naturalMarkdown.startsWith("**src/ui/mod.rs:342-345**"));
 });
 
 test("extension intercepts input, executes lumiere_reply --json, caches renders, and switches display modes", async () => {
