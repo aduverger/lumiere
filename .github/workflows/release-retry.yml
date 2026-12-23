@@ -45,8 +45,8 @@ jobs:
           status=$(printf '%s' "$run_json" | jq -r '.status')
           conclusion=$(printf '%s' "$run_json" | jq -r '.conclusion // ""')
 
-          if [ "$status" = "completed" ] && [ "$conclusion" = "success" ]; then
-            echo "Run ${RUN_ID} already succeeded on attempt ${attempt}."
+          if [ "$status" = "completed" ] && [ "$conclusion" != "failure" ]; then
+            echo "Run ${RUN_ID} already ended with conclusion '${conclusion}' on attempt ${attempt}; stopping."
             exit 0
           fi
 
