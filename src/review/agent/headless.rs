@@ -38,7 +38,7 @@ pub(super) fn find_binary_on_path(binary: &str) -> Option<PathBuf> {
     find_binary_in_paths(binary, std::env::var_os("PATH").as_deref())
 }
 
-pub(super) fn find_binary_in_paths(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn find_binary_in_paths(binary: &str, path_var: Option<&OsStr>) -> Option<PathBuf> {
     let path_var = path_var?;
     for dir in std::env::split_paths(path_var) {
         let candidate = dir.join(binary);

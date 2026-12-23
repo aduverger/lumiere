@@ -1611,12 +1611,9 @@ fn test_headless_lf_reader_head_tail_scanner_and_helpers() {
         std::fs::write(&exec_bin, "#!/bin/sh\n").unwrap();
         std::fs::set_permissions(&exec_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let path_var = std::env::join_paths([&bin_dir]).unwrap();
+        assert_eq!(find_binary_in_paths("not-exec", Some(&path_var)), None);
         assert_eq!(
-            headless::find_binary_in_paths("not-exec", Some(&path_var)),
-            None
-        );
-        assert_eq!(
-            headless::find_binary_in_paths("fake-pi", Some(&path_var)),
+            find_binary_in_paths("fake-pi", Some(&path_var)),
             Some(exec_bin)
         );
     }

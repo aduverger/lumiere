@@ -33,6 +33,7 @@ use clap::ValueEnum;
 use serde::Deserialize;
 use serde_json::Value;
 
+pub(crate) use headless::find_binary_in_paths;
 pub use process::{detect_calling_agent, KnownAgent};
 
 pub(super) const CLI_TIMEOUT: Duration = Duration::from_secs(3);
