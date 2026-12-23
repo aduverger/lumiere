@@ -141,28 +141,21 @@ pub fn run() -> Result<(), LumiereError> {
 }
 
 fn run_skill_action(action: SkillAction, cwd: &std::path::Path) -> Result<(), LumiereError> {
-    match action {
-        SkillAction::Setup { agents, project } => {
-            let output = skill::setup(cwd, &agents, project).map_err(LumiereError::CommandError)?;
-            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
-            {
-                println!("{output}");
-            }
-        }
-        SkillAction::Remove { agents, project } => {
-            let output =
-                skill::remove(cwd, &agents, project).map_err(LumiereError::CommandError)?;
-            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
-            {
-                println!("{output}");
-            }
-        }
+    let output = match action {
+        SkillAction::Setup { agents, project } => skill::setup(cwd, &agents, project),
+        SkillAction::Remove { agents, project } => skill::remove(cwd, &agents, project),
         SkillAction::Show => {
             #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
             {
                 print!("{}", skill::show());
             }
+            return Ok(());
         }
+    }
+    .map_err(LumiereError::CommandError)?;
+    #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+    {
+        println!("{output}");
     }
     Ok(())
 }

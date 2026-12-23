@@ -1,7 +1,6 @@
 //! `lumiere skill`: install, remove, and print the built-in Lumiere agent skill.
 
 use std::ffi::OsString;
-use std::fmt::Write;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -62,10 +61,6 @@ impl SkillAgent {
             Self::Vibe => "vibe",
         }
     }
-
-    const fn uses_claude_dir(self) -> bool {
-        matches!(self, Self::Claude)
-    }
 }
 
 struct SkillEnv {
@@ -99,34 +94,25 @@ impl SkillEnv {
             .ok_or_else(|| "could not determine home directory".to_string())
     }
 
+    fn home_join(&self, name: &str) -> Option<PathBuf> {
+        self.home.as_ref().map(|home| home.join(name))
+    }
+
     fn config_dir(&self, agent: SkillAgent) -> Option<PathBuf> {
         match agent {
             SkillAgent::Claude => self
                 .claude_config_dir
                 .clone()
-                .or_else(|| self.home.as_ref().map(|h| h.join(".claude"))),
-            SkillAgent::Codex => self
-                .codex_home
-                .clone()
-                .or_else(|| self.home.as_ref().map(|h| h.join(".codex"))),
+                .or_else(|| self.home_join(".claude")),
+            SkillAgent::Codex => self.codex_home.clone().or_else(|| self.home_join(".codex")),
             SkillAgent::OpenCode => self
                 .xdg_config_home
                 .as_ref()
-                .map(|c| c.join("opencode"))
-                .or_else(|| {
-                    self.home
-                        .as_ref()
-                        .map(|h| h.join(".config").join("opencode"))
-                }),
-            SkillAgent::Pi => self
-                .pi_agent_dir
-                .clone()
-                .or_else(|| self.home.as_ref().map(|h| h.join(".pi"))),
-            SkillAgent::Agy => self.home.as_ref().map(|h| h.join(".gemini")),
-            SkillAgent::Vibe => self
-                .vibe_home
-                .clone()
-                .or_else(|| self.home.as_ref().map(|h| h.join(".vibe"))),
+                .map(|dir| dir.join("opencode"))
+                .or_else(|| self.home_join(".config").map(|dir| dir.join("opencode"))),
+            SkillAgent::Pi => self.pi_agent_dir.clone().or_else(|| self.home_join(".pi")),
+            SkillAgent::Agy => self.home_join(".gemini"),
+            SkillAgent::Vibe => self.vibe_home.clone().or_else(|| self.home_join(".vibe")),
         }
     }
 
@@ -141,10 +127,7 @@ impl SkillEnv {
         } else {
             self.require_home()?.join(".agents")
         };
-        Ok(base
-            .join("skills")
-            .join(SKILL_DIR_NAME)
-            .join(SKILL_FILE_NAME))
+        Ok(skill_file_in(&base))
     }
 
     fn claude_skill_file(&self, project: bool) -> Result<PathBuf, String> {
@@ -155,17 +138,13 @@ impl SkillEnv {
         } else {
             self.require_home()?.join(".claude")
         };
-        Ok(base
-            .join("skills")
-            .join(SKILL_DIR_NAME)
-            .join(SKILL_FILE_NAME))
+        Ok(skill_file_in(&base))
     }
 
     fn skill_file(&self, agent: SkillAgent, project: bool) -> Result<PathBuf, String> {
-        if agent.uses_claude_dir() {
-            self.claude_skill_file(project)
-        } else {
-            self.shared_skill_file(project)
+        match agent {
+            SkillAgent::Claude => self.claude_skill_file(project),
+            _ => self.shared_skill_file(project),
         }
     }
 
@@ -177,6 +156,12 @@ impl SkillEnv {
         }
         path.display().to_string()
     }
+}
+
+fn skill_file_in(base: &Path) -> PathBuf {
+    base.join("skills")
+        .join(SKILL_DIR_NAME)
+        .join(SKILL_FILE_NAME)
 }
 
 fn non_empty_env_path(key: &str) -> Option<PathBuf> {
@@ -297,48 +282,36 @@ fn remove_skill_file(path: &Path) -> Result<bool, String> {
     }
 }
 
+fn format_target_entry(env: &SkillEnv, target: &SkillTarget, status: &str) -> String {
+    format!(
+        "{}\n  {status:<10}{}",
+        target.label,
+        env.display_path(&target.path)
+    )
+}
+
 fn setup_in(env: &SkillEnv, agents: &[SkillAgent], project: bool) -> Result<String, String> {
     let targets = targets_for_setup(env, agents, project)?;
-    let mut output = String::new();
-    for (idx, target) in targets.iter().enumerate() {
+    let mut entries = Vec::with_capacity(targets.len());
+    for target in &targets {
         let status = write_skill_file(&target.path)?;
-        if idx > 0 {
-            output.push_str("\n\n");
-        }
-        let _ = write!(
-            output,
-            "{}\n  {:<10}{}",
-            target.label,
-            status.as_str(),
-            env.display_path(&target.path)
-        );
+        entries.push(format_target_entry(env, target, status.as_str()));
     }
-    Ok(output)
+    Ok(entries.join("\n\n"))
 }
 
 fn remove_in(env: &SkillEnv, agents: &[SkillAgent], project: bool) -> Result<String, String> {
     let targets = targets_for_remove(env, agents, project)?;
-    let mut output = String::new();
-    let mut removed_any = false;
+    let mut entries = Vec::new();
     for target in &targets {
         if remove_skill_file(&target.path)? {
-            if removed_any {
-                output.push_str("\n\n");
-            }
-            removed_any = true;
-            let _ = write!(
-                output,
-                "{}\n  {:<10}{}",
-                target.label,
-                "removed",
-                env.display_path(&target.path)
-            );
+            entries.push(format_target_entry(env, target, "removed"));
         }
     }
-    if !removed_any {
+    if entries.is_empty() {
         return Ok("No Lumiere skill installed.".to_string());
     }
-    Ok(output)
+    Ok(entries.join("\n\n"))
 }
 
 pub const fn show() -> &'static str {
