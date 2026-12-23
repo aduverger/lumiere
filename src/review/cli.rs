@@ -183,7 +183,6 @@ fn reply_json(
 }
 
 struct LocatedThread<'a> {
-    repo_index: usize,
     repository: &'a ReviewRepository,
     target: ReviewTarget,
     thread: Thread,
@@ -193,13 +192,12 @@ fn locate_sent_thread<'a>(
     repositories: &'a [ReviewRepository],
     thread_id: &str,
 ) -> Result<Option<LocatedThread<'a>>, String> {
-    for (repo_index, repository) in repositories.iter().enumerate() {
+    for repository in repositories {
         let active =
             ReviewStore::for_repository(&repository.common_dir, repository.active_target.clone())?
                 .load()?;
         if let Some(thread) = find_sent_thread(&active, thread_id).cloned() {
             return Ok(Some(LocatedThread {
-                repo_index,
                 repository,
                 target: active.target,
                 thread,
@@ -211,7 +209,6 @@ fn locate_sent_thread<'a>(
             }
             if let Some(thread) = find_sent_thread(&review, thread_id).cloned() {
                 return Ok(Some(LocatedThread {
-                    repo_index,
                     repository,
                     target: review.target,
                     thread,
@@ -476,48 +473,49 @@ pub fn set_resolved(
         located.push(found);
     }
 
-    let mut groups: Vec<(usize, ReviewTarget, Vec<usize>)> = Vec::new();
+    let mut groups: Vec<Vec<usize>> = Vec::new();
     for (pos, found) in located.iter().enumerate() {
-        if let Some((_, _, positions)) = groups
-            .iter_mut()
-            .find(|(repo_idx, target, _)| *repo_idx == found.repo_index && target == &found.target)
-        {
+        if let Some(positions) = groups.iter_mut().find(|positions| {
+            let head = &located[positions[0]];
+            head.repository.common_dir == found.repository.common_dir && head.target == found.target
+        }) {
             positions.push(pos);
         } else {
-            groups.push((found.repo_index, found.target.clone(), vec![pos]));
+            groups.push(vec![pos]);
         }
     }
 
-    let mut outcomes: Vec<(Thread, bool)> = located
-        .iter()
-        .map(|found| (found.thread.clone(), false))
-        .collect();
-    for (repo_index, target, positions) in groups {
-        for (pos, thread, changed) in set_resolved_in_store(
-            &repositories[repo_index],
-            target,
+    let mut changed = vec![false; located.len()];
+    for positions in groups {
+        let head = &located[positions[0]];
+        let updated = set_resolved_in_store(
+            head.repository,
+            head.target.clone(),
             &located,
             &positions,
             resolved,
-        )? {
-            outcomes[pos] = (thread, changed);
+        )?;
+        for (pos, thread, did_change) in updated {
+            located[pos].thread = thread;
+            changed[pos] = did_change;
         }
     }
 
     if json {
         let payload: Vec<Value> = located
             .iter()
-            .zip(&outcomes)
-            .map(|(found, (thread, changed))| {
-                resolution_json(found.repository, &found.target, thread, *changed)
+            .zip(&changed)
+            .map(|(found, &did_change)| {
+                resolution_json(found.repository, &found.target, &found.thread, did_change)
             })
             .collect();
         return serde_json::to_string_pretty(&payload).map_err(|error| error.to_string());
     }
 
-    Ok(outcomes
+    Ok(located
         .iter()
-        .map(|(thread, changed)| format_resolution_line(thread, *changed))
+        .zip(&changed)
+        .map(|(found, &did_change)| format_resolution_line(&found.thread, did_change))
         .collect::<Vec<_>>()
         .join("\n"))
 }
