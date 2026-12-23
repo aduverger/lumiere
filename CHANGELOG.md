@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.10](https://github.com/aduverger/lumiere/compare/v0.4.9...v0.4.10) - 2026-12-23
+
+### Added
+
+- *(cli)* support --pr and PR URLs in thread new ([#232](https://github.com/aduverger/lumiere/pull/232))
+- *(cli)* add built-in lumiere agent skill setup, remove, and show ([#231](https://github.com/aduverger/lumiere/pull/231))
+- *(pr)* load PRs via local git fetch and unify onto VCS pipeline ([#230](https://github.com/aduverger/lumiere/pull/230))
+- *(ui)* toggle full anchored lines with z in thread view ([#229](https://github.com/aduverger/lumiere/pull/229))
+- *(cli)* add thread new command for agent-initiated threads ([#228](https://github.com/aduverger/lumiere/pull/228))
+- *(review)* include non-working-tree diff context for agents and target tag in thread show ([#227](https://github.com/aduverger/lumiere/pull/227))
+- *(cli)* add --target option to thread list ([#226](https://github.com/aduverger/lumiere/pull/226))
+- *(cli)* add thread resolve and reopen commands ([#224](https://github.com/aduverger/lumiere/pull/224))
+
 ## [0.4.9](https://github.com/aduverger/lumiere/compare/v0.4.8...v0.4.9) - 2026-12-23
 
 ### Other
