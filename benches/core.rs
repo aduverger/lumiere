@@ -208,7 +208,6 @@ fn bench_render_diff_frame(mut fixture: RenderFixture) -> usize {
         state: &fixture.state,
         repo_name: None,
         commit_ref: "HEAD",
-        pr_info: None,
         old_highlighter: &fixture.old_highlighter,
         new_highlighter: &fixture.new_highlighter,
         editor: None,

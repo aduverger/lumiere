@@ -11,7 +11,7 @@ use ratatui::{
 };
 
 use crate::diff::highlight::{FileHighlighter, HighlightedFile};
-use crate::diff::{ChangeType, DiffSide, FileDiff, InlineSegment, PrInfo};
+use crate::diff::{ChangeType, DiffSide, FileDiff, InlineSegment};
 use crate::review::AnnotationTarget;
 use crate::ui::coordinates::{FrameHitMap, ThreadHitRect, VisualColumnSpan};
 use crate::ui::editor::AnnotationEditor;
@@ -35,7 +35,6 @@ pub struct DiffRenderInput<'a> {
     pub state: &'a AppState,
     pub repo_name: Option<&'a str>,
     pub commit_ref: &'a str,
-    pub pr_info: Option<&'a PrInfo>,
     pub old_highlighter: &'a FileHighlighter,
     pub new_highlighter: &'a FileHighlighter,
     pub editor: Option<&'a AnnotationEditor>,
@@ -363,7 +362,6 @@ pub fn render_diff(
             filename: &diff.filename,
             repo_name: input.repo_name,
             commit_ref: input.commit_ref,
-            pr_info: input.pr_info,
             watching: state.session.watching,
             current_file: state.current_file,
             viewed_files: &state.session.viewed_files,

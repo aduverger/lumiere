@@ -43,6 +43,22 @@ impl PrInfo {
             short_oid(&self.head_oid),
         )
     }
+
+    pub fn footer_label(&self) -> String {
+        let is_fork = self.head_repo_owner.as_ref() != Some(&self.base_repo_owner);
+        if is_fork {
+            if let Some(owner) = &self.head_repo_owner {
+                return format!(
+                    "PR #{} · {}...{owner}:{}",
+                    self.number, self.base_ref, self.head_ref
+                );
+            }
+        }
+        format!(
+            "PR #{} · {}...{}",
+            self.number, self.base_ref, self.head_ref
+        )
+    }
 }
 
 fn short_oid(oid: &str) -> &str {
@@ -616,6 +632,15 @@ mod tests {
         assert_eq!(
             info.display_summary(),
             "PR #99 (main...feat/auth, 111111111111...222222222222)"
+        );
+        assert_eq!(info.footer_label(), "PR #99 · main...feat/auth");
+        let fork_info = PrInfo {
+            head_repo_owner: Some("contributor".into()),
+            ..info
+        };
+        assert_eq!(
+            fork_info.footer_label(),
+            "PR #99 · main...contributor:feat/auth"
         );
     }
 

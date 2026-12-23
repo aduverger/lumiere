@@ -862,9 +862,15 @@ impl<'a> App<'a> {
             return Ok(());
         };
 
-        let diff_reference = self.state.session.diff_reference();
-        let commit_ref = diff_reference
+        let pr_label = self.state.session.pr_info().map(PrInfo::footer_label);
+        let diff_reference = if pr_label.is_none() {
+            self.state.session.diff_reference()
+        } else {
+            None
+        };
+        let commit_ref = pr_label
             .as_deref()
+            .or(diff_reference.as_deref())
             .unwrap_or(&self.state.session.current_branch);
         let repo_name = self
             .workspace_session
@@ -893,7 +899,6 @@ impl<'a> App<'a> {
                     state: &self.state,
                     repo_name,
                     commit_ref,
-                    pr_info: self.state.session.pr_info(),
                     old_highlighter: old_hl,
                     new_highlighter: new_hl,
                     editor: inline_editor,

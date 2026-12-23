@@ -238,7 +238,7 @@ impl App<'_> {
                 .state
                 .session
                 .pr_info()
-                .map(crate::diff::PrInfo::display_summary),
+                .map(crate::diff::PrInfo::footer_label),
             stacked_mode: stacked.is_some(),
             current_commit_index: stacked.map_or(0, |s| s.index),
             working_copy_spec_label: self.backend.working_copy_spec_label(),
