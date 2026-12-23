@@ -2175,6 +2175,7 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
         "lumiere thread reply t1 --repo '/repo' --author agy --body '# Heading: `a | b` && `Vec<T>` -> ok; done'",
         "lumiere thread show t1 --repo '/repo'",
         "lumiere thread list",
+        "lumiere thread list --target pr-123 --json",
         "lumiere thread resolve t1 t2 --repo '/repo'",
         "lumiere thread reopen t1 --json",
         "lumiere review list --json",

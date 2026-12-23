@@ -164,6 +164,10 @@ pub enum ThreadAction {
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
 
+        /// Review target to list (e.g. branch name, `branch:<name>`, `pr:owner/repo#1`, or commit SHA)
+        #[arg(long, value_name = "TARGET", conflicts_with = "all")]
+        target: Option<String>,
+
         /// Print JSON instead of text
         #[arg(long)]
         json: bool,
@@ -474,9 +478,31 @@ mod tests {
         assert!(matches!(
             thread_all.command,
             Commands::Thread {
-                action: ThreadAction::List { all: true, .. }
+                action: ThreadAction::List {
+                    target: None,
+                    all: true,
+                    ..
+                }
             }
         ));
+
+        let thread_target =
+            Cli::try_parse_from(["lumiere", "thread", "list", "--target", "pr-123"]).unwrap();
+        assert!(matches!(
+            thread_target.command,
+            Commands::Thread {
+                action: ThreadAction::List {
+                    target: Some(ref t),
+                    all: false,
+                    ..
+                }
+            } if t == "pr-123"
+        ));
+
+        assert!(
+            Cli::try_parse_from(["lumiere", "thread", "list", "--target", "pr-123", "--all"])
+                .is_err()
+        );
 
         assert!(Cli::try_parse_from(["lumiere", "thread", "resolve"]).is_err());
         assert!(Cli::try_parse_from(["lumiere", "thread", "reopen"]).is_err());

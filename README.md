@@ -200,7 +200,7 @@ Select lines with `v` or the mouse, or focus a hunk with `[` / `]`. With neither
 Agents and reviewers interact with stored threads and reviews via:
 
 ```bash
-lumiere thread list [--awaiting] [--all] [--json] [--repo PATH]
+lumiere thread list [--target TARGET | --all] [--awaiting] [--json] [--repo PATH]
 lumiere thread show <thread-id> [--json] [--repo PATH]
 lumiere thread reply <thread-id> (--body TEXT | --stdin) [--repo PATH] [--author NAME]
 lumiere thread resolve <thread-id>... [--json] [--repo PATH]

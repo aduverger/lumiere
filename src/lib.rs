@@ -143,12 +143,14 @@ fn run_thread_action(
     let output = match action {
         ThreadAction::List {
             repo,
+            target,
             json,
             awaiting,
             all,
         } => thread_cli::list(
             &repositories_at(cwd, repo.as_deref(), vcs_override)?,
             awaiting,
+            target.as_deref(),
             all,
             json,
         ),
