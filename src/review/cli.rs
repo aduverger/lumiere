@@ -1093,6 +1093,14 @@ mod tests {
         assert_eq!(items[0]["id"], awaiting_id.as_str());
         assert_eq!(items[0]["review_target"], "branch:pr-123");
 
+        // Matching the active target omits the redundant `[branch:...]` tag.
+        let active_repos = repositories_at(&root, None).unwrap();
+        let active_target_text =
+            list(&active_repos, false, Some("feat/other"), false, false).unwrap();
+        assert!(active_target_text.contains("other branch note"));
+        assert!(!active_target_text.contains("[branch:feat/other]"));
+        assert!(!active_target_text.contains("pr question"));
+
         // Non-existent target returns an empty result rather than failing.
         assert_eq!(
             list(&wt_repos, false, Some("missing"), false, false).unwrap(),
