@@ -2171,68 +2171,38 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
     assert_eq!(parse_rfc3339_millis("2026-12-13T23:31:53"), None);
 
     let custom_exe = Path::new("/opt/lumiere/bin/lumiere-dev");
-    assert!(is_allowed_lumiere_command(
+    for allowed in [
         "lumiere thread reply t1 --repo '/repo' --author agy --body '# Heading: `a | b` && `Vec<T>` -> ok; done'",
-        Some(custom_exe),
-    ));
-    assert!(is_allowed_lumiere_command(
         "lumiere thread show t1 --repo '/repo'",
-        None,
-    ));
-    assert!(is_allowed_lumiere_command("lumiere thread list", None));
-    assert!(is_allowed_lumiere_command(
+        "lumiere thread list",
         "lumiere thread resolve t1 t2 --repo '/repo'",
-        Some(custom_exe),
-    ));
-    assert!(is_allowed_lumiere_command(
         "lumiere thread reopen t1 --json",
-        Some(custom_exe),
-    ));
-    assert!(is_allowed_lumiere_command(
         "lumiere review list --json",
-        Some(custom_exe),
-    ));
-    assert!(is_allowed_lumiere_command(
         "'/opt/lumiere/bin/lumiere-dev' thread reply t1 --body 'ok'",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
+    ] {
+        assert!(
+            is_allowed_lumiere_command(allowed, Some(custom_exe)),
+            "expected allowed: {allowed}"
+        );
+    }
+    for rejected in [
         "lumiere thread reply t1 # '\nrm -rf / # '",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere thread reply t1 # \"\nrm -rf / # \"",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere thread reply t1 --body 'ok'; rm -rf /",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere thread reply t1 --body \"$(whoami)\"",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere thread reply t1 --body 'ok' > /tmp/out",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere thread unknown t1",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere review clear --all",
-        Some(custom_exe),
-    ));
-    assert!(!is_allowed_lumiere_command(
+        "lumiere --config /tmp/c.toml thread list",
         "lumiere diff",
-        Some(custom_exe)
-    ));
-    assert!(!is_allowed_lumiere_command(
         "lumiere diff HEAD",
-        Some(custom_exe)
-    ));
-    assert!(!is_allowed_lumiere_command("rm -rf /", Some(custom_exe)));
+        "rm -rf /",
+    ] {
+        assert!(
+            !is_allowed_lumiere_command(rejected, Some(custom_exe)),
+            "expected rejected: {rejected}"
+        );
+    }
 
     #[cfg(unix)]
     {

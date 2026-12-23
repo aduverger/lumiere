@@ -281,5 +281,29 @@ mod tests {
             .map(|c| c.author_name.as_str())
             .collect();
         assert_eq!(authors, vec!["claude", "grok", "custom-bot"]);
+
+        run_thread_action(
+            ThreadAction::Resolve {
+                thread_ids: vec![thread_id.clone()],
+                repo: Some(root.to_path_buf()),
+                json: false,
+            },
+            root,
+            Some(VcsKind::Git),
+        )
+        .unwrap();
+        assert!(store.load().unwrap().threads[0].resolved);
+
+        run_thread_action(
+            ThreadAction::Reopen {
+                thread_ids: vec![thread_id],
+                repo: Some(root.to_path_buf()),
+                json: false,
+            },
+            root,
+            Some(VcsKind::Git),
+        )
+        .unwrap();
+        assert!(!store.load().unwrap().threads[0].resolved);
     }
 }

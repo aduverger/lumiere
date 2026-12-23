@@ -947,24 +947,36 @@ mod tests {
         assert!(stored_threads(&web)[0].resolved);
         assert!(!stored_threads(&web)[0].has_unread());
         assert!(stored_threads(&api)[0].resolved);
+        let old_branch_shown: Value =
+            serde_json::from_str(&show(&repos, &old_branch_id, true).unwrap()).unwrap();
+        assert_eq!(old_branch_shown["resolved"], true);
         assert!(!store_for(&untouched).has_lock_file());
 
         // Idempotent resolve reports already resolved and returns a JSON array even for one ID.
-        let again_text = set_resolved(&repos, std::slice::from_ref(&web_id), true, false).unwrap();
         assert_eq!(
-            again_text,
+            set_resolved(&repos, std::slice::from_ref(&web_id), true, false).unwrap(),
             format!("Thread {web_id} on src/api.rs is already resolved.")
         );
         let again_json: Value = serde_json::from_str(
             &set_resolved(&repos, std::slice::from_ref(&web_id), true, true).unwrap(),
         )
         .unwrap();
-        let entries = again_json.as_array().unwrap();
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0]["id"], web_id.as_str());
-        assert_eq!(entries[0]["repository"], "web");
-        assert_eq!(entries[0]["resolved"], true);
-        assert_eq!(entries[0]["changed"], false);
+        let web_repo = repos.iter().find(|r| r.name == "web").unwrap();
+        assert_eq!(
+            again_json,
+            json!([{
+                "id": web_id,
+                "repository": "web",
+                "repository_path": web_repo.root,
+                "review_target": web_repo.active_target.key(),
+                "file": "src/api.rs",
+                "side": "new",
+                "start_line": 2,
+                "end_line": 2,
+                "resolved": true,
+                "changed": false,
+            }])
+        );
 
         // Batch reopen restores open state and is idempotent on subsequent calls.
         let reopened_json: Value = serde_json::from_str(
@@ -977,21 +989,30 @@ mod tests {
             .unwrap(),
         )
         .unwrap();
-        let reopened = reopened_json.as_array().unwrap();
-        assert_eq!(reopened.len(), 2);
-        assert_eq!(reopened[0]["id"], cur_branch_id.as_str());
-        assert_eq!(reopened[0]["resolved"], false);
-        assert_eq!(reopened[0]["changed"], true);
-        assert_eq!(reopened[1]["id"], web_id.as_str());
-        assert_eq!(reopened[1]["resolved"], false);
-        assert_eq!(reopened[1]["changed"], true);
+        let reopened_summary: Vec<(&str, bool, bool)> = reopened_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().unwrap(),
+                    entry["resolved"].as_bool().unwrap(),
+                    entry["changed"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reopened_summary,
+            vec![
+                (cur_branch_id.as_str(), false, true),
+                (web_id.as_str(), false, true),
+            ]
+        );
         assert!(!stored_threads(&web)[0].resolved);
         assert!(!stored_threads(&api)[0].resolved);
 
-        let already_open =
-            set_resolved(&repos, std::slice::from_ref(&web_id), false, false).unwrap();
         assert_eq!(
-            already_open,
+            set_resolved(&repos, std::slice::from_ref(&web_id), false, false).unwrap(),
             format!("Thread {web_id} on src/api.rs is already open.")
         );
     }
