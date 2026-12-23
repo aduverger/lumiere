@@ -23,6 +23,8 @@ pub struct ThreadViewState {
     pub unread_queue: Vec<String>,
     pub scroll: usize,
     pub pinned_to_bottom: bool,
+    pub show_full_anchor: bool,
+    saved_scroll: Option<(usize, bool)>,
     pub last_max_scroll: usize,
     pub last_visible_height: usize,
     pub last_editor_rect: Option<Rect>,
@@ -45,6 +47,8 @@ impl ThreadViewState {
             unread_queue: Vec::new(),
             scroll: 0,
             pinned_to_bottom: true,
+            show_full_anchor: false,
+            saved_scroll: None,
             last_max_scroll: 0,
             last_visible_height: 0,
             last_editor_rect: None,
@@ -57,6 +61,33 @@ impl ThreadViewState {
         self.last_visible_height = 0;
         self.last_editor_rect = None;
         self.last_reply_box_rect = None;
+    }
+
+    fn is_anchor_expandable(&self, thread: Option<&Thread>) -> bool {
+        self.max_anchor_preview_lines > 0
+            && thread
+                .and_then(|t| t.anchor_text.as_deref())
+                .is_some_and(|anchor| {
+                    !anchor.is_empty() && anchor.split('\n').count() > self.max_anchor_preview_lines
+                })
+    }
+
+    fn toggle_full_anchor(&mut self, thread: Option<&Thread>) {
+        if !self.is_anchor_expandable(thread) {
+            return;
+        }
+        if self.show_full_anchor {
+            self.show_full_anchor = false;
+            if let Some((scroll, pinned)) = self.saved_scroll.take() {
+                self.scroll = scroll;
+                self.pinned_to_bottom = pinned;
+            }
+        } else {
+            self.saved_scroll = Some((self.scroll, self.pinned_to_bottom));
+            self.show_full_anchor = true;
+            self.scroll = 0;
+            self.pinned_to_bottom = false;
+        }
     }
 
     pub fn reply_box_contains(&self, column: u16, row: u16) -> bool {
@@ -80,7 +111,7 @@ impl ThreadViewState {
         self.pinned_to_bottom = next >= max_scroll;
     }
 
-    pub fn handle_input(&mut self, key: KeyEvent) -> Option<ModalResult> {
+    pub fn handle_input(&mut self, key: KeyEvent, thread: Option<&Thread>) -> Option<ModalResult> {
         let max_scroll = self.last_max_scroll;
         let visible_height = self.last_visible_height.max(1);
         let half_page = (visible_height / 2).max(1) as isize;
@@ -139,6 +170,10 @@ impl ThreadViewState {
             KeyCode::Char('g') => Some(ModalResult::AnnotationJump {
                 annotation_id: self.thread_id.clone(),
             }),
+            KeyCode::Char('z') if !ctrl => {
+                self.toggle_full_anchor(thread);
+                None
+            }
             _ => None,
         }
     }
@@ -221,7 +256,11 @@ impl ThreadViewState {
             .filter(|a| !a.is_empty());
         if let Some(anchor) = anchor {
             let anchor_lines: Vec<&str> = anchor.split('\n').collect();
-            let shown_count = anchor_lines.len().min(self.max_anchor_preview_lines);
+            let shown_count = if self.show_full_anchor {
+                anchor_lines.len()
+            } else {
+                anchor_lines.len().min(self.max_anchor_preview_lines)
+            };
             let preview = anchor_lines[..shown_count].join("\n");
             for code_row in
                 render_code_snippet(&preview, &thread.filename, text_width, self.tab_width, t)
@@ -232,7 +271,7 @@ impl ThreadViewState {
                 let omitted = anchor_lines.len() - shown_count;
                 let noun = if omitted == 1 { "line" } else { "lines" };
                 lines.push(pad_row(vec![Span::styled(
-                    format!("⋯ {omitted} more anchored {noun}"),
+                    format!("⋯ {omitted} more anchored {noun} (z)"),
                     Style::default().fg(t.ui.text_muted).italic(),
                 )]));
             }
