@@ -462,13 +462,17 @@ fn test_thread_modal_z_toggles_full_anchor_and_restores_scroll() {
     assert!(!initial.contains("let v10 = 10;"));
 
     let z = KeyEvent::new(KeyCode::Char('z'), KeyModifiers::NONE);
-    assert!(modal.handle_input(z, 20, &[]).is_none());
+    assert!(modal
+        .handle_input(z, 20, std::slice::from_ref(&thread))
+        .is_none());
     let expanded = drawn_with_editor(&mut modal, std::slice::from_ref(&thread), None, 90, 20);
     assert!(expanded.contains("let v1 = 1;"));
     assert!(expanded.contains("let v10 = 10;"));
     assert!(!expanded.contains("more anchored"));
 
-    assert!(modal.handle_input(z, 20, &[]).is_none());
+    assert!(modal
+        .handle_input(z, 20, std::slice::from_ref(&thread))
+        .is_none());
     let collapsed = drawn_with_editor(&mut modal, std::slice::from_ref(&thread), None, 90, 20);
     assert!(collapsed.contains("comment-08 body line"));
     assert!(!collapsed.contains("let v10 = 10;"));
@@ -491,7 +495,9 @@ fn test_thread_modal_z_toggles_full_anchor_and_restores_scroll() {
         20,
     );
     assert!(before.contains("comment-08 body line"));
-    assert!(file_modal.handle_input(z, 20, &[]).is_none());
+    assert!(file_modal
+        .handle_input(z, 20, std::slice::from_ref(&file_thread))
+        .is_none());
     let after = drawn_with_editor(
         &mut file_modal,
         std::slice::from_ref(&file_thread),

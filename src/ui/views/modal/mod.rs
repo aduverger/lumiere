@@ -755,7 +755,9 @@ impl Modal {
                 ..
             } => handle_file_picker_input(key, items, filtered_indices, query, selected),
             ModalContent::Annotations(list) => list.handle_input(key, threads),
-            ModalContent::ThreadView(view) => view.handle_input(key),
+            ModalContent::ThreadView(view) => {
+                view.handle_input(key, threads.iter().find(|t| t.id == view.thread_id))
+            }
             ModalContent::Compare(state) => state.handle_input(key),
             ModalContent::AgentPicker(state) => state.handle_input(key),
             ModalContent::GlobalSearch { state, .. } => state.handle_input(key, terminal_height),

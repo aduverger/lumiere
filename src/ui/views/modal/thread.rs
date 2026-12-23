@@ -25,7 +25,6 @@ pub struct ThreadViewState {
     pub pinned_to_bottom: bool,
     pub show_full_anchor: bool,
     saved_scroll: Option<(usize, bool)>,
-    last_anchor_expandable: bool,
     pub last_max_scroll: usize,
     pub last_visible_height: usize,
     pub last_editor_rect: Option<Rect>,
@@ -50,7 +49,6 @@ impl ThreadViewState {
             pinned_to_bottom: true,
             show_full_anchor: false,
             saved_scroll: None,
-            last_anchor_expandable: false,
             last_max_scroll: 0,
             last_visible_height: 0,
             last_editor_rect: None,
@@ -59,15 +57,23 @@ impl ThreadViewState {
     }
 
     pub fn clear_layout_cache(&mut self) {
-        self.last_anchor_expandable = false;
         self.last_max_scroll = 0;
         self.last_visible_height = 0;
         self.last_editor_rect = None;
         self.last_reply_box_rect = None;
     }
 
-    fn toggle_full_anchor(&mut self) {
-        if !self.last_anchor_expandable {
+    fn is_anchor_expandable(&self, thread: Option<&Thread>) -> bool {
+        self.max_anchor_preview_lines > 0
+            && thread
+                .and_then(|t| t.anchor_text.as_deref())
+                .is_some_and(|anchor| {
+                    !anchor.is_empty() && anchor.split('\n').count() > self.max_anchor_preview_lines
+                })
+    }
+
+    fn toggle_full_anchor(&mut self, thread: Option<&Thread>) {
+        if !self.is_anchor_expandable(thread) {
             return;
         }
         if self.show_full_anchor {
@@ -105,7 +111,7 @@ impl ThreadViewState {
         self.pinned_to_bottom = next >= max_scroll;
     }
 
-    pub fn handle_input(&mut self, key: KeyEvent) -> Option<ModalResult> {
+    pub fn handle_input(&mut self, key: KeyEvent, thread: Option<&Thread>) -> Option<ModalResult> {
         let max_scroll = self.last_max_scroll;
         let visible_height = self.last_visible_height.max(1);
         let half_page = (visible_height / 2).max(1) as isize;
@@ -165,7 +171,7 @@ impl ThreadViewState {
                 annotation_id: self.thread_id.clone(),
             }),
             KeyCode::Char('z') if !ctrl => {
-                self.toggle_full_anchor();
+                self.toggle_full_anchor(thread);
                 None
             }
             _ => None,
@@ -335,10 +341,6 @@ impl ThreadViewState {
 
         let text_width = comments_area.width.saturating_sub(5).max(1) as usize;
         let edited_comment_id = docked_editor.and_then(|e| e.comment_id.as_deref());
-        self.last_anchor_expandable = self.max_anchor_preview_lines > 0
-            && thread.anchor_text.as_deref().is_some_and(|anchor| {
-                !anchor.is_empty() && anchor.split('\n').count() > self.max_anchor_preview_lines
-            });
         let lines = self.build_thread_lines(thread, edited_comment_id, text_width, t);
 
         let visible_height = comments_area.height as usize;
