@@ -416,10 +416,7 @@ impl RepoSession {
     pub fn toggle_thread_resolved(&mut self, thread_id: &str) {
         self.change_threads(|threads| {
             if let Some(thread) = threads.iter_mut().find(|thread| thread.id == thread_id) {
-                thread.resolved = !thread.resolved;
-                if thread.resolved {
-                    thread.mark_read();
-                }
+                thread.set_resolved(!thread.resolved);
             }
         });
     }

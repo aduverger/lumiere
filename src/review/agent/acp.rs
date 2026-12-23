@@ -16,7 +16,7 @@ use super::fork_ledger::{AttachPlan, ForkLedger, ForkLock, ForkRecord, SessionSn
 use super::headless::HeadlessHost;
 use super::headless::{
     acquire_fork_lock, collapse_whitespace, configure_headless_command, default_work_dir,
-    extra_workspace_dirs, find_binary_on_path, is_allowed_lumiere_thread_command,
+    extra_workspace_dirs, find_binary_on_path, is_allowed_lumiere_command,
     jsonrpc2_method_not_found, jsonrpc2_result_response, match_session_hint, parse_rfc3339_millis,
     resolve_work_dir, spawn_ndjson_reader, ActiveSessionInfo, DiscoveredSession, EnqueueAction,
     HeadlessHarness, HeadlessSession, JsonRpc2Client, PipedChild, SessionStatus, StdioSink,
@@ -1329,7 +1329,7 @@ fn is_auto_sandbox_tool_call(
     }
     extract_command_line(tool_call)
         .or(cached_command)
-        .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe))
+        .is_some_and(|cmd| is_allowed_lumiere_command(cmd, lumiere_exe))
 }
 
 fn requests_sandbox_bypass(tool_call: &Value) -> bool {
@@ -1359,7 +1359,7 @@ fn is_readonly_tool_call(
         "think" => allow_think,
         "execute" => extract_command_line(tool_call)
             .or(cached_command)
-            .is_some_and(|cmd| is_allowed_lumiere_thread_command(cmd, lumiere_exe)),
+            .is_some_and(|cmd| is_allowed_lumiere_command(cmd, lumiere_exe)),
         _ => false,
     }
 }

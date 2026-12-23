@@ -203,6 +203,8 @@ Agents and reviewers interact with stored threads and reviews via:
 lumiere thread list [--awaiting] [--all] [--json] [--repo PATH]
 lumiere thread show <thread-id> [--json] [--repo PATH]
 lumiere thread reply <thread-id> (--body TEXT | --stdin) [--repo PATH] [--author NAME]
+lumiere thread resolve <thread-id>... [--json] [--repo PATH]
+lumiere thread reopen <thread-id>... [--json] [--repo PATH]
 
 lumiere review list [--json] [--repo PATH]
 lumiere review clear [--target TARGET | --all] [--repo PATH]

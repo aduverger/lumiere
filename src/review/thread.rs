@@ -205,6 +205,15 @@ impl Thread {
         changed
     }
 
+    pub fn set_resolved(&mut self, resolved: bool) -> bool {
+        let changed = self.resolved != resolved;
+        self.resolved = resolved;
+        if resolved {
+            self.mark_read();
+        }
+        changed
+    }
+
     pub fn mark_latest_agent_unread(&mut self) -> bool {
         if self.resolved {
             return false;
@@ -814,9 +823,16 @@ fn delta() -> Option<i32> {
         assert!(thread.mark_latest_agent_unread());
         assert!(thread.has_unread());
 
-        thread.resolved = true;
+        assert!(thread.set_resolved(true));
+        assert!(thread.resolved);
         assert!(!thread.has_unread());
+        assert!(!thread.comments.iter().any(|c| c.unread));
+        assert!(!thread.set_resolved(true));
         assert!(!thread.mark_latest_agent_unread());
+
+        assert!(thread.set_resolved(false));
+        assert!(!thread.resolved);
+        assert!(!thread.set_resolved(false));
     }
 
     #[test]

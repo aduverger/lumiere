@@ -180,6 +180,26 @@ fn run_thread_action(
             };
             thread_cli::reply(&repositories, &thread_id, &body, author.as_deref(), json)
         }
+        ThreadAction::Resolve {
+            thread_ids,
+            repo,
+            json,
+        } => thread_cli::set_resolved(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            &thread_ids,
+            true,
+            json,
+        ),
+        ThreadAction::Reopen {
+            thread_ids,
+            repo,
+            json,
+        } => thread_cli::set_resolved(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            &thread_ids,
+            false,
+            json,
+        ),
     };
     output.map_err(LumiereError::CommandError)
 }
