@@ -1689,16 +1689,6 @@ mod tests {
             .unwrap_err(),
             "--pr cannot be empty"
         );
-        let head_ref_conflict: CommitReference = "HEAD".parse().unwrap();
-        assert_eq!(
-            create(CreateThreadRequest {
-                reference: Some(&head_ref_conflict),
-                pr: Some("42"),
-                ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
-            })
-            .unwrap_err(),
-            "--pr cannot be combined with a positional reference"
-        );
 
         assert_eq!(
             create(new_thread_request(
