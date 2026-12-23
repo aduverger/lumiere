@@ -349,7 +349,7 @@ mod tests {
     #[test]
     fn test_show_contains_frontmatter_and_core_commands_without_review_clear() {
         let content = show();
-        assert!(content.starts_with("---\nname: lumiere\n"));
+        assert!(content.starts_with("---\nname: lumiere\ndescription:"));
         for snippet in [
             "lumiere thread list",
             "lumiere thread show",
@@ -446,10 +446,17 @@ mod tests {
         env.path_var = Some(bin_dir.into_os_string());
 
         let output = setup_in(&env, &[], false).unwrap();
-        assert!(custom_claude.join("skills/lumiere/SKILL.md").is_file());
-        assert!(home.join(".agents/skills/lumiere/SKILL.md").is_file());
+        let custom_claude_skill = custom_claude.join("skills/lumiere/SKILL.md");
+        let shared_skill = home.join(".agents/skills/lumiere/SKILL.md");
+        assert!(custom_claude_skill.is_file());
+        assert!(shared_skill.is_file());
         assert!(output.contains("Claude Code"));
         assert!(output.contains("Codex, Mistral Vibe"));
+
+        let removed = remove_in(&env, &[], false).unwrap();
+        assert!(removed.contains("removed"));
+        assert!(!custom_claude_skill.exists());
+        assert!(!shared_skill.exists());
     }
 
     #[test]
@@ -457,15 +464,18 @@ mod tests {
         let tmp = TempDir::new().unwrap();
         let home = tmp.path().join("home");
         let cwd = tmp.path().join("repo");
+        let custom_claude = tmp.path().join("custom-claude");
         fs::create_dir_all(&home).unwrap();
         fs::create_dir_all(&cwd).unwrap();
-        let env = test_env(&home, &cwd);
+        let mut env = test_env(&home, &cwd);
+        env.claude_config_dir = Some(custom_claude.clone());
 
         let setup_out = setup_in(&env, &[SkillAgent::Claude, SkillAgent::Vibe], true).unwrap();
         let project_claude = cwd.join(".claude/skills/lumiere/SKILL.md");
         let project_shared = cwd.join(".agents/skills/lumiere/SKILL.md");
         assert!(project_claude.is_file());
         assert!(project_shared.is_file());
+        assert!(!custom_claude.exists());
         assert!(setup_out.contains("Claude Code"));
         assert!(setup_out.contains("Mistral Vibe"));
 
