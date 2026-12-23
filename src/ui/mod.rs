@@ -635,6 +635,15 @@ impl<'a> App<'a> {
         outcome
     }
 
+    fn sync_pr_viewed_if_unstacked(&mut self) {
+        if !self.state.session.is_stacked()
+            && self.state.session.sync_viewed_files_from_github()
+            && self.state.unviewed_only
+        {
+            self.state.rebuild_sidebar_visible();
+        }
+    }
+
     fn reload_if_needed(&mut self) {
         if !self.state.session.needs_reload {
             return;
@@ -643,12 +652,8 @@ impl<'a> App<'a> {
         match self.state.session.refresh_pr(self.backend) {
             Ok(refreshed_pr) => {
                 self.reload_diff(changed_files.as_ref(), true);
-                if refreshed_pr
-                    && !self.state.session.is_stacked()
-                    && self.state.session.sync_viewed_files_from_github()
-                    && self.state.unviewed_only
-                {
-                    self.state.rebuild_sidebar_visible();
+                if refreshed_pr {
+                    self.sync_pr_viewed_if_unstacked();
                 }
             }
             Err(error) => {
@@ -663,6 +668,12 @@ impl<'a> App<'a> {
         &mut self,
         reference: Option<CommitReference>,
     ) -> Result<(), String> {
+        if self.state.session.is_pr() && reference == self.state.session.vcs_query().reference {
+            if self.state.session.is_stacked() {
+                return self.apply_commit_selection(None);
+            }
+            return Ok(());
+        }
         self.backend.refresh();
         validate_reference(reference.as_ref(), self.backend)?;
 
@@ -691,6 +702,9 @@ impl<'a> App<'a> {
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
                 self.reload_diff(None, false);
+                if self.state.session.is_pr() {
+                    self.sync_pr_viewed_if_unstacked();
+                }
                 self.set_notice("all changes");
                 Ok(())
             }

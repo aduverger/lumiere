@@ -53,6 +53,7 @@ enum CompareRow {
 
 pub struct CompareModalInput<'a> {
     pub current_reference: Option<&'a CommitReference>,
+    pub active_label: Option<String>,
     pub stacked_mode: bool,
     pub current_commit_index: usize,
     pub working_copy_spec_label: &'static str,
@@ -80,6 +81,7 @@ impl CompareModalState {
     pub fn new(input: CompareModalInput<'_>) -> Self {
         let presets = build_presets(
             input.current_reference,
+            input.active_label.as_deref(),
             input.working_copy_spec_label,
             &input.branches,
             input.default_base.as_deref(),
@@ -601,6 +603,7 @@ impl CompareModalState {
 
 fn build_presets(
     current_reference: Option<&CommitReference>,
+    active_label: Option<&str>,
     working_copy_spec_label: &'static str,
     branches: &[BranchRef],
     default_base: Option<&str>,
@@ -656,7 +659,7 @@ fn build_presets(
             presets.insert(
                 1,
                 ComparePreset {
-                    label: reference.to_string(),
+                    label: active_label.map_or_else(|| reference.to_string(), str::to_string),
                     detail: "active".to_string(),
                     reference: Some(reference.clone()),
                     is_active: true,

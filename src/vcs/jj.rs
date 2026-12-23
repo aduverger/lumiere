@@ -147,9 +147,27 @@ impl JjBackend {
     }
 
     fn open_git_repo(&self) -> Option<git2::Repository> {
-        git2::Repository::discover(self.working_tree_root())
+        let repo = self.current_repo();
+        if let Some(git_backend) = repo
+            .store()
+            .backend_impl::<jj_lib::git_backend::GitBackend>()
+        {
+            if let Ok(git_repo) = git2::Repository::open(git_backend.git_repo_path()) {
+                return Some(git_repo);
+            }
+        }
+        let store_dir = self.workspace.repo_path().join("store");
+        if let Ok(target) = std::fs::read_to_string(store_dir.join("git_target")) {
+            let target = target.trim();
+            if !target.is_empty() {
+                if let Ok(git_repo) = git2::Repository::open(store_dir.join(target)) {
+                    return Some(git_repo);
+                }
+            }
+        }
+        git2::Repository::open(self.working_tree_root())
             .ok()
-            .or_else(|| git2::Repository::open(self.workspace.repo_path().join("store/git")).ok())
+            .or_else(|| git2::Repository::open(store_dir.join("git")).ok())
     }
 
     fn resolve_single_commit(&self, revset_str: &str) -> Result<Commit, VcsError> {

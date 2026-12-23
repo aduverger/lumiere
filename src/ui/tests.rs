@@ -2697,6 +2697,22 @@ fn test_compare_key_in_pr_mode_opens_compare_modal_and_switching_clears_pr() {
     );
     assert!(app.active_modal.is_some());
 
+    // Confirming the default active PR preset in Compare keeps PR mode and ReviewTarget::Pr.
+    app.handle_event(
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        Rect::new(0, 0, 100, 24),
+    );
+    assert!(app.active_modal.is_none());
+    assert!(app.state.session.is_pr());
+    assert_eq!(
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::Pr {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 42,
+        })
+    );
+
     // Stepping into a stacked PR commit keeps PR mode and ReviewTarget::Pr.
     app.apply_commit_selection(Some(0)).unwrap();
     assert!(app.state.session.is_pr());

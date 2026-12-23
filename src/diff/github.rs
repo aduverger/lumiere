@@ -348,7 +348,8 @@ pub fn ensure_pr_commits_local(pr_info: &PrInfo, backend: &dyn VcsBackend) -> Re
             .collect()
     };
 
-    if missing_oids(backend).is_empty() {
+    let missing = missing_oids(backend);
+    if missing.is_empty() {
         return Ok(());
     }
 
@@ -364,22 +365,35 @@ pub fn ensure_pr_commits_local(pr_info: &PrInfo, backend: &dyn VcsBackend) -> Re
 
     let base_refspec = format!("refs/heads/{}", pr_info.base_ref);
     let head_refspec = format!("refs/pull/{}/head", pr_info.number);
-    let mut last_error =
-        git_fetch_no_refs(&git_dir, &remote, &[&base_refspec, &head_refspec]).err();
+    let mut initial_specs: Vec<&str> = Vec::with_capacity(2);
+    if missing.contains(&pr_info.base_oid.as_str()) {
+        initial_specs.push(&base_refspec);
+    }
+    if missing.contains(&pr_info.head_oid.as_str()) {
+        initial_specs.push(&head_refspec);
+    }
+    let mut last_error = git_fetch_no_refs(&git_dir, &remote, &initial_specs).err();
     backend.refresh();
 
-    let missing = missing_oids(backend);
-    if missing.is_empty() {
+    let mut still_missing = missing_oids(backend);
+    if still_missing.is_empty() {
         return Ok(());
     }
 
-    // If the base branch was deleted or force-pushed, try fetching the PR head and missing OIDs.
-    let mut fallback_specs: Vec<&str> = Vec::new();
-    if last_error.is_some() && missing.contains(&pr_info.head_oid.as_str()) {
-        fallback_specs.push(&head_refspec);
+    // If a combined fetch failed (e.g., deleted base branch), try PR head alone before raw OIDs.
+    if initial_specs.len() > 1 && still_missing.contains(&pr_info.head_oid.as_str()) {
+        if let Err(err) = git_fetch_no_refs(&git_dir, &remote, &[&head_refspec]) {
+            last_error = Some(err);
+        }
+        backend.refresh();
+        still_missing = missing_oids(backend);
+        if still_missing.is_empty() {
+            return Ok(());
+        }
     }
-    fallback_specs.extend(missing);
-    if let Err(err) = git_fetch_no_refs(&git_dir, &remote, &fallback_specs) {
+
+    // Final fallback: fetch any remaining missing commit OIDs directly.
+    if let Err(err) = git_fetch_no_refs(&git_dir, &remote, &still_missing) {
         last_error = Some(err);
     }
     backend.refresh();
@@ -807,5 +821,27 @@ mod tests {
         git_cli(local_dir, &["remote", "remove", "origin"]);
         let backend_offline = GitBackend::new(local_dir).unwrap();
         ensure_pr_commits_local(&pr_info, &backend_offline).expect("local ODB fast path");
+
+        // Deleted base_ref on remote: fetching refs/pull/N/head alone still succeeds when
+        // base_oid is already an ancestor of PR head (without allowAnySHA1InWant).
+        let deleted_base_clone_parent = TempDir::new().unwrap();
+        let deleted_base_clone = deleted_base_clone_parent.path().join("clone");
+        git_cli(
+            deleted_base_clone_parent.path(),
+            &[
+                "clone",
+                remote_dir.path().to_str().unwrap(),
+                deleted_base_clone.to_str().unwrap(),
+            ],
+        );
+        let initial_oid = git_cli(&deleted_base_clone, &["rev-parse", "HEAD~1"]);
+        let stacked_pr_info = PrInfo {
+            base_ref: "deleted-stacked-base".into(),
+            base_oid: initial_oid,
+            ..pr_info
+        };
+        let deleted_base_backend = GitBackend::new(&deleted_base_clone).unwrap();
+        ensure_pr_commits_local(&stacked_pr_info, &deleted_base_backend)
+            .expect("succeeds via refs/pull/42/head alone when base_ref is deleted");
     }
 }

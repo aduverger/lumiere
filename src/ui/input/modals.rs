@@ -234,6 +234,11 @@ impl App<'_> {
         let stacked = self.state.session.stacked();
         self.active_modal = Some(Modal::compare(CompareModalInput {
             current_reference: reference,
+            active_label: self
+                .state
+                .session
+                .pr_info()
+                .map(crate::diff::PrInfo::display_summary),
             stacked_mode: stacked.is_some(),
             current_commit_index: stacked.map_or(0, |s| s.index),
             working_copy_spec_label: self.backend.working_copy_spec_label(),
