@@ -190,6 +190,8 @@ fn run_thread_action(
         ),
         ThreadAction::New {
             reference,
+            pr,
+            origin,
             file,
             line,
             side,
@@ -216,6 +218,8 @@ fn run_thread_action(
                 repo: repo.as_deref(),
                 vcs_override,
                 reference: reference.as_ref(),
+                pr: pr.as_deref(),
+                origin: origin.as_deref(),
                 file: &file,
                 target,
                 body: &body,
@@ -387,6 +391,8 @@ mod tests {
             &run_thread_action(
                 ThreadAction::New {
                     reference: None,
+                    pr: None,
+                    origin: None,
                     file: "a.rs".to_string(),
                     line: Some(cli::LineRangeArg { start: 2, end: 2 }),
                     side: None,

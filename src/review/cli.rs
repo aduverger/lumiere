@@ -12,7 +12,7 @@ use super::store::{
 };
 use super::thread::{anchor_context_for, anchor_text_for, AnnotationTarget, Comment, Thread};
 use super::workspace::Workspace;
-use crate::diff::github::is_pr_url;
+use crate::diff::github::{ensure_pr_commits_local, fetch_pr_info, is_pr_url, PrInfo};
 use crate::diff::{load_single_file_diff, DiffQuery, DiffSide, FileDiff, FileStatus};
 use crate::vcs::{self, CommitReference, VcsBackend, VcsKind};
 
@@ -340,6 +340,8 @@ pub struct CreateThreadRequest<'a> {
     pub repo: Option<&'a Path>,
     pub vcs_override: Option<VcsKind>,
     pub reference: Option<&'a CommitReference>,
+    pub pr: Option<&'a str>,
+    pub origin: Option<&'a str>,
     pub file: &'a str,
     pub target: AnnotationTarget,
     pub body: &'a str,
@@ -470,44 +472,132 @@ fn validate_thread_target(diff: &FileDiff, target: &AnnotationTarget) -> Result<
     Ok(())
 }
 
+fn extract_pr_input<'a>(
+    pr: Option<&'a str>,
+    reference: Option<&'a CommitReference>,
+) -> Result<Option<&'a str>, String> {
+    if pr.is_some() && reference.is_some() {
+        return Err("--pr cannot be combined with a positional reference".to_string());
+    }
+    if let Some(raw) = pr {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("--pr cannot be empty".to_string());
+        }
+        return Ok(Some(trimmed));
+    }
+    if let Some(CommitReference::Single(raw)) = reference {
+        if is_pr_url(raw) {
+            return Ok(Some(raw.as_str()));
+        }
+    }
+    Ok(None)
+}
+
+enum ResolvedRepo {
+    Single(Box<dyn VcsBackend>),
+    Workspace { workspace: Workspace, index: usize },
+}
+
+impl ResolvedRepo {
+    fn backend(&self) -> Result<&dyn VcsBackend, String> {
+        match self {
+            Self::Single(backend) => Ok(backend.as_ref()),
+            Self::Workspace { workspace, index } => workspace.backend(*index),
+        }
+    }
+}
+
+fn resolve_create_repo(
+    repo_path: &Path,
+    vcs_override: Option<VcsKind>,
+    pr_input: Option<&str>,
+    origin: Option<&str>,
+) -> Result<(ResolvedRepo, Option<String>), String> {
+    if let Some(workspace) = Workspace::discover(repo_path, vcs_override) {
+        let Some(pr_input) = pr_input else {
+            return Err("thread new needs a single repository; pass --repo <path>".to_string());
+        };
+        let (index, passthrough_origin) = workspace.resolve_pr_repository(pr_input, origin)?;
+        return Ok((
+            ResolvedRepo::Workspace { workspace, index },
+            passthrough_origin,
+        ));
+    }
+    let backend = vcs::get_backend(repo_path, vcs_override).map_err(|error| error.to_string())?;
+    Ok((ResolvedRepo::Single(backend), origin.map(str::to_string)))
+}
+
+fn missing_file_error(
+    file: &str,
+    pr_info: Option<&PrInfo>,
+    reference: Option<&CommitReference>,
+) -> String {
+    if let Some(pr) = pr_info {
+        format!(
+            "file '{file}' is not in the diff for {}",
+            pr.display_summary()
+        )
+    } else if let Some(reference) = reference {
+        format!("file '{file}' is not in the diff for {reference}")
+    } else {
+        format!("file '{file}' is not in the working tree diff")
+    }
+}
+
 pub fn create(request: CreateThreadRequest<'_>) -> Result<String, String> {
+    create_with_pr_fetcher(request, fetch_pr_info)
+}
+
+fn create_with_pr_fetcher<F>(
+    request: CreateThreadRequest<'_>,
+    fetch_pr: F,
+) -> Result<String, String>
+where
+    F: FnOnce(&str, Option<&str>, Option<&str>) -> Result<PrInfo, String>,
+{
     let body = request.body.trim();
     if body.is_empty() {
         return Err("the comment is empty".to_string());
     }
-    if matches!(request.reference, Some(CommitReference::Single(raw)) if is_pr_url(raw)) {
-        return Err(
-            "GitHub PR URLs are not supported in `lumiere thread new` yet; \
-             pass a local branch or commit reference instead"
-                .to_string(),
-        );
+    if request.file.trim().is_empty() {
+        return Err("--file cannot be empty".to_string());
     }
 
+    let pr_input = extract_pr_input(request.pr, request.reference)?;
     let repo_path = request.repo.unwrap_or(request.cwd);
-    if Workspace::discover(repo_path, request.vcs_override).is_some() {
-        return Err("thread new needs a single repository; pass --repo <path>".to_string());
-    }
-    let backend =
-        vcs::get_backend(repo_path, request.vcs_override).map_err(|error| error.to_string())?;
-    let repository = repository_from_backend(backend.as_ref());
+    let (resolved_repo, origin_override) =
+        resolve_create_repo(repo_path, request.vcs_override, pr_input, request.origin)?;
+    let backend = resolved_repo.backend()?;
+    let repository = repository_from_backend(backend);
+
+    let pr_info = match pr_input {
+        Some(pr_input) => {
+            let origin_url = backend.origin_remote_url();
+            let pr_info = fetch_pr(pr_input, origin_override.as_deref(), origin_url.as_deref())?;
+            ensure_pr_commits_local(&pr_info, backend)?;
+            Some(pr_info)
+        }
+        None => None,
+    };
+    let pr_reference = pr_info.as_ref().map(PrInfo::commit_reference);
+    let diff_reference = pr_reference.as_ref().or(request.reference);
 
     let candidates = resolve_file_candidates(request.file, &repository.root, request.cwd)?;
-    let Some(diff) = load_single_file_diff(request.reference, &candidates, backend.as_ref())?
-    else {
-        return Err(match request.reference {
-            Some(reference) => {
-                format!("file '{}' is not in the diff for {reference}", request.file)
-            }
-            None => format!("file '{}' is not in the working tree diff", request.file),
-        });
+    let Some(diff) = load_single_file_diff(diff_reference, &candidates, backend)? else {
+        return Err(missing_file_error(
+            request.file,
+            pr_info.as_ref(),
+            request.reference,
+        ));
     };
     validate_thread_target(&diff, &request.target)?;
 
     let query = DiffQuery {
-        reference: request.reference.cloned(),
+        reference: diff_reference.cloned(),
         file_filter: None,
     };
-    let review_target = resolve_review_target(Some(&query), None, backend.as_ref());
+    let review_target = resolve_review_target(Some(&query), pr_info.as_ref(), backend);
     let single = std::slice::from_ref(&diff);
     let anchor_text = anchor_text_for(single, &diff.filename, &request.target);
     let (context_before, context_after) =
@@ -1344,6 +1434,8 @@ mod tests {
             repo: None,
             vcs_override: Some(VcsKind::Git),
             reference: None,
+            pr: None,
+            origin: None,
             file,
             target,
             body,
@@ -1589,14 +1681,24 @@ mod tests {
             .unwrap_err(),
             "--file cannot be empty"
         );
-
-        let pr_ref: CommitReference = "https://github.com/octocat/hello/pull/42".parse().unwrap();
-        assert!(create(CreateThreadRequest {
-            reference: Some(&pr_ref),
-            ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
-        })
-        .unwrap_err()
-        .contains("GitHub PR URLs are not supported"));
+        assert_eq!(
+            create(CreateThreadRequest {
+                pr: Some("   "),
+                ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
+            })
+            .unwrap_err(),
+            "--pr cannot be empty"
+        );
+        let head_ref_conflict: CommitReference = "HEAD".parse().unwrap();
+        assert_eq!(
+            create(CreateThreadRequest {
+                reference: Some(&head_ref_conflict),
+                pr: Some("42"),
+                ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
+            })
+            .unwrap_err(),
+            "--pr cannot be combined with a positional reference"
+        );
 
         assert_eq!(
             create(new_thread_request(
@@ -1714,5 +1816,247 @@ mod tests {
         ))
         .unwrap_err()
         .contains("is binary; omit --line"));
+    }
+
+    fn git_cli(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    fn seed_pr_remote_fixture() -> (TempDir, PathBuf, PrInfo) {
+        let root = TempDir::new().unwrap();
+        let remote = root.path().join("remote.git");
+        let seed = root.path().join("seed");
+        let local = root.path().join("local");
+        fs::create_dir_all(&remote).unwrap();
+        fs::create_dir_all(&seed).unwrap();
+
+        git_cli(&remote, &["init", "--bare", "-b", "main"]);
+        git_cli(&seed, &["init", "-b", "main"]);
+        git_cli(&seed, &["config", "user.email", "test@example.com"]);
+        git_cli(&seed, &["config", "user.name", "Test"]);
+        fs::write(seed.join("shared.rs"), "base\n").unwrap();
+        git_cli(&seed, &["add", "."]);
+        git_cli(&seed, &["commit", "-m", "initial"]);
+        git_cli(
+            &seed,
+            &["remote", "add", "origin", remote.to_str().unwrap()],
+        );
+        git_cli(&seed, &["push", "origin", "main"]);
+
+        git_cli(
+            root.path(),
+            &["clone", remote.to_str().unwrap(), local.to_str().unwrap()],
+        );
+
+        // PR commit pushed only to refs/pull/42/head.
+        git_cli(&seed, &["checkout", "-b", "fork-pr"]);
+        fs::write(seed.join("pr_only.rs"), "pr line 1\npr line 2\n").unwrap();
+        git_cli(&seed, &["add", "."]);
+        git_cli(&seed, &["commit", "-m", "pr commit"]);
+        let head_oid = git_cli(&seed, &["rev-parse", "HEAD"]);
+        git_cli(&seed, &["push", "origin", "HEAD:refs/pull/42/head"]);
+
+        // Advance base `main` with a change not in the PR.
+        git_cli(&seed, &["checkout", "main"]);
+        fs::write(seed.join("shared.rs"), "base moved forward\n").unwrap();
+        git_cli(&seed, &["add", "."]);
+        git_cli(&seed, &["commit", "-m", "advance main"]);
+        let base_oid = git_cli(&seed, &["rev-parse", "HEAD"]);
+        git_cli(&seed, &["push", "origin", "main"]);
+
+        let pr_info = PrInfo {
+            number: 42,
+            node_id: "PR_42".into(),
+            repo_owner: "org".into(),
+            repo_name: "api".into(),
+            base_ref: "main".into(),
+            head_ref: "fork-pr".into(),
+            base_oid,
+            head_oid,
+            base_repo_owner: "org".into(),
+            head_repo_owner: Some("contributor".into()),
+        };
+        (root, local, pr_info)
+    }
+
+    #[test]
+    fn test_create_thread_with_pr_fetches_without_refs_and_stores_under_pr_target() {
+        let (_tmp, local, pr_info) = seed_pr_remote_fixture();
+        let refs_before = git_cli(
+            &local,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
+
+        let created_json: Value = serde_json::from_str(
+            &create_with_pr_fetcher(
+                CreateThreadRequest {
+                    pr: Some("42"),
+                    author: Some("codex"),
+                    json: true,
+                    ..new_thread_request(
+                        &local,
+                        "pr_only.rs",
+                        AnnotationTarget::LineRange {
+                            side: DiffSide::New,
+                            start_line: 2,
+                            end_line: 2,
+                        },
+                        "check PR logic",
+                    )
+                },
+                |input, origin, origin_url| {
+                    assert_eq!(input, "42");
+                    assert_eq!(origin, None);
+                    assert!(origin_url.is_some());
+                    Ok(pr_info.clone())
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+
+        let refs_after = git_cli(
+            &local,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
+        assert_eq!(refs_after, refs_before);
+        assert_eq!(created_json["review_target"], "pr:org/api#42");
+        assert_eq!(created_json["file"], "pr_only.rs");
+        assert_eq!(created_json["anchored_code"], "pr line 2");
+        assert_eq!(created_json["awaiting_agent"], false);
+
+        let repos = repositories_at(&local, Some(VcsKind::Git)).unwrap();
+        assert_eq!(
+            list(&repos, false, None, false, false).unwrap(),
+            "No threads."
+        );
+        let listed = list(&repos, false, Some("#42"), false, false).unwrap();
+        assert!(listed.contains(created_json["id"].as_str().unwrap()));
+        assert!(listed.contains("codex: check PR logic"));
+
+        // Positional PR URL uses merge-base diff, so base-only `shared.rs` is reported missing with PR summary.
+        let pr_url: CommitReference = "https://github.com/org/api/pull/42".parse().unwrap();
+        let err = create_with_pr_fetcher(
+            CreateThreadRequest {
+                reference: Some(&pr_url),
+                ..new_thread_request(&local, "shared.rs", AnnotationTarget::File, "note")
+            },
+            |input, _, _| {
+                assert_eq!(input, "https://github.com/org/api/pull/42");
+                Ok(pr_info.clone())
+            },
+        )
+        .unwrap_err();
+        assert!(err.starts_with("file 'shared.rs' is not in the diff for PR #42 (main...fork-pr, "));
+    }
+
+    #[test]
+    fn test_create_thread_with_pr_resolves_workspace_repository() {
+        let workspace = TempDir::new().unwrap();
+        let api = create_repository(workspace.path(), "api");
+        let web = create_repository(workspace.path(), "web");
+        git(
+            &api,
+            &["remote", "add", "origin", "git@github.com:org/api.git"],
+        );
+        git(
+            &web,
+            &["remote", "add", "origin", "git@github.com:org/web.git"],
+        );
+
+        let base_branch = git_cli(&api, &["rev-parse", "--abbrev-ref", "HEAD"]);
+        let base_oid = git_cli(&api, &["rev-parse", "HEAD"]);
+        git(&api, &["checkout", "-b", "feat/pr"]);
+        fs::write(api.join("lib.rs"), "pub fn api() {}\n").unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-m", "add lib"]);
+        let head_oid = git_cli(&api, &["rev-parse", "HEAD"]);
+        git(&api, &["checkout", &base_branch]);
+
+        let pr_info = PrInfo {
+            number: 7,
+            node_id: "PR_7".into(),
+            repo_owner: "org".into(),
+            repo_name: "api".into(),
+            base_ref: "main".into(),
+            head_ref: "feat/pr".into(),
+            base_oid,
+            head_oid,
+            base_repo_owner: "org".into(),
+            head_repo_owner: Some("org".into()),
+        };
+
+        // Positional PR URL matches `api` inside the workspace folder.
+        let pr_url: CommitReference = "https://github.com/org/api/pull/7".parse().unwrap();
+        let url_json: Value = serde_json::from_str(
+            &create_with_pr_fetcher(
+                CreateThreadRequest {
+                    reference: Some(&pr_url),
+                    json: true,
+                    ..new_thread_request(
+                        workspace.path(),
+                        "lib.rs",
+                        AnnotationTarget::File,
+                        "url note",
+                    )
+                },
+                |input, origin, _| {
+                    assert_eq!(input, "https://github.com/org/api/pull/7");
+                    assert_eq!(origin, None);
+                    Ok(pr_info.clone())
+                },
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(url_json["repository"], "api");
+        assert_eq!(url_json["review_target"], "pr:org/api#7");
+
+        // `--pr 7 --origin api` matches `api` and clears short `--origin` before calling `fetch_pr`.
+        let origin_msg = create_with_pr_fetcher(
+            CreateThreadRequest {
+                pr: Some("7"),
+                origin: Some("api"),
+                ..new_thread_request(
+                    workspace.path(),
+                    "lib.rs",
+                    AnnotationTarget::LineRange {
+                        side: DiffSide::New,
+                        start_line: 1,
+                        end_line: 1,
+                    },
+                    "origin note",
+                )
+            },
+            |input, origin, origin_url| {
+                assert_eq!(input, "7");
+                assert_eq!(origin, None);
+                assert_eq!(origin_url, Some("git@github.com:org/api.git"));
+                Ok(pr_info.clone())
+            },
+        )
+        .unwrap();
+        assert!(origin_msg.ends_with(" on lib.rs."));
+
+        // Bare `--pr 7` in a multi-repo workspace asks for a repo selector.
+        let err = create_with_pr_fetcher(
+            CreateThreadRequest {
+                pr: Some("7"),
+                ..new_thread_request(workspace.path(), "lib.rs", AnnotationTarget::File, "note")
+            },
+            |_, _, _| unreachable!("should fail before fetching PR"),
+        )
+        .unwrap_err();
+        assert!(err.contains("--pr 7 needs a repository"));
     }
 }
