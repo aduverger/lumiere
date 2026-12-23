@@ -4,6 +4,7 @@ use std::str::FromStr;
 use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::review::agent::{AgentHostKind, HeadlessPermissions};
+use crate::skill::SkillAgent;
 use crate::vcs::{CommitReference, VcsKind};
 
 /// Which side of the diff a line-anchored CLI thread attaches to.
@@ -172,6 +173,37 @@ pub enum Commands {
         #[command(subcommand)]
         action: ReviewAction,
     },
+    /// Install, remove, or print the built-in coding-agent skill
+    Skill {
+        #[command(subcommand)]
+        action: SkillAction,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum SkillAction {
+    /// Install or update the Lumiere skill for detected coding agents
+    Setup {
+        /// Install only for the named agent(s) (repeatable)
+        #[arg(value_enum, long = "agent", value_name = "AGENT")]
+        agents: Vec<SkillAgent>,
+
+        /// Install into the current repository instead of your home directory
+        #[arg(long)]
+        project: bool,
+    },
+    /// Remove the Lumiere skill from coding agents
+    Remove {
+        /// Remove only from the named agent(s) (repeatable)
+        #[arg(value_enum, long = "agent", value_name = "AGENT")]
+        agents: Vec<SkillAgent>,
+
+        /// Remove from the current repository instead of your home directory
+        #[arg(long)]
+        project: bool,
+    },
+    /// Print the built-in Lumiere agent skill (SKILL.md)
+    Show,
 }
 
 #[derive(Subcommand)]
@@ -723,5 +755,65 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn test_skill_subcommands_parse() {
+        let setup_default = Cli::try_parse_from(["lumiere", "skill", "setup"]).unwrap();
+        assert!(matches!(
+            setup_default.command,
+            Commands::Skill {
+                action: SkillAction::Setup {
+                    ref agents,
+                    project: false,
+                }
+            } if agents.is_empty()
+        ));
+
+        let setup_explicit = Cli::try_parse_from([
+            "lumiere",
+            "skill",
+            "setup",
+            "--agent",
+            "claude",
+            "--agent",
+            "opencode",
+            "--agent",
+            "vibe",
+            "--project",
+        ])
+        .unwrap();
+        assert!(matches!(
+            setup_explicit.command,
+            Commands::Skill {
+                action: SkillAction::Setup {
+                    ref agents,
+                    project: true,
+                }
+            } if agents == &[SkillAgent::Claude, SkillAgent::OpenCode, SkillAgent::Vibe]
+        ));
+
+        let remove =
+            Cli::try_parse_from(["lumiere", "skill", "remove", "--agent", "pi", "--project"])
+                .unwrap();
+        assert!(matches!(
+            remove.command,
+            Commands::Skill {
+                action: SkillAction::Remove {
+                    ref agents,
+                    project: true,
+                }
+            } if agents == &[SkillAgent::Pi]
+        ));
+
+        let show = Cli::try_parse_from(["lumiere", "skill", "show"]).unwrap();
+        assert!(matches!(
+            show.command,
+            Commands::Skill {
+                action: SkillAction::Show
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["lumiere", "skill", "setup", "--agent", "unknown"]).is_err());
     }
 }

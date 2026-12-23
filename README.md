@@ -209,7 +209,13 @@ lumiere thread reopen <thread-id>... [--json] [--repo PATH]
 
 lumiere review list [--json] [--repo PATH]
 lumiere review clear [--target TARGET | --all] [--repo PATH]
+
+lumiere skill setup [--agent AGENT]... [--project]
+lumiere skill remove [--agent AGENT]... [--project]
+lumiere skill show
 ```
+
+Run `lumiere skill setup` to install the built-in `lumiere` agent skill into detected coding agents (Claude Code, Codex, OpenCode, Pi, Antigravity, and Mistral Vibe) so agents can use `lumiere thread` and `lumiere review` commands without running `--help`.
 
 ### Multi-repository workspaces
 

@@ -15,6 +15,7 @@ mod error;
 mod review;
 mod search;
 mod session;
+mod skill;
 mod ui;
 mod vcs;
 
@@ -22,7 +23,7 @@ use std::io::Read;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, ReviewAction, ThreadAction, ThreadSide};
+use crate::cli::{Cli, Commands, ReviewAction, SkillAction, ThreadAction, ThreadSide};
 use crate::config::CoreConfig;
 use crate::diff::{DiffQuery, DiffSide};
 pub use crate::error::LumiereError;
@@ -48,12 +49,16 @@ pub mod bench_support {
 
 pub fn run() -> Result<(), LumiereError> {
     let cli = Cli::parse();
-    let config = CoreConfig::build(&cli)?;
+    let config = match &cli.command {
+        Commands::Skill { .. } => CoreConfig::default(),
+        _ => CoreConfig::build(&cli)?,
+    };
 
     let cwd = std::env::current_dir()?;
     let vcs_override = cli.vcs;
 
     match cli.command {
+        Commands::Skill { action } => run_skill_action(action, &cwd)?,
         Commands::Diff {
             reference,
             pr,
@@ -132,6 +137,33 @@ pub fn run() -> Result<(), LumiereError> {
         }
     }
 
+    Ok(())
+}
+
+fn run_skill_action(action: SkillAction, cwd: &std::path::Path) -> Result<(), LumiereError> {
+    match action {
+        SkillAction::Setup { agents, project } => {
+            let output = skill::setup(cwd, &agents, project).map_err(LumiereError::CommandError)?;
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("{output}");
+            }
+        }
+        SkillAction::Remove { agents, project } => {
+            let output =
+                skill::remove(cwd, &agents, project).map_err(LumiereError::CommandError)?;
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                println!("{output}");
+            }
+        }
+        SkillAction::Show => {
+            #[expect(clippy::print_stdout, reason = "CLI subcommand output")]
+            {
+                print!("{}", skill::show());
+            }
+        }
+    }
     Ok(())
 }
 
