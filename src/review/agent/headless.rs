@@ -418,29 +418,34 @@ pub(super) fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
-/// Validates that a shell command string is strictly a single `lumiere thread reply` or
-/// `lumiere thread show` invocation with no shell chaining, redirection, or command substitution.
-pub(super) fn is_allowed_lumiere_thread_command(
-    raw_command: &str,
-    lumiere_exe: Option<&Path>,
-) -> bool {
+/// Validates that a shell command string is strictly a single safe `lumiere` CLI
+/// invocation (`thread list|show|reply|resolve|reopen` or `review list`) with no shell
+/// chaining, redirection, or command substitution.
+pub(super) fn is_allowed_lumiere_command(raw_command: &str, lumiere_exe: Option<&Path>) -> bool {
     if !has_no_shell_metacharacters(raw_command) {
         return false;
     }
     let Some(argv) = shlex::split(raw_command) else {
         return false;
     };
-    is_allowed_lumiere_thread_argv(&argv, lumiere_exe)
+    is_allowed_lumiere_argv(&argv, lumiere_exe)
 }
 
-pub(super) fn is_allowed_lumiere_thread_argv(argv: &[String], lumiere_exe: Option<&Path>) -> bool {
+pub(super) fn is_allowed_lumiere_argv(argv: &[String], lumiere_exe: Option<&Path>) -> bool {
     if argv.len() < 3 {
         return false;
     }
     if !is_lumiere_executable(&argv[0], lumiere_exe) {
         return false;
     }
-    argv[1] == "thread" && matches!(argv[2].as_str(), "reply" | "show")
+    match argv[1].as_str() {
+        "thread" => matches!(
+            argv[2].as_str(),
+            "list" | "show" | "reply" | "resolve" | "reopen"
+        ),
+        "review" => argv[2] == "list",
+        _ => false,
+    }
 }
 
 pub(super) fn has_no_shell_metacharacters(command: &str) -> bool {
@@ -500,7 +505,7 @@ fn is_lumiere_executable(arg0: &str, lumiere_exe: Option<&Path>) -> bool {
     )
 }
 
-/// Validates a shell command string that is either a bare `lumiere thread reply|show`
+/// Validates a shell command string that is either a bare safe `lumiere` CLI
 /// invocation or wrapped in a single trusted POSIX shell (`sh|bash|zsh|dash -c|-lc ...`).
 pub(super) fn is_allowed_shell_wrapped_lumiere_command(
     raw_command: &str,
@@ -519,14 +524,14 @@ pub(super) fn is_allowed_shell_wrapped_lumiere_argv(
     argv: &[String],
     lumiere_exe: Option<&Path>,
 ) -> bool {
-    if is_allowed_lumiere_thread_argv(argv, lumiere_exe) {
+    if is_allowed_lumiere_argv(argv, lumiere_exe) {
         return true;
     }
     if argv.len() == 3
         && is_posix_shell_binary(&argv[0])
         && matches!(argv[1].as_str(), "-c" | "-lc")
     {
-        return is_allowed_lumiere_thread_command(&argv[2], lumiere_exe);
+        return is_allowed_lumiere_command(&argv[2], lumiere_exe);
     }
     false
 }

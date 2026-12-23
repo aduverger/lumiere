@@ -22,7 +22,7 @@ use super::headless::{
     acquire_fork_lock, await_pending_response, collapse_whitespace, configure_headless_command,
     exit_error_message, expand_tilde, extra_workspace_dirs, extract_text_content,
     fail_pending_waiters, finalize_file_fork_on_detach, find_binary_on_path,
-    is_allowed_lumiere_thread_command, plan_file_session_attach, resolve_write_error,
+    is_allowed_lumiere_command, plan_file_session_attach, resolve_write_error,
     scan_jsonl_head_and_tail, scan_matching_subdirs, spawn_ndjson_reader, write_json_line,
     ActiveSessionInfo, DiscoveredSession, EnqueueAction, FileAttachAction, FileAttachPlan,
     HeadlessHarness, HeadlessSession, PendingRequests, PipedChild, SessionStatus, StderrBuffer,
@@ -843,7 +843,7 @@ fn evaluate_tool_permission(ctx: &ReaderContext, request: &Value) -> Value {
                     allow_decision(&input)
                 } else {
                     deny_decision(
-                        "Read-only headless session only permits Read, Grep, Glob, and lumiere thread reply/show.",
+                        "Read-only headless session only permits Read, Grep, Glob, and lumiere thread or review list commands.",
                     )
                 }
             }
@@ -857,7 +857,7 @@ fn is_allowed_lumiere_bash(input: &Value, lumiere_exe: Option<&Path>) -> bool {
         .get("command")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    is_allowed_lumiere_thread_command(command, lumiere_exe)
+    is_allowed_lumiere_command(command, lumiere_exe)
 }
 
 fn allow_decision(updated_input: &Value) -> Value {

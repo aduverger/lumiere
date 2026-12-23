@@ -378,6 +378,148 @@ pub fn reply(
     )
 }
 
+fn resolution_json(
+    repository: &ReviewRepository,
+    target: &ReviewTarget,
+    thread: &Thread,
+    changed: bool,
+) -> Value {
+    let (side, start_line, end_line) = target_json_fields(&thread.target);
+    json!({
+        "id": thread.id,
+        "repository": repository.name,
+        "repository_path": repository.root,
+        "review_target": target.key(),
+        "file": thread.filename,
+        "side": side,
+        "start_line": start_line,
+        "end_line": end_line,
+        "resolved": thread.resolved,
+        "changed": changed,
+    })
+}
+
+fn format_resolution_line(thread: &Thread, changed: bool) -> String {
+    match (thread.resolved, changed) {
+        (true, true) => format!("Resolved thread {} on {}.", thread.id, thread.filename),
+        (true, false) => format!(
+            "Thread {} on {} is already resolved.",
+            thread.id, thread.filename
+        ),
+        (false, true) => format!("Reopened thread {} on {}.", thread.id, thread.filename),
+        (false, false) => format!(
+            "Thread {} on {} is already open.",
+            thread.id, thread.filename
+        ),
+    }
+}
+
+fn set_resolved_in_store(
+    repository: &ReviewRepository,
+    target: ReviewTarget,
+    located: &[LocatedThread<'_>],
+    positions: &[usize],
+    resolved: bool,
+) -> Result<Vec<(usize, Thread, bool)>, String> {
+    let store = ReviewStore::for_repository(&repository.common_dir, target)?;
+    let (_, outcome) = store.update(None, |review| {
+        let mut matches = Vec::with_capacity(positions.len());
+        for &pos in positions {
+            let thread_id = located[pos].thread.id.as_str();
+            let Some(index) = review
+                .threads
+                .iter()
+                .position(|t| t.id == thread_id && t.sent_comments().next().is_some())
+            else {
+                return Err(no_such_thread(thread_id));
+            };
+            matches.push((pos, index));
+        }
+        let updated = matches
+            .into_iter()
+            .map(|(pos, index)| {
+                let thread = &mut review.threads[index];
+                let changed = thread.set_resolved(resolved);
+                (pos, thread.clone(), changed)
+            })
+            .collect();
+        Ok(updated)
+    })?;
+    outcome
+}
+
+pub fn set_resolved(
+    repositories: &[ReviewRepository],
+    thread_ids: &[String],
+    resolved: bool,
+    json: bool,
+) -> Result<String, String> {
+    if thread_ids.is_empty() {
+        return Err("at least one thread id is required".to_string());
+    }
+
+    let mut unique_ids = Vec::with_capacity(thread_ids.len());
+    for id in thread_ids {
+        if !unique_ids.contains(&id.as_str()) {
+            unique_ids.push(id.as_str());
+        }
+    }
+
+    let mut located = Vec::with_capacity(unique_ids.len());
+    for id in unique_ids {
+        let Some(found) = locate_sent_thread(repositories, id)? else {
+            return Err(no_such_thread(id));
+        };
+        located.push(found);
+    }
+
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    for (pos, found) in located.iter().enumerate() {
+        if let Some(positions) = groups.iter_mut().find(|positions| {
+            let head = &located[positions[0]];
+            head.repository.common_dir == found.repository.common_dir && head.target == found.target
+        }) {
+            positions.push(pos);
+        } else {
+            groups.push(vec![pos]);
+        }
+    }
+
+    let mut changed = vec![false; located.len()];
+    for positions in groups {
+        let head = &located[positions[0]];
+        let updated = set_resolved_in_store(
+            head.repository,
+            head.target.clone(),
+            &located,
+            &positions,
+            resolved,
+        )?;
+        for (pos, thread, did_change) in updated {
+            located[pos].thread = thread;
+            changed[pos] = did_change;
+        }
+    }
+
+    if json {
+        let payload: Vec<Value> = located
+            .iter()
+            .zip(&changed)
+            .map(|(found, &did_change)| {
+                resolution_json(found.repository, &found.target, &found.thread, did_change)
+            })
+            .collect();
+        return serde_json::to_string_pretty(&payload).map_err(|error| error.to_string());
+    }
+
+    Ok(located
+        .iter()
+        .zip(&changed)
+        .map(|(found, &did_change)| format_resolution_line(&found.thread, did_change))
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
 fn review_json(repository: &ReviewRepository, review: &Review) -> Value {
     let open_threads = review.threads.iter().filter(|t| !t.resolved).count();
     let awaiting_agent = review.threads.iter().filter(|t| t.awaiting_agent()).count();
@@ -768,5 +910,135 @@ mod tests {
         assert_eq!(cleared_beta, "Cleared review branch:feat/beta.");
         assert_eq!(list_reviews(&repos, false).unwrap(), "No stored reviews.");
         assert!(clear_reviews(&repos, Some("missing"), false).is_err());
+    }
+
+    #[test]
+    fn test_resolve_and_reopen_support_batch_dedup_idempotency_and_unread_clear() {
+        let parent = TempDir::new().unwrap();
+        let untouched = create_repository(parent.path(), "a-untouched");
+        let api = create_repository(parent.path(), "api");
+        let web = create_repository(parent.path(), "web");
+
+        git(&api, &["checkout", "-b", "feat/old"]);
+        let old_branch_id = store_thread(&api, "old branch note", CommentState::Sent);
+        git(&api, &["checkout", "-b", "feat/cur"]);
+        let cur_branch_id = store_thread(&api, "current branch note", CommentState::Sent);
+        let web_id = store_thread(&web, "web note", CommentState::Sent);
+
+        let repos = repositories_at(parent.path(), None).unwrap();
+        reply(&repos, &web_id, "agent answer", Some("claude"), false).unwrap();
+        assert!(stored_threads(&web)[0].has_unread());
+
+        let ids = vec![
+            web_id.clone(),
+            old_branch_id.clone(),
+            web_id.clone(),
+            cur_branch_id.clone(),
+        ];
+        let text = set_resolved(&repos, &ids, true, false).unwrap();
+        assert_eq!(
+            text,
+            format!(
+                "Resolved thread {web_id} on src/api.rs.\n\
+                 Resolved thread {old_branch_id} on src/api.rs.\n\
+                 Resolved thread {cur_branch_id} on src/api.rs."
+            )
+        );
+        assert!(stored_threads(&web)[0].resolved);
+        assert!(!stored_threads(&web)[0].has_unread());
+        assert!(stored_threads(&api)[0].resolved);
+        let old_branch_shown: Value =
+            serde_json::from_str(&show(&repos, &old_branch_id, true).unwrap()).unwrap();
+        assert_eq!(old_branch_shown["resolved"], true);
+        assert!(!store_for(&untouched).has_lock_file());
+
+        // Idempotent resolve reports already resolved and returns a JSON array even for one ID.
+        assert_eq!(
+            set_resolved(&repos, std::slice::from_ref(&web_id), true, false).unwrap(),
+            format!("Thread {web_id} on src/api.rs is already resolved.")
+        );
+        let again_json: Value = serde_json::from_str(
+            &set_resolved(&repos, std::slice::from_ref(&web_id), true, true).unwrap(),
+        )
+        .unwrap();
+        let web_repo = repos.iter().find(|r| r.name == "web").unwrap();
+        assert_eq!(
+            again_json,
+            json!([{
+                "id": web_id,
+                "repository": "web",
+                "repository_path": web_repo.root,
+                "review_target": web_repo.active_target.key(),
+                "file": "src/api.rs",
+                "side": "new",
+                "start_line": 2,
+                "end_line": 2,
+                "resolved": true,
+                "changed": false,
+            }])
+        );
+
+        // Batch reopen restores open state and is idempotent on subsequent calls.
+        let reopened_json: Value = serde_json::from_str(
+            &set_resolved(
+                &repos,
+                &[cur_branch_id.clone(), web_id.clone()],
+                false,
+                true,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let reopened_summary: Vec<(&str, bool, bool)> = reopened_json
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["id"].as_str().unwrap(),
+                    entry["resolved"].as_bool().unwrap(),
+                    entry["changed"].as_bool().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            reopened_summary,
+            vec![
+                (cur_branch_id.as_str(), false, true),
+                (web_id.as_str(), false, true),
+            ]
+        );
+        assert!(!stored_threads(&web)[0].resolved);
+        assert!(!stored_threads(&api)[0].resolved);
+
+        assert_eq!(
+            set_resolved(&repos, std::slice::from_ref(&web_id), false, false).unwrap(),
+            format!("Thread {web_id} on src/api.rs is already open.")
+        );
+    }
+
+    #[test]
+    fn test_resolve_and_reopen_reject_unknown_or_unsent_without_partial_writes() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+        let sent_id = store_thread(&root, "real thread", CommentState::Sent);
+        let draft_id = store_thread(&root, "unsent draft", CommentState::Draft);
+        let queued_id = store_thread(&root, "unsent queued", CommentState::Queued);
+        let repos = repositories_at(&root, None).unwrap();
+
+        assert!(set_resolved(&repos, &[], true, false).is_err());
+        assert!(set_resolved(
+            &repos,
+            &[sent_id.clone(), "missing".to_string()],
+            true,
+            false
+        )
+        .unwrap_err()
+        .starts_with("no thread missing here"));
+        assert!(set_resolved(&repos, &[sent_id.clone(), draft_id], true, false).is_err());
+        assert!(set_resolved(&repos, &[sent_id, queued_id], true, false).is_err());
+
+        // All-or-nothing validation leaves the valid thread untouched.
+        assert!(!stored_threads(&root)[0].resolved);
     }
 }

@@ -180,6 +180,26 @@ fn run_thread_action(
             };
             thread_cli::reply(&repositories, &thread_id, &body, author.as_deref(), json)
         }
+        ThreadAction::Resolve {
+            thread_ids,
+            repo,
+            json,
+        } => thread_cli::set_resolved(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            &thread_ids,
+            true,
+            json,
+        ),
+        ThreadAction::Reopen {
+            thread_ids,
+            repo,
+            json,
+        } => thread_cli::set_resolved(
+            &repositories_at(cwd, repo.as_deref(), vcs_override)?,
+            &thread_ids,
+            false,
+            json,
+        ),
     };
     output.map_err(LumiereError::CommandError)
 }
@@ -261,5 +281,29 @@ mod tests {
             .map(|c| c.author_name.as_str())
             .collect();
         assert_eq!(authors, vec!["claude", "grok", "custom-bot"]);
+
+        run_thread_action(
+            ThreadAction::Resolve {
+                thread_ids: vec![thread_id.clone()],
+                repo: Some(root.to_path_buf()),
+                json: false,
+            },
+            root,
+            Some(VcsKind::Git),
+        )
+        .unwrap();
+        assert!(store.load().unwrap().threads[0].resolved);
+
+        run_thread_action(
+            ThreadAction::Reopen {
+                thread_ids: vec![thread_id],
+                repo: Some(root.to_path_buf()),
+                json: false,
+            },
+            root,
+            Some(VcsKind::Git),
+        )
+        .unwrap();
+        assert!(!store.load().unwrap().threads[0].resolved);
     }
 }

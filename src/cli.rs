@@ -116,7 +116,7 @@ pub enum Commands {
         #[arg(value_enum, long = "headless-permissions")]
         headless_permissions: Option<HeadlessPermissions>,
     },
-    /// Read and answer the review threads written in `lumiere diff`
+    /// Inspect, reply to, resolve, and reopen review threads
     Thread {
         #[command(subcommand)]
         action: ThreadAction,
@@ -214,6 +214,34 @@ pub enum ThreadAction {
         /// Name shown as the author of the reply (auto-detected from the calling agent if omitted)
         #[arg(long, value_name = "NAME")]
         author: Option<String>,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark one or more threads as resolved
+    Resolve {
+        /// Thread IDs shown by `lumiere thread list`
+        #[arg(required = true)]
+        thread_ids: Vec<String>,
+
+        /// Repository, or folder of repositories (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
+
+        /// Print JSON instead of text
+        #[arg(long)]
+        json: bool,
+    },
+    /// Reopen one or more resolved threads
+    Reopen {
+        /// Thread IDs shown by `lumiere thread list`
+        #[arg(required = true)]
+        thread_ids: Vec<String>,
+
+        /// Repository, or folder of repositories (default: current directory)
+        #[arg(long, value_name = "PATH")]
+        repo: Option<PathBuf>,
 
         /// Print JSON instead of text
         #[arg(long)]
@@ -448,6 +476,43 @@ mod tests {
             Commands::Thread {
                 action: ThreadAction::List { all: true, .. }
             }
+        ));
+
+        assert!(Cli::try_parse_from(["lumiere", "thread", "resolve"]).is_err());
+        assert!(Cli::try_parse_from(["lumiere", "thread", "reopen"]).is_err());
+
+        let resolve = Cli::try_parse_from([
+            "lumiere",
+            "thread",
+            "resolve",
+            "a1b2",
+            "c3d4",
+            "--repo",
+            "/tmp/repo",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            resolve.command,
+            Commands::Thread {
+                action: ThreadAction::Resolve {
+                    ref thread_ids,
+                    repo: Some(ref repo),
+                    json: true,
+                }
+            } if thread_ids == &["a1b2", "c3d4"] && repo == &PathBuf::from("/tmp/repo")
+        ));
+
+        let reopen = Cli::try_parse_from(["lumiere", "thread", "reopen", "a1b2"]).unwrap();
+        assert!(matches!(
+            reopen.command,
+            Commands::Thread {
+                action: ThreadAction::Reopen {
+                    ref thread_ids,
+                    repo: None,
+                    json: false,
+                }
+            } if thread_ids == &["a1b2"]
         ));
     }
 }
