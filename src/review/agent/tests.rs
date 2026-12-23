@@ -2172,6 +2172,7 @@ fn test_headless_rfc3339_command_guard_and_broken_pipe_stderr() {
 
     let custom_exe = Path::new("/opt/lumiere/bin/lumiere-dev");
     for allowed in [
+        "lumiere thread new origin/main...pr-123 --file src/a.rs --line 10-12 --body 'check edge case'",
         "lumiere thread reply t1 --repo '/repo' --author agy --body '# Heading: `a | b` && `Vec<T>` -> ok; done'",
         "lumiere thread show t1 --repo '/repo'",
         "lumiere thread list",

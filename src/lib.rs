@@ -22,11 +22,11 @@ use std::io::Read;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, ReviewAction, ThreadAction};
+use crate::cli::{Cli, Commands, ReviewAction, ThreadAction, ThreadSide};
 use crate::config::CoreConfig;
-use crate::diff::DiffQuery;
+use crate::diff::{DiffQuery, DiffSide};
 pub use crate::error::LumiereError;
-use crate::review::{cli as thread_cli, Workspace};
+use crate::review::{cli as thread_cli, AnnotationTarget, Workspace};
 use crate::ui::{TuiConfig, UiLaunchOptions};
 use crate::vcs::VcsKind;
 
@@ -163,6 +163,41 @@ fn run_thread_action(
             &thread_id,
             json,
         ),
+        ThreadAction::New {
+            reference,
+            file,
+            line,
+            side,
+            body,
+            repo,
+            author,
+            json,
+            ..
+        } => {
+            let body = read_comment_body(body)?;
+            let target = match line {
+                Some(range) => AnnotationTarget::LineRange {
+                    side: match side {
+                        Some(ThreadSide::Old) => DiffSide::Old,
+                        Some(ThreadSide::New) | None => DiffSide::New,
+                    },
+                    start_line: range.start,
+                    end_line: range.end,
+                },
+                None => AnnotationTarget::File,
+            };
+            thread_cli::create(thread_cli::CreateThreadRequest {
+                cwd,
+                repo: repo.as_deref(),
+                vcs_override,
+                reference: reference.as_ref(),
+                file: &file,
+                target,
+                body: &body,
+                author: author.as_deref(),
+                json,
+            })
+        }
         ThreadAction::Reply {
             thread_id,
             body,
@@ -172,14 +207,7 @@ fn run_thread_action(
             ..
         } => {
             let repositories = repositories_at(cwd, repo.as_deref(), vcs_override)?;
-            let body = match body {
-                Some(body) => body,
-                None => {
-                    let mut buffer = String::new();
-                    std::io::stdin().read_to_string(&mut buffer)?;
-                    buffer
-                }
-            };
+            let body = read_comment_body(body)?;
             thread_cli::reply(&repositories, &thread_id, &body, author.as_deref(), json)
         }
         ThreadAction::Resolve {
@@ -204,6 +232,17 @@ fn run_thread_action(
         ),
     };
     output.map_err(LumiereError::CommandError)
+}
+
+fn read_comment_body(body: Option<String>) -> std::io::Result<String> {
+    match body {
+        Some(body) => Ok(body),
+        None => {
+            let mut buffer = String::new();
+            std::io::stdin().read_to_string(&mut buffer)?;
+            Ok(buffer)
+        }
+    }
 }
 
 fn repositories_at(
@@ -307,5 +346,41 @@ mod tests {
         )
         .unwrap();
         assert!(!store.load().unwrap().threads[0].resolved);
+    }
+
+    #[test]
+    fn test_thread_new_cli_dispatch_creates_anchored_agent_thread() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        test_utils::git(root, &["init"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\n").unwrap();
+        test_utils::git(root, &["add", "."]);
+        test_utils::git(root, &["commit", "-m", "init"]);
+        std::fs::write(root.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+
+        let created_json: serde_json::Value = serde_json::from_str(
+            &run_thread_action(
+                ThreadAction::New {
+                    reference: None,
+                    file: "a.rs".to_string(),
+                    line: Some(cli::LineRangeArg { start: 2, end: 2 }),
+                    side: None,
+                    body: Some("consider renaming b".to_string()),
+                    stdin: false,
+                    repo: Some(root.to_path_buf()),
+                    author: Some("pi".to_string()),
+                    json: true,
+                },
+                root,
+                Some(VcsKind::Git),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created_json["file"], "a.rs");
+        assert_eq!(created_json["side"], "new");
+        assert_eq!(created_json["start_line"], 2);
+        assert_eq!(created_json["anchored_code"], "fn b() {}");
+        assert_eq!(created_json["awaiting_agent"], false);
     }
 }

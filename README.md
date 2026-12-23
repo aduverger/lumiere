@@ -202,6 +202,7 @@ Agents and reviewers interact with stored threads and reviews via:
 ```bash
 lumiere thread list [--target TARGET | --all] [--awaiting] [--json] [--repo PATH]
 lumiere thread show <thread-id> [--json] [--repo PATH]
+lumiere thread new [REFERENCE] --file PATH [--line N[-M]] [--side new|old] (--body TEXT | --stdin) [--author NAME] [--json] [--repo PATH]
 lumiere thread reply <thread-id> (--body TEXT | --stdin) [--repo PATH] [--author NAME]
 lumiere thread resolve <thread-id>... [--json] [--repo PATH]
 lumiere thread reopen <thread-id>... [--json] [--repo PATH]

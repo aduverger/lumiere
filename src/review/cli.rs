@@ -2,15 +2,19 @@
 //! to review threads and managing persisted review sessions.
 
 use std::fmt::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
 
 use super::agent::{detect_calling_agent, KnownAgent};
-use super::store::{current_review_target, Review, ReviewStore, ReviewTarget};
-use super::thread::{AnnotationTarget, Comment, Thread};
+use super::store::{
+    current_review_target, resolve_review_target, Review, ReviewStore, ReviewTarget,
+};
+use super::thread::{anchor_context_for, anchor_text_for, AnnotationTarget, Comment, Thread};
 use super::workspace::Workspace;
-use crate::vcs::{self, VcsKind};
+use crate::diff::github::is_pr_url;
+use crate::diff::{load_single_file_diff, DiffQuery, DiffSide, FileDiff, FileStatus};
+use crate::vcs::{self, CommitReference, VcsBackend, VcsKind};
 
 pub struct ReviewRepository {
     name: String,
@@ -47,19 +51,23 @@ pub fn repositories_at(
             .collect());
     }
     let backend = vcs::get_backend(path, vcs_override).map_err(|error| error.to_string())?;
+    Ok(vec![repository_from_backend(backend.as_ref())])
+}
+
+fn repository_from_backend(backend: &dyn VcsBackend) -> ReviewRepository {
     let root = without_trailing_slash(backend.working_tree_root());
     let common_dir = without_trailing_slash(backend.repository_common_dir());
-    let active_target = current_review_target(backend.as_ref());
+    let active_target = current_review_target(backend);
     let name = root.file_name().map_or_else(
         || root.display().to_string(),
         |n| n.to_string_lossy().into_owned(),
     );
-    Ok(vec![ReviewRepository {
+    ReviewRepository {
         name,
         root,
         common_dir,
         active_target,
-    }])
+    }
 }
 
 fn without_trailing_slash(path: &Path) -> PathBuf {
@@ -309,7 +317,7 @@ pub fn list(
     Ok(sections.join("\n\n"))
 }
 
-fn resolve_reply_author(author: Option<&str>) -> String {
+fn resolve_agent_author(author: Option<&str>) -> String {
     author
         .map(str::trim)
         .filter(|name| !name.is_empty())
@@ -325,6 +333,209 @@ fn resolve_reply_author(author: Option<&str>) -> String {
                     .to_string()
             },
         )
+}
+
+pub struct CreateThreadRequest<'a> {
+    pub cwd: &'a Path,
+    pub repo: Option<&'a Path>,
+    pub vcs_override: Option<VcsKind>,
+    pub reference: Option<&'a CommitReference>,
+    pub file: &'a str,
+    pub target: AnnotationTarget,
+    pub body: &'a str,
+    pub author: Option<&'a str>,
+    pub json: bool,
+}
+
+fn clean_relative_path(path: &Path) -> Option<String> {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::Normal(part) => parts.push(part.to_string_lossy().into_owned()),
+            Component::ParentDir => {
+                parts.pop()?;
+            }
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join("/"))
+}
+
+fn canonicalize_with_missing_tail(path: &Path) -> Option<PathBuf> {
+    let mut existing = path;
+    let mut tail = Vec::new();
+    while !existing.exists() {
+        tail.push(existing.file_name()?.to_os_string());
+        existing = existing.parent()?;
+    }
+    let mut resolved = existing.canonicalize().ok()?;
+    for part in tail.into_iter().rev() {
+        resolved.push(part);
+    }
+    Some(resolved)
+}
+
+fn strip_repo_prefix(abs_path: &Path, repo_root: &Path) -> Option<String> {
+    if let Ok(rel) = abs_path.strip_prefix(repo_root) {
+        return clean_relative_path(rel);
+    }
+    let canonical_root = repo_root.canonicalize().ok()?;
+    if let Ok(rel) = abs_path.strip_prefix(&canonical_root) {
+        return clean_relative_path(rel);
+    }
+    let resolved = canonicalize_with_missing_tail(abs_path)?;
+    let rel = resolved.strip_prefix(&canonical_root).ok()?;
+    clean_relative_path(rel)
+}
+
+fn is_within_repo(path: &Path, repo_root: &Path) -> bool {
+    if path.starts_with(repo_root) {
+        return true;
+    }
+    matches!(
+        (path.canonicalize(), repo_root.canonicalize()),
+        (Ok(left), Ok(right)) if left.starts_with(&right)
+    )
+}
+
+fn resolve_file_candidates(raw: &str, repo_root: &Path, cwd: &Path) -> Result<Vec<String>, String> {
+    if raw.trim().is_empty() {
+        return Err("--file cannot be empty".to_string());
+    }
+    let path = Path::new(raw);
+    if path.is_absolute() {
+        return strip_repo_prefix(path, repo_root)
+            .map(|rel| vec![rel])
+            .ok_or_else(|| format!("file '{raw}' is outside repository {}", repo_root.display()));
+    }
+
+    let mut candidates = Vec::new();
+    if let Some(repo_rel) = clean_relative_path(path) {
+        candidates.push(repo_rel);
+    }
+    if is_within_repo(cwd, repo_root) {
+        if let Some(cwd_rel) = strip_repo_prefix(&cwd.join(path), repo_root) {
+            if !candidates.contains(&cwd_rel) {
+                candidates.push(cwd_rel);
+            }
+        }
+    }
+    if candidates.is_empty() {
+        return Err(format!("invalid file path '{raw}'"));
+    }
+    Ok(candidates)
+}
+
+fn validate_thread_target(diff: &FileDiff, target: &AnnotationTarget) -> Result<(), String> {
+    let AnnotationTarget::LineRange {
+        side,
+        start_line,
+        end_line,
+    } = *target
+    else {
+        return Ok(());
+    };
+    if diff.is_binary {
+        return Err(format!(
+            "file '{}' is binary; omit --line to create a file-level thread",
+            diff.filename
+        ));
+    }
+    if start_line == 0 || start_line > end_line {
+        return Err(format!("invalid line range {start_line}-{end_line}"));
+    }
+    let (content, side_name) = match side {
+        DiffSide::Old => (&diff.old_content, "old"),
+        DiffSide::New => (&diff.new_content, "new"),
+    };
+    let line_count = content.lines().count();
+    if line_count == 0 {
+        let hint = match (diff.status, side) {
+            (FileStatus::Deleted, DiffSide::New) => " (file was deleted; try --side old)",
+            (FileStatus::Added, DiffSide::Old) => " (file was added; try --side new)",
+            _ => "",
+        };
+        return Err(format!(
+            "file '{}' has no lines on the {side_name} side{hint}",
+            diff.filename
+        ));
+    }
+    if end_line > line_count {
+        return Err(format!(
+            "line {end_line} is out of range for '{}' on the {side_name} side (1..={line_count})",
+            diff.filename
+        ));
+    }
+    Ok(())
+}
+
+pub fn create(request: CreateThreadRequest<'_>) -> Result<String, String> {
+    let body = request.body.trim();
+    if body.is_empty() {
+        return Err("the comment is empty".to_string());
+    }
+    if matches!(request.reference, Some(CommitReference::Single(raw)) if is_pr_url(raw)) {
+        return Err(
+            "GitHub PR URLs are not supported in `lumiere thread new` yet; \
+             pass a local branch or commit reference instead"
+                .to_string(),
+        );
+    }
+
+    let repo_path = request.repo.unwrap_or(request.cwd);
+    if Workspace::discover(repo_path, request.vcs_override).is_some() {
+        return Err("thread new needs a single repository; pass --repo <path>".to_string());
+    }
+    let backend =
+        vcs::get_backend(repo_path, request.vcs_override).map_err(|error| error.to_string())?;
+    let repository = repository_from_backend(backend.as_ref());
+
+    let candidates = resolve_file_candidates(request.file, &repository.root, request.cwd)?;
+    let Some(diff) = load_single_file_diff(request.reference, &candidates, backend.as_ref())?
+    else {
+        return Err(match request.reference {
+            Some(reference) => {
+                format!("file '{}' is not in the diff for {reference}", request.file)
+            }
+            None => format!("file '{}' is not in the working tree diff", request.file),
+        });
+    };
+    validate_thread_target(&diff, &request.target)?;
+
+    let query = DiffQuery {
+        reference: request.reference.cloned(),
+        file_filter: None,
+    };
+    let review_target = resolve_review_target(Some(&query), None, backend.as_ref());
+    let single = std::slice::from_ref(&diff);
+    let anchor_text = anchor_text_for(single, &diff.filename, &request.target);
+    let (context_before, context_after) =
+        anchor_context_for(single, &diff.filename, &request.target);
+    let author_name = resolve_agent_author(request.author);
+    let thread = Thread::with_context(
+        diff.filename,
+        request.target,
+        anchor_text,
+        context_before,
+        context_after,
+        Comment::agent(body.to_string(), author_name),
+    );
+
+    let store = ReviewStore::for_repository(&repository.common_dir, review_target.clone())?;
+    let head = backend.working_copy_review_id();
+    store.update(head.as_deref(), |review| {
+        review.threads.push(thread.clone());
+    })?;
+
+    if request.json {
+        return serde_json::to_string_pretty(&thread_json(&repository, &review_target, &thread))
+            .map_err(|error| error.to_string());
+    }
+    Ok(format!(
+        "Created thread {} on {}.",
+        thread.id, thread.filename
+    ))
 }
 
 fn reply_in_target(
@@ -376,7 +587,7 @@ pub fn reply(
     let Some(located) = locate_sent_thread(repositories, thread_id)? else {
         return Err(no_such_thread(thread_id));
     };
-    let author_name = resolve_reply_author(author);
+    let author_name = resolve_agent_author(author);
     reply_in_target(
         located.repository,
         &located.target,
@@ -1120,5 +1331,388 @@ mod tests {
             list(&wt_repos, false, Some("missing"), false, true).unwrap(),
             "[]"
         );
+    }
+
+    fn new_thread_request<'a>(
+        cwd: &'a Path,
+        file: &'a str,
+        target: AnnotationTarget,
+        body: &'a str,
+    ) -> CreateThreadRequest<'a> {
+        CreateThreadRequest {
+            cwd,
+            repo: None,
+            vcs_override: Some(VcsKind::Git),
+            reference: None,
+            file,
+            target,
+            body,
+            author: Some("pi"),
+            json: false,
+        }
+    }
+
+    #[test]
+    fn test_create_thread_anchors_lines_and_relocates_on_working_tree() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(
+            root.join("src/api.rs"),
+            "fn alpha() {\n    return None;\n}\nfn beta() {\n    return None;\n}\n",
+        )
+        .unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "add src/api.rs"]);
+
+        fs::write(
+            root.join("src/api.rs"),
+            "fn alpha() {\n    return None;\n}\nfn beta() {\n    return None;\n    // touched\n}\n",
+        )
+        .unwrap();
+
+        let created_json: Value = serde_json::from_str(
+            &create(CreateThreadRequest {
+                author: Some(" claude-code "),
+                json: true,
+                ..new_thread_request(
+                    &root,
+                    "./src/api.rs",
+                    AnnotationTarget::LineRange {
+                        side: DiffSide::New,
+                        start_line: 5,
+                        end_line: 6,
+                    },
+                    "  check beta handling\n",
+                )
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let thread_id = created_json["id"].as_str().unwrap().to_string();
+        assert_eq!(created_json["file"], "src/api.rs");
+        assert_eq!(created_json["side"], "new");
+        assert_eq!(created_json["start_line"], 5);
+        assert_eq!(created_json["end_line"], 6);
+        assert_eq!(
+            created_json["anchored_code"],
+            "    return None;\n    // touched"
+        );
+        assert_eq!(created_json["awaiting_agent"], false);
+        assert_eq!(created_json["resolved"], false);
+        assert_eq!(created_json["comments"][0]["author"], "agent");
+        assert_eq!(created_json["comments"][0]["author_name"], "claude");
+        assert_eq!(created_json["comments"][0]["body"], "check beta handling");
+
+        let repos = repositories_at(&root, Some(VcsKind::Git)).unwrap();
+        assert_eq!(
+            list(&repos, true, None, false, false).unwrap(),
+            "No thread is awaiting a reply."
+        );
+        assert!(list(&repos, false, None, false, false)
+            .unwrap()
+            .contains(&thread_id));
+
+        let mut stored = stored_threads(&root);
+        assert!(stored[0].has_unread());
+        assert!(stored[0].context_before.is_some());
+        assert!(stored[0].context_after.is_some());
+
+        let shifted = FileDiff::from_contents(
+            "src/api.rs".to_string(),
+            String::new(),
+            "// header\nfn alpha() {\n    return None;\n}\nfn beta() {\n    return None;\n    // touched\n}\n".to_string(),
+        );
+        crate::review::refresh_anchors(&mut stored, &[shifted]);
+        assert!(!stored[0].outdated);
+        assert_eq!(
+            stored[0].target,
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 6,
+                end_line: 7,
+            }
+        );
+    }
+
+    #[test]
+    fn test_create_thread_supports_old_side_file_level_and_path_normalization() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/api.rs"), "fn alpha() {}\n").unwrap();
+        fs::write(root.join("deleted.rs"), "old line 1\nold line 2\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "add files"]);
+
+        fs::write(root.join("src/api.rs"), "fn alpha() { /* edit */ }\n").unwrap();
+        fs::remove_file(root.join("deleted.rs")).unwrap();
+        fs::write(root.join("bin.dat"), b"abc\0def").unwrap();
+
+        let deleted_abs = root.join("deleted.rs").to_string_lossy().into_owned();
+        let deleted_msg = create(CreateThreadRequest {
+            cwd: parent.path(),
+            repo: Some(&root),
+            ..new_thread_request(
+                parent.path(),
+                &deleted_abs,
+                AnnotationTarget::LineRange {
+                    side: DiffSide::Old,
+                    start_line: 2,
+                    end_line: 2,
+                },
+                "why remove this?",
+            )
+        })
+        .unwrap();
+        assert!(deleted_msg.starts_with("Created thread "));
+        assert!(deleted_msg.ends_with(" on deleted.rs."));
+        let deleted_thread = stored_threads(&root)
+            .into_iter()
+            .find(|t| t.filename == "deleted.rs")
+            .unwrap();
+        assert_eq!(deleted_thread.anchor_text.as_deref(), Some("old line 2"));
+
+        let subdir_msg = create(new_thread_request(
+            &root.join("src"),
+            "api.rs",
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            "signature note",
+        ))
+        .unwrap();
+        assert!(subdir_msg.ends_with(" on src/api.rs."));
+
+        let bin_json: Value = serde_json::from_str(
+            &create(CreateThreadRequest {
+                json: true,
+                ..new_thread_request(
+                    &root,
+                    "bin.dat",
+                    AnnotationTarget::File,
+                    "should this binary be tracked?",
+                )
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(bin_json["file"], "bin.dat");
+        assert!(bin_json["side"].is_null());
+        assert!(bin_json["start_line"].is_null());
+        assert!(bin_json["anchored_code"].is_null());
+    }
+
+    #[test]
+    fn test_create_thread_with_reference_targets_branch_from_detached_worktree() {
+        let parent = TempDir::new().unwrap();
+        let root = create_repository(parent.path(), "api");
+        git(&root, &["checkout", "-b", "base"]);
+        fs::write(root.join("app.rs"), "line 1\nline 2\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "base commit"]);
+
+        git(&root, &["checkout", "-b", "pr-123"]);
+        fs::write(root.join("app.rs"), "line 1\nline 2 changed\nline 3\n").unwrap();
+        git(&root, &["add", "."]);
+        git(&root, &["commit", "-m", "pr change"]);
+
+        git(&root, &["checkout", "base"]);
+
+        let worktree = parent.path().join("detached-wt");
+        let main_git = git2::Repository::open(&root).unwrap();
+        main_git.worktree("detached-wt", &worktree, None).unwrap();
+        let wt_git = git2::Repository::open(&worktree).unwrap();
+        let head_oid = wt_git.head().unwrap().peel_to_commit().unwrap().id();
+        wt_git.set_head_detached(head_oid).unwrap();
+
+        let reference: CommitReference = "base...pr-123".parse().unwrap();
+        let created_json: Value = serde_json::from_str(
+            &create(CreateThreadRequest {
+                reference: Some(&reference),
+                author: Some("codex"),
+                json: true,
+                ..new_thread_request(
+                    &worktree,
+                    "app.rs",
+                    AnnotationTarget::LineRange {
+                        side: DiffSide::New,
+                        start_line: 2,
+                        end_line: 2,
+                    },
+                    "nice refactor",
+                )
+            })
+            .unwrap(),
+        )
+        .unwrap();
+        let thread_id = created_json["id"].as_str().unwrap();
+        assert_eq!(created_json["review_target"], "branch:pr-123");
+        assert_eq!(created_json["anchored_code"], "line 2 changed");
+
+        let wt_repos = repositories_at(&worktree, Some(VcsKind::Git)).unwrap();
+        assert_eq!(
+            list(&wt_repos, false, None, false, false).unwrap(),
+            "No threads."
+        );
+        let listed = list(&wt_repos, false, Some("pr-123"), false, false).unwrap();
+        assert!(listed.contains(thread_id));
+        assert!(listed.contains("codex: nice refactor"));
+    }
+
+    #[test]
+    fn test_create_thread_rejects_invalid_repo_ref_and_file_inputs() {
+        let parent = TempDir::new().unwrap();
+        let api = create_repository(parent.path(), "api");
+        create_repository(parent.path(), "web");
+        fs::write(api.join("added.rs"), "one\ntwo\n").unwrap();
+
+        assert_eq!(
+            create(new_thread_request(
+                &api,
+                "added.rs",
+                AnnotationTarget::File,
+                "  \n"
+            ))
+            .unwrap_err(),
+            "the comment is empty"
+        );
+        assert_eq!(
+            create(new_thread_request(
+                &api,
+                " ",
+                AnnotationTarget::File,
+                "note"
+            ))
+            .unwrap_err(),
+            "--file cannot be empty"
+        );
+
+        let pr_ref: CommitReference = "https://github.com/octocat/hello/pull/42".parse().unwrap();
+        assert!(create(CreateThreadRequest {
+            reference: Some(&pr_ref),
+            ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
+        })
+        .unwrap_err()
+        .contains("GitHub PR URLs are not supported"));
+
+        assert_eq!(
+            create(new_thread_request(
+                parent.path(),
+                "added.rs",
+                AnnotationTarget::File,
+                "note"
+            ))
+            .unwrap_err(),
+            "thread new needs a single repository; pass --repo <path>"
+        );
+
+        let bad_ref: CommitReference = "does-not-exist".parse().unwrap();
+        assert!(create(CreateThreadRequest {
+            reference: Some(&bad_ref),
+            ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
+        })
+        .unwrap_err()
+        .contains("invalid reference"));
+
+        assert_eq!(
+            create(new_thread_request(
+                &api,
+                "README.md",
+                AnnotationTarget::File,
+                "note"
+            ))
+            .unwrap_err(),
+            "file 'README.md' is not in the working tree diff"
+        );
+        let head_ref: CommitReference = "HEAD".parse().unwrap();
+        assert_eq!(
+            create(CreateThreadRequest {
+                reference: Some(&head_ref),
+                ..new_thread_request(&api, "added.rs", AnnotationTarget::File, "note")
+            })
+            .unwrap_err(),
+            "file 'added.rs' is not in the diff for HEAD"
+        );
+
+        let outside = parent.path().join("web/README.md");
+        let outside_str = outside.to_string_lossy();
+        assert!(create(new_thread_request(
+            &api,
+            &outside_str,
+            AnnotationTarget::File,
+            "note"
+        ))
+        .unwrap_err()
+        .contains("is outside repository"));
+    }
+
+    #[test]
+    fn test_create_thread_rejects_invalid_sides_lines_and_binary_line_targets() {
+        let parent = TempDir::new().unwrap();
+        let api = create_repository(parent.path(), "api");
+        fs::write(api.join("deleted.rs"), "gone\n").unwrap();
+        git(&api, &["add", "."]);
+        git(&api, &["commit", "-m", "add deleted"]);
+
+        fs::remove_file(api.join("deleted.rs")).unwrap();
+        fs::write(api.join("added.rs"), "one\ntwo\n").unwrap();
+        fs::write(api.join("bin.dat"), b"a\0b").unwrap();
+
+        assert!(create(new_thread_request(
+            &api,
+            "deleted.rs",
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            "note",
+        ))
+        .unwrap_err()
+        .contains("try --side old"));
+
+        assert!(create(new_thread_request(
+            &api,
+            "added.rs",
+            AnnotationTarget::LineRange {
+                side: DiffSide::Old,
+                start_line: 1,
+                end_line: 1,
+            },
+            "note",
+        ))
+        .unwrap_err()
+        .contains("try --side new"));
+
+        assert_eq!(
+            create(new_thread_request(
+                &api,
+                "added.rs",
+                AnnotationTarget::LineRange {
+                    side: DiffSide::New,
+                    start_line: 2,
+                    end_line: 5,
+                },
+                "note",
+            ))
+            .unwrap_err(),
+            "line 5 is out of range for 'added.rs' on the new side (1..=2)"
+        );
+
+        assert!(create(new_thread_request(
+            &api,
+            "bin.dat",
+            AnnotationTarget::LineRange {
+                side: DiffSide::New,
+                start_line: 1,
+                end_line: 1,
+            },
+            "note",
+        ))
+        .unwrap_err()
+        .contains("is binary; omit --line"));
     }
 }
