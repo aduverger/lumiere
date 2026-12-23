@@ -7,8 +7,6 @@ description: Manage Lumiere code-review threads and persisted reviews with the l
 
 Use `lumiere thread` and `lumiere review` commands to interact with review threads stored by Lumiere.
 
-Do **not** run `lumiere diff` — it launches an interactive terminal UI.
-
 ## Inspect threads and reviews
 
 ```sh
