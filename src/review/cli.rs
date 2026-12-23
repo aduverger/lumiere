@@ -270,6 +270,9 @@ pub fn list(
     all_reviews: bool,
     json: bool,
 ) -> Result<String, String> {
+    if target_query.is_some_and(|query| query.trim().is_empty()) {
+        return Err("--target cannot be empty".to_string());
+    }
     let mut json_threads = Vec::new();
     let mut sections = Vec::new();
     for repository in repositories {
@@ -284,7 +287,7 @@ pub fn list(
         );
         let mut section = repository_heading(repository);
         for (target, thread) in &threads {
-            if target != &repository.active_target {
+            if all_reviews && target != &repository.active_target {
                 let _ = write!(section, "\n\n[{}]", target.display_label());
             }
             let _ = write!(section, "\n\n{}", thread.describe(thread.sent_comments()));
@@ -1075,10 +1078,10 @@ mod tests {
             "No threads."
         );
 
-        // `--target pr-123` and `--target branch:pr-123` return only pr-123 threads with target tag.
+        // `--target pr-123` and `--target branch:pr-123` return only pr-123 threads without `[branch:...]`.
         for query in ["pr-123", "branch:pr-123"] {
             let text = list(&wt_repos, false, Some(query), false, false).unwrap();
-            assert!(text.contains("[branch:pr-123]"));
+            assert!(!text.contains("[branch:pr-123]"));
             assert!(text.contains("pr question"));
             assert!(text.contains("already answered"));
             assert!(!text.contains("other branch note"));
@@ -1093,13 +1096,13 @@ mod tests {
         assert_eq!(items[0]["id"], awaiting_id.as_str());
         assert_eq!(items[0]["review_target"], "branch:pr-123");
 
-        // Matching the active target omits the redundant `[branch:...]` tag.
-        let active_repos = repositories_at(&root, None).unwrap();
-        let active_target_text =
-            list(&active_repos, false, Some("feat/other"), false, false).unwrap();
-        assert!(active_target_text.contains("other branch note"));
-        assert!(!active_target_text.contains("[branch:feat/other]"));
-        assert!(!active_target_text.contains("pr question"));
+        // Blank `--target` fails fast instead of silently returning no threads.
+        for blank in ["", "   "] {
+            assert_eq!(
+                list(&wt_repos, false, Some(blank), false, false).unwrap_err(),
+                "--target cannot be empty"
+            );
+        }
 
         // Non-existent target returns an empty result rather than failing.
         assert_eq!(
