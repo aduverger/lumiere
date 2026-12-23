@@ -166,17 +166,9 @@ export function formatNaturalReviewMarkdown(
 	let anchorFence: string | undefined;
 	let afterBlankOrHeader = true;
 	let hasThreadInSection = false;
-	let skipNextBlank = false;
 
 	for (let i = 0; i < lines.length; i++) {
 		const line = lines[i] ?? "";
-
-		if (skipNextBlank) {
-			skipNextBlank = false;
-			if (line === "") {
-				continue;
-			}
-		}
 
 		if (anchorFence !== undefined) {
 			out.push(line);
@@ -214,7 +206,9 @@ export function formatNaturalReviewMarkdown(
 		}
 
 		if (!hasThreadInSection && afterBlankOrHeader && DIFF_HEADER_PATTERN.test(line)) {
-			skipNextBlank = true;
+			if (lines[i + 1] === "") {
+				i += 1;
+			}
 			continue;
 		}
 
