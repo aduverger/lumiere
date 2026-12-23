@@ -34,21 +34,14 @@ impl PrInfo {
     }
 
     pub fn display_summary(&self) -> String {
-        if self.base_oid.is_empty() || self.head_oid.is_empty() {
-            format!(
-                "PR #{} ({}...{})",
-                self.number, self.base_ref, self.head_ref
-            )
-        } else {
-            format!(
-                "PR #{} ({}...{}, {}...{})",
-                self.number,
-                self.base_ref,
-                self.head_ref,
-                short_oid(&self.base_oid),
-                short_oid(&self.head_oid),
-            )
-        }
+        format!(
+            "PR #{} ({}...{}, {}...{})",
+            self.number,
+            self.base_ref,
+            self.head_ref,
+            short_oid(&self.base_oid),
+            short_oid(&self.head_oid),
+        )
     }
 }
 

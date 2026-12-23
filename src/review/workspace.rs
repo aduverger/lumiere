@@ -135,9 +135,7 @@ impl Workspace {
         let (url_owner, url_repo, number) = parse_pr_input(pr_input)
             .ok_or_else(|| format!("Invalid PR reference: {pr_input}. Use a PR number or URL."))?;
 
-        let Some((owner_filter, repo_filter, passthrough_origin, label)) =
-            parse_pr_repo_selector(url_owner, url_repo, origin_override)?
-        else {
+        let Some(selector) = parse_pr_repo_selector(url_owner, url_repo, origin_override)? else {
             if self.repositories.len() == 1 {
                 return Ok((0, None));
             }
@@ -151,13 +149,13 @@ impl Workspace {
         let remote_slugs: Vec<Vec<(String, String)>> =
             self.repositories.iter().map(github_remote_slugs).collect();
 
-        let exact_matches = owner_filter.as_deref().map(|owner| {
+        let exact_matches = selector.owner.as_deref().map(|owner| {
             remote_slugs
                 .iter()
                 .enumerate()
                 .filter(|(_, slugs)| {
                     slugs.iter().any(|(o, r)| {
-                        o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(&repo_filter)
+                        o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(&selector.repo)
                     })
                 })
                 .map(|(idx, _)| idx)
@@ -170,19 +168,20 @@ impl Workspace {
                 .iter()
                 .enumerate()
                 .filter(|(idx, repo)| {
-                    repo.name.eq_ignore_ascii_case(&repo_filter)
+                    repo.name.eq_ignore_ascii_case(&selector.repo)
                         || remote_slugs[*idx]
                             .iter()
-                            .any(|(_, r)| r.eq_ignore_ascii_case(&repo_filter))
+                            .any(|(_, r)| r.eq_ignore_ascii_case(&selector.repo))
                 })
                 .map(|(idx, _)| idx)
                 .collect(),
         };
 
         match matches.as_slice() {
-            [idx] => Ok((*idx, passthrough_origin)),
+            [idx] => Ok((*idx, selector.passthrough_origin)),
             [] => Err(format!(
-                "no repository in this workspace matches '{label}' (workspace repos: {})",
+                "no repository in this workspace matches '{}' (workspace repos: {})",
+                selector.label,
                 self.repository_name_list()
             )),
             many => {
@@ -192,8 +191,9 @@ impl Workspace {
                     .collect::<Vec<_>>()
                     .join(", ");
                 Err(format!(
-                    "multiple repositories in this workspace match '{label}' ({matched}); \
-                     pass --origin owner/repo or a PR URL to disambiguate"
+                    "multiple repositories in this workspace match '{}' ({matched}); \
+                     pass --origin owner/repo or a PR URL to disambiguate",
+                    selector.label
                 ))
             }
         }
@@ -208,7 +208,12 @@ impl Workspace {
     }
 }
 
-type PrRepoSelector = (Option<String>, String, Option<String>, String);
+struct PrRepoSelector {
+    owner: Option<String>,
+    repo: String,
+    passthrough_origin: Option<String>,
+    label: String,
+}
 
 fn parse_pr_repo_selector(
     url_owner: Option<String>,
@@ -218,19 +223,29 @@ fn parse_pr_repo_selector(
     match (url_owner, url_repo, origin_override.map(str::trim)) {
         (Some(owner), Some(repo), _) => {
             let label = format!("{owner}/{repo}");
-            Ok(Some((Some(owner), repo, None, label)))
+            Ok(Some(PrRepoSelector {
+                owner: Some(owner),
+                repo,
+                passthrough_origin: None,
+                label,
+            }))
         }
         (_, _, Some(raw)) if !raw.is_empty() => match raw.split_once('/') {
             Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
-                Ok(Some((
-                    Some(owner.to_string()),
-                    repo.to_string(),
-                    Some(raw.to_string()),
-                    raw.to_string(),
-                )))
+                Ok(Some(PrRepoSelector {
+                    owner: Some(owner.to_string()),
+                    repo: repo.to_string(),
+                    passthrough_origin: Some(raw.to_string()),
+                    label: raw.to_string(),
+                }))
             }
             Some(_) => Err(format!("Invalid repo format: {raw}")),
-            None => Ok(Some((None, raw.to_string(), None, raw.to_string()))),
+            None => Ok(Some(PrRepoSelector {
+                owner: None,
+                repo: raw.to_string(),
+                passthrough_origin: None,
+                label: raw.to_string(),
+            })),
         },
         _ => Ok(None),
     }

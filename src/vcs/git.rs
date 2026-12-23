@@ -726,15 +726,6 @@ impl VcsBackend for GitBackend {
         commits_in_git_range(&self.repo, from, to)
     }
 
-    fn origin_remote_url(&self) -> Option<String> {
-        self.repo
-            .find_remote("origin")
-            .ok()?
-            .url()
-            .ok()
-            .map(str::to_string)
-    }
-
     fn remote_urls(&self) -> Vec<(String, String)> {
         list_remote_urls(&self.repo)
     }

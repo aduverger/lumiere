@@ -222,14 +222,15 @@ pub trait VcsBackend {
 
     /// URL of the `origin` remote, if configured (used to resolve GitHub `owner/repo`).
     fn origin_remote_url(&self) -> Option<String> {
-        None
+        self.remote_urls()
+            .into_iter()
+            .find(|(name, _)| name == "origin")
+            .map(|(_, url)| url)
     }
 
     /// All configured Git remotes as `(name, url)` pairs (`origin` first when present).
     fn remote_urls(&self) -> Vec<(String, String)> {
-        self.origin_remote_url()
-            .map(|url| vec![("origin".to_string(), url)])
-            .unwrap_or_default()
+        Vec::new()
     }
 
     /// Underlying Git directory (`--git-dir`) for running `git fetch`, if Git-backed.

@@ -1187,7 +1187,7 @@ pub fn run_diff_ui(
             .map_err(LumiereError::CommandError)?;
     }
 
-    if options.stacked {
+    let (file_diffs, diff_source, stacked) = if options.stacked {
         let Some(ref reference) = options.query.reference else {
             return Err(LumiereError::CommandError(
                 "--stacked requires a range (e.g., main..feature or origin/main...-)".to_string(),
@@ -1211,27 +1211,22 @@ pub fn run_diff_ui(
             )));
         }
 
-        theme::init(options.theme.as_deref());
         let (file_diffs, diff_source) = load_lazy_stacked_entry_diffs(
             &entries[0],
             options.query.file_filter.as_deref(),
             backend,
         );
-        let stacked = StackedState::new(entries, 0);
-        let source = match pr_info {
-            Some(pr) => ReviewSource::pr(options.query.clone(), stacked, pr),
-            None => ReviewSource::vcs(options.query.clone(), stacked),
-        };
-        let app =
-            App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
-        return run_loop(app);
-    }
+        (file_diffs, diff_source, StackedState::new(entries, 0))
+    } else {
+        let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
+        (file_diffs, diff_source, None)
+    };
 
     theme::init(options.theme.as_deref());
-    let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let source = match pr_info {
-        Some(pr) => ReviewSource::pr(options.query.clone(), None, pr),
-        None => ReviewSource::vcs(options.query.clone(), None),
+    let source = ReviewSource {
+        query: options.query.clone(),
+        stacked,
+        pr: pr_info,
     };
     let app = App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
     run_loop(app)

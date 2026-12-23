@@ -539,15 +539,6 @@ impl VcsBackend for JjBackend {
         }
     }
 
-    fn origin_remote_url(&self) -> Option<String> {
-        self.open_git_repo()?
-            .find_remote("origin")
-            .ok()?
-            .url()
-            .ok()
-            .map(str::to_string)
-    }
-
     fn remote_urls(&self) -> Vec<(String, String)> {
         self.open_git_repo()
             .map(|repo| super::git::list_remote_urls(&repo))
