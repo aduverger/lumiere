@@ -2697,6 +2697,19 @@ fn test_compare_key_in_pr_mode_opens_compare_modal_and_switching_clears_pr() {
     );
     assert!(app.active_modal.is_some());
 
+    // Stepping into a stacked PR commit keeps PR mode and ReviewTarget::Pr.
+    app.apply_commit_selection(Some(0)).unwrap();
+    assert!(app.state.session.is_pr());
+    assert!(app.state.session.is_stacked());
+    assert_eq!(
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::Pr {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 42,
+        })
+    );
+
     // Switching to working tree exits PR mode and switches review target to the current branch.
     app.apply_compare_reference(None).unwrap();
     assert!(!app.state.session.is_pr());
