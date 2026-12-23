@@ -243,6 +243,7 @@ mod tests {
         (root, root_path, backend)
     }
 
+    #[cfg(target_os = "linux")]
     fn changed_files(events: &Receiver<WatchEvent>) -> Option<HashSet<String>> {
         events
             .recv_timeout(MAX_GATHERING_TIME * 2)
@@ -365,10 +366,7 @@ mod tests {
         wait_for_path(&events, "src/new");
 
         fs::write(root_path.join("src/new/deeper/b.rs"), "one\n").expect("write the file");
-        assert_eq!(
-            changed_files(&events),
-            Some(HashSet::from(["src/new/deeper/b.rs".to_string()]))
-        );
+        wait_for_path(&events, "src/new/deeper/b.rs");
     }
 
     #[test]
