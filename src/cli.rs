@@ -273,9 +273,18 @@ pub enum ThreadAction {
     },
     /// Start a new review thread on a file or line range in a diff
     New {
-        /// Revision or range (e.g. HEAD~3..HEAD, origin/main...pr-123, origin/main...-)
+        /// Revision or range (e.g. HEAD~3..HEAD, origin/main...pr-123, origin/main...-),
+        /// or a GitHub PR URL (e.g. <https://github.com/owner/repo/pull/123>)
         #[arg(value_parser = clap::value_parser!(CommitReference))]
         reference: Option<CommitReference>,
+
+        /// Review a GitHub pull request (number or URL)
+        #[arg(long, conflicts_with = "reference")]
+        pr: Option<String>,
+
+        /// Origin repository in owner/repo format, or workspace repo name (default: origin git remote)
+        #[arg(long, requires = "pr")]
+        origin: Option<String>,
 
         /// Path of the file in the diff
         #[arg(long, value_name = "PATH")]
@@ -302,7 +311,7 @@ pub enum ThreadAction {
         #[arg(long)]
         stdin: bool,
 
-        /// Repository path (default: current directory)
+        /// Repository path, or workspace folder for `--pr` / PR URL (default: current directory)
         #[arg(long, value_name = "PATH")]
         repo: Option<PathBuf>,
 
@@ -675,6 +684,8 @@ mod tests {
             Commands::Thread {
                 action: ThreadAction::New {
                     reference: None,
+                    pr: None,
+                    origin: None,
                     ref file,
                     line: None,
                     side: None,
@@ -712,6 +723,8 @@ mod tests {
                         from: Some(ref from),
                         to: Some(ref to),
                     }),
+                    pr: None,
+                    origin: None,
                     ref file,
                     line: Some(LineRangeArg { start: 10, end: 14 }),
                     side: Some(ThreadSide::Old),
@@ -815,5 +828,70 @@ mod tests {
         ));
 
         assert!(Cli::try_parse_from(["lumiere", "skill", "setup", "--agent", "unknown"]).is_err());
+    }
+
+    #[test]
+    fn test_thread_new_pr_and_origin_parsing() {
+        let parse =
+            |args: &[&str]| Cli::try_parse_from([&["lumiere", "thread", "new"], args].concat());
+
+        let pr_flag = parse(&[
+            "--pr",
+            "230",
+            "--origin",
+            "aduverger/lumiere",
+            "--file",
+            "src/a.rs",
+            "--body",
+            "looks good",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pr_flag.command,
+            Commands::Thread {
+                action: ThreadAction::New {
+                    reference: None,
+                    pr: Some(ref pr),
+                    origin: Some(ref origin),
+                    ..
+                }
+            } if pr == "230" && origin == "aduverger/lumiere"
+        ));
+
+        let pr_url = parse(&[
+            "https://github.com/aduverger/lumiere/pull/230",
+            "--file",
+            "src/a.rs",
+            "--body",
+            "looks good",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pr_url.command,
+            Commands::Thread {
+                action: ThreadAction::New {
+                    reference: Some(CommitReference::Single(ref url)),
+                    pr: None,
+                    origin: None,
+                    ..
+                }
+            } if url == "https://github.com/aduverger/lumiere/pull/230"
+        ));
+
+        for bad in [
+            &["--file", "a.rs", "--origin", "org/repo", "--body", "x"][..],
+            &["HEAD", "--pr", "12", "--file", "a.rs", "--body", "x"][..],
+            &[
+                "https://github.com/org/repo/pull/12",
+                "--pr",
+                "12",
+                "--file",
+                "a.rs",
+                "--body",
+                "x",
+            ][..],
+        ] {
+            assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
+        }
     }
 }
