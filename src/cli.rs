@@ -188,7 +188,7 @@ pub enum SkillAction {
         #[arg(value_enum, long = "agent", value_name = "AGENT")]
         agents: Vec<SkillAgent>,
 
-        /// Install into the current repository instead of your home directory
+        /// Install into the current directory instead of your home directory
         #[arg(long)]
         project: bool,
     },
@@ -198,7 +198,7 @@ pub enum SkillAction {
         #[arg(value_enum, long = "agent", value_name = "AGENT")]
         agents: Vec<SkillAgent>,
 
-        /// Remove from the current repository instead of your home directory
+        /// Remove from the current directory instead of your home directory
         #[arg(long)]
         project: bool,
     },

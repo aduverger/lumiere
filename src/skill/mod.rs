@@ -98,21 +98,29 @@ impl SkillEnv {
         self.home.as_ref().map(|home| home.join(name))
     }
 
+    fn resolve_env_dir(&self, raw: Option<&Path>) -> Option<PathBuf> {
+        raw.map(|path| expand_tilde_path(path, self.home.as_deref()))
+    }
+
     fn config_dir(&self, agent: SkillAgent) -> Option<PathBuf> {
         match agent {
             SkillAgent::Claude => self
-                .claude_config_dir
-                .clone()
+                .resolve_env_dir(self.claude_config_dir.as_deref())
                 .or_else(|| self.home_join(".claude")),
-            SkillAgent::Codex => self.codex_home.clone().or_else(|| self.home_join(".codex")),
+            SkillAgent::Codex => self
+                .resolve_env_dir(self.codex_home.as_deref())
+                .or_else(|| self.home_join(".codex")),
             SkillAgent::OpenCode => self
-                .xdg_config_home
-                .as_ref()
+                .resolve_env_dir(self.xdg_config_home.as_deref())
                 .map(|dir| dir.join("opencode"))
                 .or_else(|| self.home_join(".config").map(|dir| dir.join("opencode"))),
-            SkillAgent::Pi => self.pi_agent_dir.clone().or_else(|| self.home_join(".pi")),
+            SkillAgent::Pi => self
+                .resolve_env_dir(self.pi_agent_dir.as_deref())
+                .or_else(|| self.home_join(".pi")),
             SkillAgent::Agy => self.home_join(".gemini"),
-            SkillAgent::Vibe => self.vibe_home.clone().or_else(|| self.home_join(".vibe")),
+            SkillAgent::Vibe => self
+                .resolve_env_dir(self.vibe_home.as_deref())
+                .or_else(|| self.home_join(".vibe")),
         }
     }
 
@@ -133,8 +141,8 @@ impl SkillEnv {
     fn claude_skill_file(&self, project: bool) -> Result<PathBuf, String> {
         let base = if project {
             self.cwd.join(".claude")
-        } else if let Some(dir) = &self.claude_config_dir {
-            dir.clone()
+        } else if let Some(dir) = self.resolve_env_dir(self.claude_config_dir.as_deref()) {
+            dir
         } else {
             self.require_home()?.join(".claude")
         };
@@ -156,6 +164,19 @@ impl SkillEnv {
         }
         path.display().to_string()
     }
+}
+
+fn expand_tilde_path(path: &Path, home: Option<&Path>) -> PathBuf {
+    let (Some(home), Some(raw)) = (home, path.to_str()) else {
+        return path.to_path_buf();
+    };
+    if raw == "~" {
+        return home.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("~/") {
+        return home.join(rest);
+    }
+    path.to_path_buf()
 }
 
 fn skill_file_in(base: &Path) -> PathBuf {
@@ -496,5 +517,35 @@ mod tests {
 
         let remove_again = remove_in(&env, &[], true).unwrap();
         assert_eq!(remove_again, "No Lumiere skill installed.");
+    }
+
+    #[test]
+    fn test_setup_and_remove_expand_tilde_in_agent_env_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let home = tmp.path().join("home");
+        let cwd = tmp.path().join("repo");
+        let expanded_claude = home.join("custom-claude");
+        let expanded_vibe = home.join("custom-vibe");
+        fs::create_dir_all(&cwd).unwrap();
+        fs::create_dir_all(&expanded_claude).unwrap();
+        fs::create_dir_all(&expanded_vibe).unwrap();
+
+        let mut env = test_env(&home, &cwd);
+        env.claude_config_dir = Some(PathBuf::from("~/custom-claude"));
+        env.vibe_home = Some(PathBuf::from("~/custom-vibe"));
+
+        let output = setup_in(&env, &[], false).unwrap();
+        let claude_skill = expanded_claude.join("skills/lumiere/SKILL.md");
+        let shared_skill = home.join(".agents/skills/lumiere/SKILL.md");
+        assert!(claude_skill.is_file());
+        assert!(shared_skill.is_file());
+        assert!(!cwd.join("~").exists());
+        assert!(output.contains("Claude Code"));
+        assert!(output.contains("Mistral Vibe"));
+
+        let removed = remove_in(&env, &[], false).unwrap();
+        assert!(removed.contains("removed"));
+        assert!(!claude_skill.exists());
+        assert!(!shared_skill.exists());
     }
 }
