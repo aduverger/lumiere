@@ -174,7 +174,15 @@ jobs:
           gh release upload "$RELEASE_TAG" dist/* --repo "$GITHUB_REPOSITORY" --clobber
           is_draft=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft --jq '.isDraft')
           if [ "$is_draft" = "true" ]; then
-            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false
+            current_latest=$(gh release view --repo "$GITHUB_REPOSITORY" --json tagName --jq '.tagName' 2>/dev/null || true)
+            latest_flag="--latest=true"
+            if [ -n "$current_latest" ] && [ "$current_latest" != "$RELEASE_TAG" ]; then
+              highest=$(printf '%s\n%s\n' "${RELEASE_TAG#v}" "${current_latest#v}" | sort -V | tail -n1)
+              if [ "$highest" != "${RELEASE_TAG#v}" ]; then
+                latest_flag="--latest=false"
+              fi
+            fi
+            gh release edit "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft=false "$latest_flag"
           fi
 
   homebrew:
