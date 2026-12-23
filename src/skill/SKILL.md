@@ -40,16 +40,16 @@ Replying to a resolved thread fails; reopen it first if needed.
 ## Start a new anchored thread
 
 ```sh
-lumiere thread new [REFERENCE] --file PATH [--line N[-M]] [--side new|old] \
+lumiere thread new [REFERENCE | --pr N|URL [--origin REPO]] --file PATH [--line N[-M]] [--side new|old] \
   (--body TEXT | --stdin) [--author NAME] [--json] [--repo PATH]
 ```
 
-- `[REFERENCE]` uses local VCS diff syntax (same as `lumiere diff`):
+- `[REFERENCE]` uses the same diff syntax as `lumiere diff`:
   - omitted: uncommitted working-tree changes
   - `origin/main...-`: merge-base with `origin/main` to working tree (recommended on feature branches)
   - `origin/main...branch`: merge-base to `branch`
   - `A..B` or `SHA`: commit range or single commit
-  - GitHub PR URLs are not supported by `thread new`; pass a local branch or commit reference instead.
+  - GitHub PR URL (`https://github.com/owner/repo/pull/N`), or `--pr N|URL` (with optional `--origin owner/repo` or workspace repo name) to anchor directly on a PR review target (`pr:owner/repo#N`)
 - `--file PATH`: must be in the diff for `[REFERENCE]` (repo-relative, cwd-relative, or absolute path).
 - `--line N` or `--line N-M`: 1-based line or inclusive range (any valid line in the file, not only `+`/`-` hunk lines). Omit `--line` for a file-level thread (required for binary files).
 - `--side new|old`: defaults to `new` (right/target). Use `--side old` for deleted lines or deleted files. Only valid with `--line`.
@@ -75,6 +75,6 @@ Both accept multiple thread IDs in one call and are idempotent. With `--json`, t
 ## Practical notes
 
 - **Author:** `--author` is optional — Lumiere auto-detects the calling agent from the process tree.
-- **Workspaces:** From a parent directory containing multiple repositories, `list`, `show`, `reply`, `resolve`, `reopen`, and `review list` scan all repos. `thread new` requires a single repository, so pass `--repo <path>`.
+- **Workspaces:** From a parent directory containing multiple repositories, `list`, `show`, `reply`, `resolve`, `reopen`, and `review list` scan all repos. `thread new` matches the repository automatically for PR URLs and `--pr N --origin <repo>`, and otherwise requires `--repo <path>`.
 - **Answering feedback:** Check `lumiere thread list --awaiting` (or `--all --awaiting` when reviewing another target), inspect details with `thread show`, and answer with `thread reply --stdin`. Only resolve threads when asked or clearly appropriate.
 - **Agent-initiated review or walkthrough:** Pass the same `[REFERENCE]` the reviewer will open in Lumiere (e.g., `origin/main...-` or omitted for uncommitted changes) so threads land on the matching review target. Keep each thread anchored to the specific lines or file it discusses.
