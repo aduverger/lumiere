@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use futures::{AsyncReadExt, StreamExt};
 use jiff::ZonedDateTime;
-use jj_lib::backend::{MergedTreeValue, TreeValue};
+use jj_lib::backend::{CommitId, MergedTreeValue, TreeValue};
 use jj_lib::commit::Commit;
 use jj_lib::config::StackedConfig;
 use jj_lib::conflict_labels::ConflictLabels;
@@ -146,11 +146,35 @@ impl JjBackend {
         f(&context)
     }
 
+    fn open_git_repo(&self) -> Option<git2::Repository> {
+        let repo = self.current_repo();
+        if let Some(git_backend) = repo
+            .store()
+            .backend_impl::<jj_lib::git_backend::GitBackend>()
+        {
+            if let Ok(git_repo) = git2::Repository::open(git_backend.git_repo_path()) {
+                return Some(git_repo);
+            }
+        }
+        let store_dir = self.workspace.repo_path().join("store");
+        if let Ok(target) = std::fs::read_to_string(store_dir.join("git_target")) {
+            let target = target.trim();
+            if !target.is_empty() {
+                if let Ok(git_repo) = git2::Repository::open(store_dir.join(target)) {
+                    return Some(git_repo);
+                }
+            }
+        }
+        git2::Repository::open(self.working_tree_root())
+            .ok()
+            .or_else(|| git2::Repository::open(store_dir.join("git")).ok())
+    }
+
     fn resolve_single_commit(&self, revset_str: &str) -> Result<Commit, VcsError> {
         let repo = self.current_repo();
         let repo_ref = repo.as_ref();
 
-        self.with_revset_context(|context| {
+        let revset_result = self.with_revset_context(|context| {
             let mut diagnostics = RevsetDiagnostics::new();
             let expression = jj_lib::revset::parse(&mut diagnostics, revset_str, context)
                 .map_err(|e| format_ref_error(revset_str, &format!("parse error: {e}")))?;
@@ -178,7 +202,17 @@ impl JjBackend {
                 .store()
                 .get_commit(&commit_id)
                 .map_err(|e| VcsError::Other(format!("failed to load commit: {e}")))
-        })
+        });
+
+        if revset_result.is_ok() {
+            return revset_result;
+        }
+        if let Some(commit_id) = CommitId::try_from_hex(revset_str.trim()) {
+            if let Ok(commit) = repo_ref.store().get_commit(&commit_id) {
+                return Ok(commit);
+            }
+        }
+        revset_result
     }
 
     fn resolve_merged_tree(&self, tree_ref: &TreeRef) -> Result<MergedTree, VcsError> {
@@ -328,8 +362,13 @@ impl VcsBackend for JjBackend {
 
     fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError> {
         let revset_str = format!("latest(heads(::({}) & ::({})))", ref1.trim(), ref2.trim());
-        let commit = self.resolve_single_commit(&revset_str)?;
-        Ok(commit.id().hex())
+        match self.resolve_single_commit(&revset_str) {
+            Ok(commit) => Ok(commit.id().hex()),
+            Err(err) => self
+                .open_git_repo()
+                .and_then(|repo| super::git::merge_base_in_git(&repo, ref1, ref2).ok())
+                .ok_or(err),
+        }
     }
 
     fn parent_tree_ref(&self, reference: &str) -> Result<TreeRef, VcsError> {
@@ -459,7 +498,7 @@ impl VcsBackend for JjBackend {
 
         let revset_str = format!("({from}::{to}) ~ ({from})");
 
-        self.with_revset_context(|context| {
+        let revset_result = self.with_revset_context(|context| {
             let mut diagnostics = RevsetDiagnostics::new();
             let expression = jj_lib::revset::parse(&mut diagnostics, &revset_str, context)
                 .map_err(|_| Self::format_range_error(from, to))?;
@@ -508,17 +547,24 @@ impl VcsBackend for JjBackend {
 
             commits.reverse();
             Ok(commits)
-        })
+        });
+        match revset_result {
+            Ok(commits) => Ok(commits),
+            Err(err) => self
+                .open_git_repo()
+                .and_then(|repo| super::git::commits_in_git_range(&repo, from, to).ok())
+                .ok_or(err),
+        }
     }
 
-    fn origin_remote_url(&self) -> Option<String> {
-        git2::Repository::discover(self.working_tree_root())
-            .ok()?
-            .find_remote("origin")
-            .ok()?
-            .url()
-            .ok()
-            .map(str::to_string)
+    fn remote_urls(&self) -> Vec<(String, String)> {
+        self.open_git_repo()
+            .map(|repo| super::git::list_remote_urls(&repo))
+            .unwrap_or_default()
+    }
+
+    fn git_dir(&self) -> Option<PathBuf> {
+        self.open_git_repo().map(|repo| repo.path().to_path_buf())
     }
 
     fn watch_spec(&self) -> WatchSpec {

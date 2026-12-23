@@ -84,17 +84,12 @@ impl App<'_> {
         self.state.session.watching = watcher.is_some();
         (self.watch_handle, self.watch_rx) = watcher.unzip();
         if self.state.session.needs_reload {
-            match self
+            let outcome = self
                 .state
                 .session
-                .reload_from_source(self.backend, None, 0, false)
-            {
-                Ok(outcome) => {
-                    if let Some(warning) = outcome.warning {
-                        self.set_notice(warning);
-                    }
-                }
-                Err(error) => self.set_notice(format!("reload failed: {error}")),
+                .reload_from_source(self.backend, None, 0, false);
+            if let Some(warning) = outcome.warning {
+                self.set_notice(warning);
             }
         }
         self.state.sync_after_session_swap(self.backend);
@@ -228,24 +223,22 @@ impl App<'_> {
     }
 
     pub(super) fn open_compare_modal(&mut self) {
-        if self.state.session.is_pr() {
-            self.set_notice("compare is unavailable in PR mode");
-            return;
-        }
         self.backend.refresh();
         let branches = self.backend.list_branches().unwrap_or_default();
         let default_base = self.backend.default_base_branch();
-        let (reference, file_filter) = self
-            .state
-            .session
-            .vcs_query()
-            .map(|query| (query.reference.as_ref(), query.file_filter.as_deref()))
-            .unwrap_or_default();
+        let query = self.state.session.vcs_query();
+        let reference = query.reference.as_ref();
+        let file_filter = query.file_filter.as_deref();
         let commits =
             resolve_stacked_entries(reference, file_filter, self.backend).unwrap_or_default();
         let stacked = self.state.session.stacked();
         self.active_modal = Some(Modal::compare(CompareModalInput {
             current_reference: reference,
+            active_label: self
+                .state
+                .session
+                .pr_info()
+                .map(crate::diff::PrInfo::footer_label),
             stacked_mode: stacked.is_some(),
             current_commit_index: stacked.map_or(0, |s| s.index),
             working_copy_spec_label: self.backend.working_copy_spec_label(),

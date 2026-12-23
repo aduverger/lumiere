@@ -48,14 +48,7 @@ impl GitBackend {
     }
 
     fn resolve_commit(&self, reference: &str) -> Result<Commit<'_>, VcsError> {
-        let reference = reference.trim();
-        Self::validate_ref_format(reference)?;
-        let obj = self
-            .repo
-            .revparse_single(reference)
-            .map_err(|_| VcsError::InvalidRef(reference.to_string()))?;
-        obj.peel_to_commit()
-            .map_err(|_| VcsError::InvalidRef(reference.to_string()))
+        resolve_git_commit(&self.repo, reference)
     }
 
     fn resolve_tree(&self, reference: &str) -> Result<Tree<'_>, VcsError> {
@@ -261,20 +254,107 @@ impl GitBackend {
             }
         }
     }
+}
 
-    fn commit_has_changes(&self, commit: &Commit<'_>) -> bool {
-        let Ok(tree) = commit.tree() else {
-            return false;
-        };
-        let parent_tree = if commit.parent_count() > 0 {
-            commit.parent(0).ok().and_then(|p| p.tree().ok())
-        } else {
-            None
-        };
-        self.repo
-            .diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
-            .is_ok_and(|diff| diff.deltas().next().is_some())
+fn resolve_git_commit<'repo>(
+    repo: &'repo Repository,
+    reference: &str,
+) -> Result<Commit<'repo>, VcsError> {
+    let reference = reference.trim();
+    GitBackend::validate_ref_format(reference)?;
+    let obj = repo
+        .revparse_single(reference)
+        .map_err(|_| VcsError::InvalidRef(reference.to_string()))?;
+    obj.peel_to_commit()
+        .map_err(|_| VcsError::InvalidRef(reference.to_string()))
+}
+
+fn commit_has_changes(repo: &Repository, commit: &Commit<'_>) -> bool {
+    let Ok(tree) = commit.tree() else {
+        return false;
+    };
+    let parent_tree = if commit.parent_count() > 0 {
+        commit.parent(0).ok().and_then(|p| p.tree().ok())
+    } else {
+        None
+    };
+    repo.diff_tree_to_tree(parent_tree.as_ref(), Some(&tree), None)
+        .is_ok_and(|diff| diff.deltas().next().is_some())
+}
+
+pub(super) fn merge_base_in_git(
+    repo: &Repository,
+    ref1: &str,
+    ref2: &str,
+) -> Result<String, VcsError> {
+    let oid1 = resolve_git_commit(repo, ref1)?.id();
+    let oid2 = resolve_git_commit(repo, ref2)?.id();
+    let merge_base = repo
+        .merge_base(oid1, oid2)
+        .map_err(|e| VcsError::Other(format!("failed to find merge base: {e}")))?;
+    Ok(merge_base.to_string())
+}
+
+pub(super) fn commits_in_git_range(
+    repo: &Repository,
+    from: &str,
+    to: &str,
+) -> Result<Vec<StackedCommitInfo>, VcsError> {
+    let from_oid = resolve_git_commit(repo, from)?.id();
+    let to_oid = resolve_git_commit(repo, to)?.id();
+
+    let mut revwalk = repo
+        .revwalk()
+        .map_err(|e| VcsError::Other(format!("failed to create revwalk: {e}")))?;
+    revwalk
+        .push(to_oid)
+        .map_err(|e| VcsError::Other(format!("failed to push to revwalk: {e}")))?;
+    revwalk
+        .hide(from_oid)
+        .map_err(|e| VcsError::Other(format!("failed to hide from revwalk: {e}")))?;
+
+    let mut commits = Vec::new();
+    for oid_result in revwalk {
+        let oid = oid_result.map_err(|e| VcsError::Other(format!("revwalk error: {e}")))?;
+        let commit = repo
+            .find_commit(oid)
+            .map_err(|e| VcsError::Other(format!("failed to find commit: {e}")))?;
+
+        if commit_has_changes(repo, &commit) {
+            let commit_id = oid.to_string();
+            let short_id = commit_id[..7.min(commit_id.len())].to_string();
+            let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
+            commits.push(StackedCommitInfo {
+                commit_id,
+                short_id,
+                change_id: None,
+                summary,
+            });
+        }
     }
+
+    commits.reverse();
+    Ok(commits)
+}
+
+pub(super) fn list_remote_urls(repo: &Repository) -> Vec<(String, String)> {
+    let Ok(remotes) = repo.remotes() else {
+        return Vec::new();
+    };
+    let mut entries: Vec<(String, String)> = remotes
+        .iter()
+        .flatten()
+        .filter_map(|name| {
+            let url = repo.find_remote(name).ok()?.url().ok()?.to_string();
+            Some((name.to_string(), url))
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        let a_origin = a.0 != "origin";
+        let b_origin = b.0 != "origin";
+        a_origin.cmp(&b_origin).then_with(|| a.0.cmp(&b.0))
+    });
+    entries
 }
 
 fn is_unborn_head(repo: &Repository) -> bool {
@@ -493,15 +573,7 @@ impl VcsBackend for GitBackend {
     }
 
     fn get_merge_base(&self, ref1: &str, ref2: &str) -> Result<String, VcsError> {
-        let oid1 = self.resolve_commit(ref1)?.id();
-        let oid2 = self.resolve_commit(ref2)?.id();
-
-        let merge_base = self
-            .repo
-            .merge_base(oid1, oid2)
-            .map_err(|e| VcsError::Other(format!("failed to find merge base: {e}")))?;
-
-        Ok(merge_base.to_string())
+        merge_base_in_git(&self.repo, ref1, ref2)
     }
 
     fn parent_tree_ref(&self, reference: &str) -> Result<TreeRef, VcsError> {
@@ -651,52 +723,15 @@ impl VcsBackend for GitBackend {
         from: &str,
         to: &str,
     ) -> Result<Vec<StackedCommitInfo>, VcsError> {
-        let from_oid = self.resolve_commit(from)?.id();
-        let to_oid = self.resolve_commit(to)?.id();
-
-        let mut revwalk = self
-            .repo
-            .revwalk()
-            .map_err(|e| VcsError::Other(format!("failed to create revwalk: {e}")))?;
-        revwalk
-            .push(to_oid)
-            .map_err(|e| VcsError::Other(format!("failed to push to revwalk: {e}")))?;
-        revwalk
-            .hide(from_oid)
-            .map_err(|e| VcsError::Other(format!("failed to hide from revwalk: {e}")))?;
-
-        let mut commits = Vec::new();
-        for oid_result in revwalk {
-            let oid = oid_result.map_err(|e| VcsError::Other(format!("revwalk error: {e}")))?;
-            let commit = self
-                .repo
-                .find_commit(oid)
-                .map_err(|e| VcsError::Other(format!("failed to find commit: {e}")))?;
-
-            if self.commit_has_changes(&commit) {
-                let commit_id = oid.to_string();
-                let short_id = commit_id[..7.min(commit_id.len())].to_string();
-                let summary = commit.summary().ok().flatten().unwrap_or("").to_string();
-                commits.push(StackedCommitInfo {
-                    commit_id,
-                    short_id,
-                    change_id: None,
-                    summary,
-                });
-            }
-        }
-
-        commits.reverse();
-        Ok(commits)
+        commits_in_git_range(&self.repo, from, to)
     }
 
-    fn origin_remote_url(&self) -> Option<String> {
-        self.repo
-            .find_remote("origin")
-            .ok()?
-            .url()
-            .ok()
-            .map(str::to_string)
+    fn remote_urls(&self) -> Vec<(String, String)> {
+        list_remote_urls(&self.repo)
+    }
+
+    fn git_dir(&self) -> Option<PathBuf> {
+        Some(self.repo.path().to_path_buf())
     }
 
     fn watch_spec(&self) -> WatchSpec {

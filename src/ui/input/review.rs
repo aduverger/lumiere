@@ -1,7 +1,7 @@
 use crossterm::event::KeyEvent;
 use ratatui::layout::Rect;
 
-use crate::diff::github::{mark_file_as_viewed_async, unmark_file_as_viewed_async};
+use crate::diff::github::set_files_viewed_async;
 use crate::diff::{hunk_comment_lines, hunk_lines_on, DiffSide};
 use crate::review::{AnnotationTarget, CommentState, Thread};
 use crate::ui::editor::{AnnotationEditor, AnnotationEditorResult};
@@ -435,7 +435,7 @@ impl App<'_> {
                     let now_viewed = !self.state.session.viewed_files.contains(&file_index);
                     self.state
                         .set_files_viewed(&[file_index], now_viewed, Some(self.backend));
-                    self.sync_pr_file_viewed(&filename, now_viewed);
+                    self.sync_pr_files_viewed(vec![filename], now_viewed);
                 }
                 SidebarItem::Directory { path, .. } => {
                     let child_indices: Vec<usize> = self
@@ -457,10 +457,11 @@ impl App<'_> {
                     let now_viewed = !all_viewed;
                     self.state
                         .set_files_viewed(&child_indices, now_viewed, Some(self.backend));
-                    for &idx in &child_indices {
-                        let filename = self.state.session.file_diffs[idx].filename.clone();
-                        self.sync_pr_file_viewed(&filename, now_viewed);
-                    }
+                    let filenames: Vec<String> = child_indices
+                        .iter()
+                        .map(|&idx| self.state.session.file_diffs[idx].filename.clone())
+                        .collect();
+                    self.sync_pr_files_viewed(filenames, now_viewed);
                 }
             }
             if self.state.unviewed_only && !self.state.sidebar_visible.is_empty() {
@@ -495,7 +496,7 @@ impl App<'_> {
                     ensure_sidebar_visible(&mut self.state, sidebar_visible_height);
                 }
             }
-            self.sync_pr_file_viewed(&filename, now_viewed);
+            self.sync_pr_files_viewed(vec![filename], now_viewed);
         }
         if self.state.unviewed_only {
             clamp_sidebar_h_scroll(&mut self.state, term_size.width);
@@ -522,13 +523,12 @@ impl App<'_> {
             })
     }
 
-    fn sync_pr_file_viewed(&self, filename: &str, viewed: bool) {
+    fn sync_pr_files_viewed(&self, filenames: Vec<String>, viewed: bool) {
+        if self.state.session.is_stacked() {
+            return;
+        }
         if let Some(pr) = self.state.session.pr_info() {
-            if viewed {
-                mark_file_as_viewed_async(pr, filename);
-            } else {
-                unmark_file_as_viewed_async(pr, filename);
-            }
+            set_files_viewed_async(pr, filenames, viewed);
         }
     }
 

@@ -1,16 +1,15 @@
 use std::collections::HashSet;
 use std::fmt::Write as _;
+use std::path::Path;
 use std::process::Command;
-use std::sync::{mpsc, Arc, Mutex};
 use std::thread;
 
 use serde::Deserialize;
 
-use super::{DiffSide, FileDiff};
+use crate::vcs::{CommitReference, VcsBackend};
 
-/// Bounded concurrency for `gh api` content requests, comfortably below GitHub's
-/// 100-request secondary rate limit.
-const PR_FETCH_CONCURRENCY: usize = 8;
+/// Maximum `markFileAsViewed` / `unmarkFileAsViewed` aliases per GraphQL call.
+const VIEWED_MUTATION_BATCH_SIZE: usize = 50;
 
 #[derive(Clone, Debug)]
 pub struct PrInfo {
@@ -20,18 +19,50 @@ pub struct PrInfo {
     pub repo_name: String,
     pub base_ref: String,
     pub head_ref: String,
+    pub base_oid: String,
+    pub head_oid: String,
     pub base_repo_owner: String,
     pub head_repo_owner: Option<String>,
 }
 
-/// Progress events emitted by `load_pr_file_diffs` so callers can render spinners or stay silent.
-pub enum PrLoadProgress<'a> {
-    FetchingFileList,
-    FetchingFiles {
-        done: usize,
-        total: usize,
-        current: Option<&'a str>,
-    },
+impl PrInfo {
+    pub fn commit_reference(&self) -> CommitReference {
+        CommitReference::TripleDots {
+            from: Some(self.base_oid.clone()),
+            to: Some(self.head_oid.clone()),
+        }
+    }
+
+    pub fn display_summary(&self) -> String {
+        format!(
+            "PR #{} ({}...{}, {}...{})",
+            self.number,
+            self.base_ref,
+            self.head_ref,
+            short_oid(&self.base_oid),
+            short_oid(&self.head_oid),
+        )
+    }
+
+    pub fn footer_label(&self) -> String {
+        let is_fork = self.head_repo_owner.as_ref() != Some(&self.base_repo_owner);
+        if is_fork {
+            if let Some(owner) = &self.head_repo_owner {
+                return format!(
+                    "PR #{} · {}...{owner}:{}",
+                    self.number, self.base_ref, self.head_ref
+                );
+            }
+        }
+        format!(
+            "PR #{} · {}...{}",
+            self.number, self.base_ref, self.head_ref
+        )
+    }
+}
+
+fn short_oid(oid: &str) -> &str {
+    &oid[..oid.len().min(12)]
 }
 
 pub fn parse_pr_input(input: &str) -> Option<(Option<String>, Option<String>, u64)> {
@@ -77,6 +108,12 @@ pub fn parse_github_origin_url(url: &str) -> Result<String, String> {
     }
 }
 
+pub fn parse_github_owner_repo(url: &str) -> Option<(String, String)> {
+    let slug = parse_github_origin_url(url).ok()?;
+    let (owner, repo) = slug.split_once('/')?;
+    Some((owner.to_string(), repo.to_string()))
+}
+
 #[derive(Deserialize)]
 struct GraphQlEnvelope<T> {
     data: Option<T>,
@@ -99,6 +136,8 @@ struct PrMetadataNode {
     id: String,
     base_ref_name: Option<String>,
     head_ref_name: Option<String>,
+    base_ref_oid: Option<String>,
+    head_ref_oid: Option<String>,
     base_repository: Option<RepoOwnerHolder>,
     head_repository: Option<RepoOwnerHolder>,
 }
@@ -139,13 +178,6 @@ struct PrFileEntry {
     viewer_viewed_state: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-struct PrChangedFile {
-    filename: String,
-    status: String,
-    previous_filename: Option<String>,
-}
-
 fn parse_pr_info_response(
     json_bytes: &[u8],
     repo_owner: String,
@@ -161,6 +193,14 @@ fn parse_pr_info_response(
         .and_then(|r| r.pull_request)
         .ok_or_else(|| "Pull request not found in GraphQL response".to_string())?;
 
+    let base_oid = pr
+        .base_ref_oid
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| "Pull request response is missing baseRefOid".to_string())?;
+    let head_oid = pr
+        .head_ref_oid
+        .filter(|oid| !oid.is_empty())
+        .ok_or_else(|| "Pull request response is missing headRefOid".to_string())?;
     let base_repo_owner = pr
         .base_repository
         .map_or_else(|| repo_owner.clone(), |r| r.owner.login);
@@ -173,6 +213,8 @@ fn parse_pr_info_response(
         repo_name,
         base_ref: pr.base_ref_name.unwrap_or_else(|| "base".to_string()),
         head_ref: pr.head_ref_name.unwrap_or_else(|| "head".to_string()),
+        base_oid,
+        head_oid,
         base_repo_owner,
         head_repo_owner,
     })
@@ -203,14 +245,6 @@ fn parse_viewed_files_page(json_bytes: &[u8]) -> Result<(HashSet<String>, Option
     Ok((viewed, next_cursor))
 }
 
-fn parse_pr_changed_files_response(json_bytes: &[u8]) -> Result<Vec<PrChangedFile>, String> {
-    if let Ok(pages) = serde_json::from_slice::<Vec<Vec<PrChangedFile>>>(json_bytes) {
-        return Ok(pages.into_iter().flatten().collect());
-    }
-    serde_json::from_slice::<Vec<PrChangedFile>>(json_bytes)
-        .map_err(|e| format!("Could not parse PR files response: {e}"))
-}
-
 pub fn fetch_pr_info(
     pr_input: &str,
     repo_override: Option<&str>,
@@ -219,7 +253,7 @@ pub fn fetch_pr_info(
     const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!) { \
         repository(owner: $owner, name: $name) { \
             pullRequest(number: $number) { \
-                id baseRefName headRefName \
+                id baseRefName headRefName baseRefOid headRefOid \
                 baseRepository { owner { login } } \
                 headRepository { owner { login } } \
             } \
@@ -276,6 +310,124 @@ pub fn fetch_pr_info(
     parse_pr_info_response(&output.stdout, repo_owner, repo_name, number)
 }
 
+fn select_fetch_remote(
+    pr_info: &PrInfo,
+    remotes: &[(String, String)],
+) -> Result<Option<String>, String> {
+    for (name, url) in remotes {
+        if let Some((owner, repo)) = parse_github_owner_repo(url) {
+            if owner.eq_ignore_ascii_case(&pr_info.repo_owner)
+                && repo.eq_ignore_ascii_case(&pr_info.repo_name)
+            {
+                return Ok(Some(name.clone()));
+            }
+        }
+    }
+
+    let Some((name, url)) = remotes.first() else {
+        return Ok(None);
+    };
+    if let Some((owner, repo)) = parse_github_owner_repo(url) {
+        return Err(format!(
+            "PR {}/{}#{} does not match this repository's remote '{name}' ({owner}/{repo})",
+            pr_info.repo_owner, pr_info.repo_name, pr_info.number
+        ));
+    }
+    Ok(Some(name.clone()))
+}
+
+fn git_fetch_no_refs(git_dir: &Path, remote: &str, refspecs: &[&str]) -> Result<(), String> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["fetch", "--no-tags", "--refmap=", "--quiet", remote])
+        .args(refspecs)
+        .output()
+        .map_err(|e| format!("Failed to run git fetch: {e}"))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Err(format!("git fetch failed: {}", stderr.trim()))
+    }
+}
+
+/// Ensures both PR commits (`base_oid` and `head_oid`) exist in the local Git ODB without
+/// writing any persistent refs. Skips the network completely when both commits are already local.
+pub fn ensure_pr_commits_local(pr_info: &PrInfo, backend: &dyn VcsBackend) -> Result<(), String> {
+    let remote = select_fetch_remote(pr_info, &backend.remote_urls())?;
+
+    let missing_oids = |backend: &dyn VcsBackend| -> Vec<&str> {
+        [pr_info.base_oid.as_str(), pr_info.head_oid.as_str()]
+            .into_iter()
+            .filter(|oid| backend.resolve_ref(oid).is_err())
+            .collect()
+    };
+
+    let missing = missing_oids(backend);
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    let remote = remote.ok_or_else(|| {
+        format!(
+            "No git remote configured to fetch PR {}/{}#{}",
+            pr_info.repo_owner, pr_info.repo_name, pr_info.number
+        )
+    })?;
+    let git_dir = backend
+        .git_dir()
+        .ok_or_else(|| "Fetching PR commits requires a Git-backed repository".to_string())?;
+
+    let base_refspec = format!("refs/heads/{}", pr_info.base_ref);
+    let head_refspec = format!("refs/pull/{}/head", pr_info.number);
+    let mut initial_specs: Vec<&str> = Vec::with_capacity(2);
+    if missing.contains(&pr_info.base_oid.as_str()) {
+        initial_specs.push(&base_refspec);
+    }
+    if missing.contains(&pr_info.head_oid.as_str()) {
+        initial_specs.push(&head_refspec);
+    }
+    let mut last_error = git_fetch_no_refs(&git_dir, &remote, &initial_specs).err();
+    backend.refresh();
+
+    let mut still_missing = missing_oids(backend);
+    if still_missing.is_empty() {
+        return Ok(());
+    }
+
+    // If a combined fetch failed (e.g., deleted base branch), try PR head alone before raw OIDs.
+    if initial_specs.len() > 1 && still_missing.contains(&pr_info.head_oid.as_str()) {
+        if let Err(err) = git_fetch_no_refs(&git_dir, &remote, &[&head_refspec]) {
+            last_error = Some(err);
+        }
+        backend.refresh();
+        still_missing = missing_oids(backend);
+        if still_missing.is_empty() {
+            return Ok(());
+        }
+    }
+
+    // Final fallback: fetch any remaining missing commit OIDs directly.
+    if let Err(err) = git_fetch_no_refs(&git_dir, &remote, &still_missing) {
+        last_error = Some(err);
+    }
+    backend.refresh();
+
+    let still_missing = missing_oids(backend);
+    if still_missing.is_empty() {
+        return Ok(());
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        format!(
+            "PR #{} commit {} was not found after fetching from '{remote}'",
+            pr_info.number,
+            short_oid(still_missing[0])
+        )
+    }))
+}
+
 pub fn fetch_viewed_files(pr_info: &PrInfo) -> Result<HashSet<String>, String> {
     const QUERY: &str = "query($owner: String!, $name: String!, $number: Int!, $cursor: String) { \
         repository(owner: $owner, name: $name) { \
@@ -329,51 +481,60 @@ pub fn fetch_viewed_files(pr_info: &PrInfo) -> Result<HashSet<String>, String> {
     Ok(viewed)
 }
 
-pub fn mark_file_as_viewed_async(pr_info: &PrInfo, file_path: &str) {
-    set_file_viewed_async(&pr_info.node_id, file_path, true);
-}
-
-pub fn unmark_file_as_viewed_async(pr_info: &PrInfo, file_path: &str) {
-    set_file_viewed_async(&pr_info.node_id, file_path, false);
-}
-
-fn set_file_viewed_async(node_id: &str, file_path: &str, viewed: bool) {
-    let node_id = node_id.to_string();
-    let path = file_path.to_string();
+pub fn set_files_viewed_async(pr_info: &PrInfo, file_paths: Vec<String>, viewed: bool) {
+    if file_paths.is_empty() {
+        return;
+    }
+    let node_id = pr_info.node_id.clone();
     thread::spawn(move || {
-        let _ = set_file_viewed_sync(&node_id, &path, viewed);
+        for chunk in file_paths.chunks(VIEWED_MUTATION_BATCH_SIZE) {
+            let _ = set_files_viewed_batch_sync(&node_id, chunk, viewed);
+        }
     });
 }
 
-fn set_file_viewed_sync(node_id: &str, file_path: &str, viewed: bool) -> Result<(), String> {
-    let mutation = if viewed {
-        "mutation($pullRequestId: ID!, $path: String!) { \
-            markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) { \
-                clientMutationId \
-            } \
-        }"
+fn build_set_files_viewed_mutation(count: usize, viewed: bool) -> String {
+    let field = if viewed {
+        "markFileAsViewed"
     } else {
-        "mutation($pullRequestId: ID!, $path: String!) { \
-            unmarkFileAsViewed(input: { pullRequestId: $pullRequestId, path: $path }) { \
-                clientMutationId \
-            } \
-        }"
+        "unmarkFileAsViewed"
     };
+    let mut query = String::from("mutation($pullRequestId: ID!");
+    for idx in 0..count {
+        let _ = write!(query, ", $p{idx}: String!");
+    }
+    query.push_str(") { ");
+    for idx in 0..count {
+        let _ = write!(
+            query,
+            "f{idx}: {field}(input: {{ pullRequestId: $pullRequestId, path: $p{idx} }}) {{ clientMutationId }} "
+        );
+    }
+    query.push('}');
+    query
+}
 
-    let output = Command::new("gh")
-        .args([
-            "api",
-            "graphql",
-            "-f",
-            &format!("query={mutation}"),
-            "-f",
-            &format!("pullRequestId={node_id}"),
-            "-f",
-            &format!("path={file_path}"),
-        ])
+fn set_files_viewed_batch_sync(
+    node_id: &str,
+    file_paths: &[String],
+    viewed: bool,
+) -> Result<(), String> {
+    let mutation = build_set_files_viewed_mutation(file_paths.len(), viewed);
+    let mut cmd = Command::new("gh");
+    cmd.args([
+        "api",
+        "graphql",
+        "-f",
+        &format!("query={mutation}"),
+        "-f",
+        &format!("pullRequestId={node_id}"),
+    ]);
+    for (idx, path) in file_paths.iter().enumerate() {
+        cmd.args(["-f", &format!("p{idx}={path}")]);
+    }
+    let output = cmd
         .output()
         .map_err(|e| format!("Failed to run gh api graphql: {e}"))?;
-
     if !output.status.success() {
         return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
     }
@@ -401,255 +562,15 @@ pub fn detect_current_branch_pr() -> Result<String, String> {
     Ok(number)
 }
 
-fn fetch_pr_changed_files(pr_info: &PrInfo) -> Result<Vec<PrChangedFile>, String> {
-    let endpoint = format!(
-        "repos/{}/{}/pulls/{}/files?per_page=100",
-        pr_info.repo_owner, pr_info.repo_name, pr_info.number
-    );
-    let output = Command::new("gh")
-        .args(["api", "--paginate", "--slurp", &endpoint])
-        .output()
-        .map_err(|e| format!("Failed to run gh api: {e}"))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(format!("gh api pulls/files failed: {}", stderr.trim()));
-    }
-    parse_pr_changed_files_response(&output.stdout)
-}
-
-pub fn load_pr_file_diffs(
-    pr_info: &PrInfo,
-    mut on_progress: impl FnMut(PrLoadProgress<'_>),
-) -> Result<Vec<FileDiff>, String> {
-    on_progress(PrLoadProgress::FetchingFileList);
-    let changed_files = fetch_pr_changed_files(pr_info)?;
-    if changed_files.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let base_repo = format!("{}/{}", pr_info.base_repo_owner, pr_info.repo_name);
-    let head_repo = pr_info.head_repo_owner.as_ref().map_or_else(
-        || base_repo.clone(),
-        |owner| format!("{owner}/{}", pr_info.repo_name),
-    );
-
-    let contents = fetch_pr_file_contents_parallel(
-        &changed_files,
-        &base_repo,
-        &pr_info.base_ref,
-        &head_repo,
-        &pr_info.head_ref,
-        &mut on_progress,
-    )?;
-
-    Ok(changed_files
-        .into_iter()
-        .zip(contents)
-        .map(|(file, (old_content, new_content))| {
-            FileDiff::from_contents(file.filename, old_content, new_content)
-        })
-        .collect())
-}
-
-struct FetchTask {
-    idx: usize,
-    display_name: String,
-    fetch_path: String,
-    repo: String,
-    git_ref: String,
-    side: DiffSide,
-}
-
-enum FetchEvent {
-    Started(String),
-    Finished {
-        idx: usize,
-        side: DiffSide,
-        filename: String,
-        content: Result<String, String>,
-    },
-}
-
-fn build_fetch_tasks(
-    files: &[PrChangedFile],
-    base_repo: &str,
-    base_ref: &str,
-    head_repo: &str,
-    head_ref: &str,
-) -> Vec<FetchTask> {
-    let mut tasks = Vec::with_capacity(2 * files.len());
-    for (idx, file) in files.iter().enumerate() {
-        if file.status != "added" {
-            let old_path = file
-                .previous_filename
-                .as_deref()
-                .unwrap_or(file.filename.as_str());
-            tasks.push(FetchTask {
-                idx,
-                display_name: file.filename.clone(),
-                fetch_path: old_path.to_string(),
-                repo: base_repo.to_string(),
-                git_ref: base_ref.to_string(),
-                side: DiffSide::Old,
-            });
-        }
-        if file.status != "removed" {
-            tasks.push(FetchTask {
-                idx,
-                display_name: file.filename.clone(),
-                fetch_path: file.filename.clone(),
-                repo: head_repo.to_string(),
-                git_ref: head_ref.to_string(),
-                side: DiffSide::New,
-            });
-        }
-    }
-    tasks.reverse();
-    tasks
-}
-
-fn fetch_pr_file_contents_parallel(
-    files: &[PrChangedFile],
-    base_repo: &str,
-    base_ref: &str,
-    head_repo: &str,
-    head_ref: &str,
-    on_progress: &mut impl FnMut(PrLoadProgress<'_>),
-) -> Result<Vec<(String, String)>, String> {
-    let tasks = build_fetch_tasks(files, base_repo, base_ref, head_repo, head_ref);
-    let total = tasks.len();
-    let mut contents: Vec<(String, String)> = vec![(String::new(), String::new()); files.len()];
-    if total == 0 {
-        return Ok(contents);
-    }
-
-    let queue = Arc::new(Mutex::new(tasks));
-    let (tx, rx) = mpsc::channel::<FetchEvent>();
-
-    let worker_count = PR_FETCH_CONCURRENCY.min(total);
-    let mut handles = Vec::with_capacity(worker_count);
-    for _ in 0..worker_count {
-        let queue = Arc::clone(&queue);
-        let tx = tx.clone();
-        handles.push(thread::spawn(move || loop {
-            let task = queue
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .pop();
-            let Some(task) = task else { break };
-            let _ = tx.send(FetchEvent::Started(task.display_name.clone()));
-            let content =
-                fetch_file_content_from_github(&task.repo, &task.git_ref, &task.fetch_path);
-            let _ = tx.send(FetchEvent::Finished {
-                idx: task.idx,
-                side: task.side,
-                filename: task.display_name,
-                content,
-            });
-        }));
-    }
-    drop(tx);
-
-    let mut done = 0usize;
-    let mut in_flight: Vec<String> = Vec::new();
-    let mut last_finished: Option<String> = None;
-    let mut first_error: Option<String> = None;
-
-    while let Ok(ev) = rx.recv() {
-        match ev {
-            FetchEvent::Started(name) => in_flight.push(name),
-            FetchEvent::Finished {
-                idx,
-                side,
-                filename,
-                content,
-            } => {
-                if let Some(pos) = in_flight.iter().position(|f| f == &filename) {
-                    in_flight.swap_remove(pos);
-                }
-                match content {
-                    Ok(text) => match side {
-                        DiffSide::Old => contents[idx].0 = text,
-                        DiffSide::New => contents[idx].1 = text,
-                    },
-                    Err(err) => {
-                        first_error.get_or_insert(err);
-                        queue
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .clear();
-                    }
-                }
-                done += 1;
-                last_finished = Some(filename);
-            }
-        }
-        let current = in_flight
-            .last()
-            .map(String::as_str)
-            .or(last_finished.as_deref());
-        on_progress(PrLoadProgress::FetchingFiles {
-            done,
-            total,
-            current,
-        });
-    }
-
-    for handle in handles {
-        let _ = handle.join();
-    }
-
-    if let Some(err) = first_error {
-        return Err(err);
-    }
-    Ok(contents)
-}
-
-fn percent_encode_component(raw: &str, preserve_slash: bool) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for byte in raw.bytes() {
-        let unreserved = byte.is_ascii_alphanumeric()
-            || matches!(byte, b'-' | b'_' | b'.' | b'~')
-            || (preserve_slash && byte == b'/');
-        if unreserved {
-            out.push(byte as char);
-        } else {
-            let _ = write!(out, "%{byte:02X}");
-        }
-    }
-    out
-}
-
-fn fetch_file_content_from_github(repo: &str, git_ref: &str, path: &str) -> Result<String, String> {
-    let encoded_path = percent_encode_component(path, true);
-    let encoded_ref = percent_encode_component(git_ref, false);
-    let api_path = format!("repos/{repo}/contents/{encoded_path}?ref={encoded_ref}");
-    let output = Command::new("gh")
-        .args([
-            "api",
-            &api_path,
-            "-H",
-            "Accept: application/vnd.github.raw+json",
-        ])
-        .output()
-        .map_err(|e| format!("Failed to fetch {path}@{git_ref}: {e}"))?;
-
-    if output.status.success() {
-        return Ok(String::from_utf8_lossy(&output.stdout).into_owned());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    if stderr.contains("HTTP 404") || stderr.contains("404 Not Found") {
-        return Ok(String::new());
-    }
-    Err(format!(
-        "Failed to fetch {path}@{git_ref}: {}",
-        stderr.trim()
-    ))
-}
-
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use tempfile::TempDir;
+
     use super::*;
+    use crate::diff::{load_file_diffs, DiffQuery};
+    use crate::vcs::GitBackend;
 
     #[test]
     fn test_parse_pr_input_and_pr_url_distinction() {
@@ -674,50 +595,11 @@ mod tests {
             parse_github_origin_url("https://github.com/aduverger/lumiere.git").unwrap(),
             "aduverger/lumiere"
         );
+        assert_eq!(
+            parse_github_owner_repo("git@github.com:Org/Repo.git"),
+            Some(("Org".to_string(), "Repo".to_string()))
+        );
         assert!(parse_github_origin_url("https://gitlab.com/org/repo.git").is_err());
-    }
-
-    #[test]
-    fn test_parse_pr_changed_files_handles_slurped_pages_and_spaces() {
-        let json = br#"[
-            [
-                { "filename": "docs/my file.md", "status": "modified", "previous_filename": null },
-                { "filename": "src/new name.rs", "status": "renamed", "previous_filename": "src/old name.rs" }
-            ],
-            [
-                { "filename": "src/added.rs", "status": "added", "previous_filename": null },
-                { "filename": "src/removed.rs", "status": "removed", "previous_filename": null }
-            ]
-        ]"#;
-        let files = parse_pr_changed_files_response(json).expect("parsed");
-        assert_eq!(files.len(), 4);
-        assert_eq!(files[0].filename, "docs/my file.md");
-        assert_eq!(
-            files[1].previous_filename.as_deref(),
-            Some("src/old name.rs")
-        );
-        assert_eq!(
-            percent_encode_component("docs/my file #1.md", true),
-            "docs/my%20file%20%231.md"
-        );
-
-        let tasks = build_fetch_tasks(&files, "base/repo", "main", "fork/repo", "feat");
-        let planned: Vec<(DiffSide, &str, &str)> = tasks
-            .iter()
-            .rev()
-            .map(|t| (t.side, t.repo.as_str(), t.fetch_path.as_str()))
-            .collect();
-        assert_eq!(
-            planned,
-            vec![
-                (DiffSide::Old, "base/repo", "docs/my file.md"),
-                (DiffSide::New, "fork/repo", "docs/my file.md"),
-                (DiffSide::Old, "base/repo", "src/old name.rs"),
-                (DiffSide::New, "fork/repo", "src/new name.rs"),
-                (DiffSide::New, "fork/repo", "src/added.rs"),
-                (DiffSide::Old, "base/repo", "src/removed.rs"),
-            ]
-        );
     }
 
     #[test]
@@ -729,6 +611,8 @@ mod tests {
                         "id": "PR_kwDO123",
                         "baseRefName": "main",
                         "headRefName": "feat/auth",
+                        "baseRefOid": "1111111111111111111111111111111111111111",
+                        "headRefOid": "2222222222222222222222222222222222222222",
                         "baseRepository": { "owner": { "login": "upstream-org" } },
                         "headRepository": null
                     }
@@ -741,8 +625,23 @@ mod tests {
         assert_eq!(info.node_id, "PR_kwDO123");
         assert_eq!(info.base_ref, "main");
         assert_eq!(info.head_ref, "feat/auth");
+        assert_eq!(info.base_oid, "1111111111111111111111111111111111111111");
+        assert_eq!(info.head_oid, "2222222222222222222222222222222222222222");
         assert_eq!(info.base_repo_owner, "upstream-org");
         assert_eq!(info.head_repo_owner, None);
+        assert_eq!(
+            info.display_summary(),
+            "PR #99 (main...feat/auth, 111111111111...222222222222)"
+        );
+        assert_eq!(info.footer_label(), "PR #99 · main...feat/auth");
+        let fork_info = PrInfo {
+            head_repo_owner: Some("contributor".into()),
+            ..info
+        };
+        assert_eq!(
+            fork_info.footer_label(),
+            "PR #99 · main...contributor:feat/auth"
+        );
     }
 
     #[test]
@@ -770,5 +669,237 @@ mod tests {
             HashSet::from(["src/a.rs".to_string(), "docs/\"quoted\".md".to_string()])
         );
         assert_eq!(next.as_deref(), Some("cursor-2"));
+    }
+
+    #[test]
+    fn test_build_set_files_viewed_mutation_batches_aliases_with_variables() {
+        let mark = build_set_files_viewed_mutation(2, true);
+        assert!(mark.starts_with("mutation($pullRequestId: ID!, $p0: String!, $p1: String!) {"));
+        assert!(mark
+            .contains("f0: markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $p0 })"));
+        assert!(mark
+            .contains("f1: markFileAsViewed(input: { pullRequestId: $pullRequestId, path: $p1 })"));
+
+        let unmark = build_set_files_viewed_mutation(1, false);
+        assert!(unmark.contains(
+            "f0: unmarkFileAsViewed(input: { pullRequestId: $pullRequestId, path: $p0 })"
+        ));
+    }
+
+    #[test]
+    fn test_select_fetch_remote_prefers_matching_github_remote_and_rejects_wrong_repo() {
+        let pr = PrInfo {
+            number: 7,
+            node_id: "PR_7".into(),
+            repo_owner: "Upstream".into(),
+            repo_name: "Lumiere".into(),
+            base_ref: "main".into(),
+            head_ref: "feat".into(),
+            base_oid: "aaa".into(),
+            head_oid: "bbb".into(),
+            base_repo_owner: "Upstream".into(),
+            head_repo_owner: Some("forker".into()),
+        };
+
+        // Fork checkout: origin is fork, upstream matches PR repo (case-insensitive).
+        let remotes = vec![
+            ("origin".into(), "git@github.com:me/lumiere.git".into()),
+            (
+                "upstream".into(),
+                "https://github.com/upstream/lumiere.git".into(),
+            ),
+        ];
+        assert_eq!(
+            select_fetch_remote(&pr, &remotes).unwrap().as_deref(),
+            Some("upstream")
+        );
+
+        // Unrelated GitHub repo is rejected.
+        let wrong = vec![(
+            "origin".into(),
+            "https://github.com/other/project.git".into(),
+        )];
+        let err = select_fetch_remote(&pr, &wrong).unwrap_err();
+        assert!(err.contains("does not match this repository's remote 'origin' (other/project)"));
+
+        // Custom SSH host alias falls back to origin.
+        let custom_ssh = vec![(
+            "origin".into(),
+            "git@github-corp:upstream/lumiere.git".into(),
+        )];
+        assert_eq!(
+            select_fetch_remote(&pr, &custom_ssh).unwrap().as_deref(),
+            Some("origin")
+        );
+    }
+
+    fn git_cli(dir: &Path, args: &[&str]) -> String {
+        let output = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output()
+            .expect("git command runs");
+        assert!(
+            output.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).trim().to_string()
+    }
+
+    #[test]
+    fn test_ensure_pr_commits_local_fetches_pull_head_without_creating_refs_and_computes_merge_base(
+    ) {
+        let remote_dir = TempDir::new().unwrap();
+        git_cli(remote_dir.path(), &["init", "--bare", "-b", "main"]);
+
+        // Seed remote via a separate publisher clone with diverged base + fork PR commit.
+        let seed_dir = TempDir::new().unwrap();
+        git_cli(seed_dir.path(), &["init", "-b", "main"]);
+        git_cli(
+            seed_dir.path(),
+            &["config", "user.email", "test@example.com"],
+        );
+        git_cli(seed_dir.path(), &["config", "user.name", "Test"]);
+        fs::write(seed_dir.path().join("shared.rs"), "base\n").unwrap();
+        git_cli(seed_dir.path(), &["add", "."]);
+        git_cli(seed_dir.path(), &["commit", "-m", "initial"]);
+        git_cli(
+            seed_dir.path(),
+            &[
+                "remote",
+                "add",
+                "origin",
+                remote_dir.path().to_str().unwrap(),
+            ],
+        );
+        git_cli(seed_dir.path(), &["push", "origin", "main"]);
+
+        // Local reviewer clone only has the initial commit (cloned before PR & main advances).
+        let local_parent = TempDir::new().unwrap();
+        let local_path = local_parent.path().join("local");
+        git_cli(
+            local_parent.path(),
+            &[
+                "clone",
+                remote_dir.path().to_str().unwrap(),
+                local_path.to_str().unwrap(),
+            ],
+        );
+        let local_dir = local_path.as_path();
+
+        // PR branch from initial commit, pushed ONLY as refs/pull/42/head (like a fork PR).
+        git_cli(seed_dir.path(), &["checkout", "-b", "fork-pr"]);
+        fs::write(seed_dir.path().join("pr_only.rs"), "pr change\n").unwrap();
+        git_cli(seed_dir.path(), &["add", "."]);
+        git_cli(seed_dir.path(), &["commit", "-m", "pr commit"]);
+        let head_oid = git_cli(seed_dir.path(), &["rev-parse", "HEAD"]);
+        git_cli(
+            seed_dir.path(),
+            &["push", "origin", "HEAD:refs/pull/42/head"],
+        );
+
+        // Advance main on remote after PR branched (should be ignored by merge-base diff!).
+        git_cli(seed_dir.path(), &["checkout", "main"]);
+        fs::write(seed_dir.path().join("main_only.rs"), "main advance\n").unwrap();
+        git_cli(seed_dir.path(), &["add", "."]);
+        git_cli(seed_dir.path(), &["commit", "-m", "advance main"]);
+        let base_oid = git_cli(seed_dir.path(), &["rev-parse", "HEAD"]);
+        git_cli(seed_dir.path(), &["push", "origin", "main"]);
+
+        let backend = GitBackend::new(local_dir).unwrap();
+        let refs_before = git_cli(
+            local_dir,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
+
+        let pr_info = PrInfo {
+            number: 42,
+            node_id: "PR_42".into(),
+            repo_owner: "org".into(),
+            repo_name: "repo".into(),
+            base_ref: "main".into(),
+            head_ref: "fork-pr".into(),
+            base_oid: base_oid.clone(),
+            head_oid: head_oid.clone(),
+            base_repo_owner: "org".into(),
+            head_repo_owner: Some("contributor".into()),
+        };
+
+        ensure_pr_commits_local(&pr_info, &backend).expect("fetches PR commits");
+        assert_eq!(backend.resolve_ref(&base_oid).unwrap(), base_oid);
+        assert_eq!(backend.resolve_ref(&head_oid).unwrap(), head_oid);
+
+        // Zero persistent refs were created or moved under refs/.
+        let refs_after = git_cli(
+            local_dir,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
+        assert_eq!(refs_after, refs_before);
+
+        // Merge-base diff includes only pr_only.rs, NOT main_only.rs!
+        let diffs = load_file_diffs(
+            &DiffQuery {
+                reference: Some(pr_info.commit_reference()),
+                file_filter: None,
+            },
+            &backend,
+        );
+        let names: Vec<&str> = diffs.iter().map(|d| d.filename.as_str()).collect();
+        assert_eq!(names, vec!["pr_only.rs"]);
+
+        // Second call hits the local ODB fast path even if the remote is removed.
+        git_cli(local_dir, &["remote", "remove", "origin"]);
+        let backend_offline = GitBackend::new(local_dir).unwrap();
+        ensure_pr_commits_local(&pr_info, &backend_offline).expect("local ODB fast path");
+
+        assert_deleted_base_ref_fallback(remote_dir.path(), seed_dir.path(), pr_info);
+    }
+
+    fn assert_deleted_base_ref_fallback(remote_dir: &Path, seed_dir: &Path, pr_template: PrInfo) {
+        // Deleted base_ref on remote with BOTH base_oid and head_oid absent locally:
+        // combined fetch fails on missing base_ref and retries refs/pull/43/head alone
+        // (fetching both ancestor base_oid and head_oid without allowAnySHA1InWant).
+        let clone_parent = TempDir::new().unwrap();
+        let clone_dir = clone_parent.path().join("clone");
+        git_cli(
+            clone_parent.path(),
+            &[
+                "clone",
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
+            ],
+        );
+        git_cli(seed_dir, &["checkout", "-b", "deleted-stacked-base"]);
+        fs::write(seed_dir.join("stack_base.rs"), "base\n").unwrap();
+        git_cli(seed_dir, &["add", "."]);
+        git_cli(seed_dir, &["commit", "-m", "stacked base"]);
+        let stacked_base_oid = git_cli(seed_dir, &["rev-parse", "HEAD"]);
+        fs::write(seed_dir.join("stack_head.rs"), "head\n").unwrap();
+        git_cli(seed_dir, &["add", "."]);
+        git_cli(seed_dir, &["commit", "-m", "stacked head"]);
+        let stacked_head_oid = git_cli(seed_dir, &["rev-parse", "HEAD"]);
+        git_cli(seed_dir, &["push", "origin", "HEAD:refs/pull/43/head"]);
+
+        let stacked_pr_info = PrInfo {
+            number: 43,
+            base_ref: "deleted-stacked-base".into(),
+            base_oid: stacked_base_oid.clone(),
+            head_oid: stacked_head_oid.clone(),
+            ..pr_template
+        };
+        let backend = GitBackend::new(&clone_dir).unwrap();
+        assert!(backend.resolve_ref(&stacked_base_oid).is_err());
+        assert!(backend.resolve_ref(&stacked_head_oid).is_err());
+        ensure_pr_commits_local(&stacked_pr_info, &backend)
+            .expect("succeeds via refs/pull/43/head alone when base_ref is deleted");
+        assert_eq!(
+            backend.resolve_ref(&stacked_base_oid).unwrap(),
+            stacked_base_oid
+        );
+        assert_eq!(
+            backend.resolve_ref(&stacked_head_oid).unwrap(),
+            stacked_head_oid
+        );
     }
 }

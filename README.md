@@ -223,7 +223,7 @@ lumiere diff origin/main...-
 - Opens the first repository (alphabetically) that has changes. Press `R` to switch repositories.
 - Each repository keeps its own threads, viewed markers, and scroll position.
 - Pressing `s` sends queued comments across every opened repository in one message.
-- Symlinks and plain folders are ignored. `--pr`, `--detect-pr`, and `--stacked` require a single repository.
+- Symlinks and plain folders are ignored. `--pr` / PR URLs match the corresponding repository in the workspace (pass a PR URL or `--origin <repo>` when multiple repositories are present); `--detect-pr` and standalone `--stacked` require a single repository.
 
 ### `pi` command (`/lumiere`)
 

@@ -3,7 +3,6 @@ use std::collections::HashSet;
 
 use ratatui::{prelude::*, widgets::Paragraph};
 
-use crate::diff::PrInfo;
 use crate::search::SearchState;
 use crate::ui::coordinates::FooterHit;
 use crate::ui::keybindings::Action;
@@ -67,7 +66,6 @@ pub struct FooterData<'a> {
     pub filename: &'a str,
     pub repo_name: Option<&'a str>,
     pub commit_ref: &'a str,
-    pub pr_info: Option<&'a PrInfo>,
     pub watching: bool,
     pub current_file: usize,
     pub viewed_files: &'a HashSet<usize>,
@@ -371,40 +369,6 @@ fn footer_left_chrome<'a>(
     } else {
         ""
     };
-    if let Some(pr) = data.pr_info {
-        let is_fork = pr.head_repo_owner.as_ref() != Some(&pr.base_repo_owner);
-        let base_label = if is_fork {
-            format!(" {}:{} ", pr.base_repo_owner, pr.base_ref)
-        } else {
-            format!(" {} ", pr.base_ref)
-        };
-        let head_label = if is_fork {
-            match &pr.head_repo_owner {
-                Some(owner) => format!(" {owner}:{} ", pr.head_ref),
-                None => format!(" {} ", pr.head_ref),
-            }
-        } else {
-            format!(" {} ", pr.head_ref)
-        };
-
-        let prefix = vec![
-            (Span::styled(" ", Style::default().bg(bg)), None),
-            (Span::styled(base_label, badge_style), None),
-            (
-                Span::styled(" <- ", Style::default().fg(t.ui.text_muted).bg(bg)),
-                None,
-            ),
-            (Span::styled(head_label, badge_style), None),
-            (Span::styled(" ", Style::default().bg(bg)), None),
-        ];
-        let mut suffix = vec![(
-            Span::styled(viewed_indicator, Style::default().fg(t.ui.added).bg(bg)),
-            None,
-        )];
-        suffix.extend(stats_spans.into_iter().map(|span| (span, None)));
-        return (prefix, suffix);
-    }
-
     let watch_indicator = if data.watching { " watching" } else { "" };
     let mut prefix = Vec::with_capacity(5);
     prefix.push((Span::styled(" ", Style::default().bg(bg)), None));
@@ -577,7 +541,6 @@ mod tests {
                         filename: "src/lib.rs",
                         repo_name: None,
                         commit_ref: "main",
-                        pr_info: None,
                         watching: false,
                         current_file: 0,
                         viewed_files: &viewed,
@@ -597,16 +560,6 @@ mod tests {
             .unwrap();
         assert!(active_hits.is_empty());
 
-        let pr_info = PrInfo {
-            number: 42,
-            repo_owner: "org".to_string(),
-            repo_name: "repo".to_string(),
-            base_repo_owner: "org".to_string(),
-            head_repo_owner: Some("org".to_string()),
-            base_ref: "main".to_string(),
-            head_ref: "feat".to_string(),
-            node_id: "PR_1".to_string(),
-        };
         let empty_search = SearchState::default();
         let mut pr_terminal = Terminal::new(TestBackend::new(100, 1)).unwrap();
         let mut pr_hits = Vec::new();
@@ -618,8 +571,7 @@ mod tests {
                     &FooterData {
                         filename: "src/lib.rs",
                         repo_name: None,
-                        commit_ref: "main",
-                        pr_info: Some(&pr_info),
+                        commit_ref: "PR #42 · main...feat",
                         watching: false,
                         current_file: 0,
                         viewed_files: &viewed,
@@ -638,7 +590,10 @@ mod tests {
             })
             .unwrap();
         let pr_actions: Vec<Action> = pr_hits.iter().map(|h| h.action).collect();
-        assert_eq!(pr_actions, vec![Action::Help]);
+        assert_eq!(
+            pr_actions,
+            vec![Action::Compare, Action::ChooseAgent, Action::Help]
+        );
     }
 
     #[test]
@@ -675,7 +630,6 @@ mod tests {
                             filename,
                             repo_name: None,
                             commit_ref,
-                            pr_info: None,
                             watching: false,
                             current_file: 0,
                             viewed_files: &viewed,

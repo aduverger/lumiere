@@ -38,100 +38,86 @@ impl StackedState {
     }
 }
 
-/// Source of the active review diff: either a local VCS query (optionally stepped
-/// commit-by-commit) or a GitHub pull request.
-#[derive(Clone, Debug)]
-pub enum ReviewSource {
-    Vcs {
-        query: DiffQuery,
-        stacked: Option<StackedState>,
-    },
-    GitHubPr(PrInfo),
-}
-
-impl Default for ReviewSource {
-    fn default() -> Self {
-        Self::Vcs {
-            query: DiffQuery::default(),
-            stacked: None,
-        }
-    }
+/// Source of the active review diff: a local VCS query, optionally stepped
+/// commit-by-commit and/or backed by GitHub PR metadata.
+#[derive(Clone, Debug, Default)]
+pub struct ReviewSource {
+    pub query: DiffQuery,
+    pub stacked: Option<StackedState>,
+    pub pr: Option<PrInfo>,
 }
 
 impl ReviewSource {
     pub fn vcs(query: DiffQuery, stacked: Option<StackedState>) -> Self {
-        Self::Vcs { query, stacked }
+        Self {
+            query,
+            stacked,
+            pr: None,
+        }
+    }
+
+    pub fn pr(query: DiffQuery, stacked: Option<StackedState>, pr: PrInfo) -> Self {
+        Self {
+            query,
+            stacked,
+            pr: Some(pr),
+        }
     }
 
     pub fn is_pr(&self) -> bool {
-        matches!(self, Self::GitHubPr(_))
+        self.pr.is_some()
     }
 
     pub fn pr_info(&self) -> Option<&PrInfo> {
-        match self {
-            Self::GitHubPr(pr) => Some(pr),
-            Self::Vcs { .. } => None,
-        }
+        self.pr.as_ref()
     }
 
-    pub fn query(&self) -> Option<&DiffQuery> {
-        match self {
-            Self::Vcs { query, .. } => Some(query),
-            Self::GitHubPr(_) => None,
-        }
+    pub fn query(&self) -> &DiffQuery {
+        &self.query
     }
 
     pub fn stacked(&self) -> Option<&StackedState> {
-        match self {
-            Self::Vcs { stacked, .. } => stacked.as_ref(),
-            Self::GitHubPr(_) => None,
-        }
+        self.stacked.as_ref()
     }
 
     pub fn is_stacked(&self) -> bool {
-        self.stacked().is_some()
+        self.stacked.is_some()
     }
 
     pub fn current_stacked_entry(&self) -> Option<&StackedEntry> {
-        self.stacked().and_then(StackedState::current)
+        self.stacked.as_ref().and_then(StackedState::current)
     }
 
     pub fn current_commit(&self) -> Option<&StackedCommitInfo> {
-        self.stacked().and_then(StackedState::current_commit)
+        self.stacked.as_ref().and_then(StackedState::current_commit)
     }
 
     pub fn display_reference(&self) -> Option<String> {
-        match self {
-            Self::Vcs { query, .. } => query.reference.as_ref().map(ToString::to_string),
-            Self::GitHubPr(pr) => Some(format!(
-                "PR #{} ({}...{})",
-                pr.number, pr.base_ref, pr.head_ref
-            )),
+        if let Some(pr) = &self.pr {
+            Some(pr.display_summary())
+        } else {
+            self.query.reference.as_ref().map(ToString::to_string)
         }
     }
 
     /// Reference label for diffs that do not target the local working tree.
     pub fn non_working_tree_diff_label(&self) -> Option<String> {
-        match self {
-            Self::GitHubPr(_) => self.display_reference(),
-            Self::Vcs {
-                query,
-                stacked: Some(stacked),
-            } => match stacked.current()? {
-                StackedEntry::Commit(commit) => Some(match &query.reference {
+        if let Some(stacked) = &self.stacked {
+            return match stacked.current()? {
+                StackedEntry::Commit(commit) => Some(match self.display_reference() {
                     Some(reference) => format!("commit {} ({reference})", commit.short_id),
                     None => format!("commit {}", commit.short_id),
                 }),
                 StackedEntry::WorkingTree => None,
-            },
-            Self::Vcs {
-                query,
-                stacked: None,
-            } => match query.reference.as_ref()? {
-                CommitReference::RangeToWorkingTree { .. }
-                | CommitReference::MergeBaseToWorkingTree { .. } => None,
-                reference => Some(reference.to_string()),
-            },
+            };
+        }
+        if let Some(pr) = &self.pr {
+            return Some(pr.display_summary());
+        }
+        match self.query.reference.as_ref()? {
+            CommitReference::RangeToWorkingTree { .. }
+            | CommitReference::MergeBaseToWorkingTree { .. } => None,
+            reference => Some(reference.to_string()),
         }
     }
 }
@@ -243,17 +229,24 @@ mod tests {
             .0
             .starts_with("## Thread "));
 
-        // GitHub PR includes the PR summary.
-        let mut pr_session = session_for(ReviewSource::GitHubPr(PrInfo {
+        // GitHub PR includes PR summary with commit SHAs so agents can read any PR file via git.
+        let pr_info = PrInfo {
             number: 123,
             node_id: "PR_kwDO123".to_string(),
             repo_owner: "aduverger".to_string(),
             repo_name: "lumiere".to_string(),
             base_ref: "main".to_string(),
             head_ref: "feat".to_string(),
+            base_oid: "1111111111111111111111111111111111111111".to_string(),
+            head_oid: "2222222222222222222222222222222222222222".to_string(),
             base_repo_owner: "aduverger".to_string(),
             head_repo_owner: Some("aduverger".to_string()),
-        }));
+        };
+        let pr_query = DiffQuery {
+            reference: Some(pr_info.commit_reference()),
+            file_filter: None,
+        };
+        let mut pr_session = session_for(ReviewSource::pr(pr_query, None, pr_info));
         pr_session.add_thread(
             "a.rs".to_string(),
             AnnotationTarget::File,
@@ -262,6 +255,20 @@ mod tests {
         assert!(pr_session
             .queued_text_for_agent(None)
             .0
-            .starts_with("Diff: PR #123 (main...feat)\n\n## Thread "));
+            .starts_with("Diff: PR #123 (main...feat, 111111111111...222222222222)\n\n## Thread "));
+
+        // Stacked commit in a PR includes commit short ID + PR summary.
+        pr_session.enter_stacked_mode(
+            vec![StackedEntry::Commit(StackedCommitInfo {
+                commit_id: "2222222222222222222222222222222222222222".to_string(),
+                short_id: "2222222".to_string(),
+                change_id: None,
+                summary: "pr commit".to_string(),
+            })],
+            0,
+        );
+        assert!(pr_session.queued_text_for_agent(None).0.starts_with(
+            "Diff: commit 2222222 (PR #123 (main...feat, 111111111111...222222222222))\n\n## Thread "
+        ));
     }
 }

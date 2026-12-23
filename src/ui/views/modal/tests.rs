@@ -913,6 +913,7 @@ fn test_threads_inbox_caps_titles_aligns_bottom_margin_and_strips_markdown() {
 fn test_compare_modal_query_deletion_resets_selection_to_top() {
     let mut modal = Modal::compare(CompareModalInput {
         current_reference: None,
+        active_label: None,
         stacked_mode: false,
         current_commit_index: 0,
         working_copy_spec_label: "HEAD..-",
@@ -1379,6 +1380,7 @@ fn test_clicking_modal_tabs_switches_tabs_in_all_tabbed_modals() {
     // 3. Compare modal: clicking Commits switches tab and clears error.
     let mut compare = Modal::compare(CompareModalInput {
         current_reference: None,
+        active_label: None,
         stacked_mode: false,
         current_commit_index: 0,
         working_copy_spec_label: "HEAD",
@@ -1466,6 +1468,7 @@ fn test_modal_handle_paste_routes_only_to_active_query_inputs() {
 
     let mut compare = Modal::compare(CompareModalInput {
         current_reference: None,
+        active_label: None,
         stacked_mode: false,
         current_commit_index: 0,
         working_copy_spec_label: "HEAD",
@@ -1565,6 +1568,7 @@ fn test_left_right_arrows_switch_tabs_from_filter_inputs_in_agent_and_compare_mo
 
     let mut compare = Modal::compare(CompareModalInput {
         current_reference: None,
+        active_label: None,
         stacked_mode: false,
         current_commit_index: 0,
         working_copy_spec_label: "HEAD",

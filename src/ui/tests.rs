@@ -2658,28 +2658,80 @@ fn test_commits_tab_renders_stale_entry_error_and_stacked_reload_switches_review
 }
 
 #[test]
-fn test_compare_key_in_pr_mode_sets_notice_without_opening_modal() {
-    let (_dir, backend) = init_repo_with_diff();
-    let mut app = open_session(&backend);
-    app.state.session.source = ReviewSource::GitHubPr(PrInfo {
+fn test_compare_key_in_pr_mode_opens_compare_modal_and_switching_clears_pr() {
+    let (_dir, backend) = init_feature_branch_repo();
+    let base_oid = backend.resolve_ref("main").unwrap();
+    let head_oid = backend.resolve_ref("feat/compare").unwrap();
+    let pr_info = PrInfo {
         number: 42,
         node_id: "PR_42".to_string(),
         repo_owner: "owner".to_string(),
         repo_name: "repo".to_string(),
         base_ref: "main".to_string(),
-        head_ref: "feat".to_string(),
+        head_ref: "feat/compare".to_string(),
+        base_oid,
+        head_oid,
         base_repo_owner: "owner".to_string(),
         head_repo_owner: Some("owner".to_string()),
-    });
+    };
+    let query = DiffQuery {
+        reference: Some(pr_info.commit_reference()),
+        file_filter: None,
+    };
+    let mut app = open_session(&backend);
+    app.state.session.source = ReviewSource::pr(query, None, pr_info);
+    app.reload_diff(None, false);
+
+    assert_eq!(
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::Pr {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 42,
+        })
+    );
 
     app.handle_event(
         key(KeyCode::Char('C'), KeyModifiers::NONE),
         Rect::new(0, 0, 100, 24),
     );
+    assert!(app.active_modal.is_some());
+
+    // Confirming the default active PR preset in Compare keeps PR mode and ReviewTarget::Pr.
+    app.handle_event(
+        key(KeyCode::Enter, KeyModifiers::NONE),
+        Rect::new(0, 0, 100, 24),
+    );
     assert!(app.active_modal.is_none());
+    assert!(app.state.session.is_pr());
     assert_eq!(
-        app.notice.as_ref().map(|(msg, _)| msg.as_str()),
-        Some("compare is unavailable in PR mode")
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::Pr {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 42,
+        })
+    );
+
+    // Stepping into a stacked PR commit keeps PR mode and ReviewTarget::Pr.
+    app.apply_commit_selection(Some(0)).unwrap();
+    assert!(app.state.session.is_pr());
+    assert!(app.state.session.is_stacked());
+    assert_eq!(
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::Pr {
+            owner: "owner".to_string(),
+            repo: "repo".to_string(),
+            number: 42,
+        })
+    );
+
+    // Switching to working tree exits PR mode and switches review target to the current branch.
+    app.apply_compare_reference(None).unwrap();
+    assert!(!app.state.session.is_pr());
+    assert_eq!(
+        app.state.session.review_target(),
+        Some(&crate::review::ReviewTarget::branch("feat/compare"))
     );
 }
 

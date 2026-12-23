@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::diff::github::{parse_github_owner_repo, parse_pr_input};
 use crate::diff::{get_changed_files, validate_reference, DiffQuery};
 use crate::vcs::{self, VcsBackend, VcsKind};
 
@@ -120,6 +121,147 @@ impl Workspace {
             )
         })
     }
+
+    /// Finds the single workspace child repository matching a GitHub PR request.
+    ///
+    /// Matches by `(owner, repo)` first (case-insensitive), then by unique repo or folder name.
+    /// Returns `(repo_index, passthrough_origin)` where short `--origin <repo>` selectors are
+    /// cleared so PR fetching uses the matched repository's configured GitHub remote.
+    pub fn resolve_pr_repository(
+        &self,
+        pr_input: &str,
+        origin_override: Option<&str>,
+    ) -> Result<(usize, Option<String>), String> {
+        let (url_owner, url_repo, number) = parse_pr_input(pr_input)
+            .ok_or_else(|| format!("Invalid PR reference: {pr_input}. Use a PR number or URL."))?;
+
+        let Some(selector) = parse_pr_repo_selector(url_owner, url_repo, origin_override)? else {
+            if self.repositories.len() == 1 {
+                return Ok((0, None));
+            }
+            return Err(format!(
+                "--pr {number} needs a repository; pass a PR URL or --origin <repo> \
+                 (workspace repos: {})",
+                self.repository_name_list()
+            ));
+        };
+
+        let remote_slugs: Vec<Vec<(String, String)>> =
+            self.repositories.iter().map(github_remote_slugs).collect();
+
+        let exact_matches = selector.owner.as_deref().map(|owner| {
+            remote_slugs
+                .iter()
+                .enumerate()
+                .filter(|(_, slugs)| {
+                    slugs.iter().any(|(o, r)| {
+                        o.eq_ignore_ascii_case(owner) && r.eq_ignore_ascii_case(&selector.repo)
+                    })
+                })
+                .map(|(idx, _)| idx)
+                .collect::<Vec<_>>()
+        });
+        let matches = match exact_matches {
+            Some(exact) if !exact.is_empty() => exact,
+            _ => self
+                .repositories
+                .iter()
+                .enumerate()
+                .filter(|(idx, repo)| {
+                    repo.name.eq_ignore_ascii_case(&selector.repo)
+                        || remote_slugs[*idx]
+                            .iter()
+                            .any(|(_, r)| r.eq_ignore_ascii_case(&selector.repo))
+                })
+                .map(|(idx, _)| idx)
+                .collect(),
+        };
+
+        match matches.as_slice() {
+            [idx] => Ok((*idx, selector.passthrough_origin)),
+            [] => Err(format!(
+                "no repository in this workspace matches '{}' (workspace repos: {})",
+                selector.label,
+                self.repository_name_list()
+            )),
+            many => {
+                let matched = many
+                    .iter()
+                    .map(|&idx| self.repositories[idx].name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(format!(
+                    "multiple repositories in this workspace match '{}' ({matched}); \
+                     pass --origin owner/repo or a PR URL to disambiguate",
+                    selector.label
+                ))
+            }
+        }
+    }
+
+    fn repository_name_list(&self) -> String {
+        self.repositories
+            .iter()
+            .map(|r| r.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+struct PrRepoSelector {
+    owner: Option<String>,
+    repo: String,
+    passthrough_origin: Option<String>,
+    label: String,
+}
+
+fn parse_pr_repo_selector(
+    url_owner: Option<String>,
+    url_repo: Option<String>,
+    origin_override: Option<&str>,
+) -> Result<Option<PrRepoSelector>, String> {
+    match (url_owner, url_repo, origin_override.map(str::trim)) {
+        (Some(owner), Some(repo), _) => {
+            let label = format!("{owner}/{repo}");
+            Ok(Some(PrRepoSelector {
+                owner: Some(owner),
+                repo,
+                passthrough_origin: None,
+                label,
+            }))
+        }
+        (_, _, Some(raw)) if !raw.is_empty() => match raw.split_once('/') {
+            Some((owner, repo)) if !owner.is_empty() && !repo.is_empty() && !repo.contains('/') => {
+                Ok(Some(PrRepoSelector {
+                    owner: Some(owner.to_string()),
+                    repo: repo.to_string(),
+                    passthrough_origin: Some(raw.to_string()),
+                    label: raw.to_string(),
+                }))
+            }
+            Some(_) => Err(format!("Invalid repo format: {raw}")),
+            None => Ok(Some(PrRepoSelector {
+                owner: None,
+                repo: raw.to_string(),
+                passthrough_origin: None,
+                label: raw.to_string(),
+            })),
+        },
+        _ => Ok(None),
+    }
+}
+
+fn github_remote_slugs(repo: &WorkspaceRepository) -> Vec<(String, String)> {
+    repo.backend()
+        .ok()
+        .map(|backend| {
+            backend
+                .remote_urls()
+                .into_iter()
+                .filter_map(|(_, url)| parse_github_owner_repo(&url))
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 #[cfg(test)]
@@ -213,5 +355,70 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("api: invalid reference: origin/main"));
         assert!(err.contains("web: invalid reference: origin/main"));
+    }
+
+    #[test]
+    fn test_resolve_pr_repository_matches_url_short_name_owner_repo_and_errors() {
+        let root = TempDir::new().unwrap();
+        let api = create_repository(root.path(), "api");
+        git(
+            &api,
+            &["remote", "add", "origin", "git@github.com:org/api.git"],
+        );
+        let api_fork = create_repository(root.path(), "api-fork");
+        git(
+            &api_fork,
+            &["remote", "add", "origin", "https://github.com/me/api.git"],
+        );
+        let web = create_repository(root.path(), "web");
+        git(
+            &web,
+            &["remote", "add", "origin", "git@github.com:Org/Web.git"],
+        );
+
+        let workspace = Workspace::discover(root.path(), None).expect("workspace");
+        assert_eq!(repository_names(&workspace), vec!["api", "api-fork", "web"]);
+
+        // PR URL disambiguates owner/repo across two clones sharing repo name `api`.
+        assert_eq!(
+            workspace
+                .resolve_pr_repository("https://github.com/org/api/pull/12", None)
+                .unwrap(),
+            (0, None)
+        );
+        assert_eq!(
+            workspace
+                .resolve_pr_repository("https://github.com/me/api/pull/12", None)
+                .unwrap(),
+            (1, None)
+        );
+
+        // Short `--origin web` matches uniquely (case-insensitive) and clears passthrough origin.
+        assert_eq!(
+            workspace.resolve_pr_repository("7", Some("web")).unwrap(),
+            (2, None)
+        );
+
+        // Ambiguous short `--origin api` asks to disambiguate; `--origin org/api` resolves it.
+        let ambiguous = workspace
+            .resolve_pr_repository("7", Some("api"))
+            .unwrap_err();
+        assert!(ambiguous.contains("api, api-fork"));
+        assert_eq!(
+            workspace
+                .resolve_pr_repository("7", Some("org/api"))
+                .unwrap(),
+            (0, Some("org/api".to_string()))
+        );
+
+        // Bare `--pr` in multi-repo workspace errors listing repos.
+        let bare = workspace.resolve_pr_repository("7", None).unwrap_err();
+        assert!(bare.contains("api, api-fork, web"));
+
+        // Single-repo workspace allows bare `--pr`.
+        let solo_root = TempDir::new().unwrap();
+        create_repository(solo_root.path(), "only");
+        let solo = Workspace::discover(solo_root.path(), None).expect("solo workspace");
+        assert_eq!(solo.resolve_pr_repository("9", None).unwrap(), (0, None));
     }
 }
