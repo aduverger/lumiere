@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.9](https://github.com/aduverger/lumiere/compare/v0.4.8...v0.4.9) - 2026-12-23
+
+### Other
+
+- *(watcher)* widen timing margins in debounce tests to avoid macOS CI flakes ([#223](https://github.com/aduverger/lumiere/pull/223))
+- *(bench)* refresh TUI benchmark results and charts for 0.4.8 ([#221](https://github.com/aduverger/lumiere/pull/221))
+- *(session)* replace single-slot and unbounded caches with 4 MiB LRU ([#217](https://github.com/aduverger/lumiere/pull/217))
+
 ## [0.4.8](https://github.com/aduverger/lumiere/compare/v0.4.7...v0.4.8) - 2026-12-22
 
 ### Fixed
