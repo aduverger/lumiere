@@ -605,6 +605,8 @@ mod tests {
             head_repo_owner: Some("org".to_string()),
             base_ref: "main".to_string(),
             head_ref: "feat".to_string(),
+            base_oid: "1111111111111111111111111111111111111111".to_string(),
+            head_oid: "2222222222222222222222222222222222222222".to_string(),
             node_id: "PR_1".to_string(),
         };
         let empty_search = SearchState::default();

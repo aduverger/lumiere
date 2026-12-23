@@ -301,7 +301,8 @@ impl App<'_> {
             return false;
         }
         self.pending_watch_event = None;
-        self.reload_diff(None, false).is_ok()
+        self.reload_diff(None, false);
+        true
     }
 
     pub(super) fn focus_file_in_sidebar(&mut self, file_index: usize, term_height: u16) {

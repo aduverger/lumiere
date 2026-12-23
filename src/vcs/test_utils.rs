@@ -118,6 +118,15 @@ pub fn git(dir: &Path, args: &[&str]) {
             repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))
                 .expect("failed to checkout");
         }
+        "remote" if args.len() >= 4 && args[1] == "add" => {
+            let repo = Repository::open(dir).expect("failed to open repo");
+            repo.remote(args[2], args[3]).expect("failed to add remote");
+        }
+        "remote" if args.len() >= 3 && args[1] == "remove" => {
+            let repo = Repository::open(dir).expect("failed to open repo");
+            repo.remote_delete(args[2])
+                .expect("failed to remove remote");
+        }
         _ => {
             panic!(
                 "Unsupported git command in test: {args:?}. Add git2 implementation to test_utils::git()"

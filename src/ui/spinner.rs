@@ -6,13 +6,8 @@ use std::time::Duration;
 const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const FRAME_INTERVAL: Duration = Duration::from_millis(80);
 
-struct SpinnerState {
-    text: String,
-    running: bool,
-}
-
 pub struct Spinner {
-    shared: Arc<(Mutex<SpinnerState>, Condvar)>,
+    running: Arc<(Mutex<bool>, Condvar)>,
     handle: Option<JoinHandle<()>>,
     is_tty: bool,
 }
@@ -20,35 +15,26 @@ pub struct Spinner {
 impl Spinner {
     pub fn new(text: impl Into<String>) -> Self {
         let is_tty = io::stdout().is_terminal();
-        let shared = Arc::new((
-            Mutex::new(SpinnerState {
-                text: text.into(),
-                running: is_tty,
-            }),
-            Condvar::new(),
-        ));
+        let running = Arc::new((Mutex::new(is_tty), Condvar::new()));
 
         let handle = if is_tty {
-            let shared_bg = Arc::clone(&shared);
+            let running_bg = Arc::clone(&running);
+            let text = text.into();
             Some(thread::spawn(move || {
-                let (lock, cvar) = &*shared_bg;
+                let (lock, cvar) = &*running_bg;
                 let mut frame_idx = 0usize;
-                let mut state = lock
+                let mut active = lock
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
-                while state.running {
+                while *active {
                     let frame = FRAMES[frame_idx % FRAMES.len()];
                     frame_idx = frame_idx.wrapping_add(1);
-                    let _ = write!(
-                        io::stdout(),
-                        "\r\x1b[2K\x1b[36m{frame}\x1b[0m {}",
-                        state.text
-                    );
+                    let _ = write!(io::stdout(), "\r\x1b[2K\x1b[36m{frame}\x1b[0m {text}");
                     let _ = io::stdout().flush();
                     let (guard, _) = cvar
-                        .wait_timeout(state, FRAME_INTERVAL)
+                        .wait_timeout(active, FRAME_INTERVAL)
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    state = guard;
+                    active = guard;
                 }
             }))
         } else {
@@ -56,18 +42,10 @@ impl Spinner {
         };
 
         Self {
-            shared,
+            running,
             handle,
             is_tty,
         }
-    }
-
-    pub fn update_text(&mut self, text: impl Into<String>) {
-        let (lock, _) = &*self.shared;
-        let mut state = lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.text = text.into();
     }
 
     pub fn success(&mut self, msg: &str) {
@@ -89,12 +67,12 @@ impl Spinner {
     }
 
     fn stop(&mut self) {
-        let (lock, cvar) = &*self.shared;
+        let (lock, cvar) = &*self.running;
         {
-            let mut state = lock
+            let mut active = lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            state.running = false;
+            *active = false;
         }
         cvar.notify_all();
         if let Some(handle) = self.handle.take() {

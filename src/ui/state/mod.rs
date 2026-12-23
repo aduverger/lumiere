@@ -343,7 +343,7 @@ impl AppState {
         backend: &dyn VcsBackend,
         changed_files: Option<&HashSet<String>>,
         save_stacked_before: bool,
-    ) -> Result<ReloadOutcome, String> {
+    ) -> ReloadOutcome {
         let old_scroll = self.scroll;
         let old_h_scroll = self.h_scroll;
         let outcome = self.session.reload_from_source(
@@ -351,11 +351,11 @@ impl AppState {
             changed_files,
             self.current_file,
             save_stacked_before,
-        )?;
+        );
         if outcome.files_reloaded {
             self.finish_reload(outcome.active_file, old_scroll, old_h_scroll);
         }
-        Ok(outcome)
+        outcome
     }
 
     fn finish_reload(&mut self, next_file: usize, old_scroll: u16, old_h_scroll: u16) {

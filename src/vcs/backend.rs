@@ -225,6 +225,18 @@ pub trait VcsBackend {
         None
     }
 
+    /// All configured Git remotes as `(name, url)` pairs (`origin` first when present).
+    fn remote_urls(&self) -> Vec<(String, String)> {
+        self.origin_remote_url()
+            .map(|url| vec![("origin".to_string(), url)])
+            .unwrap_or_default()
+    }
+
+    /// Underlying Git directory (`--git-dir`) for running `git fetch`, if Git-backed.
+    fn git_dir(&self) -> Option<PathBuf> {
+        None
+    }
+
     /// Filesystem watch configuration for `--watch`.
     fn watch_spec(&self) -> WatchSpec {
         WatchSpec {

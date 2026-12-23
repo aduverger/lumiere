@@ -39,8 +39,8 @@ use crate::config::{
     DEFAULT_SCROLL_LINES,
 };
 use crate::diff::github::{
-    detect_current_branch_pr, fetch_pr_info, is_pr_url, load_pr_file_diffs, parse_pr_input, PrInfo,
-    PrLoadProgress,
+    detect_current_branch_pr, ensure_pr_commits_local, fetch_pr_info, is_pr_url, parse_pr_input,
+    PrInfo,
 };
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
@@ -430,7 +430,7 @@ impl<'a> App<'a> {
         workspace_session: Option<WorkspaceSession<'a>>,
     ) -> Self {
         let is_pr = source.is_pr();
-        let review_target = resolve_review_target(source.query(), source.pr_info(), backend);
+        let review_target = resolve_review_target(Some(source.query()), source.pr_info(), backend);
         let session = RepoSession::for_source(
             source,
             options.diff_settings,
@@ -448,7 +448,7 @@ impl<'a> App<'a> {
         );
         state.attach_review_store(review_target, backend);
 
-        if is_pr {
+        if is_pr && !state.session.is_stacked() {
             let mut spinner = Spinner::new(format!(
                 "Syncing viewed status for {} files",
                 state.session.file_diffs.len()
@@ -530,11 +530,7 @@ impl<'a> App<'a> {
         if self.state.session.stats_ready {
             return;
         }
-        let file_filter = self
-            .state
-            .session
-            .vcs_query()
-            .and_then(|query| query.file_filter.clone());
+        let file_filter = self.state.session.vcs_query().file_filter.clone();
         spawn_stats_job(
             self.stats_generation,
             &self.state.session.diff_source,
@@ -616,10 +612,10 @@ impl<'a> App<'a> {
         &mut self,
         changed_files: Option<&HashSet<String>>,
         save_stacked_before: bool,
-    ) -> Result<ReloadOutcome, String> {
+    ) -> ReloadOutcome {
         let outcome =
             self.state
-                .reload_from_source(self.backend, changed_files, save_stacked_before)?;
+                .reload_from_source(self.backend, changed_files, save_stacked_before);
         if outcome.should_start_stats {
             self.start_stats_job();
         }
@@ -636,7 +632,7 @@ impl<'a> App<'a> {
             }
         }
         self.dirty = true;
-        Ok(outcome)
+        outcome
     }
 
     fn reload_if_needed(&mut self) {
@@ -644,9 +640,22 @@ impl<'a> App<'a> {
             return;
         }
         let changed_files = self.pending_watch_event.take().map(|e| e.changed_files);
-        if let Err(error) = self.reload_diff(changed_files.as_ref(), true) {
-            self.set_notice(format!("reload failed: {error}"));
-            self.dirty = true;
+        match self.state.session.refresh_pr(self.backend) {
+            Ok(refreshed_pr) => {
+                self.reload_diff(changed_files.as_ref(), true);
+                if refreshed_pr
+                    && !self.state.session.is_stacked()
+                    && self.state.session.sync_viewed_files_from_github()
+                    && self.state.unviewed_only
+                {
+                    self.state.rebuild_sidebar_visible();
+                }
+            }
+            Err(error) => {
+                self.state.session.needs_reload = false;
+                self.set_notice(format!("reload failed: {error}"));
+                self.dirty = true;
+            }
         }
     }
 
@@ -659,15 +668,10 @@ impl<'a> App<'a> {
 
         self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        let outcome = self.reload_diff(None, false)?;
+        let outcome = self.reload_diff(None, false);
 
         let notice = outcome.warning.unwrap_or_else(|| {
-            match self
-                .state
-                .session
-                .vcs_query()
-                .and_then(|query| query.reference.as_ref())
-            {
+            match self.state.session.vcs_query().reference.as_ref() {
                 Some(reference) => format!("comparing {reference}"),
                 None => "comparing working tree".to_string(),
             }
@@ -686,17 +690,14 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.reload_diff(None, false)?;
+                self.reload_diff(None, false);
                 self.set_notice("all changes");
                 Ok(())
             }
             Some(index) => {
-                let (reference, file_filter) = self
-                    .state
-                    .session
-                    .vcs_query()
-                    .map(|query| (query.reference.clone(), query.file_filter.clone()))
-                    .unwrap_or_default();
+                let query = self.state.session.vcs_query();
+                let reference = query.reference.clone();
+                let file_filter = query.file_filter.clone();
                 let entries = resolve_stacked_entries(
                     reference.as_ref(),
                     file_filter.as_deref(),
@@ -709,7 +710,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.reload_diff(None, false)?;
+                self.reload_diff(None, false);
                 let label = match &entry {
                     StackedEntry::Commit(c) => {
                         format!("commit {}/{total} · {}", index + 1, c.short_id)
@@ -811,9 +812,7 @@ impl<'a> App<'a> {
                 .workspace_session
                 .as_ref()
                 .map(WorkspaceSession::active_name);
-            let compare_key = (!self.state.session.is_pr())
-                .then(|| self.keymap.primary_key(Action::Compare))
-                .flatten();
+            let compare_key = self.keymap.primary_key(Action::Compare);
             let diff_reference = self.state.session.diff_reference();
             terminal.draw(|frame| {
                 render_empty_state(
@@ -1073,35 +1072,18 @@ fn fetch_pr_with_spinner(
     }
 }
 
-fn load_pr_diffs_with_spinner(pr_info: &PrInfo) -> Result<Vec<FileDiff>, LumiereError> {
+fn ensure_pr_commits_with_spinner(
+    pr_info: &PrInfo,
+    backend: &dyn VcsBackend,
+) -> Result<(), LumiereError> {
     let mut spinner = Spinner::new(format!(
-        "Fetching file list for {}/{}#{}",
+        "Fetching commits for {}/{}#{}",
         pr_info.repo_owner, pr_info.repo_name, pr_info.number
     ));
-    let result = load_pr_file_diffs(pr_info, |progress| match progress {
-        PrLoadProgress::FetchingFileList => {}
-        PrLoadProgress::FetchingFiles {
-            done,
-            total,
-            current,
-        } => {
-            let text = match current {
-                Some(file) if !file.is_empty() => {
-                    format!("Fetching files [{done}/{total}] · {file}")
-                }
-                _ => format!("Fetching files [{done}/{total}]"),
-            };
-            spinner.update_text(text);
-        }
-    });
-    match result {
-        Ok(diffs) => {
-            if diffs.is_empty() {
-                spinner.success("PR has no changed files");
-            } else {
-                spinner.success(&format!("Fetched {} files", diffs.len()));
-            }
-            Ok(diffs)
+    match ensure_pr_commits_local(pr_info, backend) {
+        Ok(()) => {
+            spinner.success("PR commits ready");
+            Ok(())
         }
         Err(e) => {
             spinner.clear();
@@ -1110,15 +1092,40 @@ fn load_pr_diffs_with_spinner(pr_info: &PrInfo) -> Result<Vec<FileDiff>, Lumiere
     }
 }
 
+fn extract_pr_input(options: &UiLaunchOptions) -> Option<String> {
+    options.pr.clone().or_else(|| {
+        if let Some(CommitReference::Single(ref input)) = options.query.reference {
+            if is_pr_url(input) {
+                return Some(input.clone());
+            }
+        }
+        None
+    })
+}
+
 pub fn run_workspace_diff_ui(
-    options: UiLaunchOptions,
+    mut options: UiLaunchOptions,
     keymap: KeyMap,
     workspace: &Workspace,
 ) -> Result<(), LumiereError> {
-    if options.pr.is_some() || options.detect_pr || options.stacked {
+    if options.detect_pr {
         return Err(LumiereError::CommandError(
-            "--pr, --detect-pr and --stacked need a single repository; this folder holds several"
-                .to_string(),
+            "--detect-pr needs a single repository; this folder holds several".to_string(),
+        ));
+    }
+    if let Some(pr_input) = extract_pr_input(&options) {
+        let (index, origin_override) = workspace
+            .resolve_pr_repository(&pr_input, options.origin.as_deref())
+            .map_err(LumiereError::CommandError)?;
+        let backend = workspace
+            .backend(index)
+            .map_err(LumiereError::CommandError)?;
+        options.origin = origin_override;
+        return run_diff_ui(options, keymap, backend);
+    }
+    if options.stacked {
+        return Err(LumiereError::CommandError(
+            "--stacked needs a single repository; this folder holds several".to_string(),
         ));
     }
 
@@ -1163,32 +1170,17 @@ pub fn run_diff_ui(
         }
     }
 
-    let pr_input = options.pr.clone().or_else(|| {
-        if let Some(CommitReference::Single(ref input)) = options.query.reference {
-            if is_pr_url(input) {
-                return Some(input.clone());
-            }
-        }
-        None
-    });
-
-    if let Some(pr_input) = pr_input {
+    let pr_input = extract_pr_input(&options);
+    let pr_info = if let Some(pr_input) = pr_input {
         let origin_url = backend.origin_remote_url();
         let pr_info =
             fetch_pr_with_spinner(&pr_input, options.origin.as_deref(), origin_url.as_deref())?;
-        theme::init(options.theme.as_deref());
-        let file_diffs = load_pr_diffs_with_spinner(&pr_info)?;
-        let app = App::new(
-            options,
-            ReviewSource::GitHubPr(pr_info),
-            file_diffs,
-            DiffSource::Eager,
-            backend,
-            None,
-        )
-        .with_keymap(keymap);
-        return run_loop(app);
-    }
+        ensure_pr_commits_with_spinner(&pr_info, backend)?;
+        options.query.reference = Some(pr_info.commit_reference());
+        Some(pr_info)
+    } else {
+        None
+    };
 
     if let Some(CommitReference::MergeBaseToWorkingTree { .. }) = options.query.reference {
         validate_reference(options.query.reference.as_ref(), backend)
@@ -1225,7 +1217,11 @@ pub fn run_diff_ui(
             options.query.file_filter.as_deref(),
             backend,
         );
-        let source = ReviewSource::vcs(options.query.clone(), StackedState::new(entries, 0));
+        let stacked = StackedState::new(entries, 0);
+        let source = match pr_info {
+            Some(pr) => ReviewSource::pr(options.query.clone(), stacked, pr),
+            None => ReviewSource::vcs(options.query.clone(), stacked),
+        };
         let app =
             App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
         return run_loop(app);
@@ -1233,7 +1229,10 @@ pub fn run_diff_ui(
 
     theme::init(options.theme.as_deref());
     let (file_diffs, diff_source) = load_lazy_file_diffs(&options.query, backend);
-    let source = ReviewSource::vcs(options.query.clone(), None);
+    let source = match pr_info {
+        Some(pr) => ReviewSource::pr(options.query.clone(), None, pr),
+        None => ReviewSource::vcs(options.query.clone(), None),
+    };
     let app = App::new(options, source, file_diffs, diff_source, backend, None).with_keymap(keymap);
     run_loop(app)
 }

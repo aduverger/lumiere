@@ -4,12 +4,13 @@ use std::ops::RangeInclusive;
 use tree_sitter::{Parser, Tree};
 
 use crate::diff::context::get_language_context;
-use crate::diff::github::{fetch_viewed_files, load_pr_file_diffs};
+use crate::diff::github::{ensure_pr_commits_local, fetch_pr_info, fetch_viewed_files};
 use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
     count_added_removed, get_current_branch, load_file_content, load_lazy_file_diffs_with_warning,
-    load_lazy_stacked_entry_diffs, load_selected_file_contents, ComputedDiff, DiffFullscreen,
-    DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide, DiffSource, FileDiff, LineStats, PrInfo,
+    load_lazy_stacked_entry_diffs, load_selected_file_contents, resolve_stacked_entries,
+    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
+    DiffSource, FileDiff, LineStats, PrInfo,
 };
 use crate::review::{
     resolve_review_target, AnnotationTarget, ReviewStore, StoreStamp, Thread, ViewedScope,
@@ -173,7 +174,7 @@ impl RepoSession {
         self.source.pr_info()
     }
 
-    pub fn vcs_query(&self) -> Option<&DiffQuery> {
+    pub fn vcs_query(&self) -> &DiffQuery {
         self.source.query()
     }
 
@@ -202,39 +203,29 @@ impl RepoSession {
     }
 
     pub fn enter_stacked_mode(&mut self, entries: Vec<StackedEntry>, index: usize) {
-        if let ReviewSource::Vcs { stacked, .. } = &mut self.source {
-            *stacked = StackedState::new(entries, index);
-        }
+        self.source.stacked = StackedState::new(entries, index);
     }
 
     pub fn exit_stacked_mode(&mut self) {
-        if let ReviewSource::Vcs { stacked, .. } = &mut self.source {
-            *stacked = None;
-        }
+        self.source.stacked = None;
     }
 
     pub fn set_compare_reference(&mut self, reference: Option<CommitReference>) {
         self.save_stacked_viewed_files();
-        if let ReviewSource::Vcs { query, stacked } = &mut self.source {
-            query.reference = reference;
-            *stacked = None;
-        }
+        self.source.query.reference = reference;
+        self.source.stacked = None;
+        self.source.pr = None;
     }
 
     pub fn set_stacked_index(&mut self, new_index: usize) -> bool {
-        let in_bounds = self
-            .source
-            .stacked()
-            .is_some_and(|stacked| new_index < stacked.len());
-        if !in_bounds {
+        let Some(stacked) = self.source.stacked.as_ref() else {
+            return false;
+        };
+        if new_index >= stacked.len() {
             return false;
         }
         self.save_stacked_viewed_files();
-        if let ReviewSource::Vcs {
-            stacked: Some(stacked),
-            ..
-        } = &mut self.source
-        {
+        if let Some(stacked) = &mut self.source.stacked {
             stacked.index = new_index;
             true
         } else {
@@ -521,6 +512,29 @@ impl RepoSession {
         )
     }
 
+    /// Refreshes PR metadata and fetches any newly pushed commits locally.
+    /// Returns `Ok(true)` when a PR session was refreshed, `Ok(false)` for non-PR sessions.
+    pub fn refresh_pr(&mut self, backend: &dyn VcsBackend) -> Result<bool, String> {
+        let Some(pr) = self.source.pr.clone() else {
+            return Ok(false);
+        };
+        let repo_slug = format!("{}/{}", pr.repo_owner, pr.repo_name);
+        let updated = fetch_pr_info(&pr.number.to_string(), Some(&repo_slug), None)?;
+        ensure_pr_commits_local(&updated, backend)?;
+        let reference = updated.commit_reference();
+        self.source.query.reference = Some(reference.clone());
+        if let Some(stacked) = &self.source.stacked {
+            let entries = resolve_stacked_entries(
+                Some(&reference),
+                self.source.query.file_filter.as_deref(),
+                backend,
+            )?;
+            self.source.stacked = StackedState::new(entries, stacked.index);
+        }
+        self.source.pr = Some(updated);
+        Ok(true)
+    }
+
     /// Unified reload path for watch reloads, manual refreshes, compare target changes,
     /// and stacked commit navigation.
     pub fn reload_from_source(
@@ -529,83 +543,57 @@ impl RepoSession {
         changed_files: Option<&HashSet<String>>,
         active_file: usize,
         save_stacked_before: bool,
-    ) -> Result<ReloadOutcome, String> {
+    ) -> ReloadOutcome {
         backend.refresh();
 
-        match self.source.clone() {
-            ReviewSource::GitHubPr(pr) => match load_pr_file_diffs(&pr, |_| {}) {
-                Ok(file_diffs) => {
-                    let next_file = self.reload_eager(file_diffs, changed_files, active_file);
-                    self.refresh_branch(backend);
-                    self.sync_viewed_files_from_github();
-                    Ok(ReloadOutcome {
-                        active_file: next_file,
-                        warning: None,
-                        should_start_stats: false,
-                        files_reloaded: true,
-                    })
-                }
-                Err(error) => {
-                    self.needs_reload = false;
-                    Err(error)
-                }
-            },
-            ReviewSource::Vcs {
-                query,
-                stacked: Some(stacked),
-            } => {
-                if save_stacked_before {
-                    self.save_stacked_viewed_files();
-                }
-                let Some(entry) = stacked.current() else {
-                    self.needs_reload = false;
-                    return Ok(ReloadOutcome {
-                        active_file,
-                        warning: None,
-                        should_start_stats: false,
-                        files_reloaded: false,
-                    });
-                };
-                let (file_diffs, diff_source) =
-                    load_lazy_stacked_entry_diffs(entry, query.file_filter.as_deref(), backend);
-                let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
-                let next_file = self.reload_with_review_target(
-                    file_diffs,
-                    diff_source,
-                    watch_changes,
-                    backend,
+        let query = self.source.query.clone();
+        if let Some(stacked) = self.source.stacked.clone() {
+            if save_stacked_before {
+                self.save_stacked_viewed_files();
+            }
+            let Some(entry) = stacked.current() else {
+                self.needs_reload = false;
+                return ReloadOutcome {
                     active_file,
-                );
-                self.refresh_branch(backend);
-                self.load_stacked_viewed_files();
-                Ok(ReloadOutcome {
-                    active_file: next_file,
                     warning: None,
-                    should_start_stats: true,
-                    files_reloaded: true,
-                })
-            }
-            ReviewSource::Vcs {
-                query,
-                stacked: None,
-            } => {
-                let (file_diffs, diff_source, warning) =
-                    load_lazy_file_diffs_with_warning(&query, backend);
-                let next_file = self.reload_with_review_target(
-                    file_diffs,
-                    diff_source,
-                    changed_files,
-                    backend,
-                    active_file,
-                );
-                self.refresh_branch(backend);
-                Ok(ReloadOutcome {
-                    active_file: next_file,
-                    warning,
-                    should_start_stats: true,
-                    files_reloaded: true,
-                })
-            }
+                    should_start_stats: false,
+                    files_reloaded: false,
+                };
+            };
+            let (file_diffs, diff_source) =
+                load_lazy_stacked_entry_diffs(entry, query.file_filter.as_deref(), backend);
+            let watch_changes = entry.is_working_tree().then_some(changed_files).flatten();
+            let next_file = self.reload_with_review_target(
+                file_diffs,
+                diff_source,
+                watch_changes,
+                backend,
+                active_file,
+            );
+            self.refresh_branch(backend);
+            self.load_stacked_viewed_files();
+            return ReloadOutcome {
+                active_file: next_file,
+                warning: None,
+                should_start_stats: true,
+                files_reloaded: true,
+            };
+        }
+
+        let (file_diffs, diff_source, warning) = load_lazy_file_diffs_with_warning(&query, backend);
+        let next_file = self.reload_with_review_target(
+            file_diffs,
+            diff_source,
+            changed_files,
+            backend,
+            active_file,
+        );
+        self.refresh_branch(backend);
+        ReloadOutcome {
+            active_file: next_file,
+            warning,
+            should_start_stats: true,
+            files_reloaded: true,
         }
     }
 
@@ -617,7 +605,7 @@ impl RepoSession {
         backend: &dyn VcsBackend,
         active_file: usize,
     ) -> usize {
-        let next_target = resolve_review_target(self.vcs_query(), None, backend);
+        let next_target = resolve_review_target(Some(self.vcs_query()), self.pr_info(), backend);
         let target_changed = self
             .review_target()
             .is_some_and(|current| current != &next_target);

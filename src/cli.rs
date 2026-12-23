@@ -133,7 +133,7 @@ pub enum Commands {
         #[arg(long)]
         focus: Option<String>,
 
-        /// Origin repository in owner/repo format (default: origin git remote)
+        /// Origin repository in owner/repo format, or workspace repo name (default: origin git remote)
         #[arg(long)]
         origin: Option<String>,
 

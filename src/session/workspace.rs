@@ -148,7 +148,7 @@ impl<'a> WorkspaceSession<'a> {
         let (backend, mut next_session) = match self.parked_sessions[index].take() {
             Some(mut parked) => {
                 let backend = self.workspace.backend(index)?;
-                let next_target = resolve_review_target(parked.vcs_query(), None, backend);
+                let next_target = resolve_review_target(Some(parked.vcs_query()), None, backend);
                 let target_changed = parked
                     .review_target()
                     .is_some_and(|current| current != &next_target);
@@ -482,14 +482,11 @@ mod tests {
         session.set_compare_reference(api_ref.clone());
 
         ws.switch_to(1, &mut session).expect("switch to web");
-        assert_eq!(session.vcs_query().and_then(|q| q.reference.as_ref()), None);
+        assert_eq!(session.vcs_query().reference.as_ref(), None);
         assert_eq!(session.diff_reference(), None);
 
         ws.switch_to(0, &mut session).expect("switch back to api");
-        assert_eq!(
-            session.vcs_query().and_then(|q| q.reference.as_ref()),
-            api_ref.as_ref()
-        );
+        assert_eq!(session.vcs_query().reference.as_ref(), api_ref.as_ref());
         assert_eq!(session.diff_reference().as_deref(), Some("HEAD~1..-"));
     }
 }
