@@ -245,11 +245,12 @@ fn format_shown_thread(
         return serde_json::to_string_pretty(&thread_json(repository, target, thread))
             .map_err(|error| error.to_string());
     }
-    Ok(format!(
-        "{}\n\n{}",
-        repository_heading(repository),
-        thread.describe(thread.sent_comments())
-    ))
+    let mut text = repository_heading(repository);
+    if target != &repository.active_target {
+        let _ = write!(text, "\n\n[{}]", target.display_label());
+    }
+    let _ = write!(text, "\n\n{}", thread.describe(thread.sent_comments()));
+    Ok(text)
 }
 
 pub fn show(
@@ -886,13 +887,15 @@ mod tests {
         assert!(all_threads.contains("beta note"));
         assert!(all_threads.contains("alpha note"));
 
-        // `thread show` / `reply` still find `alpha_thread` by explicit ID.
-        assert!(show(&repos, &alpha_thread, false)
-            .unwrap()
-            .contains("alpha note"));
-        assert!(show(&repos, &beta_thread, false)
-            .unwrap()
-            .contains("beta note"));
+        // `thread show` / `reply` still find `alpha_thread` by explicit ID; plain-text
+        // `show` tags non-active targets and omits the tag for the active branch.
+        let alpha_shown = show(&repos, &alpha_thread, false).unwrap();
+        assert!(alpha_shown.contains("\n\n[branch:feat/alpha]\n\n## Thread "));
+        assert!(alpha_shown.contains("alpha note"));
+
+        let beta_shown = show(&repos, &beta_thread, false).unwrap();
+        assert!(!beta_shown.contains("[branch:feat/beta]"));
+        assert!(beta_shown.contains("beta note"));
 
         // `review list` reports both reviews with `(current)` on `feat/beta`.
         let reviews_text = list_reviews(&repos, false).unwrap();
