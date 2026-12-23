@@ -324,7 +324,7 @@ fn git_fetch_no_refs(git_dir: &Path, remote: &str, refspecs: &[&str]) -> Result<
     let output = Command::new("git")
         .arg("--git-dir")
         .arg(git_dir)
-        .args(["fetch", "--no-tags", "--quiet", remote])
+        .args(["fetch", "--no-tags", "--refmap=", "--quiet", remote])
         .args(refspecs)
         .output()
         .map_err(|e| format!("Failed to run git fetch: {e}"))?;
@@ -783,7 +783,10 @@ mod tests {
         git_cli(seed_dir.path(), &["push", "origin", "main"]);
 
         let backend = GitBackend::new(local_dir).unwrap();
-        let refs_before = git_cli(local_dir, &["for-each-ref", "--format=%(refname)"]);
+        let refs_before = git_cli(
+            local_dir,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
 
         let pr_info = PrInfo {
             number: 42,
@@ -802,8 +805,11 @@ mod tests {
         assert_eq!(backend.resolve_ref(&base_oid).unwrap(), base_oid);
         assert_eq!(backend.resolve_ref(&head_oid).unwrap(), head_oid);
 
-        // Zero persistent refs were created under refs/.
-        let refs_after = git_cli(local_dir, &["for-each-ref", "--format=%(refname)"]);
+        // Zero persistent refs were created or moved under refs/.
+        let refs_after = git_cli(
+            local_dir,
+            &["for-each-ref", "--format=%(objectname) %(refname)"],
+        );
         assert_eq!(refs_after, refs_before);
 
         // Merge-base diff includes only pr_only.rs, NOT main_only.rs!
@@ -822,26 +828,53 @@ mod tests {
         let backend_offline = GitBackend::new(local_dir).unwrap();
         ensure_pr_commits_local(&pr_info, &backend_offline).expect("local ODB fast path");
 
-        // Deleted base_ref on remote: fetching refs/pull/N/head alone still succeeds when
-        // base_oid is already an ancestor of PR head (without allowAnySHA1InWant).
-        let deleted_base_clone_parent = TempDir::new().unwrap();
-        let deleted_base_clone = deleted_base_clone_parent.path().join("clone");
+        assert_deleted_base_ref_fallback(remote_dir.path(), seed_dir.path(), pr_info);
+    }
+
+    fn assert_deleted_base_ref_fallback(remote_dir: &Path, seed_dir: &Path, pr_template: PrInfo) {
+        // Deleted base_ref on remote with BOTH base_oid and head_oid absent locally:
+        // combined fetch fails on missing base_ref and retries refs/pull/43/head alone
+        // (fetching both ancestor base_oid and head_oid without allowAnySHA1InWant).
+        let clone_parent = TempDir::new().unwrap();
+        let clone_dir = clone_parent.path().join("clone");
         git_cli(
-            deleted_base_clone_parent.path(),
+            clone_parent.path(),
             &[
                 "clone",
-                remote_dir.path().to_str().unwrap(),
-                deleted_base_clone.to_str().unwrap(),
+                remote_dir.to_str().unwrap(),
+                clone_dir.to_str().unwrap(),
             ],
         );
-        let initial_oid = git_cli(&deleted_base_clone, &["rev-parse", "HEAD~1"]);
+        git_cli(seed_dir, &["checkout", "-b", "deleted-stacked-base"]);
+        fs::write(seed_dir.join("stack_base.rs"), "base\n").unwrap();
+        git_cli(seed_dir, &["add", "."]);
+        git_cli(seed_dir, &["commit", "-m", "stacked base"]);
+        let stacked_base_oid = git_cli(seed_dir, &["rev-parse", "HEAD"]);
+        fs::write(seed_dir.join("stack_head.rs"), "head\n").unwrap();
+        git_cli(seed_dir, &["add", "."]);
+        git_cli(seed_dir, &["commit", "-m", "stacked head"]);
+        let stacked_head_oid = git_cli(seed_dir, &["rev-parse", "HEAD"]);
+        git_cli(seed_dir, &["push", "origin", "HEAD:refs/pull/43/head"]);
+
         let stacked_pr_info = PrInfo {
+            number: 43,
             base_ref: "deleted-stacked-base".into(),
-            base_oid: initial_oid,
-            ..pr_info
+            base_oid: stacked_base_oid.clone(),
+            head_oid: stacked_head_oid.clone(),
+            ..pr_template
         };
-        let deleted_base_backend = GitBackend::new(&deleted_base_clone).unwrap();
-        ensure_pr_commits_local(&stacked_pr_info, &deleted_base_backend)
-            .expect("succeeds via refs/pull/42/head alone when base_ref is deleted");
+        let backend = GitBackend::new(&clone_dir).unwrap();
+        assert!(backend.resolve_ref(&stacked_base_oid).is_err());
+        assert!(backend.resolve_ref(&stacked_head_oid).is_err());
+        ensure_pr_commits_local(&stacked_pr_info, &backend)
+            .expect("succeeds via refs/pull/43/head alone when base_ref is deleted");
+        assert_eq!(
+            backend.resolve_ref(&stacked_base_oid).unwrap(),
+            stacked_base_oid
+        );
+        assert_eq!(
+            backend.resolve_ref(&stacked_head_oid).unwrap(),
+            stacked_head_oid
+        );
     }
 }
