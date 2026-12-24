@@ -2,7 +2,8 @@
  * `/lumiere [args]` opens a Lumiere review.
  *
  * Inside a supported multiplexer or terminal (Rex, Herdr, Herdr Core + herdr-app, tmux,
- * Zellij, cmux, Kitty, iTerm2) the review opens in a split pane beside pi (zoomed where supported)
+ * Zellij, cmux, Kitty, iTerm2, Seance) the review opens in a split pane beside pi
+ * (zoomed where supported)
  * and is told which pane or terminal pi runs in.
  * Comments then reach the agent while the review stays open, and the agent answers in
  * the review with `lumiere_reply`.

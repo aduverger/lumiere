@@ -38,7 +38,7 @@ pi -e ./pi-extension/dist/index.js
 /lumiere display [natural|raw|off]  switch how Lumiere comments & replies appear in the transcript
 ```
 
-- **Inside a supported terminal or multiplexer** (Rex, Herdr, Herdr Core, tmux, Zellij, cmux, Kitty, iTerm2): opens Lumiere in a split pane beside Pi (zoomed where supported), pre-attached to that session while Pi keeps running.
+- **Inside a supported terminal or multiplexer** (Rex, Herdr, Herdr Core, tmux, Zellij, cmux, Kitty, iTerm2, Seance): opens Lumiere in a split pane beside Pi (zoomed where supported), pre-attached to that session while Pi keeps running.
 - **Elsewhere**: suspends Pi while Lumiere owns the terminal and attaches over headless Pi RPC for live two-way review threads. In `auto` mode, persisted sessions are reused directly and reloaded automatically on exit if modified (`pi:new` is used when not yet persisted, without switching sessions); in `read-only` mode, Lumiere always uses a separate fork so your interactive session stays untouched.
 - **Transcript display (`natural` by default)**: strips Lumiere CLI boilerplate from incoming review prompts and renders `lumiere_reply` tool calls as normal assistant Markdown. Switch anytime with `/lumiere display` (cycles `natural` -> `raw` -> `off`).
 

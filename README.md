@@ -49,7 +49,7 @@ Other install methods (Homebrew, Cargo, mise, Nix) are listed under [Install](#i
 - **Multi-repository workspaces:** Run `lumiere diff` in a parent folder containing multiple repositories (`api/`, `web/`, and so on), switch with `R`, and send queued feedback across every opened repository in one message.
 - **GitHub PRs and stacked commits:** Review PRs with `--pr` or `--detect-pr` with GitHub viewed-file sync, or step commit by commit through a range with `--stacked`.
 - **Git and Jujutsu native, built for speed:** Native Git and Jujutsu support with syntax highlighting, ~25 ms startup even on large repositories, and 0% idle watch CPU.
-- **Works with your terminal and coding agent:** Auto-detects Rex, Herdr, tmux, Zellij, cmux, Kitty, and iTerm2 (macOS), and includes a [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
+- **Works with your terminal and coding agent:** Auto-detects Rex, Herdr, tmux, Zellij, cmux, Kitty, iTerm2 (macOS), and Seance, and includes a [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
 
 ## Install
 
@@ -192,7 +192,7 @@ Select lines with `v` or the mouse, or focus a hunk with `[` / `]`. With neither
   </tr>
 </table>
 
-- **Agent discovery:** Lumiere detects your terminal or multiplexer ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), [Herdr TUI](https://herdr.dev/tui/), [tmux](https://github.com/tmux/tmux), [Zellij](https://zellij.dev), [cmux](https://github.com/manaflow-ai/cmux), [Kitty](https://sw.kovidgoyal.net/kitty/), or [iTerm2](https://iterm2.com) on macOS) and attaches to coding agents such as pi, Claude Code, Codex, and Antigravity working in the reviewed repository or workspace. Over SSH from iTerm2, run `tmux -CC` on the remote host to keep native iTerm2 tabs and splits alongside full agent support.
+- **Agent discovery:** Lumiere detects your terminal or multiplexer ([Rex](https://rex.dev), [Herdr Core (`hc`)](https://herdr.dev), [Herdr TUI](https://herdr.dev/tui/), [tmux](https://github.com/tmux/tmux), [Zellij](https://zellij.dev), [cmux](https://github.com/manaflow-ai/cmux), [Kitty](https://sw.kovidgoyal.net/kitty/), [iTerm2](https://iterm2.com) on macOS, or Seance) and attaches to coding agents such as pi, Claude Code, Codex, and Antigravity working in the reviewed repository or workspace. Over SSH from iTerm2, run `tmux -CC` on the remote host to keep native iTerm2 tabs and splits alongside full agent support.
 - **Safety checks:** Lumiere checks that the agent is still running before sending so it never pastes into a shell prompt. On hosts that report waiting-for-input state, it holds comments in the queue instead of submitting into a confirmation prompt.
 - **Without an agent:** `Enter` queues comments, and `s` exits and prints the queued review to stdout.
 - **Saved per branch or PR:** Threads and viewed marks persist automatically outside your repository and stay separated per branch, PR, or commit. As code changes, threads follow moved lines or become `outdated`.

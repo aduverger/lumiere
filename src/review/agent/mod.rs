@@ -17,6 +17,7 @@ mod kitty;
 mod pi_rpc;
 mod process;
 mod rex;
+mod seance;
 mod tmux;
 mod zellij;
 
@@ -507,6 +508,8 @@ pub enum AgentHostKind {
     Kitty,
     /// iTerm2 terminal emulator (macOS)
     Iterm2,
+    /// Seance terminal multiplexer
+    Seance,
     /// Headless forked sessions only (skip multiplexer probing)
     Headless,
     /// Disable live and headless agent integration
@@ -590,6 +593,9 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     if is_set("ITERM_SESSION_ID") || term_program.as_deref() == Some("iTerm.app") {
         return Some(AgentHostKind::Iterm2);
     }
+    if is_set("SEANCE_SOCKET_PATH") || is_set("SEANCE_SURFACE_ID") {
+        return Some(AgentHostKind::Seance);
+    }
 
     None
 }
@@ -642,6 +648,7 @@ pub fn resolve_host(
         AgentHostKind::Cmux => Box::new(cmux::CmuxHost::new()),
         AgentHostKind::Kitty => Box::new(kitty::KittyHost::new()),
         AgentHostKind::Iterm2 => Box::new(iterm2::Iterm2Host::new()),
+        AgentHostKind::Seance => Box::new(seance::SeanceHost::new()),
         AgentHostKind::Headless => {
             return Arc::new(composite::CompositeHost::headless_only(
                 build_headless_harnesses(permissions, headless_agy),

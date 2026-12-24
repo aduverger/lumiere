@@ -22,6 +22,9 @@ const MUX_ENV_KEYS = [
 	"KITTY_LISTEN_ON",
 	"KITTY_WINDOW_ID",
 	"ITERM_SESSION_ID",
+	"SEANCE_SOCKET_PATH",
+	"SEANCE_SURFACE_ID",
+	"SEANCE_PANEL_ID",
 	"TERM_PROGRAM",
 	"EDITOR",
 ] as const;
@@ -126,6 +129,19 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		const { pi } = makeFakePi();
 		assert.equal(await detectMux(pi), undefined);
 	});
+});
+
+test("detectMux detects Seance from its socket and surface environment", async () => {
+	await withEnv(
+		{ SEANCE_SOCKET_PATH: "/tmp/seance-test.sock", SEANCE_SURFACE_ID: "7" },
+		async () => {
+			const { pi } = makeFakePi();
+			const mux = await detectMux(pi);
+			assert.ok(mux);
+			assert.equal(mux.name, "seance");
+			assert.equal(mux.target, "7");
+		},
+	);
 });
 
 test("script-based splits redirect only stderr and keep stdout attached to the TTY", async () => {
