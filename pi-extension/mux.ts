@@ -97,83 +97,6 @@ function sleep(ms: number): Promise<void> {
 	return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-type SeanceRpcResponse = {
-	ok?: boolean;
-	result?: unknown;
-	error?: { message?: string };
-};
-
-function seanceRequest(method: string, params?: Record<string, unknown>): Promise<unknown> {
-	const socketPath = process.env.SEANCE_SOCKET_PATH;
-	if (!socketPath) {
-		return Promise.reject(new Error("SEANCE_SOCKET_PATH is not set"));
-	}
-	return new Promise((resolve, reject) => {
-		const socket = createConnection(socketPath);
-		let data = "";
-		let settled = false;
-		const finish = (error?: Error, value?: unknown) => {
-			if (settled) return;
-			settled = true;
-			socket.destroy();
-			if (error) {
-				reject(error);
-			} else {
-				resolve(value);
-			}
-		};
-
-		socket.setTimeout(2000, () => finish(new Error("seance socket timed out")));
-		socket.on("connect", () => {
-			const request = params ? { id: "1", method, params } : { id: "1", method };
-			socket.write(`${JSON.stringify(request)}\n`);
-		});
-		socket.on("data", (chunk: Buffer) => {
-			data += chunk.toString("utf8");
-			const newline = data.indexOf("\n");
-			if (newline < 0) return;
-			try {
-				const response = JSON.parse(data.slice(0, newline)) as SeanceRpcResponse;
-				if (response.ok) {
-					finish(undefined, response.result);
-				} else {
-					finish(new Error(response.error?.message ?? "seance request failed"));
-				}
-			} catch (error) {
-				finish(error instanceof Error ? error : new Error(String(error)));
-			}
-		});
-		socket.on("error", (error) => finish(error));
-	});
-}
-
-async function focusSeanceSurface(surfaceId: string): Promise<boolean> {
-	try {
-		await seanceRequest("surface.focus", { surface_id: Number(surfaceId) });
-		return true;
-	} catch {
-		return false;
-	}
-}
-
-async function waitForSeanceSurface(pi: ExtensionAPI, surfaceId: string): Promise<boolean> {
-	const deadline = Date.now() + 10_000;
-	while (Date.now() < deadline) {
-		const check = await pi.exec("seance", [
-			"ctl",
-			"--json",
-			"read-screen",
-			"--surface",
-			surfaceId,
-			"--lines",
-			"1",
-		]);
-		if (check.code === 0) return true;
-		await sleep(100);
-	}
-	return false;
-}
-
 function readExitStatus(statusPath: string): ReviewRun | undefined {
 	if (!existsSync(statusPath)) return undefined;
 	const parsed = Number.parseInt(readFileSync(statusPath, "utf8").trim(), 10);
@@ -724,67 +647,168 @@ async function iterm2SessionExists(pi: ExtensionAPI, sessionId: string): Promise
 	return check.code === 0 && check.stdout.trim() === "true";
 }
 
+type SeanceRpcResponse = {
+	ok?: boolean;
+	result?: unknown;
+	error?: { message?: string };
+};
+
+function parsePositiveIntId(raw: string | undefined): { id: string; num: number } | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed || !/^[1-9]\d*$/.test(trimmed)) return undefined;
+	const num = Number.parseInt(trimmed, 10);
+	if (!Number.isSafeInteger(num)) return undefined;
+	return { id: trimmed, num };
+}
+
+function seanceRequest(
+	socketPath: string,
+	method: string,
+	params?: Record<string, unknown>,
+): Promise<unknown> {
+	return new Promise((resolve, reject) => {
+		const socket = createConnection(socketPath);
+		let data = "";
+		let settled = false;
+		const finish = (error?: Error, value?: unknown) => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			if (error) {
+				reject(error);
+			} else {
+				resolve(value);
+			}
+		};
+
+		socket.setTimeout(2000, () => finish(new Error("seance socket timed out")));
+		socket.on("connect", () => {
+			const request = params ? { id: "1", method, params } : { id: "1", method };
+			socket.write(`${JSON.stringify(request)}\n`);
+		});
+		socket.on("data", (chunk: Buffer) => {
+			data += chunk.toString("utf8");
+			const newline = data.indexOf("\n");
+			if (newline < 0) return;
+			try {
+				const response = JSON.parse(data.slice(0, newline)) as SeanceRpcResponse;
+				if (response.ok) {
+					finish(undefined, response.result);
+				} else {
+					finish(new Error(response.error?.message ?? "seance request failed"));
+				}
+			} catch (error) {
+				finish(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+		socket.on("close", () => finish(new Error("seance socket closed before responding")));
+		socket.on("error", (error) => finish(error));
+	});
+}
+
+async function seanceSurfaceAlive(socketPath: string, surfaceNum: number): Promise<boolean> {
+	try {
+		const result = (await seanceRequest(socketPath, "surface.health", {
+			surface_id: surfaceNum,
+		})) as { alive?: boolean } | undefined;
+		return result?.alive === true;
+	} catch {
+		return false;
+	}
+}
+
+async function focusSeanceSurface(socketPath: string, surfaceNum: number): Promise<boolean> {
+	try {
+		await seanceRequest(socketPath, "surface.focus", { surface_id: surfaceNum });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForSeanceSurface(socketPath: string, surfaceNum: number): Promise<boolean> {
+	// GTK4 realizes the new Ghostty GLArea asynchronously after `surface.split`;
+	// `surface.health` flips to `alive: true` once `pane.surface` is ready for input.
+	const deadline = Date.now() + 10_000;
+	while (Date.now() < deadline) {
+		if (await seanceSurfaceAlive(socketPath, surfaceNum)) return true;
+		await sleep(100);
+	}
+	return false;
+}
+
 async function detectSeance(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
-	const surfaceId = process.env.SEANCE_SURFACE_ID ?? process.env.SEANCE_PANEL_ID;
-	if (!process.env.SEANCE_SOCKET_PATH || !surfaceId || !(await isOnPath(pi, "seance"))) {
+	const socketPath = process.env.SEANCE_SOCKET_PATH?.trim();
+	const surface = parsePositiveIntId(process.env.SEANCE_SURFACE_ID || process.env.SEANCE_PANEL_ID);
+	if (!socketPath || !surface || !(await isOnPath(pi, "seance"))) {
+		return undefined;
+	}
+	if (!(await seanceSurfaceAlive(socketPath, surface.num))) {
 		return undefined;
 	}
 	return {
 		name: "seance",
-		target: surfaceId,
+		target: surface.id,
 		runSplit: (ctx) =>
 			runScriptSplit(ctx, {
 				scriptOptions: process.env.PATH ? { cwd: ctx.cwd, path: process.env.PATH } : { cwd: ctx.cwd },
 				open: async (scriptPath) => {
-					await focusSeanceSurface(surfaceId);
-					const split = await ctx.pi.exec("seance", ["ctl", "--json", "split"]);
+					await focusSeanceSurface(socketPath, surface.num);
+					const split = await ctx.pi.exec("seance", [
+						"ctl",
+						"--socket",
+						socketPath,
+						"--json",
+						"split",
+					]);
 					if (split.code !== 0) {
 						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
 					}
 
-					let newSurfaceId: string | undefined;
+					let created: { id: string; num: number } | undefined;
 					try {
 						const parsed = JSON.parse(split.stdout) as { surface_id?: number | string };
 						if (parsed.surface_id !== undefined) {
-							newSurfaceId = String(parsed.surface_id);
+							created = parsePositiveIntId(String(parsed.surface_id));
 						}
 					} catch {
 						// Handled below.
 					}
-					if (!newSurfaceId) {
+					if (!created) {
 						return { status: null, error: "seance split did not return a surface ID" };
 					}
-					if (!(await focusSeanceSurface(newSurfaceId))) {
+
+					const closeCreated = () =>
+						ctx.pi.exec("seance", ["ctl", "--socket", socketPath, "close-surface", created.id]);
+
+					if (!(await focusSeanceSurface(socketPath, created.num))) {
+						await closeCreated();
 						return { status: null, error: "seance could not focus the new pane" };
 					}
-					if (!(await waitForSeanceSurface(ctx.pi, newSurfaceId))) {
+					if (!(await waitForSeanceSurface(socketPath, created.num))) {
+						await closeCreated();
 						return { status: null, error: "seance pane did not start a shell" };
 					}
 
 					const command = `exec /bin/sh ${shQuote(scriptPath)}\n`;
 					const sent = await ctx.pi.exec("seance", [
 						"ctl",
+						"--socket",
+						socketPath,
+						"--surface",
+						created.id,
 						"send",
 						command,
-						"--surface",
-						newSurfaceId,
 					]);
 					if (sent.code !== 0) {
+						await closeCreated();
 						return { status: sent.code, error: parseJsonError(sent.stdout, sent.stderr) };
 					}
-					return { id: newSurfaceId };
+					return { id: created.id };
 				},
-				isAlive: async (surfaceId) => {
-					const check = await ctx.pi.exec("seance", [
-						"ctl",
-						"--json",
-						"read-screen",
-						"--surface",
-						surfaceId,
-						"--lines",
-						"1",
-					]);
-					return check.code === 0;
+				isAlive: async (createdId) => {
+					const parsed = parsePositiveIntId(createdId);
+					return parsed ? seanceSurfaceAlive(socketPath, parsed.num) : false;
 				},
 			}),
 	};

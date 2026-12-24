@@ -508,7 +508,7 @@ pub enum AgentHostKind {
     Kitty,
     /// iTerm2 terminal emulator (macOS)
     Iterm2,
-    /// Seance terminal multiplexer
+    /// Seance terminal multiplexer (Linux)
     Seance,
     /// Headless forked sessions only (skip multiplexer probing)
     Headless,
@@ -593,7 +593,7 @@ fn detect_host_kind_with(mut get_env: impl FnMut(&str) -> Option<String>) -> Opt
     if is_set("ITERM_SESSION_ID") || term_program.as_deref() == Some("iTerm.app") {
         return Some(AgentHostKind::Iterm2);
     }
-    if is_set("SEANCE_SOCKET_PATH") || is_set("SEANCE_SURFACE_ID") {
+    if is_set("SEANCE_SOCKET_PATH") || is_set("SEANCE_SURFACE_ID") || is_set("SEANCE_PANEL_ID") {
         return Some(AgentHostKind::Seance);
     }
 
