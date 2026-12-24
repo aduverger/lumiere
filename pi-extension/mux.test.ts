@@ -135,80 +135,56 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 test("detectMux handles Seance socket liveness, split launch, and orphan cleanup on error", async () => {
 	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-seance-test-"));
 	const socketPath = join(tempDir, "seance.sock");
-	const rpcCalls: Array<{ method: string; params: Record<string, unknown> | undefined }> = [];
-	let newPaneHealthPolls = 0;
+	const focused: number[] = [];
+	let newPanePolls = 0;
 
 	const server = createServer((conn) => {
-		let buffer = "";
+		let buf = "";
 		conn.on("data", (chunk) => {
-			buffer += chunk.toString("utf8");
-			const newline = buffer.indexOf("\n");
-			if (newline < 0) return;
-			const req = JSON.parse(buffer.slice(0, newline)) as {
-				id: string;
-				method: string;
-				params?: Record<string, unknown>;
-			};
-			rpcCalls.push({ method: req.method, params: req.params });
-			if (req.method === "surface.health") {
-				const sid = req.params?.surface_id;
-				if (sid === 7) {
-					conn.end(`${JSON.stringify({ id: req.id, ok: true, result: { alive: true } })}\n`);
-				} else if (sid === 9) {
-					newPaneHealthPolls += 1;
-					const alive = newPaneHealthPolls >= 2;
-					conn.end(`${JSON.stringify({ id: req.id, ok: true, result: { alive } })}\n`);
-				} else {
-					conn.end(`${JSON.stringify({ id: req.id, ok: false, error: { message: "Surface not found" } })}\n`);
-				}
-				return;
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: { surface_id?: number } };
+			const sid = req.params?.surface_id;
+			const reply = (payload: Record<string, unknown>) => conn.end(`${JSON.stringify({ id: req.id, ...payload })}\n`);
+			if (req.method === "surface.health" && (sid === 7 || sid === 9)) {
+				const alive = sid === 7 || ++newPanePolls >= 2;
+				reply({ ok: true, result: { alive } });
+			} else if (req.method === "surface.focus" && sid !== undefined) {
+				focused.push(sid);
+				reply({ ok: true, result: {} });
+			} else {
+				reply({ ok: false, error: { message: "not found" } });
 			}
-			if (req.method === "surface.focus") {
-				conn.end(`${JSON.stringify({ id: req.id, ok: true, result: {} })}\n`);
-				return;
-			}
-			conn.end(`${JSON.stringify({ id: req.id, ok: false, error: { message: "unknown" } })}\n`);
 		});
 	});
 
 	await new Promise<void>((resolve) => server.listen(socketPath, resolve));
 	try {
-		// Stale socket path or invalid surface ID falls back cleanly (returns undefined).
-		await withEnv(
+		for (const env of [
 			{ SEANCE_SOCKET_PATH: join(tempDir, "missing.sock"), SEANCE_SURFACE_ID: "7" },
-			async () => {
-				const { pi } = makeFakePi();
-				assert.equal(await detectMux(pi), undefined);
-			},
-		);
-		await withEnv(
 			{ SEANCE_SOCKET_PATH: socketPath, SEANCE_SURFACE_ID: "0" },
-			async () => {
-				const { pi } = makeFakePi();
-				assert.equal(await detectMux(pi), undefined);
-			},
-		);
+		]) {
+			await withEnv(env, async () => {
+				assert.equal(await detectMux(makeFakePi().pi), undefined);
+			});
+		}
 
-		// Empty SEANCE_SURFACE_ID falls back to SEANCE_PANEL_ID; split focuses, waits for health, and launches script.
 		await withEnv(
 			{ SEANCE_SOCKET_PATH: socketPath, SEANCE_SURFACE_ID: "", SEANCE_PANEL_ID: "7" },
 			async () => {
-				const errorsPath = join(tempDir, "errors.txt");
 				const statusPath = join(tempDir, "status");
-				const calls: Array<{ command: string; args: string[] }> = [];
+				const calls: string[][] = [];
 				let failSend = false;
 				const pi = {
 					async exec(command: string, args: string[]) {
-						calls.push({ command, args });
+						calls.push([command, ...args]);
 						if (command === "seance" && args.includes("split")) {
-							return { code: 0, stdout: JSON.stringify({ surface_id: 9 }), stderr: "", killed: false };
+							return { code: 0, stdout: '{"surface_id":9}', stderr: "", killed: false };
 						}
 						if (command === "seance" && args.includes("send")) {
-							if (failSend) {
-								return { code: 1, stdout: "", stderr: "send failed", killed: false };
-							}
+							if (failSend) return { code: 1, stdout: "", stderr: "send failed", killed: false };
 							writeFileSync(statusPath, "0");
-							return { code: 0, stdout: "", stderr: "", killed: false };
 						}
 						return { code: 0, stdout: "", stderr: "", killed: false };
 					},
@@ -216,50 +192,27 @@ test("detectMux handles Seance socket liveness, split launch, and orphan cleanup
 
 				const mux = await detectMux(pi);
 				assert.ok(mux);
-				assert.equal(mux.name, "seance");
-				assert.equal(mux.target, "7");
+				assert.deepEqual([mux.name, mux.target], ["seance", "7"]);
 
-				const run = await mux.runSplit({
+				const ctx = {
 					pi,
 					lumiereBin: "lumiere",
 					cwd: "/work/repo",
 					reviewArgs: ["diff", "--watch", "--agent-host", "seance", "--agent-target", "7"],
 					tempDir,
-					errorsPath,
-				});
-				assert.deepEqual(run, { status: 0 });
-				assert.ok(newPaneHealthPolls >= 2);
-				assert.ok(
-					rpcCalls.some((c) => c.method === "surface.focus" && c.params?.surface_id === 7),
-				);
-				assert.ok(
-					rpcCalls.some((c) => c.method === "surface.focus" && c.params?.surface_id === 9),
-				);
-				const sendCall = calls.find((c) => c.command === "seance" && c.args.includes("send"));
-				assert.ok(sendCall);
-				assert.equal(flagValue(sendCall.args, "--socket"), socketPath);
-				assert.equal(flagValue(sendCall.args, "--surface"), "9");
+					errorsPath: join(tempDir, "errors.txt"),
+				};
+				assert.deepEqual(await mux.runSplit(ctx), { status: 0 });
+				assert.ok(newPanePolls >= 2);
+				assert.deepEqual(focused, [7, 9]);
+				const sendArgs = calls.find((c) => c[0] === "seance" && c.includes("send"));
+				assert.equal(flagValue(sendArgs ?? [], "--socket"), socketPath);
+				assert.equal(flagValue(sendArgs ?? [], "--surface"), "9");
 
-				// Failed send closes the newly created surface instead of leaking an orphan pane.
 				rmSync(statusPath, { force: true });
 				failSend = true;
-				const failed = await mux.runSplit({
-					pi,
-					lumiereBin: "lumiere",
-					cwd: "/work/repo",
-					reviewArgs: ["diff", "--watch"],
-					tempDir,
-					errorsPath,
-				});
-				assert.deepEqual(failed, { status: 1, error: "send failed" });
-				assert.ok(
-					calls.some(
-						(c) =>
-							c.command === "seance" &&
-							c.args.includes("close-surface") &&
-							c.args.includes("9"),
-					),
-				);
+				assert.deepEqual(await mux.runSplit(ctx), { status: 1, error: "send failed" });
+				assert.ok(calls.some((c) => c[0] === "seance" && c.includes("close-surface") && c.includes("9")));
 			},
 		);
 	} finally {
