@@ -589,6 +589,36 @@ fn test_host_detection_precedence_and_noop_host() {
     );
 
     assert_eq!(
+        detect(&[("SEANCE_SOCKET_PATH", "/run/user/1000/seance/seance.sock")]),
+        Some(AgentHostKind::Seance)
+    );
+    assert_eq!(
+        detect(&[("SEANCE_SURFACE_ID", "7")]),
+        Some(AgentHostKind::Seance)
+    );
+    assert_eq!(
+        detect(&[("SEANCE_PANEL_ID", "7")]),
+        Some(AgentHostKind::Seance)
+    );
+    // Inner muxes nested inside Seance win over inherited SEANCE_* variables.
+    assert_eq!(
+        detect(&[
+            ("SEANCE_SOCKET_PATH", "/run/user/1000/seance/seance.sock"),
+            ("SEANCE_SURFACE_ID", "7"),
+            ("TMUX", "/tmp/tmux-1000/default,12,0"),
+            ("TERM_PROGRAM", "tmux")
+        ]),
+        Some(AgentHostKind::Tmux)
+    );
+    assert_eq!(
+        detect(&[
+            ("SEANCE_SOCKET_PATH", "/run/user/1000/seance/seance.sock"),
+            ("ZELLIJ", "0")
+        ]),
+        Some(AgentHostKind::Zellij)
+    );
+
+    assert_eq!(
         resolve_host(Some(AgentHostKind::Rex), HeadlessPermissions::Auto, false).name(),
         "rex"
     );
@@ -634,6 +664,15 @@ fn test_host_detection_precedence_and_noop_host() {
         )
         .name(),
         "iterm2"
+    );
+    assert_eq!(
+        resolve_host(
+            Some(AgentHostKind::Seance),
+            HeadlessPermissions::Auto,
+            false
+        )
+        .name(),
+        "seance"
     );
     let headless_no_agy = resolve_host(
         Some(AgentHostKind::Headless),

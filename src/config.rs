@@ -308,6 +308,7 @@ next_file = ["}", "alt+down"]
             ("cmux", AgentHostKind::Cmux),
             ("kitty", AgentHostKind::Kitty),
             ("iterm2", AgentHostKind::Iterm2),
+            ("seance", AgentHostKind::Seance),
             ("rex", AgentHostKind::Rex),
             ("headless", AgentHostKind::Headless),
             ("none", AgentHostKind::None),

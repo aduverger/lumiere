@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -22,6 +23,9 @@ const MUX_ENV_KEYS = [
 	"KITTY_LISTEN_ON",
 	"KITTY_WINDOW_ID",
 	"ITERM_SESSION_ID",
+	"SEANCE_SOCKET_PATH",
+	"SEANCE_SURFACE_ID",
+	"SEANCE_PANEL_ID",
 	"TERM_PROGRAM",
 	"EDITOR",
 ] as const;
@@ -126,6 +130,95 @@ test("detectMux handles Rex 1.0+ without REX_SESSION, legacy REX_SESSION, and mi
 		const { pi } = makeFakePi();
 		assert.equal(await detectMux(pi), undefined);
 	});
+});
+
+test("detectMux handles Seance socket liveness, split launch, and orphan cleanup on error", async () => {
+	const tempDir = mkdtempSync(join(tmpdir(), "lumiere-seance-test-"));
+	const socketPath = join(tempDir, "seance.sock");
+	const focused: number[] = [];
+	let newPanePolls = 0;
+
+	const server = createServer((conn) => {
+		let buf = "";
+		conn.on("data", (chunk) => {
+			buf += chunk.toString("utf8");
+			const nl = buf.indexOf("\n");
+			if (nl < 0) return;
+			const req = JSON.parse(buf.slice(0, nl)) as { id: string; method: string; params?: { surface_id?: number } };
+			const sid = req.params?.surface_id;
+			const reply = (payload: Record<string, unknown>) => conn.end(`${JSON.stringify({ id: req.id, ...payload })}\n`);
+			if (req.method === "surface.health" && (sid === 7 || sid === 9)) {
+				const alive = sid === 7 || ++newPanePolls >= 2;
+				reply({ ok: true, result: { alive } });
+			} else if (req.method === "surface.focus" && sid !== undefined) {
+				focused.push(sid);
+				reply({ ok: true, result: {} });
+			} else {
+				reply({ ok: false, error: { message: "not found" } });
+			}
+		});
+	});
+
+	await new Promise<void>((resolve) => server.listen(socketPath, resolve));
+	try {
+		for (const env of [
+			{ SEANCE_SOCKET_PATH: join(tempDir, "missing.sock"), SEANCE_SURFACE_ID: "7" },
+			{ SEANCE_SOCKET_PATH: socketPath, SEANCE_SURFACE_ID: "0" },
+		]) {
+			await withEnv(env, async () => {
+				assert.equal(await detectMux(makeFakePi().pi), undefined);
+			});
+		}
+
+		await withEnv(
+			{ SEANCE_SOCKET_PATH: socketPath, SEANCE_SURFACE_ID: "", SEANCE_PANEL_ID: "7" },
+			async () => {
+				const statusPath = join(tempDir, "status");
+				const calls: string[][] = [];
+				let failSend = false;
+				const pi = {
+					async exec(command: string, args: string[]) {
+						calls.push([command, ...args]);
+						if (command === "seance" && args.includes("split")) {
+							return { code: 0, stdout: '{"surface_id":9}', stderr: "", killed: false };
+						}
+						if (command === "seance" && args.includes("send")) {
+							if (failSend) return { code: 1, stdout: "", stderr: "send failed", killed: false };
+							writeFileSync(statusPath, "0");
+						}
+						return { code: 0, stdout: "", stderr: "", killed: false };
+					},
+				} as unknown as ExtensionAPI;
+
+				const mux = await detectMux(pi);
+				assert.ok(mux);
+				assert.deepEqual([mux.name, mux.target], ["seance", "7"]);
+
+				const ctx = {
+					pi,
+					lumiereBin: "lumiere",
+					cwd: "/work/repo",
+					reviewArgs: ["diff", "--watch", "--agent-host", "seance", "--agent-target", "7"],
+					tempDir,
+					errorsPath: join(tempDir, "errors.txt"),
+				};
+				assert.deepEqual(await mux.runSplit(ctx), { status: 0 });
+				assert.ok(newPanePolls >= 2);
+				assert.deepEqual(focused, [7, 9]);
+				const sendArgs = calls.find((c) => c[0] === "seance" && c.includes("send"));
+				assert.equal(flagValue(sendArgs ?? [], "--socket"), socketPath);
+				assert.equal(flagValue(sendArgs ?? [], "--surface"), "9");
+
+				rmSync(statusPath, { force: true });
+				failSend = true;
+				assert.deepEqual(await mux.runSplit(ctx), { status: 1, error: "send failed" });
+				assert.ok(calls.some((c) => c[0] === "seance" && c.includes("close-surface") && c.includes("9")));
+			},
+		);
+	} finally {
+		await new Promise<void>((resolve) => server.close(() => resolve()));
+		rmSync(tempDir, { recursive: true, force: true });
+	}
 });
 
 test("script-based splits redirect only stderr and keep stdout attached to the TTY", async () => {

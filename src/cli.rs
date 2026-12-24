@@ -534,6 +534,10 @@ mod tests {
             Some(AgentHostKind::Iterm2)
         );
         assert_eq!(
+            host_of(&["lumiere", "diff", "--agent-host", "seance"]),
+            Some(AgentHostKind::Seance)
+        );
+        assert_eq!(
             host_of(&["lumiere", "diff", "--agent-host", "headless"]),
             Some(AgentHostKind::Headless)
         );

@@ -1,10 +1,12 @@
 /**
  * Multiplexer and terminal detection plus split-pane launching for `/lumiere`.
  *
- * Supports Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij, cmux, Kitty, and iTerm2.
+ * Supports Rex, Herdr, Herdr Core + herdr-app, tmux, Zellij, cmux, Kitty, iTerm2,
+ * and Seance.
  */
 
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { createConnection } from "node:net";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
@@ -645,6 +647,173 @@ async function iterm2SessionExists(pi: ExtensionAPI, sessionId: string): Promise
 	return check.code === 0 && check.stdout.trim() === "true";
 }
 
+type SeanceRpcResponse = {
+	ok?: boolean;
+	result?: unknown;
+	error?: { message?: string };
+};
+
+function parsePositiveIntId(raw: string | undefined): { id: string; num: number } | undefined {
+	const trimmed = raw?.trim();
+	if (!trimmed || !/^[1-9]\d*$/.test(trimmed)) return undefined;
+	const num = Number.parseInt(trimmed, 10);
+	if (!Number.isSafeInteger(num)) return undefined;
+	return { id: trimmed, num };
+}
+
+function seanceRequest(
+	socketPath: string,
+	method: string,
+	params?: Record<string, unknown>,
+): Promise<unknown> {
+	return new Promise((resolve, reject) => {
+		const socket = createConnection(socketPath);
+		let data = "";
+		let settled = false;
+		const finish = (error?: Error, value?: unknown) => {
+			if (settled) return;
+			settled = true;
+			socket.destroy();
+			if (error) {
+				reject(error);
+			} else {
+				resolve(value);
+			}
+		};
+
+		socket.setTimeout(2000, () => finish(new Error("seance socket timed out")));
+		socket.on("connect", () => {
+			const request = params ? { id: "1", method, params } : { id: "1", method };
+			socket.write(`${JSON.stringify(request)}\n`);
+		});
+		socket.on("data", (chunk: Buffer) => {
+			data += chunk.toString("utf8");
+			const newline = data.indexOf("\n");
+			if (newline < 0) return;
+			try {
+				const response = JSON.parse(data.slice(0, newline)) as SeanceRpcResponse;
+				if (response.ok) {
+					finish(undefined, response.result);
+				} else {
+					finish(new Error(response.error?.message ?? "seance request failed"));
+				}
+			} catch (error) {
+				finish(error instanceof Error ? error : new Error(String(error)));
+			}
+		});
+		socket.on("close", () => finish(new Error("seance socket closed before responding")));
+		socket.on("error", (error) => finish(error));
+	});
+}
+
+async function seanceSurfaceAlive(socketPath: string, surfaceNum: number): Promise<boolean> {
+	try {
+		const result = (await seanceRequest(socketPath, "surface.health", {
+			surface_id: surfaceNum,
+		})) as { alive?: boolean } | undefined;
+		return result?.alive === true;
+	} catch {
+		return false;
+	}
+}
+
+async function focusSeanceSurface(socketPath: string, surfaceNum: number): Promise<boolean> {
+	try {
+		await seanceRequest(socketPath, "surface.focus", { surface_id: surfaceNum });
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+async function waitForSeanceSurface(socketPath: string, surfaceNum: number): Promise<boolean> {
+	// GTK4 realizes the new Ghostty GLArea asynchronously after `surface.split`;
+	// `surface.health` flips to `alive: true` once `pane.surface` is ready for input.
+	const deadline = Date.now() + 10_000;
+	while (Date.now() < deadline) {
+		if (await seanceSurfaceAlive(socketPath, surfaceNum)) return true;
+		await sleep(100);
+	}
+	return false;
+}
+
+async function detectSeance(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
+	const socketPath = process.env.SEANCE_SOCKET_PATH?.trim();
+	const surface = parsePositiveIntId(process.env.SEANCE_SURFACE_ID || process.env.SEANCE_PANEL_ID);
+	if (!socketPath || !surface || !(await isOnPath(pi, "seance"))) {
+		return undefined;
+	}
+	if (!(await seanceSurfaceAlive(socketPath, surface.num))) {
+		return undefined;
+	}
+	return {
+		name: "seance",
+		target: surface.id,
+		runSplit: (ctx) =>
+			runScriptSplit(ctx, {
+				scriptOptions: process.env.PATH ? { cwd: ctx.cwd, path: process.env.PATH } : { cwd: ctx.cwd },
+				open: async (scriptPath) => {
+					await focusSeanceSurface(socketPath, surface.num);
+					const split = await ctx.pi.exec("seance", [
+						"ctl",
+						"--socket",
+						socketPath,
+						"--json",
+						"split",
+					]);
+					if (split.code !== 0) {
+						return { status: split.code, error: parseJsonError(split.stdout, split.stderr) };
+					}
+
+					let created: { id: string; num: number } | undefined;
+					try {
+						const parsed = JSON.parse(split.stdout) as { surface_id?: number | string };
+						if (parsed.surface_id !== undefined) {
+							created = parsePositiveIntId(String(parsed.surface_id));
+						}
+					} catch {
+						// Handled below.
+					}
+					if (!created) {
+						return { status: null, error: "seance split did not return a surface ID" };
+					}
+
+					const closeCreated = () =>
+						ctx.pi.exec("seance", ["ctl", "--socket", socketPath, "close-surface", created.id]);
+
+					if (!(await focusSeanceSurface(socketPath, created.num))) {
+						await closeCreated();
+						return { status: null, error: "seance could not focus the new pane" };
+					}
+					if (!(await waitForSeanceSurface(socketPath, created.num))) {
+						await closeCreated();
+						return { status: null, error: "seance pane did not start a shell" };
+					}
+
+					const command = `exec /bin/sh ${shQuote(scriptPath)}\n`;
+					const sent = await ctx.pi.exec("seance", [
+						"ctl",
+						"--socket",
+						socketPath,
+						"--surface",
+						created.id,
+						"send",
+						command,
+					]);
+					if (sent.code !== 0) {
+						await closeCreated();
+						return { status: sent.code, error: parseJsonError(sent.stdout, sent.stderr) };
+					}
+					return { id: created.id };
+				},
+				isAlive: async (createdId) => {
+					const parsed = parsePositiveIntId(createdId);
+					return parsed ? seanceSurfaceAlive(socketPath, parsed.num) : false;
+				},
+			}),
+	};
+}
+
 async function detectIterm2(pi: ExtensionAPI): Promise<DetectedMux | undefined> {
 	const sessionId = normalizeIterm2SessionId(process.env.ITERM_SESSION_ID);
 	if (!sessionId || !(await isOnPath(pi, "osascript"))) return undefined;
@@ -690,6 +859,7 @@ const BASE_MUX_DETECTORS: MuxDetector[] = [
 	detectRex,
 	detectKitty,
 	detectIterm2,
+	detectSeance,
 ];
 
 function muxDetectors(termProgram: string | undefined): MuxDetector[] {
