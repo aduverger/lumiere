@@ -45,11 +45,11 @@ append_parsed_args() {
   if command -v python3 >/dev/null 2>&1; then
     local tmp err_msg
     tmp="$(mktemp)"
-    if ! err_msg="$(python3 -c '
+    if ! err_msg="$({ python3 -c '
 import shlex, sys
 for tok in shlex.split(sys.argv[1]):
     sys.stdout.write(tok + "\0")
-' "$raw" 2>&1 > "$tmp")"; then
+' "$raw" > "$tmp"; } 2>&1)"; then
       rm -f "$tmp"
       printf 'lumiere-herdr: invalid LUMIERE_ARGS (%s): %s\n' "$raw" "${err_msg##*$'\n'}" >&2
       pause_if_tty
