@@ -14,15 +14,19 @@ fail() {
 assert_contains() {
   local haystack="$1" needle="$2" label="$3"
   if [[ "$haystack" != *"$needle"* ]]; then
-    fail "${label}: expected to find '${needle}' in:\n${haystack}"
+    fail "${label}: expected to find '${needle}' in:"$'\n'"${haystack}"
   fi
 }
 
 assert_not_contains() {
   local haystack="$1" needle="$2" label="$3"
   if [[ "$haystack" == *"$needle"* ]]; then
-    fail "${label}: did not expect '${needle}' in:\n${haystack}"
+    fail "${label}: did not expect '${needle}' in:"$'\n'"${haystack}"
   fi
+}
+
+latest_pane_id() {
+  tail -n 1 "$LIVE_PANES"
 }
 
 # 1. Syntax check all plugin shell scripts.
@@ -190,6 +194,7 @@ run_action() {
 # Test A: toggle opens an overlay attached to the active agent pane with foreground_cwd.
 : > "$LOG_FILE"
 run_action toggle
+opened_id="$(latest_pane_id)"
 log="$(cat "$LOG_FILE")"
 assert_contains "$log" "plugin pane open --plugin aduverger.lumiere --entrypoint diff --placement overlay --focus --cwd /tmp/workspace/repo" "toggle open"
 assert_contains "$log" "LUMIERE_HERDR_MODE=diff" "toggle mode"
@@ -199,30 +204,33 @@ assert_contains "$log" "EDITOR=nvim" "toggle editor forwarding"
 
 # Test B: second toggle closes the tracked pane (even if invoked while focused on the Lumiere pane).
 : > "$LOG_FILE"
-run_action toggle HERDR_PANE_ID="w1:p11"
+run_action toggle HERDR_PANE_ID="$opened_id"
 log="$(cat "$LOG_FILE")"
-assert_contains "$log" "plugin pane close w1:p11" "toggle close"
+assert_contains "$log" "plugin pane close ${opened_id}" "toggle close"
 
 # Test C: toggle recovers cleanly when the tracked pane was closed externally (e.g. user pressed q).
 run_action toggle
-grep -vxF "w1:p12" "$LIVE_PANES" > "${LIVE_PANES}.tmp" && mv "${LIVE_PANES}.tmp" "$LIVE_PANES"
+opened_id="$(latest_pane_id)"
+grep -vxF "$opened_id" "$LIVE_PANES" > "${LIVE_PANES}.tmp" && mv "${LIVE_PANES}.tmp" "$LIVE_PANES"
 : > "$LOG_FILE"
 run_action toggle
+overlay_id="$(latest_pane_id)"
 log="$(cat "$LOG_FILE")"
 assert_contains "$log" "plugin pane open --plugin aduverger.lumiere --entrypoint diff --placement overlay" "stale pane reopen"
 
 # Test D: open-split replaces an existing overlay and targets the restored pane when invoked from inside the overlay.
 : > "$LOG_FILE"
-run_action open-split HERDR_PANE_ID="w1:p13"
+run_action open-split HERDR_PANE_ID="$overlay_id"
+split_id="$(latest_pane_id)"
 log="$(cat "$LOG_FILE")"
-assert_contains "$log" "plugin pane close w1:p13" "open-split closes previous overlay"
+assert_contains "$log" "plugin pane close ${overlay_id}" "open-split closes previous overlay"
 assert_contains "$log" "--placement split --focus --direction right --target-pane w1:p1" "open-split targets restored pane"
 
 # Test E: open-split again focuses the existing split rather than spawning a duplicate.
 : > "$LOG_FILE"
 run_action open-split
 log="$(cat "$LOG_FILE")"
-assert_contains "$log" "plugin pane focus w1:p14" "open-split focuses existing split"
+assert_contains "$log" "plugin pane focus ${split_id}" "open-split focuses existing split"
 assert_not_contains "$log" "plugin pane open" "open-split avoids duplicate pane"
 
 # Test F: shell pane (non-agent) omits LUMIERE_HERDR_AGENT_TARGET.
@@ -230,6 +238,7 @@ run_action close
 printf 'w1:p2\n' >> "$LIVE_PANES"
 : > "$LOG_FILE"
 run_action toggle HERDR_PANE_ID="w1:p2"
+shell_diff_id="$(latest_pane_id)"
 log="$(cat "$LOG_FILE")"
 assert_not_contains "$log" "LUMIERE_HERDR_AGENT_TARGET=" "non-agent pane omits agent target"
 
@@ -237,10 +246,10 @@ assert_not_contains "$log" "LUMIERE_HERDR_AGENT_TARGET=" "non-agent pane omits a
 : > "$LOG_FILE"
 run_action review-pr
 log="$(cat "$LOG_FILE")"
-assert_contains "$log" "plugin pane close w1:p15" "review-pr closes prior pane"
+assert_contains "$log" "plugin pane close ${shell_diff_id}" "review-pr closes prior pane"
 assert_contains "$log" "LUMIERE_HERDR_MODE=pr" "review-pr mode"
 
-# Test H: config.env overrides placement, popup size, and explicit empty LUMIERE_ARGS.
+# Test H: config.env overrides placement, popup size, and explicit empty LUMIERE_ARGS without tracking popup state.
 run_action close
 cat > "$CONFIG_DIR/config.env" <<'EOF'
 # Custom settings
@@ -254,7 +263,9 @@ run_action toggle
 log="$(cat "$LOG_FILE")"
 assert_contains "$log" "--placement popup --focus --width 85% --height 80%" "popup config"
 assert_contains "$log" "LUMIERE_HERDR_ARGS=" "empty args forwarded"
-[[ ! -f "$STATE_DIR/pane-w1.state" ]] || fail "popup should not write a pane state file"
+: > "$LOG_FILE"
+run_action close
+assert_not_contains "$(cat "$LOG_FILE")" "plugin pane close" "popup leaves no tracked pane to close"
 
 # Test I: invalid placement fails fast with an error.
 printf 'LUMIERE_PLACEMENT=bogus\n' > "$CONFIG_DIR/config.env"
@@ -263,7 +274,7 @@ if run_action toggle 2>/dev/null; then
 fi
 rm -f "$CONFIG_DIR/config.env"
 
-# Test J: run.sh passes expected flags for diff, PR, explicit empty args, and quoted args.
+# Test J: run.sh passes expected flags for diff, PR, explicit empty args, quoted args, and direct config.env reads.
 : > "$LUMIERE_LOG"
 env MOCK_LUMIERE_LOG="$LUMIERE_LOG" LUMIERE_BIN="$MOCK_DIR/lumiere" \
   LUMIERE_HERDR_MODE="diff" LUMIERE_HERDR_ARGS='-w --theme "catppuccin-mocha"' \
@@ -283,6 +294,14 @@ env MOCK_LUMIERE_LOG="$LUMIERE_LOG" LUMIERE_BIN="$MOCK_DIR/lumiere" \
   bash "$ROOT/herdr-plugin/run.sh"
 assert_contains "$(cat "$LUMIERE_LOG")" "ARGS: [diff] [--agent-host] [herdr]" "run.sh explicit empty args"
 assert_not_contains "$(cat "$LUMIERE_LOG")" "[-w]" "run.sh explicit empty args omits -w"
+
+printf 'LUMIERE_ARGS="--view full"\n' > "$CONFIG_DIR/config.env"
+: > "$LUMIERE_LOG"
+env MOCK_LUMIERE_LOG="$LUMIERE_LOG" LUMIERE_BIN="$MOCK_DIR/lumiere" \
+  HERDR_PLUGIN_CONFIG_DIR="$CONFIG_DIR" \
+  bash "$ROOT/herdr-plugin/run.sh"
+assert_contains "$(cat "$LUMIERE_LOG")" "ARGS: [diff] [--agent-host] [herdr] [--view] [full]" "run.sh reads config.env directly"
+rm -f "$CONFIG_DIR/config.env"
 
 # Test K: run.sh propagates non-zero exit code without hanging when non-interactive.
 set +e
