@@ -144,10 +144,12 @@ resolve_agent_target() {
 
 state_file_path() {
   local base="${HERDR_PLUGIN_STATE_DIR:-${TMPDIR:-/tmp}/lumiere-herdr-state}"
-  local raw_scope="${HERDR_WORKSPACE_ID:-default}"
-  local scope
-  scope="$(printf '%s' "$raw_scope" | tr -c 'A-Za-z0-9._-' '_')"
-  printf '%s/pane-%s.state' "$base" "$scope"
+  local raw_session="${HERDR_SESSION:-${HERDR_SOCKET_PATH:-default}}"
+  local raw_workspace="${HERDR_WORKSPACE_ID:-default}"
+  local session_key workspace_key
+  session_key="$(printf '%s' "$raw_session" | tr -c 'A-Za-z0-9._-' '_')"
+  workspace_key="$(printf '%s' "$raw_workspace" | tr -c 'A-Za-z0-9._-' '_')"
+  printf '%s/pane-%s-%s.state' "$base" "$session_key" "$workspace_key"
 }
 
 read_tracked_pane() {
@@ -183,12 +185,15 @@ write_tracked_pane() {
 close_tracked_pane() {
   local sf="$1"
   if read_tracked_pane "$sf"; then
-    "$HERDR_BIN" plugin pane close "$TRACKED_PANE_ID" >/dev/null
+    local rc=1
+    if "$HERDR_BIN" plugin pane close "$TRACKED_PANE_ID" >/dev/null 2>&1; then
+      rc=0
+    fi
     rm -f "$sf"
     if [[ "$ACTIVE_PANE_ID" == "$TRACKED_PANE_ID" ]]; then
       ACTIVE_PANE_ID=""
     fi
-    return 0
+    return "$rc"
   fi
   return 1
 }

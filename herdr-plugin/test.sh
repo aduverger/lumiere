@@ -47,7 +47,7 @@ for field in ("id", "name", "version", "min_herdr_version", "platforms"):
 assert re.fullmatch(r"[A-Za-z0-9._:-]+", manifest["id"]), f"invalid id: {manifest['id']}"
 assert set(manifest["platforms"]).issubset({"linux", "macos", "windows"})
 
-for section in ("build", "panes", "actions"):
+for section in ("build", "actions"):
     entries = manifest.get(section, [])
     assert entries, f"expected at least one [[{section}]] entry"
     for entry in entries:
@@ -55,6 +55,15 @@ for section in ("build", "panes", "actions"):
         assert isinstance(cmd, list) and len(cmd) >= 2, f"invalid command in {section}: {cmd}"
         script_path = root / cmd[1]
         assert script_path.is_file(), f"missing script referenced in {section}: {cmd[1]}"
+
+panes = manifest.get("panes", [])
+assert panes, "expected at least one [[panes]] entry"
+for pane in panes:
+    cmd = pane["command"]
+    assert isinstance(cmd, list) and cmd, f"invalid command in panes: {cmd}"
+    assert "$HERDR_PLUGIN_ROOT/herdr-plugin/run.sh" in " ".join(cmd), (
+        f"pane command must resolve run.sh via $HERDR_PLUGIN_ROOT: {cmd}"
+    )
 
 action_ids = [a["id"] for a in manifest["actions"]]
 assert action_ids == ["toggle", "open-overlay", "open-split", "review-pr", "close"], action_ids
@@ -133,6 +142,9 @@ case "${1:-}" in
           printf '{"result":{"pane_id":"%s"}}\n' "$new_id"
           ;;
         close)
+          if [[ "${MOCK_FAIL_CLOSE:-0}" == "1" ]]; then
+            exit 1
+          fi
           pane_id="${4:-}"
           grep -vxF "$pane_id" "$MOCK_LIVE_PANES" > "${MOCK_LIVE_PANES}.tmp" || true
           mv "${MOCK_LIVE_PANES}.tmp" "$MOCK_LIVE_PANES"
@@ -303,12 +315,62 @@ env MOCK_LUMIERE_LOG="$LUMIERE_LOG" LUMIERE_BIN="$MOCK_DIR/lumiere" \
 assert_contains "$(cat "$LUMIERE_LOG")" "ARGS: [diff] [--agent-host] [herdr] [--view] [full]" "run.sh reads config.env directly"
 rm -f "$CONFIG_DIR/config.env"
 
-# Test K: run.sh propagates non-zero exit code without hanging when non-interactive.
+# Test K: run.sh propagates non-zero exit code without hanging when non-interactive,
+# and rejects malformed quoting in LUMIERE_HERDR_ARGS without launching lumiere.
 set +e
 env MOCK_LUMIERE_LOG="$LUMIERE_LOG" MOCK_LUMIERE_EXIT=2 LUMIERE_BIN="$MOCK_DIR/lumiere" \
   bash "$ROOT/herdr-plugin/run.sh" </dev/null 2>/dev/null
 rc=$?
 set -e
 [[ "$rc" -eq 2 ]] || fail "expected run.sh to propagate exit code 2, got $rc"
+
+: > "$LUMIERE_LOG"
+if env MOCK_LUMIERE_LOG="$LUMIERE_LOG" LUMIERE_BIN="$MOCK_DIR/lumiere" \
+  LUMIERE_HERDR_MODE="diff" LUMIERE_HERDR_ARGS='--theme "unclosed' \
+  bash "$ROOT/herdr-plugin/run.sh" </dev/null 2>/dev/null; then
+  fail "expected malformed LUMIERE_HERDR_ARGS to fail"
+fi
+[[ ! -s "$LUMIERE_LOG" ]] || fail "lumiere should not run when LUMIERE_HERDR_ARGS fails to parse"
+
+# Test L: manifest [[panes]] command launches run.sh from a non-plugin working directory.
+OTHER_REPO="$TMP/other-repo"
+mkdir -p "$OTHER_REPO"
+: > "$LUMIERE_LOG"
+python3 - "$ROOT" "$OTHER_REPO" "$MOCK_DIR/lumiere" "$LUMIERE_LOG" <<'PY'
+import os, pathlib, subprocess, sys, tomllib
+
+root, other_repo, lumiere_bin, lumiere_log = sys.argv[1:5]
+manifest = tomllib.loads((pathlib.Path(root) / "herdr-plugin.toml").read_text())
+cmd = manifest["panes"][0]["command"]
+env = dict(os.environ)
+env.update({
+    "HERDR_PLUGIN_ROOT": root,
+    "LUMIERE_BIN": lumiere_bin,
+    "MOCK_LUMIERE_LOG": lumiere_log,
+    "LUMIERE_HERDR_MODE": "diff",
+    "LUMIERE_HERDR_ARGS": "-w",
+})
+subprocess.run(cmd, cwd=other_repo, env=env, check=True)
+PY
+assert_contains "$(cat "$LUMIERE_LOG")" "ARGS: [diff] [--agent-host] [herdr] [-w]" "manifest pane command from non-plugin cwd"
+
+# Test M: concurrent Herdr sessions sharing w1 track state independently, and failed close recovers via reopen.
+run_action close
+run_action toggle HERDR_SESSION="default"
+default_pane="$(latest_pane_id)"
+: > "$LOG_FILE"
+run_action toggle HERDR_SESSION="work"
+work_pane="$(latest_pane_id)"
+log="$(cat "$LOG_FILE")"
+assert_contains "$log" "plugin pane open" "second session opens its own pane"
+assert_not_contains "$log" "plugin pane close ${default_pane}" "second session does not close first session's pane"
+
+: > "$LOG_FILE"
+run_action toggle HERDR_SESSION="work" MOCK_FAIL_CLOSE=1
+log="$(cat "$LOG_FILE")"
+assert_contains "$log" "plugin pane close ${work_pane}" "toggle attempts close first"
+assert_contains "$log" "plugin pane open" "toggle reopens when close fails"
+run_action close HERDR_SESSION="default"
+run_action close HERDR_SESSION="work"
 
 printf 'All Herdr plugin tests passed!\n'

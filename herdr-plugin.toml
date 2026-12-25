@@ -13,7 +13,7 @@ command = ["bash", "herdr-plugin/install.sh"]
 id = "diff"
 title = "Lumiere"
 placement = "overlay"
-command = ["bash", "herdr-plugin/run.sh"]
+command = ["bash", "-c", "exec bash \"$HERDR_PLUGIN_ROOT/herdr-plugin/run.sh\""]
 
 [[actions]]
 id = "toggle"

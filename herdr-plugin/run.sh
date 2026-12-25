@@ -43,20 +43,31 @@ append_parsed_args() {
   [[ -n "$raw" ]] || return 0
 
   if command -v python3 >/dev/null 2>&1; then
-    local token
-    while IFS= read -r -d '' token; do
-      CMD+=("$token")
-    done < <(python3 -c '
+    local tmp err_msg
+    tmp="$(mktemp)"
+    if ! err_msg="$(python3 -c '
 import shlex, sys
 for tok in shlex.split(sys.argv[1]):
     sys.stdout.write(tok + "\0")
-' "$raw")
+' "$raw" 2>&1 > "$tmp")"; then
+      rm -f "$tmp"
+      printf 'lumiere-herdr: invalid LUMIERE_ARGS (%s): %s\n' "$raw" "${err_msg##*$'\n'}" >&2
+      pause_if_tty
+      exit 1
+    fi
+    local token
+    while IFS= read -r -d '' token; do
+      CMD+=("$token")
+    done < "$tmp"
+    rm -f "$tmp"
     return 0
   fi
 
   local -a words=()
   read -r -a words <<< "$raw"
-  CMD+=("${words[@]}")
+  if [[ ${#words[@]} -gt 0 ]]; then
+    CMD+=("${words[@]}")
+  fi
 }
 
 LUMIERE_EXEC=""
