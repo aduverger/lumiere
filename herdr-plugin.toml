@@ -1,0 +1,51 @@
+id = "aduverger.lumiere"
+name = "Lumiere"
+version = "0.1.0"
+min_herdr_version = "0.9.0"
+description = "Review diffs in a terminal pane and discuss changes in live two-way threads with your Herdr coding agents."
+platforms = ["linux", "macos"]
+
+[[build]]
+platforms = ["linux", "macos"]
+command = ["bash", "herdr-plugin/install.sh"]
+
+[[panes]]
+id = "diff"
+title = "Lumiere"
+placement = "overlay"
+command = ["bash", "herdr-plugin/run.sh"]
+
+[[actions]]
+id = "toggle"
+title = "Lumiere: toggle diff"
+description = "Toggle the Lumiere diff pane in the current workspace"
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr-plugin/action.sh", "toggle"]
+
+[[actions]]
+id = "open-overlay"
+title = "Lumiere: open overlay"
+description = "Open or focus Lumiere as a full-width overlay"
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr-plugin/action.sh", "open-overlay"]
+
+[[actions]]
+id = "open-split"
+title = "Lumiere: open split"
+description = "Open or focus Lumiere in a split pane beside the current pane"
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr-plugin/action.sh", "open-split"]
+
+[[actions]]
+id = "review-pr"
+title = "Lumiere: review branch PR"
+description = "Open Lumiere on the GitHub pull request for the current branch"
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr-plugin/action.sh", "review-pr"]
+
+[[actions]]
+id = "close"
+title = "Lumiere: close diff"
+description = "Close the Lumiere diff pane in the current workspace"
+contexts = ["pane", "workspace"]
+command = ["bash", "herdr-plugin/action.sh", "close"]

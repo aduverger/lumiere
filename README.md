@@ -49,7 +49,7 @@ Other install methods (Homebrew, Cargo, mise, Nix) are listed under [Install](#i
 - **Multi-repository workspaces:** Run `lumiere diff` in a parent folder containing multiple repositories (`api/`, `web/`, and so on), switch with `R`, and send queued feedback across every opened repository in one message.
 - **GitHub PRs and stacked commits:** Review PRs with `--pr` or `--detect-pr` with GitHub viewed-file sync, or step commit by commit through a range with `--stacked`.
 - **Git and Jujutsu native, built for speed:** Native Git and Jujutsu support with syntax highlighting, ~25 ms startup even on large repositories, and 0% idle watch CPU.
-- **Works with your terminal and coding agent:** Auto-detects Rex, Herdr, tmux, Zellij, cmux, Kitty, iTerm2 (macOS), and Seance (Linux), and includes a [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
+- **Works with your terminal and coding agent:** Auto-detects Rex, Herdr, tmux, Zellij, cmux, Kitty, iTerm2 (macOS), and Seance (Linux), and ships with a native [Herdr plugin](herdr-plugin/) and [`/lumiere`](pi-extension/) extension for [pi](https://github.com/earendil-works/pi).
 
 ## Install
 
@@ -63,6 +63,12 @@ curl -fsSL https://lumiere.computer/install.sh | sh
 
 ```bash
 brew install aduverger/tap/lumiere
+```
+
+### Herdr plugin
+
+```bash
+herdr plugin install aduverger/lumiere
 ```
 
 ### Cargo (Rust 1.97.1+)
@@ -230,6 +236,26 @@ lumiere diff origin/main...-
 - Each repository keeps its own threads, viewed markers, and scroll position.
 - Pressing `s` sends queued comments across every opened repository in one message.
 - Symlinks and plain folders are ignored. `--pr` / PR URLs match the corresponding repository in the workspace (pass a PR URL or `--origin <repo>` when multiple repositories are present); `--detect-pr` and standalone `--stacked` require a single repository.
+
+### Herdr plugin
+
+Lumiere is packaged as a native [Herdr](https://herdr.dev) plugin (Herdr >= 0.9.0, macOS and Linux):
+
+```bash
+herdr plugin install aduverger/lumiere
+```
+
+Bind a key in `~/.config/herdr/config.toml` to toggle Lumiere as a full-width overlay (or use `open-split`, `open-overlay`, `review-pr`, or `close`):
+
+```toml
+[[keys.command]]
+key = "cmd+r"
+type = "plugin_action"
+command = "aduverger.lumiere.toggle"
+description = "toggle Lumiere diff"
+```
+
+When invoked from a Herdr agent pane, Lumiere opens in that pane's working directory and automatically attaches to that agent. See [herdr-plugin/README.md](herdr-plugin/README.md) for all actions and `config.env` options.
 
 ### `pi` command (`/lumiere`)
 
