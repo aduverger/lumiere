@@ -2,61 +2,17 @@
 # Herdr plugin action dispatcher for Lumiere.
 set -euo pipefail
 
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# shellcheck source=herdr-plugin/config.sh
+source "${SCRIPT_DIR}/config.sh"
+
 HERDR_BIN="${HERDR_BIN_PATH:-herdr}"
 PLUGIN_ID="${HERDR_PLUGIN_ID:-aduverger.lumiere}"
 ACTION="${1:-${HERDR_PLUGIN_ACTION_ID:-toggle}}"
 
-# Defaults (overridable via $HERDR_PLUGIN_CONFIG_DIR/config.env).
-LUMIERE_PLACEMENT="overlay"
-LUMIERE_DIRECTION="right"
-LUMIERE_ARGS="-w"
-LUMIERE_PR_PLACEMENT=""
-LUMIERE_PR_ARGS=""
-LUMIERE_POPUP_WIDTH=""
-LUMIERE_POPUP_HEIGHT=""
-
 die() {
   printf 'lumiere-herdr: %s\n' "$1" >&2
   exit 1
-}
-
-strip_quotes() {
-  local val="$1"
-  if [[ "$val" == \"*\" && "$val" == *\" && ${#val} -ge 2 ]]; then
-    val="${val:1:${#val}-2}"
-  elif [[ "$val" == \'*\' && "$val" == *\' && ${#val} -ge 2 ]]; then
-    val="${val:1:${#val}-2}"
-  fi
-  printf '%s' "$val"
-}
-
-load_config() {
-  local cfg="${HERDR_PLUGIN_CONFIG_DIR:-}/config.env"
-  [[ -n "${HERDR_PLUGIN_CONFIG_DIR:-}" && -f "$cfg" ]] || return 0
-
-  local line key val
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
-
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    val="$(strip_quotes "$val")"
-
-    case "$key" in
-      LUMIERE_PLACEMENT)    LUMIERE_PLACEMENT="$val" ;;
-      LUMIERE_DIRECTION)    LUMIERE_DIRECTION="$val" ;;
-      LUMIERE_ARGS)         LUMIERE_ARGS="$val" ;;
-      LUMIERE_PR_PLACEMENT) LUMIERE_PR_PLACEMENT="$val" ;;
-      LUMIERE_PR_ARGS)      LUMIERE_PR_ARGS="$val" ;;
-      LUMIERE_POPUP_WIDTH)  LUMIERE_POPUP_WIDTH="$val" ;;
-      LUMIERE_POPUP_HEIGHT) LUMIERE_POPUP_HEIGHT="$val" ;;
-      *) ;;
-    esac
-  done < "$cfg"
 }
 
 validate_placement() {
@@ -309,7 +265,19 @@ open_pane() {
   fi
 }
 
-load_config
+open_or_focus_diff() {
+  local placement="$1"
+  if read_tracked_pane "$STATE_FILE"; then
+    if [[ "$TRACKED_PLACEMENT" == "$placement" && "$TRACKED_MODE" == "diff" ]]; then
+      "$HERDR_BIN" plugin pane focus "$TRACKED_PANE_ID" >/dev/null
+      return 0
+    fi
+    close_tracked_pane "$STATE_FILE" || true
+  fi
+  open_pane "$placement" "diff" "$LUMIERE_ARGS" "$STATE_FILE"
+}
+
+load_lumiere_config
 STATE_FILE="$(state_file_path)"
 
 case "$ACTION" in
@@ -320,24 +288,10 @@ case "$ACTION" in
     open_pane "$LUMIERE_PLACEMENT" "diff" "$LUMIERE_ARGS" "$STATE_FILE"
     ;;
   open-overlay)
-    if read_tracked_pane "$STATE_FILE"; then
-      if [[ "$TRACKED_PLACEMENT" == "overlay" && "$TRACKED_MODE" == "diff" ]]; then
-        "$HERDR_BIN" plugin pane focus "$TRACKED_PANE_ID" >/dev/null
-        exit 0
-      fi
-      close_tracked_pane "$STATE_FILE" || true
-    fi
-    open_pane "overlay" "diff" "$LUMIERE_ARGS" "$STATE_FILE"
+    open_or_focus_diff "overlay"
     ;;
   open-split)
-    if read_tracked_pane "$STATE_FILE"; then
-      if [[ "$TRACKED_PLACEMENT" == "split" && "$TRACKED_MODE" == "diff" ]]; then
-        "$HERDR_BIN" plugin pane focus "$TRACKED_PANE_ID" >/dev/null
-        exit 0
-      fi
-      close_tracked_pane "$STATE_FILE" || true
-    fi
-    open_pane "split" "diff" "$LUMIERE_ARGS" "$STATE_FILE"
+    open_or_focus_diff "split"
     ;;
   review-pr)
     close_tracked_pane "$STATE_FILE" || true

@@ -2,7 +2,10 @@
 # Herdr `[[panes]]` entrypoint for Lumiere.
 set -euo pipefail
 
-ROOT="${HERDR_PLUGIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ROOT="${HERDR_PLUGIN_ROOT:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
+# shellcheck source=herdr-plugin/config.sh
+source "${SCRIPT_DIR}/config.sh"
 
 pause_if_tty() {
   if [[ -t 0 ]]; then
@@ -30,36 +33,6 @@ find_lumiere_bin() {
   fi
   if [[ -x "${ROOT}/target/debug/lumiere" ]]; then
     printf '%s' "${ROOT}/target/debug/lumiere"
-    return 0
-  fi
-  return 1
-}
-
-read_config_args() {
-  local cfg="${HERDR_PLUGIN_CONFIG_DIR:-}/config.env"
-  [[ -n "${HERDR_PLUGIN_CONFIG_DIR:-}" && -f "$cfg" ]] || return 1
-
-  local line key val found=1 result=""
-  while IFS= read -r line || [[ -n "$line" ]]; do
-    line="${line#"${line%%[![:space:]]*}"}"
-    line="${line%"${line##*[![:space:]]}"}"
-    [[ -z "$line" || "$line" == \#* || "$line" != *=* ]] && continue
-    key="${line%%=*}"
-    val="${line#*=}"
-    key="${key%"${key##*[![:space:]]}"}"
-    val="${val#"${val%%[![:space:]]*}"}"
-    if [[ "$val" == \"*\" && "$val" == *\" && ${#val} -ge 2 ]]; then
-      val="${val:1:${#val}-2}"
-    elif [[ "$val" == \'*\' && "$val" == *\' && ${#val} -ge 2 ]]; then
-      val="${val:1:${#val}-2}"
-    fi
-    if [[ "$key" == "LUMIERE_ARGS" ]]; then
-      result="$val"
-      found=0
-    fi
-  done < "$cfg"
-  if [[ "$found" -eq 0 ]]; then
-    printf '%s' "$result"
     return 0
   fi
   return 1
@@ -106,11 +79,11 @@ if [[ "$MODE" == "pr" ]]; then
     append_parsed_args "$LUMIERE_HERDR_ARGS"
   fi
 else
-  EXTRA_ARGS="${LUMIERE_HERDR_ARGS-}"
   if [[ -z "${LUMIERE_HERDR_ARGS+x}" ]]; then
-    if ! EXTRA_ARGS="$(read_config_args)"; then
-      EXTRA_ARGS="-w"
-    fi
+    load_lumiere_config
+    EXTRA_ARGS="$LUMIERE_ARGS"
+  else
+    EXTRA_ARGS="$LUMIERE_HERDR_ARGS"
   fi
   append_parsed_args "$EXTRA_ARGS"
 fi

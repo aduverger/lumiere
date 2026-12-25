@@ -108,5 +108,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
-      - run: shellcheck herdr-plugin/*.sh
+      - run: shellcheck -x herdr-plugin/install.sh herdr-plugin/action.sh herdr-plugin/run.sh herdr-plugin/test.sh
       - run: bash herdr-plugin/test.sh
