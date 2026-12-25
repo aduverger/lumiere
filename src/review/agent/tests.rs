@@ -352,7 +352,6 @@ fn test_agent_link_connect_polls_attach_refresh_and_ignores_stale_target_refresh
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "exhaustive host detection precedence matrix"
 )]
 fn test_host_detection_precedence_and_noop_host() {
@@ -695,7 +694,6 @@ fn test_host_detection_precedence_and_noop_host() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end review scope matching and CLI timeout scenario"
 )]
 fn test_review_scope_matching_and_cli_timeout() {

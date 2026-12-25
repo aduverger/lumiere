@@ -70,7 +70,6 @@ fn test_the_help_shows_its_longest_row_in_full_when_the_terminal_has_room() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "exercises j/k navigation across all modal variants"
 )]
 fn test_modals_use_standard_jk_navigation_and_thread_full_page_scrolling() {
@@ -342,10 +341,6 @@ fn thread_view_fixture() -> Thread {
 }
 
 #[test]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "exercises thread modal scrolling and editor docking lifecycle"
-)]
 fn test_thread_view_opens_at_bottom_scrolls_and_docks_editor() {
     let mut thread = thread_view_fixture();
 

@@ -853,7 +853,6 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end unviewed filter navigation scenario"
 )]
 fn test_u_toggles_unviewed_only_filter_navigation_and_empty_placeholder() {
@@ -1148,7 +1147,6 @@ fn test_opening_and_growing_inline_editor_scrolls_box_into_view_with_padding() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end hunk/thread bracket navigation scenario"
 )]
 fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_threads() {
@@ -1384,7 +1382,6 @@ fn test_bracket_navigation_selects_outdated_standalone_multi_hunk_and_new_file_t
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end draft annotation lifecycle scenario"
 )]
 fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model() {
@@ -1628,7 +1625,6 @@ fn test_draft_annotations_persist_stay_out_of_send_and_follow_github_edit_model(
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end keyboard navigation scenario"
 )]
 fn test_standard_navigation_bindings_jk_paging_files_and_search() {
@@ -1754,7 +1750,6 @@ fn test_standard_navigation_bindings_jk_paging_files_and_search() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end keyboard line-select scenario"
 )]
 fn test_keyboard_line_select_mode_cursor_range_panel_switch_and_comment() {
@@ -3762,7 +3757,6 @@ fn test_sidebar_drag_resize_clamps_bounds_and_updates_layout() {
 #[test]
 #[expect(
     clippy::too_many_lines,
-    clippy::cognitive_complexity,
     reason = "end-to-end unified layout, auto threshold, sidebar resize, search, and selection scenario"
 )]
 fn test_unified_layout_auto_resize_toggle_selection_and_search() {

@@ -1382,10 +1382,6 @@ mod tests {
     use super::*;
 
     #[test]
-    #[expect(
-        clippy::cognitive_complexity,
-        reason = "checks invariants across all built-in theme presets"
-    )]
     fn test_presets_parse_and_satisfy_rgb_and_brand_invariants() {
         let cases = [
             ("default-dark", ThemePreset::DefaultDark, false),
