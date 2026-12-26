@@ -16,12 +16,8 @@ pub const BOTTOM_OVERSCROLL: usize = 5;
 pub const EDITOR_BOTTOM_PADDING: usize = 4;
 pub const EDITOR_TOP_CONTEXT: usize = 5;
 
-const fn shift_rect_down(rect: Rect, rows: u16) -> Rect {
-    let inset = if rows < rect.height {
-        rows
-    } else {
-        rect.height
-    };
+fn shift_rect_down(rect: Rect, rows: u16) -> Rect {
+    let inset = rows.min(rect.height);
     Rect::new(
         rect.x,
         rect.y.saturating_add(inset),

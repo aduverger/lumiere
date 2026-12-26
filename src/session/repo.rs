@@ -384,10 +384,7 @@ impl RepoSession {
         let previous_file = self.hunk_filter.as_ref().map(|(idx, _)| *idx);
         let next_file = filter.as_ref().map(|(idx, _)| *idx);
         self.hunk_filter = filter;
-        if let Some(idx) = previous_file {
-            self.file_cache.clear_diff(idx);
-        }
-        if let Some(idx) = next_file.filter(|idx| Some(*idx) != previous_file) {
+        for idx in [previous_file, next_file].into_iter().flatten() {
             self.file_cache.clear_diff(idx);
         }
         self.search_state.invalidate();

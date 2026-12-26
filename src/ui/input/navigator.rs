@@ -48,8 +48,8 @@ impl App<'_> {
         match action {
             Action::ScrollDown => self.step_sidebar_cursor(true, term_size.height),
             Action::ScrollUp => self.step_sidebar_cursor(false, term_size.height),
-            Action::ScrollLeft => self.scroll_sidebar_horizontal(false, term_size.width),
-            Action::ScrollRight => self.scroll_sidebar_horizontal(true, term_size.width),
+            Action::ScrollLeft => self.handle_navigator_scroll_x(-4, term_size.width),
+            Action::ScrollRight => self.handle_navigator_scroll_x(4, term_size.width),
             Action::JumpTop => self.jump_sidebar_to_edge(true, term_size.height),
             Action::JumpBottom => self.jump_sidebar_to_edge(false, term_size.height),
             Action::Open => self.open_selected_sidebar_item(term_size.height),
@@ -71,17 +71,7 @@ impl App<'_> {
             return;
         };
         self.state.sidebar_selected = clicked_row;
-        match item {
-            SidebarItem::File { file_index, .. } => {
-                self.state.focused_panel = FocusedPanel::DiffView;
-                self.state.select_file_loaded(file_index, self.backend);
-            }
-            SidebarItem::Directory { path, .. } => {
-                self.state.focused_panel = FocusedPanel::Sidebar;
-                self.state.toggle_directory(&path);
-                ensure_sidebar_visible(&mut self.state, inner.height as usize);
-            }
-        }
+        self.activate_sidebar_item(item, inner.height as usize);
     }
 
     pub(in crate::ui) fn handle_navigator_scroll_y(&mut self, scroll_delta: i32) {
@@ -133,6 +123,20 @@ impl App<'_> {
         }
     }
 
+    fn activate_sidebar_item(&mut self, item: SidebarItem, visible_height: usize) {
+        match item {
+            SidebarItem::File { file_index, .. } => {
+                self.state.select_file_loaded(file_index, self.backend);
+                self.state.focused_panel = FocusedPanel::DiffView;
+            }
+            SidebarItem::Directory { path, .. } => {
+                self.state.focused_panel = FocusedPanel::Sidebar;
+                self.state.toggle_directory(&path);
+                ensure_sidebar_visible(&mut self.state, visible_height);
+            }
+        }
+    }
+
     fn open_selected_sidebar_item(&mut self, term_height: u16) {
         let Some(item) = self
             .state
@@ -141,17 +145,8 @@ impl App<'_> {
         else {
             return;
         };
-        match item {
-            SidebarItem::File { file_index, .. } => {
-                self.state.select_file_loaded(file_index, self.backend);
-                self.state.focused_panel = FocusedPanel::DiffView;
-            }
-            SidebarItem::Directory { path, .. } => {
-                self.state.toggle_directory(&path);
-                let sidebar_height = self.sidebar_visible_height(term_height);
-                ensure_sidebar_visible(&mut self.state, sidebar_height);
-            }
-        }
+        let sidebar_height = self.sidebar_visible_height(term_height);
+        self.activate_sidebar_item(item, sidebar_height);
     }
 
     fn toggle_unviewed_only(&mut self, term_size: Rect) {
@@ -177,15 +172,6 @@ impl App<'_> {
         }
         let sidebar_height = self.sidebar_visible_height(term_height);
         ensure_sidebar_visible(&mut self.state, sidebar_height);
-    }
-
-    fn scroll_sidebar_horizontal(&mut self, forward: bool, term_width: u16) {
-        if forward {
-            self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_add(4);
-            clamp_sidebar_h_scroll(&mut self.state, term_width);
-        } else {
-            self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_sub(4);
-        }
     }
 
     fn jump_sidebar_to_edge(&mut self, top: bool, term_height: u16) {

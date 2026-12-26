@@ -86,6 +86,13 @@ impl DiffLine {
             DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
         }
     }
+
+    pub fn matches_any_span(&self, spans: &[HunkLineSpan]) -> bool {
+        spans.iter().any(|(side, lines)| {
+            self.line_number(*side)
+                .is_some_and(|line| lines.contains(&line))
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -390,12 +397,7 @@ impl ComputedDiff {
         let stats = compute_line_stats(&rows);
         let mut canonical_hunk_indices = Vec::new();
         if settings.hunks_only {
-            let always_shown = |row: &DiffLine| {
-                pinned_ranges.iter().any(|(side, lines)| {
-                    row.line_number(*side)
-                        .is_some_and(|line| lines.contains(&line))
-                })
-            };
+            let always_shown = |row: &DiffLine| row.matches_any_span(&pinned_ranges);
             if filter_spans.is_empty() {
                 rows = hide_unchanged_rows(rows, settings.hunk_context, always_shown);
             } else {

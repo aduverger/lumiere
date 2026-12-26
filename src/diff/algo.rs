@@ -395,32 +395,6 @@ fn push_hidden_run(result: &mut Vec<DiffLine>, hidden_run: &mut Vec<DiffLine>) {
     }
 }
 
-fn row_matches_spans(row: &DiffLine, spans: &[HunkLineSpan]) -> bool {
-    spans.iter().any(|(side, range)| {
-        row.line_number(*side)
-            .is_some_and(|line| range.contains(&line))
-    })
-}
-
-fn assign_canonical_hunk_ids(rows: &[DiffLine]) -> Vec<Option<usize>> {
-    let mut ids = Vec::with_capacity(rows.len());
-    let mut next_hunk = 0usize;
-    let mut in_hunk = false;
-    for row in rows {
-        if matches!(row.change_type, ChangeType::Equal) {
-            in_hunk = false;
-            ids.push(None);
-        } else {
-            if !in_hunk {
-                in_hunk = true;
-                next_hunk += 1;
-            }
-            ids.push(Some(next_hunk - 1));
-        }
-    }
-    ids
-}
-
 fn mark_context_across_equal(rows: &[DiffLine], idx: usize, context: usize, shown: &mut [bool]) {
     shown[idx] = true;
     for step in 1..=context {
@@ -452,7 +426,7 @@ fn mark_selected_hunks(
     let mut matched_any = false;
     if whole_file_single_hunk {
         for (idx, row) in rows.iter().enumerate() {
-            if row_matches_spans(row, selected_spans) {
+            if row.matches_any_span(selected_spans) {
                 matched_any = true;
                 let last = (idx + context).min(len - 1);
                 shown[idx.saturating_sub(context)..=last].fill(true);
@@ -473,7 +447,7 @@ fn mark_selected_hunks(
         }
         let matches_filter = rows[start..idx]
             .iter()
-            .any(|row| row_matches_spans(row, selected_spans));
+            .any(|row| row.matches_any_span(selected_spans));
         let has_pinned = shown[start..idx].iter().any(|&keep| keep);
         if matches_filter {
             matched_any = true;
@@ -491,7 +465,7 @@ fn mark_selected_hunks(
     // hunk before re-indexing finished): keep the requested lines visible as context while
     // keeping unrelated hunks collapsed behind filtered separators.
     for (row_idx, row) in rows.iter().enumerate() {
-        if row_matches_spans(row, selected_spans) {
+        if row.matches_any_span(selected_spans) {
             matched_any = true;
             mark_context_across_equal(rows, row_idx, context, shown);
         }
@@ -540,21 +514,29 @@ pub fn hide_unselected_hunks(
         return (hide_unchanged_rows(rows, context, always_shown), Vec::new());
     }
 
-    let canonical_ids = assign_canonical_hunk_ids(&rows);
     let mut result = Vec::new();
     let mut canonical_hunks = Vec::new();
     let mut hidden_run: Vec<DiffLine> = Vec::new();
+    let mut in_canonical_hunk = false;
+    let mut next_canonical_hunk = 0usize;
     let mut in_displayed_hunk = false;
 
-    for ((row, is_shown), canonical_id) in rows.into_iter().zip(shown).zip(canonical_ids) {
+    for (row, is_shown) in rows.into_iter().zip(shown) {
+        let is_change = !matches!(row.change_type, ChangeType::Equal);
+        if is_change && !in_canonical_hunk {
+            in_canonical_hunk = true;
+            next_canonical_hunk += 1;
+        } else if !is_change {
+            in_canonical_hunk = false;
+        }
+
         if is_shown {
             if !hidden_run.is_empty() {
                 push_filtered_hidden_run(&mut result, &mut hidden_run);
                 in_displayed_hunk = false;
             }
-            let is_change = !matches!(row.change_type, ChangeType::Equal);
             if is_change && !in_displayed_hunk {
-                canonical_hunks.push(canonical_id.unwrap_or(0));
+                canonical_hunks.push(next_canonical_hunk - 1);
                 in_displayed_hunk = true;
             } else if !is_change {
                 in_displayed_hunk = false;
