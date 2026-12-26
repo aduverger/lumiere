@@ -1,5 +1,4 @@
 use std::borrow::Cow;
-use std::collections::HashSet;
 
 use ratatui::{prelude::*, widgets::Paragraph};
 
@@ -67,8 +66,7 @@ pub struct FooterData<'a> {
     pub repo_name: Option<&'a str>,
     pub commit_ref: &'a str,
     pub watching: bool,
-    pub current_file: usize,
-    pub viewed_files: &'a HashSet<usize>,
+    pub viewed: bool,
     pub line_stats_added: usize,
     pub line_stats_removed: usize,
     pub focus: FooterFocus,
@@ -364,11 +362,7 @@ fn footer_left_chrome<'a>(
     let badge_style = Style::default()
         .fg(t.ui.text_secondary)
         .bg(t.ui.surface_raised);
-    let viewed_indicator = if data.viewed_files.contains(&data.current_file) {
-        " ✓"
-    } else {
-        ""
-    };
+    let viewed_indicator = if data.viewed { " ✓" } else { "" };
     let watch_indicator = if data.watching { " watching" } else { "" };
     let mut prefix = Vec::with_capacity(5);
     prefix.push((Span::styled(" ", Style::default().bg(bg)), None));
@@ -522,7 +516,6 @@ mod tests {
         search.start_forward();
         search.set_query("a_very_long_search_query_exceeding_terminal_width_日本語");
 
-        let viewed = HashSet::new();
         let review = ReviewStatus {
             agent: "no agent",
             queued_comments: 0,
@@ -542,8 +535,7 @@ mod tests {
                         repo_name: None,
                         commit_ref: "main",
                         watching: false,
-                        current_file: 0,
-                        viewed_files: &viewed,
+                        viewed: false,
                         line_stats_added: 0,
                         line_stats_removed: 0,
                         focus: FooterFocus::Hunks {
@@ -573,8 +565,7 @@ mod tests {
                         repo_name: None,
                         commit_ref: "PR #42 · main...feat",
                         watching: false,
-                        current_file: 0,
-                        viewed_files: &viewed,
+                        viewed: false,
                         line_stats_added: 1,
                         line_stats_removed: 0,
                         focus: FooterFocus::Hunks {
@@ -605,7 +596,6 @@ mod tests {
         let mut active_search = SearchState::default();
         active_search.set_query("needle");
         let empty_search = SearchState::default();
-        let viewed = HashSet::new();
         let review = ReviewStatus {
             agent: "pi idle",
             queued_comments: 0,
@@ -631,8 +621,7 @@ mod tests {
                             repo_name: None,
                             commit_ref,
                             watching: false,
-                            current_file: 0,
-                            viewed_files: &viewed,
+                            viewed: false,
                             line_stats_added: 3,
                             line_stats_removed: 1,
                             focus: FooterFocus::Hunks {

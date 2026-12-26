@@ -96,6 +96,17 @@ impl FileCache {
         }
     }
 
+    /// Drops only the cached `ComputedDiff` for `file_index`, preserving warm syntax
+    /// highlighters and Tree-sitter ASTs.
+    pub fn clear_diff(&mut self, file_index: usize) {
+        if let Some(pos) = self.position(file_index) {
+            let old_bytes = self.entries[pos].diff_bytes;
+            self.entries[pos].diff = None;
+            self.entries[pos].diff_bytes = 0;
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
     /// Marks `file_index` as the active file, promotes it to most-recently-used,
     /// and evicts older non-active entries over budget. Returns `true` if the
     /// active file changed.
@@ -264,7 +275,7 @@ mod tests {
             let _ = writeln!(new, "let b_{i} = {};", i + 1);
         }
         let diff = FileDiff::from_contents(format!("file_{file_index}.rs"), old, new);
-        ComputedDiff::build(&diff, &DiffSettings::default(), Vec::new())
+        ComputedDiff::build(&diff, &DiffSettings::default(), Vec::new(), Vec::new())
     }
 
     #[test]
@@ -344,6 +355,14 @@ mod tests {
             (FileHighlighter::default(), FileHighlighter::default())
         });
         assert_eq!(built_count, 1);
+
+        // Clearing only the diff drops diff bytes while preserving highlighters and trees.
+        cache.set_trees(0, None, None, 128);
+        cache.clear_diff(0);
+        assert!(cache.diff(0).is_none());
+        assert!(cache.has_highlighters(0));
+        assert!(cache.has_trees(0));
+        assert_eq!(cache.total_bytes(), hl_bytes + 128);
 
         cache.remove(0);
         assert_eq!(cache.total_bytes(), 0);

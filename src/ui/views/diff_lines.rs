@@ -2,7 +2,7 @@ use ratatui::prelude::*;
 
 use crate::diff::context::ContextLine;
 use crate::diff::highlight::{highlight_line, HighlightedFile};
-use crate::diff::{expand_tabs, ChangeType, DiffRows, DiffSide, InlineSegment};
+use crate::diff::{expand_tabs, ChangeType, DiffRows, DiffSide, HiddenLinesKind, InlineSegment};
 use crate::search::LineSearchMatches;
 use crate::ui::coordinates::{Selection, SelectionMode, VisualColumnSpan};
 use crate::ui::text::expand_tabs_in_spans;
@@ -82,8 +82,14 @@ pub fn separator_line(label: &str, width: usize, t: &theme::Theme) -> Line<'stat
     ))
 }
 
-pub fn hidden_lines_label(hidden_lines: usize) -> String {
-    format!("⋯ {hidden_lines} unchanged lines")
+pub fn hidden_lines_label(hidden_lines: usize, kind: HiddenLinesKind) -> String {
+    match kind {
+        HiddenLinesKind::Unchanged => format!("⋯ {hidden_lines} unchanged lines"),
+        HiddenLinesKind::Filtered if hidden_lines == 1 => {
+            "⋯ 1 line hidden · z full file".to_string()
+        }
+        HiddenLinesKind::Filtered => format!("⋯ {hidden_lines} lines hidden · z full file"),
+    }
 }
 
 pub fn top_line_position(rows: DiffRows<'_>, scroll: usize, side: DiffSide) -> usize {

@@ -3,8 +3,8 @@ use ratatui::layout::Rect;
 
 use crate::ui::coordinates::{rect_contains, CursorPosition, SelectionMode};
 use crate::ui::editor::AnnotationEditor;
-use crate::ui::input::{clamp_h_scroll, clamp_sidebar_h_scroll, ensure_sidebar_visible};
-use crate::ui::state::{FocusedPanel, SidebarItem};
+use crate::ui::input::{clamp_h_scroll, clamp_sidebar_h_scroll};
+use crate::ui::state::FocusedPanel;
 use crate::ui::views::DiffPaneGeometry;
 use crate::ui::App;
 
@@ -57,32 +57,6 @@ impl App<'_> {
         }
         if let Some(ref mut modal) = self.active_modal {
             modal.handle_mouse(mouse, term_size.width, term_size.height);
-        }
-    }
-
-    fn handle_sidebar_left_click(&mut self, row: u16, geometry: &DiffPaneGeometry) {
-        let Some(inner) = geometry.sidebar_inner_rect() else {
-            return;
-        };
-        if row < inner.y || row >= inner.y.saturating_add(inner.height) {
-            return;
-        }
-        self.state.clear_selection();
-        let clicked_row = (row - inner.y) as usize + self.state.sidebar_scroll;
-        let Some(item) = self.state.sidebar_item_at_visible(clicked_row).cloned() else {
-            return;
-        };
-        self.state.sidebar_selected = clicked_row;
-        match item {
-            SidebarItem::File { file_index, .. } => {
-                self.state.focused_panel = FocusedPanel::DiffView;
-                self.state.select_file_loaded(file_index, self.backend);
-            }
-            SidebarItem::Directory { path, .. } => {
-                self.state.focused_panel = FocusedPanel::Sidebar;
-                self.state.toggle_directory(&path);
-                ensure_sidebar_visible(&mut self.state, inner.height as usize);
-            }
         }
     }
 
@@ -197,7 +171,7 @@ impl App<'_> {
             .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
-            self.handle_sidebar_left_click(mouse.row, geometry);
+            self.handle_navigator_click(mouse.row, geometry);
         } else if rect_contains(geometry.main, mouse.column, mouse.row)
             && !self.state.session.file_diffs.is_empty()
         {
@@ -307,16 +281,7 @@ impl App<'_> {
             .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
-            let max_sidebar_scroll = self.state.sidebar_visible_len().saturating_sub(1);
-            if scroll_delta > 0 {
-                self.state.sidebar_scroll =
-                    (self.state.sidebar_scroll + scroll_delta as usize).min(max_sidebar_scroll);
-            } else {
-                self.state.sidebar_scroll = self
-                    .state
-                    .sidebar_scroll
-                    .saturating_sub((-scroll_delta) as usize);
-            }
+            self.handle_navigator_scroll_y(scroll_delta);
         } else if rect_contains(geometry.main, mouse.column, mouse.row) {
             if scroll_delta > 0 {
                 let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
@@ -346,16 +311,7 @@ impl App<'_> {
             .sidebar
             .is_some_and(|a| rect_contains(a, mouse.column, mouse.row))
         {
-            if h_delta > 0 {
-                self.state.sidebar_h_scroll =
-                    self.state.sidebar_h_scroll.saturating_add(h_delta as u16);
-                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-            } else {
-                self.state.sidebar_h_scroll = self
-                    .state
-                    .sidebar_h_scroll
-                    .saturating_sub((-h_delta) as u16);
-            }
+            self.handle_navigator_scroll_x(h_delta, term_size.width);
         } else if rect_contains(geometry.main, mouse.column, mouse.row) {
             if self.state.ui_settings.wrap {
                 self.state.h_scroll = 0;
