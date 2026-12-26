@@ -242,16 +242,7 @@ impl GraphicsCanvas {
         let mut bitmap = Pixmap::new(width, height).ok_or("Invalid pixel dimensions")?;
         let (r, g, b) = color_rgb(t.canvas_color(), t);
         bitmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
-        let mut surface = PixelSurface {
-            cell,
-            bitmap,
-            atlas: &mut self.atlas,
-            origin: Point::from_xy(
-                f32::from(offset.x) - f32::from(viewport.x),
-                f32::from(offset.y) - f32::from(viewport.y),
-            ),
-            theme: t,
-        };
+        let mut surface = PixelSurface::new(cell, bitmap, &mut self.atlas, offset, viewport, 0, t);
         paint_base(&mut surface);
         let pixmap = surface.bitmap;
         let protocol = self.encode_protocol(pixmap.clone(), pane.as_size())?;
@@ -288,16 +279,15 @@ impl GraphicsCanvas {
             return Ok(());
         };
         let bitmap = {
-            let mut surface = PixelSurface {
-                cell: self.picker.font_size(),
-                bitmap: base_pixmap,
-                atlas: &mut self.atlas,
-                origin: Point::from_xy(
-                    f32::from(offset.x) - f32::from(viewport.x),
-                    f32::from(offset.y) - f32::from(viewport.y),
-                ),
-                theme: theme::get(),
-            };
+            let mut surface = PixelSurface::new(
+                self.picker.font_size(),
+                base_pixmap,
+                &mut self.atlas,
+                offset,
+                viewport,
+                0,
+                theme::get(),
+            );
             paint_focus(&mut surface);
             surface.bitmap
         };
@@ -359,16 +349,15 @@ impl GraphicsCanvas {
             }
         }
         let bitmap = {
-            let mut surface = PixelSurface {
+            let mut surface = PixelSurface::new(
                 cell,
-                bitmap: patch_bitmap,
-                atlas: &mut self.atlas,
-                origin: Point::from_xy(
-                    f32::from(offset.x) - f32::from(viewport.x),
-                    f32::from(offset.y) - f32::from(viewport.y) - f32::from(dy_cells),
-                ),
-                theme: theme::get(),
-            };
+                patch_bitmap,
+                &mut self.atlas,
+                offset,
+                viewport,
+                dy_cells,
+                theme::get(),
+            );
             paint_focus(&mut surface);
             surface.bitmap
         };
@@ -475,7 +464,28 @@ struct TextStyle {
     center: bool,
 }
 
-impl PixelSurface<'_> {
+impl<'a> PixelSurface<'a> {
+    fn new(
+        cell: FontSize,
+        bitmap: Pixmap,
+        atlas: &'a mut FontAtlas,
+        offset: Position,
+        viewport: Position,
+        strip_dy: u16,
+        theme: &'a Theme,
+    ) -> Self {
+        Self {
+            cell,
+            bitmap,
+            atlas,
+            origin: Point::from_xy(
+                f32::from(offset.x) - f32::from(viewport.x),
+                f32::from(offset.y) - f32::from(viewport.y) - f32::from(strip_dy),
+            ),
+            theme,
+        }
+    }
+
     fn cell_pt(&self, p: Position) -> Point {
         Point::from_xy(
             (self.origin.x + f32::from(p.x)) * f32::from(self.cell.width),
