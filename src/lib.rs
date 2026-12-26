@@ -12,6 +12,11 @@ mod cli;
 mod config;
 mod diff;
 mod error;
+#[expect(
+    dead_code,
+    reason = "headless projection engine consumed by PR 3 TUI integration"
+)]
+mod projection;
 mod review;
 mod search;
 mod session;
@@ -75,6 +80,9 @@ pub fn run() -> Result<(), LumiereError> {
             agent_host,
             agent_target,
             headless_permissions,
+            projection: _,
+            scip_before: _,
+            scip_after: _,
         } => {
             let mut tui_config = TuiConfig::from_core(&config, wrap)?;
             if layout.is_some() {
