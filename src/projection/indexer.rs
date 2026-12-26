@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::fmt::Write;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::thread;
+use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -39,6 +42,9 @@ pub enum IndexerError {
 
     #[error("Cannot index historical commit snapshot: {0}")]
     UnsupportedCommitSnapshot(String),
+
+    #[error("Impact indexing cancelled")]
+    Cancelled,
 
     #[error("I/O error during impact indexing: {0}")]
     Io(#[from] std::io::Error),
@@ -199,19 +205,44 @@ pub fn default_cache_root() -> Option<PathBuf> {
     dirs::cache_dir().map(|dir| dir.join("lumiere/projections/scip"))
 }
 
-/// Computes the deterministic cache path for a committed snapshot.
+fn repo_cache_key(repo_common_dir: &Path) -> String {
+    let mut repo_hasher = Sha256::new();
+    let canonical = fs::canonicalize(repo_common_dir).unwrap_or_else(|_| repo_common_dir.into());
+    repo_hasher.update(canonical.to_string_lossy().as_bytes());
+    short_hex(repo_hasher)
+}
+
+fn resolve_commit_oid(git_dir: &Path, rev: &str) -> Result<String, IndexerError> {
+    let output = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["rev-parse", "--verify", &format!("{rev}^{{commit}}")])
+        .output()?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        return Err(IndexerError::UnsupportedCommitSnapshot(format!(
+            "failed to resolve commit `{rev}`: {stderr}"
+        )));
+    }
+    let oid = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    if oid.is_empty() {
+        return Err(IndexerError::UnsupportedCommitSnapshot(format!(
+            "empty commit OID resolved for `{rev}`"
+        )));
+    }
+    Ok(oid)
+}
+
+/// Computes the deterministic cache path for a committed snapshot identified by its immutable OID.
 #[must_use]
 pub fn scip_cache_path(
     cache_root: &Path,
     repo_common_dir: &Path,
-    commit_sha: &str,
+    commit_oid: &str,
     spec: &IndexerSpec,
 ) -> PathBuf {
-    let mut repo_hasher = Sha256::new();
-    let canonical = fs::canonicalize(repo_common_dir).unwrap_or_else(|_| repo_common_dir.into());
-    repo_hasher.update(canonical.to_string_lossy().as_bytes());
-    let repo_key = short_hex(repo_hasher);
-    let safe_commit: String = commit_sha
+    let repo_key = repo_cache_key(repo_common_dir);
+    let safe_commit: String = commit_oid
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
         .collect();
@@ -309,26 +340,55 @@ impl Drop for TempWorktree {
     }
 }
 
+fn spawn_pipe_reader(pipe: Option<impl Read + Send + 'static>) -> thread::JoinHandle<String> {
+    thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(mut reader) = pipe {
+            let _ = reader.read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).trim().to_owned()
+    })
+}
+
 fn run_indexer_to_bytes(
     spec: &IndexerSpec,
     binary: &Path,
     work_dir: &Path,
+    cancel: &AtomicBool,
 ) -> Result<Vec<u8>, IndexerError> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err(IndexerError::Cancelled);
+    }
     let out_dir = TempDirGuard::create("lumiere-impact-out")?;
     let output_file = out_dir.path().join("index.scip");
     let (args, substituted) = spec.expand_args(&output_file);
 
-    let output = Command::new(binary)
+    let mut child = Command::new(binary)
         .args(&args)
         .current_dir(work_dir)
-        .output()?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        let detail = if stderr.is_empty() {
-            String::from_utf8_lossy(&output.stdout).trim().to_owned()
-        } else {
-            stderr
-        };
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout_reader = spawn_pipe_reader(child.stdout.take());
+    let stderr_reader = spawn_pipe_reader(child.stderr.take());
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            // Do not join pipe readers on cancel: grandchildren may still hold pipe FDs open.
+            return Err(IndexerError::Cancelled);
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let detail = if stderr.is_empty() { stdout } else { stderr };
         return Err(IndexerError::IndexerFailed {
             binary: spec.program.clone(),
             stderr: detail,
@@ -389,26 +449,44 @@ pub struct ImpactJob {
     pub cache_root: Option<PathBuf>,
 }
 
-/// Indexes one [`TreeRef`] snapshot, reading/writing the commit-keyed disk cache for commits
-/// and running in-place against `repo_root` for `WorkingTree`.
+/// Indexes one [`TreeRef`] snapshot, resolving commit refs to immutable OIDs before
+/// reading/writing the commit-keyed disk cache and running in-place for `WorkingTree`.
 pub fn load_or_index_snapshot(
     job: &ImpactJob,
     tree_ref: &TreeRef,
     spec: &IndexerSpec,
     binary: &Path,
 ) -> Result<ScipIndex, IndexerError> {
+    load_or_index_snapshot_cancellable(job, tree_ref, spec, binary, &AtomicBool::new(false))
+}
+
+fn load_or_index_snapshot_cancellable(
+    job: &ImpactJob,
+    tree_ref: &TreeRef,
+    spec: &IndexerSpec,
+    binary: &Path,
+    cancel: &AtomicBool,
+) -> Result<ScipIndex, IndexerError> {
     match tree_ref {
         TreeRef::Empty => Ok(ScipIndex::default()),
         TreeRef::WorkingTree => {
-            let bytes = run_indexer_to_bytes(spec, binary, &job.repo_root)?;
+            let bytes = run_indexer_to_bytes(spec, binary, &job.repo_root, cancel)?;
             parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)
         }
-        TreeRef::Commit(sha) => {
+        TreeRef::Commit(rev) => {
+            let Some(git_dir) = job.git_dir.as_deref() else {
+                return Err(IndexerError::UnsupportedCommitSnapshot(
+                    "historical commit indexing requires a Git-backed repository (or pass \
+                     --scip-before and --scip-after)"
+                        .to_owned(),
+                ));
+            };
+            let oid = resolve_commit_oid(git_dir, rev)?;
             let cache_path = job
                 .cache_root
                 .clone()
                 .or_else(default_cache_root)
-                .map(|root| scip_cache_path(&root, &job.repo_common_dir, sha, spec));
+                .map(|root| scip_cache_path(&root, &job.repo_common_dir, &oid, spec));
 
             if let Some(path) = cache_path.as_deref() {
                 if let Ok(bytes) = fs::read(path) {
@@ -418,15 +496,11 @@ pub fn load_or_index_snapshot(
                 }
             }
 
-            let Some(git_dir) = job.git_dir.as_deref() else {
-                return Err(IndexerError::UnsupportedCommitSnapshot(
-                    "historical commit indexing requires a Git-backed repository (or pass \
-                     --scip-before and --scip-after)"
-                        .to_owned(),
-                ));
-            };
-            let worktree = TempWorktree::checkout(git_dir, sha)?;
-            let bytes = run_indexer_to_bytes(spec, binary, worktree.path())?;
+            if cancel.load(Ordering::Relaxed) {
+                return Err(IndexerError::Cancelled);
+            }
+            let worktree = TempWorktree::checkout(git_dir, &oid)?;
+            let bytes = run_indexer_to_bytes(spec, binary, worktree.path(), cancel)?;
             let index = parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)?;
             if let Some(path) = cache_path.as_deref() {
                 let _ = write_cache_atomic(path, &bytes);
@@ -474,18 +548,35 @@ fn load_indexed_graphs(
     old_by_path: &HashMap<&str, &str>,
     new_by_path: &HashMap<&str, &str>,
     cached_before: &mut Option<CachedBeforeGraph>,
+    cancel: &AtomicBool,
 ) -> Result<(CallGraph, CallGraph), IndexerError> {
     let spec = resolve_indexer(&job.repo_root, job.override_indexer.as_deref())?;
     let binary = ensure_indexer_available(&spec)?;
 
-    let before_cache_key = match &job.before_ref {
-        TreeRef::Commit(sha) => Some(format!("{sha}:{}", spec.fingerprint())),
-        TreeRef::Empty | TreeRef::WorkingTree => None,
+    let before_resolved = match (&job.before_ref, job.git_dir.as_deref()) {
+        (TreeRef::Commit(rev), Some(git_dir)) => Some(resolve_commit_oid(git_dir, rev)?),
+        _ => None,
     };
+    let before_cache_key = before_resolved.as_deref().map(|oid| {
+        format!(
+            "{}:{oid}:{}",
+            repo_cache_key(&job.repo_common_dir),
+            spec.fingerprint()
+        )
+    });
+    let before_ref_resolved =
+        before_resolved.map_or_else(|| job.before_ref.clone(), TreeRef::Commit);
+
     let before = match (&before_cache_key, cached_before.as_ref()) {
         (Some(key), Some(entry)) if &entry.key == key => entry.graph.clone(),
         _ => {
-            let before_index = load_or_index_snapshot(job, &job.before_ref, &spec, &binary)?;
+            let before_index = load_or_index_snapshot_cancellable(
+                job,
+                &before_ref_resolved,
+                &spec,
+                &binary,
+                cancel,
+            )?;
             let graph = extract_enriched_graph(&before_index, &job.repo_root, old_by_path);
             if let Some(key) = before_cache_key {
                 *cached_before = Some(CachedBeforeGraph {
@@ -497,7 +588,8 @@ fn load_indexed_graphs(
         }
     };
 
-    let after_index = load_or_index_snapshot(job, &job.after_ref, &spec, &binary)?;
+    let after_index =
+        load_or_index_snapshot_cancellable(job, &job.after_ref, &spec, &binary, cancel)?;
     let after = extract_enriched_graph(&after_index, &job.repo_root, new_by_path);
     Ok((before, after))
 }
@@ -507,6 +599,14 @@ fn load_indexed_graphs(
 pub fn run_impact_job(
     job: &ImpactJob,
     cached_before: &mut Option<CachedBeforeGraph>,
+) -> Result<ImpactModel, IndexerError> {
+    run_impact_job_cancellable(job, cached_before, &AtomicBool::new(false))
+}
+
+pub(crate) fn run_impact_job_cancellable(
+    job: &ImpactJob,
+    cached_before: &mut Option<CachedBeforeGraph>,
+    cancel: &AtomicBool,
 ) -> Result<ImpactModel, IndexerError> {
     let old_by_path: HashMap<&str, &str> = job
         .changed_files
@@ -526,7 +626,7 @@ pub fn run_impact_job(
             load_graph_from_scip_file(after_path, &job.repo_root, &new_by_path)?,
         )
     } else {
-        load_indexed_graphs(job, &old_by_path, &new_by_path, cached_before)?
+        load_indexed_graphs(job, &old_by_path, &new_by_path, cached_before, cancel)?
     };
 
     let spans = DiffLineSpans::from_file_contents(job.changed_files.iter().map(|f| {
@@ -808,6 +908,20 @@ mod tests {
         let mut fresh_cache = None;
         let _ = run_impact_job(&job, &mut fresh_cache).expect("disk cache hit");
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 4);
+
+        // Mutable ref `HEAD`: advancing HEAD with a new commit must invalidate both in-memory
+        // and disk caches and re-index the new commit rather than serving stale `HEAD-*.scip`.
+        let mut head_job = job.clone();
+        head_job.before_ref = TreeRef::Commit("HEAD".to_owned());
+        let _ = run_impact_job(&head_job, &mut before_cache).expect("HEAD matches cached OID");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 5);
+
+        fs::write(repo_dir.path().join("src/lib.rs"), after_src).unwrap();
+        git(repo_dir.path(), &["add", "."]);
+        git(repo_dir.path(), &["commit", "-m", "advance HEAD"]);
+        let _ = run_impact_job(&head_job, &mut before_cache).expect("HEAD advanced");
+        // Both new HEAD commit (cache miss) and WorkingTree must run (+2 invocations -> 7).
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 7);
 
         // Failing indexer surfaces stderr via IndexerError::IndexerFailed.
         let fail_script = scratch.path().join("fail-indexer.sh");

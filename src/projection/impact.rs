@@ -140,7 +140,7 @@ pub struct SymbolChange {
     pub added_lines: usize,
     pub deleted_lines: usize,
     pub flags: Vec<String>,
-    pub hunk_span: HunkLineSpan,
+    pub hunk_spans: Vec<HunkLineSpan>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -337,9 +337,9 @@ fn classify_edit_kind(
             {
                 flags.push("sig".to_owned());
                 EditKind::Contract
-            } else if b.quality.body_hash != 0
-                && a.quality.body_hash != 0
-                && b.quality.body_hash == a.quality.body_hash
+            } else if (b.path != a.path || b.start_line != a.start_line)
+                && b.quality.exact_hash != 0
+                && b.quality.exact_hash == a.quality.exact_hash
             {
                 flags.push("move".to_owned());
                 EditKind::Move
@@ -385,16 +385,16 @@ fn classify_symbol_change(
         DiffLineSpans::count_in_span(&spans.deleted, &b.path, b.start_line, b.end_line)
     });
 
-    let (change_kind, primary, hunk_span) = match (before, after) {
+    let (change_kind, primary, hunk_spans) = match (before, after) {
         (None, Some(a)) => (
             ChangeKind::Added,
             a,
-            (DiffSide::New, a.start_line..=a.end_line),
+            vec![(DiffSide::New, a.start_line..=a.end_line)],
         ),
         (Some(b), None) => (
             ChangeKind::Removed,
             b,
-            (DiffSide::Old, b.start_line..=b.end_line),
+            vec![(DiffSide::Old, b.start_line..=b.end_line)],
         ),
         (Some(b), Some(a)) => {
             let changed = b.signature != a.signature
@@ -404,11 +404,11 @@ fn classify_symbol_change(
             if !changed {
                 return None;
             }
-            (
-                ChangeKind::Modified,
-                a,
-                (DiffSide::New, a.start_line..=a.end_line),
-            )
+            let mut symbol_spans = vec![(DiffSide::New, a.start_line..=a.end_line)];
+            if b.path == a.path && deleted_lines > 0 {
+                symbol_spans.push((DiffSide::Old, b.start_line..=b.end_line));
+            }
+            (ChangeKind::Modified, a, symbol_spans)
         }
         (None, None) => return None,
     };
@@ -442,7 +442,7 @@ fn classify_symbol_change(
         added_lines,
         deleted_lines,
         flags,
-        hunk_span,
+        hunk_spans,
     })
 }
 
@@ -499,7 +499,8 @@ fn build_tier_groups(symbols: &BTreeMap<String, ImpactSymbol>) -> Vec<TierGroup>
         let symbol_ids: Vec<String> = group_syms.iter().map(|s| s.id.clone()).collect();
         let hunk_spans: Vec<HunkLineSpan> = group_syms
             .iter()
-            .filter_map(|s| s.change.as_ref().map(|c| c.hunk_span.clone()))
+            .filter_map(|s| s.change.as_ref())
+            .flat_map(|c| c.hunk_spans.iter().cloned())
             .collect();
         by_tier.entry(tier).or_default().push(TierFileSlice {
             tier,
@@ -636,12 +637,18 @@ fn format_cents(x: i32) -> i32 { x + 1 }
         let hot_change = hot_sym.change.as_ref().expect("changed");
         assert_eq!(hot_change.edit_kind, EditKind::Contract);
         assert!(hot_change.flags.iter().any(|f| f == "sig"));
-        assert_eq!(high_slice.hunk_spans, vec![(DiffSide::New, 5..=5)]);
+        assert_eq!(
+            high_slice.hunk_spans,
+            vec![(DiffSide::New, 5..=5), (DiffSide::Old, 5..=5)]
+        );
 
         let deep_slice = model
             .slice(ImpactTier::DeepHelper, "src/core.rs")
             .expect("deep slice");
-        assert_eq!(deep_slice.hunk_spans, vec![(DiffSide::New, 6..=6)]);
+        assert_eq!(
+            deep_slice.hunk_spans,
+            vec![(DiffSide::New, 6..=6), (DiffSide::Old, 6..=6)]
+        );
         assert_eq!(deep_slice.symbol_ids.len(), 1);
 
         // Removed exported symbol anchors on DiffSide::Old with Contract severity.
@@ -649,11 +656,91 @@ fn format_cents(x: i32) -> i32 { x + 1 }
         let removed_change = model.symbols[&removed_id].change.as_ref().expect("removed");
         assert_eq!(removed_change.change_kind, ChangeKind::Removed);
         assert_eq!(removed_change.edit_kind, EditKind::Contract);
-        assert_eq!(removed_change.hunk_span, (DiffSide::Old, 7..=7));
+        assert_eq!(removed_change.hunk_spans, vec![(DiffSide::Old, 7..=7)]);
 
         // 1-hop neighborhood of `charge` returns its 3 callers + 1 callee.
         let (neighbors, edges) = model.neighborhood(&high_slice.symbol_ids);
         assert_eq!(neighbors.len(), 4);
         assert_eq!(edges.len(), 4);
+    }
+
+    #[test]
+    fn pure_deletion_in_modified_symbol_stays_visible_in_hunk_filter_and_callee_swap_is_modify() {
+        use crate::diff::{find_hunk_starts, hide_unselected_hunks, HUNK_CONTEXT_ROWS};
+
+        let sym_guard = "rust-analyzer cargo app 0.1.0 auth/verify().";
+        let sym_swap = "rust-analyzer cargo app 0.1.0 billing/run().";
+
+        let before_src = "\
+pub fn verify(ok: bool) -> i32 {
+    if !ok {
+        return 0;
+    }
+    1
+}
+
+pub fn run(x: i32) {
+    charge(x);
+}
+";
+        let after_src = "\
+pub fn verify(ok: bool) -> i32 {
+    1
+}
+
+pub fn run(x: i32) {
+    refund(x);
+}
+";
+        let make_doc = |guard_end: i32, swap_start: i32, swap_end: i32| {
+            let doc = encode_document(
+                "src/auth.rs",
+                &[
+                    encode_occurrence(&[0, 7, 13], &[0, 0, guard_end, 1], sym_guard, DEF),
+                    encode_occurrence(
+                        &[swap_start, 7, 10],
+                        &[swap_start, 0, swap_end, 1],
+                        sym_swap,
+                        DEF,
+                    ),
+                ],
+                &[
+                    encode_symbol_info(sym_guard, 17, "verify", "pub fn verify(ok: bool) -> i32"),
+                    encode_symbol_info(sym_swap, 17, "run", "pub fn run(x: i32)"),
+                ],
+            );
+            parse_scip_index(&encode_index(&[doc])).expect("parse")
+        };
+
+        let mut before = extract_call_graph(&make_doc(5, 7, 9));
+        before.enrich_quality(|_| Some(before_src.to_owned()));
+        let mut after = extract_call_graph(&make_doc(2, 4, 6));
+        after.enrich_quality(|_| Some(after_src.to_owned()));
+
+        let spans = DiffLineSpans::from_file_contents([("src/auth.rs", before_src, after_src)]);
+        let model = ImpactModel::build(&before, &after, &spans);
+
+        // Pure-deletion hunk in `verify` must remain visible when passed to `hide_unselected_hunks`.
+        let (guard_id, _) = crate::projection::scip::normalize_symbol(sym_guard);
+        let guard_change = model.symbols[&guard_id].change.as_ref().expect("verify");
+        let full_rows = compute_side_by_side(before_src, after_src, DEFAULT_TAB_WIDTH);
+        let (filtered, canonical) = hide_unselected_hunks(
+            full_rows,
+            HUNK_CONTEXT_ROWS,
+            false,
+            &guard_change.hunk_spans,
+            |_| false,
+        );
+        assert_eq!(canonical, vec![0]);
+        assert_eq!(find_hunk_starts(&filtered).len(), 1);
+        assert!(filtered
+            .iter()
+            .any(|row| row.change_type == ChangeType::Delete));
+
+        // Swapping `charge(x)` -> `refund(x)` in place must classify as Modify, never Move.
+        let (swap_id, _) = crate::projection::scip::normalize_symbol(sym_swap);
+        let swap_change = model.symbols[&swap_id].change.as_ref().expect("run");
+        assert_eq!(swap_change.edit_kind, EditKind::Modify);
+        assert!(!swap_change.flags.iter().any(|f| f == "move"));
     }
 }
