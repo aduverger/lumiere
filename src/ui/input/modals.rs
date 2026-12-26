@@ -112,6 +112,21 @@ impl App<'_> {
         self.start_stats_job();
     }
 
+    fn leave_impact_if_jumping_outside_slice(&mut self, target_filename: Option<&str>) {
+        if !self.is_impact_active() {
+            return;
+        }
+        let stays_in_active_diff = !self.is_impact_visual()
+            && self
+                .projections
+                .as_ref()
+                .and_then(|p| p.active_slice())
+                .is_some_and(|slice| target_filename == Some(slice.path.as_str()));
+        if !stays_in_active_diff {
+            self.set_active_view(ActiveView::CodeDiff);
+        }
+    }
+
     fn jump_to_search_line(
         &mut self,
         file_index: usize,
@@ -119,6 +134,13 @@ impl App<'_> {
         side: DiffSide,
         term_size: Rect,
     ) {
+        let target_filename = self
+            .state
+            .session
+            .file_diffs
+            .get(file_index)
+            .map(|f| f.filename.clone());
+        self.leave_impact_if_jumping_outside_slice(target_filename.as_deref());
         self.focus_file_in_sidebar(file_index, term_size.height);
         self.state.ensure_cache();
         let mut row = find_row_index_for_line(self.state.active_rows(), side, line_no);
@@ -132,6 +154,19 @@ impl App<'_> {
         } else {
             self.state.scroll = 0;
         }
+        self.active_modal = None;
+    }
+
+    fn jump_to_annotation(&mut self, annotation_id: &str) {
+        let target_filename = self
+            .state
+            .session
+            .thread_by_id(annotation_id)
+            .map(|t| t.filename.clone());
+        self.leave_impact_if_jumping_outside_slice(target_filename.as_deref());
+        self.state
+            .ensure_thread_file_loaded(annotation_id, self.backend);
+        show_thread(&mut self.state, annotation_id);
         self.active_modal = None;
     }
 
@@ -170,10 +205,7 @@ impl App<'_> {
                 self.open_thread_view(annotation_id, Some(tab));
             }
             ModalResult::AnnotationJump { annotation_id } => {
-                self.state
-                    .ensure_thread_file_loaded(&annotation_id, self.backend);
-                show_thread(&mut self.state, &annotation_id);
-                self.active_modal = None;
+                self.jump_to_annotation(&annotation_id);
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);

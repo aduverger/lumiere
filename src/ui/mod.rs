@@ -540,9 +540,15 @@ impl<'a> App<'a> {
     }
 
     pub(in crate::ui) fn is_impact_visual(&self) -> bool {
+        let current_filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|f| f.filename.as_str());
         self.projections
             .as_ref()
-            .is_some_and(ProjectionSession::is_impact_visual)
+            .is_some_and(|p| p.is_impact_visual_for_file(current_filename))
     }
 
     pub(in crate::ui) fn refresh_impact_threads(&mut self) {
@@ -606,6 +612,7 @@ impl<'a> App<'a> {
             return;
         }
         proj.active_view = view;
+        self.state.clear_selection();
         if view == ActiveView::Impact
             && !proj.has_requested_impact()
             && !self.state.session.file_diffs.is_empty()
@@ -627,6 +634,7 @@ impl<'a> App<'a> {
             ImpactPaneMode::Visual => ImpactPaneMode::CodeDiff,
             ImpactPaneMode::CodeDiff => ImpactPaneMode::Visual,
         };
+        self.state.clear_selection();
         self.sync_impact_hunk_filter();
         self.dirty = true;
     }
@@ -730,10 +738,30 @@ impl<'a> App<'a> {
         }
     }
 
+    fn refresh_projections_after_reload(&mut self) {
+        if let Some(ref mut proj) = self.projections {
+            if self.state.session.file_diffs.is_empty() {
+                proj.clear_for_empty_diff();
+            } else if proj.has_requested_impact() {
+                proj.start_or_refresh_impact(&mut self.state, self.backend);
+            }
+        }
+        self.sync_impact_hunk_filter();
+    }
+
     pub(crate) fn reload_diff(
         &mut self,
         changed_files: Option<&HashSet<String>>,
         save_stacked_before: bool,
+    ) -> ReloadOutcome {
+        self.reload_diff_internal(changed_files, save_stacked_before, true)
+    }
+
+    fn reload_diff_internal(
+        &mut self,
+        changed_files: Option<&HashSet<String>>,
+        save_stacked_before: bool,
+        refresh_projections: bool,
     ) -> ReloadOutcome {
         let outcome =
             self.state
@@ -752,12 +780,9 @@ impl<'a> App<'a> {
                     self.state.session.diff_settings.tab_width,
                 );
             }
-            if let Some(ref mut proj) = self.projections {
-                if proj.has_requested_impact() && !self.state.session.file_diffs.is_empty() {
-                    proj.start_or_refresh_impact(&mut self.state, self.backend);
-                }
+            if refresh_projections {
+                self.refresh_projections_after_reload();
             }
-            self.sync_impact_hunk_filter();
         }
         self.dirty = true;
         outcome
@@ -807,7 +832,7 @@ impl<'a> App<'a> {
 
         self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        let outcome = self.reload_diff(None, false);
+        let outcome = self.reload_diff_internal(None, false, false);
         if let Some(ref mut proj) = self.projections {
             proj.reset_for_new_source(&mut self.state, self.backend);
         }
@@ -833,7 +858,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_internal(None, false, false);
                 if let Some(ref mut proj) = self.projections {
                     proj.reset_for_new_source(&mut self.state, self.backend);
                 }
@@ -860,7 +885,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_internal(None, false, false);
                 if let Some(ref mut proj) = self.projections {
                     proj.reset_for_new_source(&mut self.state, self.backend);
                 }

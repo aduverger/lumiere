@@ -92,84 +92,85 @@ pub(crate) fn render_impact_frame(
 
     let footer_viewed = proj.navigator.is_active_viewed();
     let active_slice = proj.active_slice().cloned();
+    let current_filename = state
+        .session
+        .file_diffs
+        .get(state.current_file)
+        .map(|f| f.filename.as_str());
 
-    match proj.pane_mode {
-        ImpactPaneMode::CodeDiff if active_slice.is_some() => {
-            let scope_bar = Rect::new(
-                base_geom.main.x,
-                base_geom.main.y,
-                base_geom.main.width,
-                1.min(base_geom.main.height),
-            );
-            let inset_geom = base_geom.with_main_top_inset(1);
-            if let Some(ref slice) = active_slice {
-                render_scope_bar(
-                    frame,
-                    scope_bar,
-                    slice,
-                    ImpactPaneMode::CodeDiff,
-                    state.session.diff_settings.hunks_only,
-                    None,
-                );
-            }
-            let hit_map = render_diff_main_and_footer(
+    if proj.is_impact_code_diff_for_file(current_filename) {
+        let scope_bar = Rect::new(
+            base_geom.main.x,
+            base_geom.main.y,
+            base_geom.main.width,
+            1.min(base_geom.main.height),
+        );
+        let inset_geom = base_geom.with_main_top_inset(1);
+        if let Some(ref slice) = active_slice {
+            render_scope_bar(
                 frame,
-                input,
-                &inset_geom,
-                footer_viewed,
-                overlay_cache,
+                scope_bar,
+                slice,
+                ImpactPaneMode::CodeDiff,
+                state.session.diff_settings.hunks_only,
+                None,
             );
-            render_projection_pill(frame, inset_geom.main, ActiveView::Impact, proj.indexing);
-            hit_map
         }
-        _ => {
-            let scope_bar = Rect::new(
-                base_geom.main.x,
-                base_geom.main.y,
-                base_geom.main.width,
-                1.min(base_geom.main.height),
-            );
-            let visual_geom = base_geom.with_main_top_inset(1);
-            let counts = proj
-                .ensure_scene(visual_geom.main.as_size())
-                .map(|scene| (scene.subject_count, scene.neighbor_count));
-            if let Some(ref slice) = active_slice {
-                render_scope_bar(
-                    frame,
-                    scope_bar,
-                    slice,
-                    ImpactPaneMode::Visual,
-                    true,
-                    counts,
-                );
-            } else {
-                render_empty_scope_bar(frame, scope_bar, proj.indexing, proj.error.is_some());
-            }
+        let hit_map =
+            render_diff_main_and_footer(frame, input, &inset_geom, footer_viewed, overlay_cache);
+        render_projection_pill(frame, inset_geom.main, ActiveView::Impact, proj.indexing);
+        return hit_map;
+    }
 
-            render_visual_pane(frame, proj, &visual_geom, state.focused_panel);
-            if let Some(sidebar_area) = visual_geom.sidebar {
-                draw_sidebar_junctions(
-                    frame,
-                    visual_geom.main,
-                    theme::get().ui.border_focused,
-                    state.focused_panel != FocusedPanel::DiffView,
-                    visual_geom.main.y > sidebar_area.y,
-                );
-            }
-            render_projection_pill(frame, visual_geom.main, ActiveView::Impact, proj.indexing);
+    let scope_bar = Rect::new(
+        base_geom.main.x,
+        base_geom.main.y,
+        base_geom.main.width,
+        1.min(base_geom.main.height),
+    );
+    let visual_geom = base_geom.with_main_top_inset(1);
+    let inner_size = Size::new(
+        visual_geom.main.width.saturating_sub(2),
+        visual_geom.main.height.saturating_sub(2),
+    );
+    let counts = proj
+        .ensure_scene(inner_size)
+        .map(|scene| (scene.subject_count, scene.neighbor_count));
+    if let Some(ref slice) = active_slice {
+        render_scope_bar(
+            frame,
+            scope_bar,
+            slice,
+            ImpactPaneMode::Visual,
+            true,
+            counts,
+        );
+    } else {
+        render_empty_scope_bar(frame, scope_bar, proj.indexing, proj.error.is_some());
+    }
 
-            FrameHitMap {
-                footer_hits: render_impact_footer(
-                    frame,
-                    visual_geom.footer,
-                    input,
-                    footer_viewed,
-                    active_slice.as_ref(),
-                    proj.model.as_ref(),
-                ),
-                ..FrameHitMap::default()
-            }
-        }
+    render_visual_pane(frame, proj, &visual_geom, state.focused_panel);
+    if let Some(sidebar_area) = visual_geom.sidebar {
+        draw_sidebar_junctions(
+            frame,
+            visual_geom.main,
+            theme::get().ui.border_focused,
+            state.focused_panel != FocusedPanel::DiffView,
+            visual_geom.main.y > sidebar_area.y,
+        );
+    }
+    render_projection_pill(frame, visual_geom.main, ActiveView::Impact, proj.indexing);
+
+    FrameHitMap {
+        footer_hits: render_impact_footer(
+            frame,
+            visual_geom.footer,
+            input,
+            footer_viewed,
+            active_slice.as_ref(),
+            proj.model.as_ref(),
+        ),
+        ..FrameHitMap::default()
     }
 }
 
@@ -340,10 +341,11 @@ fn render_visual_pane(
 
     let focus_idx = proj.focused_card.min(scene.cards.len().saturating_sub(1));
     let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
+    let model_generation = proj.model_generation();
 
     if let Some(canvas) = proj.graphics.canvas_mut() {
         if canvas
-            .draw_scene(frame, inner, &scene, viewport, focus_idx)
+            .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
             .is_ok()
         {
             return;
