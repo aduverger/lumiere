@@ -311,7 +311,7 @@ impl App<'_> {
             return false;
         }
         self.pending_watch_event = None;
-        self.reload_diff(None, false);
+        self.reload_diff_for_new_source();
         true
     }
 
@@ -695,11 +695,6 @@ impl App<'_> {
                 if let Some(ref mut proj) = self.projections {
                     proj.visual_scroll_x = 0;
                     proj.visual_scroll_y = 0;
-                }
-            }
-            Action::Refresh => {
-                if let Some(ref mut proj) = self.projections {
-                    proj.start_or_refresh_impact(&mut self.state, self.backend);
                 }
             }
             // Swallow diff-pane-only actions while showing the call graph.

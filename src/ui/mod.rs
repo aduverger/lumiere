@@ -742,11 +742,20 @@ impl<'a> App<'a> {
         if let Some(ref mut proj) = self.projections {
             if self.state.session.file_diffs.is_empty() {
                 proj.clear_for_empty_diff();
-            } else if proj.has_requested_impact() {
+            } else if proj.is_impact_active() || proj.has_requested_impact() {
                 proj.start_or_refresh_impact(&mut self.state, self.backend);
             }
         }
         self.sync_impact_hunk_filter();
+    }
+
+    pub(in crate::ui) fn reload_diff_for_new_source(&mut self) -> ReloadOutcome {
+        let outcome = self.reload_diff_internal(None, false, false);
+        if let Some(ref mut proj) = self.projections {
+            proj.reset_for_new_source(&mut self.state, self.backend);
+        }
+        self.sync_impact_hunk_filter();
+        outcome
     }
 
     pub(crate) fn reload_diff(
@@ -832,11 +841,7 @@ impl<'a> App<'a> {
 
         self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        let outcome = self.reload_diff_internal(None, false, false);
-        if let Some(ref mut proj) = self.projections {
-            proj.reset_for_new_source(&mut self.state, self.backend);
-        }
-        self.sync_impact_hunk_filter();
+        let outcome = self.reload_diff_for_new_source();
 
         let notice = outcome.warning.unwrap_or_else(|| {
             match self.state.session.vcs_query().reference.as_ref() {
@@ -858,11 +863,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.reload_diff_internal(None, false, false);
-                if let Some(ref mut proj) = self.projections {
-                    proj.reset_for_new_source(&mut self.state, self.backend);
-                }
-                self.sync_impact_hunk_filter();
+                self.reload_diff_for_new_source();
                 if self.state.session.is_pr() {
                     self.sync_pr_viewed_if_unstacked();
                 }
@@ -885,11 +886,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.reload_diff_internal(None, false, false);
-                if let Some(ref mut proj) = self.projections {
-                    proj.reset_for_new_source(&mut self.state, self.backend);
-                }
-                self.sync_impact_hunk_filter();
+                self.reload_diff_for_new_source();
                 let label = match &entry {
                     StackedEntry::Commit(c) => {
                         format!("commit {}/{total} · {}", index + 1, c.short_id)
