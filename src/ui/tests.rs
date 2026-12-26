@@ -4626,6 +4626,63 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         gen_after_compare
     );
 
+    // 12e. Reverting all edits clears Impact state, subsequent non-empty reload restarts indexing
+    // even after `requested_once` was cleared, and `r` in Visual mode triggers VCS reload.
+    std::fs::write(p.join("payments/mod.rs"), &base_pay).unwrap();
+    std::fs::write(p.join("orders/mod.rs"), &base_ord).unwrap();
+    app.reload_diff(None, false);
+    assert!(app.state.session.file_diffs.is_empty());
+    assert!(!app.projections.as_ref().unwrap().has_requested_impact());
+    assert!(app.projections.as_ref().unwrap().model.is_none());
+
+    std::fs::write(p.join("payments/mod.rs"), &new_pay).unwrap();
+    let gen_before_recover = app.projections.as_ref().unwrap().latest_worker_generation();
+    app.reload_diff(None, false);
+    assert!(app.projections.as_ref().unwrap().has_requested_impact());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_recover + 1
+    );
+
+    app.state.session.needs_reload = false;
+    app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
+    assert!(app.state.session.needs_reload);
+
+    // 12f. Stepping stacked commits via `navigate_stacked_commit` resets Impact state and enqueues one job.
+    let head_sha = backend.resolve_ref("HEAD").unwrap();
+    app.state.session.enter_stacked_mode(
+        vec![
+            StackedEntry::Commit(crate::vcs::StackedCommitInfo {
+                commit_id: head_sha.clone(),
+                short_id: head_sha[..7].to_owned(),
+                change_id: None,
+                summary: "init".to_owned(),
+            }),
+            StackedEntry::WorkingTree,
+        ],
+        0,
+    );
+    app.projections
+        .as_mut()
+        .unwrap()
+        .navigator
+        .viewed_slices
+        .insert((ImpactTier::HighBlastRadius, "payments/mod.rs".to_owned()));
+    let gen_before_step = app.projections.as_ref().unwrap().latest_worker_generation();
+    assert!(app.navigate_stacked_commit(1));
+    assert!(app
+        .projections
+        .as_ref()
+        .unwrap()
+        .navigator
+        .viewed_slices
+        .is_empty());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_step + 1
+    );
+    app.state.session.exit_stacked_mode();
+
     // 13. Missing-indexer error state displays gracefully in Visual mode.
     app.projections
         .as_mut()
