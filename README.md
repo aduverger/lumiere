@@ -26,7 +26,7 @@
   <a href="https://crates.io/crates/lumiere-cli"><img src="https://img.shields.io/badge/rust-1.97.1%2B-orange?style=flat-square" alt="Rust 1.97.1+" /></a>
 </p>
 
-Lumiere is a fast, side-by-side terminal diff viewer for reviewing code with your coding agent. Comment on any line and read the agent's reply in the same thread, right inside the diff.
+Lumiere is a fast, terminal diff viewer for reviewing code with your coding agent. Comment on any line and read the agent's reply in the same thread, right inside the diff.
 
 https://github.com/user-attachments/assets/48b529a3-bca1-42be-812f-800afa171375
 
