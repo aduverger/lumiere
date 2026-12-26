@@ -4545,6 +4545,33 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
     );
 
+    // 10b. Pressing `m` in the DeepHelper slice (line 30 -> canonical hunk 1, displayed hunk 0)
+    // marks canonical hunk 1 rather than hunk 0.
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 1);
+    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.session.viewed_hunks.get("payments/mod.rs"),
+        Some(&HashSet::from([1]))
+    );
+
+    // 10c. Clicking a tier header row in [1] Impact collapses and re-expands that tier.
+    let rows_before_collapse = app.projections.as_ref().unwrap().navigator.rows.len();
+    let click_tier = Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Down(MouseButton::Left),
+        column: 3,
+        row: 1,
+        modifiers: KeyModifiers::NONE,
+    });
+    app.handle_event(click_tier.clone(), screen);
+    assert!(app.projections.as_ref().unwrap().navigator.rows.len() < rows_before_collapse);
+    app.handle_event(click_tier, screen);
+    assert_eq!(
+        app.projections.as_ref().unwrap().navigator.rows.len(),
+        rows_before_collapse
+    );
+
     // 11. Simulating a `--watch` model rebuild preserves the active `(DeepHelper, payments/mod.rs)` scope.
     app.projections
         .as_mut()
