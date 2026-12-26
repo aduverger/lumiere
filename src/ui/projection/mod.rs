@@ -139,6 +139,24 @@ impl ProjectionSession {
         self.model.as_ref()?.slice(*tier, path)
     }
 
+    /// Returns `(path, optional_start_line)` for the active Impact slice (preferring the
+    /// focused card's line when it belongs to the active slice, else the top symbol in the slice).
+    pub(crate) fn active_slice_target(&self) -> Option<(String, Option<usize>)> {
+        let slice = self.active_slice()?;
+        let focused_line = self
+            .scene_cache
+            .as_ref()
+            .and_then(|c| c.scene.cards.get(self.focused_card))
+            .filter(|card| card.path == slice.path)
+            .map(|card| card.start_line);
+        let fallback_line = slice
+            .symbol_ids
+            .first()
+            .and_then(|id| self.model.as_ref()?.symbols.get(id))
+            .map(|sym| sym.start_line);
+        Some((slice.path.clone(), focused_line.or(fallback_line)))
+    }
+
     pub(crate) fn view_picker_items(&self) -> Vec<String> {
         let impact_label = if self.indexing {
             "Impact  (indexing…)"

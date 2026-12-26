@@ -1099,13 +1099,34 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn run_external_editor(&mut self) {
-        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
-            return;
-        };
-        let filename = diff.filename.clone();
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+    pub(in crate::ui) fn active_external_filename(&self) -> Option<&str> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(|p| p.active_slice().map(|s| s.path.as_str()));
+        }
+        self.state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|d| d.filename.as_str())
+    }
 
+    pub(in crate::ui) fn active_external_target(&mut self) -> Option<(String, Option<usize>)> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(ProjectionSession::active_slice_target);
+        }
+        let filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)?
+            .filename
+            .clone();
         let line_arg = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => {
                 let hunk_idx = *hunk_idx;
@@ -1132,6 +1153,14 @@ impl<'a> App<'a> {
                 }),
             None => None,
         };
+        Some((filename, line_arg))
+    }
+
+    fn run_external_editor(&mut self) {
+        let Some((filename, line_arg)) = self.active_external_target() else {
+            return;
+        };
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
 
         let words = editor_words(&editor);
         let mut cmd = std::process::Command::new(&words[0]);

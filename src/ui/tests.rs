@@ -4499,7 +4499,15 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(visual_txt.contains("orders::submit"));
     assert!(visual_txt.contains("P Impact (2/2)"));
 
-    // 4. `]` advances card focus in Visual mode.
+    // 4. `]` advances card focus in Visual mode; `e`/`o` target the active Impact slice (not stale `current_file`).
+    assert_eq!(
+        app.active_external_target(),
+        Some(("payments/mod.rs".to_owned(), Some(4)))
+    );
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE), screen),
+        LoopAction::OpenExternalEditor
+    ));
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(app.projections.as_ref().unwrap().focused_card, 1);
 
@@ -4683,11 +4691,16 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
     app.state.session.exit_stacked_mode();
 
-    // 13. Missing-indexer error state displays gracefully in Visual mode.
+    // 13. Missing-indexer error state displays gracefully in Visual mode and disables `e` when no slice is active.
     app.projections
         .as_mut()
         .unwrap()
         .set_error_for_test("Impact analysis needs `rust-analyzer` for Rust. Install it with: `rustup component add rust-analyzer`");
+    assert_eq!(app.active_external_filename(), None);
+    assert!(matches!(
+        app.handle_event(key(KeyCode::Char('e'), KeyModifiers::NONE), screen),
+        LoopAction::Continue
+    ));
     app.draw(&mut terminal).unwrap();
     let err_txt = terminal_text(&terminal);
     assert!(err_txt.contains("Impact analysis unavailable"));

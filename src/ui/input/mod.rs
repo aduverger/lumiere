@@ -426,9 +426,9 @@ impl App<'_> {
     }
 
     fn open_current_file_in_pr(&self) {
-        let (Some(pr), Some(diff)) = (
+        let (Some(pr), Some(filename)) = (
             self.state.session.pr_info(),
-            self.state.session.file_diffs.get(self.state.current_file),
+            self.active_external_filename(),
         ) else {
             return;
         };
@@ -437,7 +437,7 @@ impl App<'_> {
             pr.repo_owner,
             pr.repo_name,
             pr.number,
-            generate_file_anchor(&diff.filename)
+            generate_file_anchor(filename)
         );
         let _ = open_url(&file_url);
     }
@@ -801,7 +801,7 @@ impl App<'_> {
             },
             Action::Refresh => self.state.session.needs_reload = true,
             Action::SendComments => self.handle_send_key(),
-            Action::EditFile if !self.state.session.file_diffs.is_empty() => {
+            Action::EditFile if self.active_external_filename().is_some() => {
                 return LoopAction::OpenExternalEditor;
             }
             Action::OpenInBrowser => self.open_current_file_in_pr(),
