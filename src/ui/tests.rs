@@ -4478,7 +4478,15 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         .set_model_for_test(model.clone(), &app.state.session.threads);
 
     // 3. Visual mode renders [1] Impact (disambiguated basenames + ● thread dot) and [2] Call Graph text fallback.
+    // Two consecutive Visual renders at the same terminal size must hit `scene_cache` (only 1 build).
     app.draw(&mut terminal).unwrap();
+    let builds_after_first = app.projections.as_ref().unwrap().scene_build_count();
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(
+        app.projections.as_ref().unwrap().scene_build_count(),
+        builds_after_first,
+        "consecutive Visual redraws must reuse scene_cache"
+    );
     let visual_txt = terminal_text(&terminal);
     assert!(visual_txt.contains("[1] Impact"));
     assert!(visual_txt.contains("[2] Call Graph"));
@@ -4587,8 +4595,38 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(!app.is_impact_active());
     assert_eq!(app.state.active_hunks().len(), 2);
 
-    // 13. Missing-indexer error state displays gracefully in Visual mode.
+    // 12b. Entering `v` line-select in Code Diff and switching to Impact Visual clears line_select.
+    app.handle_event(key(KeyCode::Char('2'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Char('v'), KeyModifiers::NONE), screen);
+    assert!(app.state.line_select.is_some());
     app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    assert!(app.is_impact_active());
+    assert!(app.state.line_select.is_none());
+
+    // 12c. Global search (`Ctrl+F`) jumping to another file exits Impact cleanly so the scope bar never desyncs.
+    app.handle_event(key(KeyCode::Char('f'), KeyModifiers::CONTROL), screen);
+    for ch in "changed_order".chars() {
+        app.handle_event(key(KeyCode::Char(ch), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_active());
+    assert_eq!(
+        app.state.session.file_diffs[app.state.current_file].filename,
+        "orders/mod.rs"
+    );
+
+    // 12d. Switching compare reference while in Impact enqueues at most one new job and advances min_generation.
+    app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    let gen_before_compare = app.projections.as_ref().unwrap().latest_worker_generation();
+    app.apply_compare_reference(None).unwrap();
+    let gen_after_compare = app.projections.as_ref().unwrap().latest_worker_generation();
+    assert_eq!(gen_after_compare, gen_before_compare + 1);
+    assert_eq!(
+        app.projections.as_ref().unwrap().min_accepted_generation(),
+        gen_after_compare
+    );
+
+    // 13. Missing-indexer error state displays gracefully in Visual mode.
     app.projections
         .as_mut()
         .unwrap()

@@ -213,12 +213,18 @@ impl ImpactScene {
     }
 
     /// Computes a deterministic hash of the static scene geometry + content for caching `BaseLayer`.
-    pub(crate) fn base_hash(&self, viewport: Position, theme_tag: u64) -> u64 {
+    pub(crate) fn base_hash(
+        &self,
+        viewport: Position,
+        theme_tag: u64,
+        model_generation: u64,
+    ) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ theme_tag;
         let mix = |h: &mut u64, v: u64| {
             *h ^= v;
             *h = h.wrapping_mul(0x0100_0000_01b3);
         };
+        mix(&mut h, model_generation);
         mix(&mut h, u64::from(viewport.x));
         mix(&mut h, u64::from(viewport.y));
         mix(&mut h, u64::from(self.size.width));
@@ -229,6 +235,7 @@ impl ImpactScene {
             for b in card.symbol_id.bytes() {
                 mix(&mut h, u64::from(b));
             }
+            mix(&mut h, card.role as u64);
             mix(&mut h, u64::from(card.area.x));
             mix(&mut h, u64::from(card.area.y));
             mix(&mut h, u64::from(card.priority.unwrap_or(0)));

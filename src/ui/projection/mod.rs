@@ -62,8 +62,11 @@ pub(crate) struct ProjectionSession {
     precomputed_scip: Option<(PathBuf, PathBuf)>,
     worker: Option<ImpactWorker>,
     requested_once: bool,
+    min_generation: u64,
     model_generation: u64,
     scene_cache: Option<CachedImpactScene>,
+    #[cfg(test)]
+    scene_build_count: usize,
 }
 
 impl ProjectionSession {
@@ -88,8 +91,11 @@ impl ProjectionSession {
             precomputed_scip: config.precomputed_scip,
             worker: None,
             requested_once: false,
+            min_generation: 0,
             model_generation: 0,
             scene_cache: None,
+            #[cfg(test)]
+            scene_build_count: 0,
         }
     }
 
@@ -107,8 +113,21 @@ impl ProjectionSession {
             && self.active_slice().is_some()
     }
 
-    pub(crate) fn is_impact_visual(&self) -> bool {
-        self.active_view == ActiveView::Impact && !self.is_impact_code_diff()
+    pub(crate) fn is_impact_code_diff_for_file(&self, current_filename: Option<&str>) -> bool {
+        self.active_view == ActiveView::Impact
+            && self.pane_mode == ImpactPaneMode::CodeDiff
+            && self
+                .active_slice()
+                .is_some_and(|slice| current_filename == Some(slice.path.as_str()))
+    }
+
+    pub(crate) fn is_impact_visual_for_file(&self, current_filename: Option<&str>) -> bool {
+        self.active_view == ActiveView::Impact
+            && !self.is_impact_code_diff_for_file(current_filename)
+    }
+
+    pub(crate) fn model_generation(&self) -> u64 {
+        self.model_generation
     }
 
     pub(crate) fn has_requested_impact(&self) -> bool {
@@ -173,15 +192,23 @@ impl ProjectionSession {
         };
 
         let worker = self.worker.get_or_insert_with(ImpactWorker::new);
-        worker.request(job);
+        let gen = worker.request(job);
+        self.min_generation = self.min_generation.max(gen);
         self.requested_once = true;
         self.indexing = true;
         self.error = None;
     }
 
-    /// Resets impact data when switching repositories or compare ranges, restarting indexing
-    /// immediately if Impact is currently active.
-    pub(crate) fn reset_for_new_source(&mut self, state: &mut AppState, backend: &dyn VcsBackend) {
+    fn invalidate_inflight(&mut self) {
+        if let Some(ref worker) = self.worker {
+            self.min_generation = self.min_generation.max(worker.latest_generation() + 1);
+        }
+    }
+
+    /// Clears stale impact state when a reload empties the diff (and invalidates any in-flight
+    /// worker results so they cannot repopulate an empty view).
+    pub(crate) fn clear_for_empty_diff(&mut self) {
+        self.invalidate_inflight();
         self.model = None;
         self.error = None;
         self.scene_cache = None;
@@ -189,11 +216,17 @@ impl ProjectionSession {
         self.focused_card = 0;
         self.visual_scroll_x = 0;
         self.visual_scroll_y = 0;
-        if self.is_impact_active() {
+        self.requested_once = false;
+        self.indexing = false;
+    }
+
+    /// Resets impact data when switching repositories, compare ranges, or stacked commits,
+    /// discarding any in-flight worker updates from the previous source and restarting indexing
+    /// once if Impact is active on a non-empty diff.
+    pub(crate) fn reset_for_new_source(&mut self, state: &mut AppState, backend: &dyn VcsBackend) {
+        self.clear_for_empty_diff();
+        if self.is_impact_active() && !state.session.file_diffs.is_empty() {
             self.start_or_refresh_impact(state, backend);
-        } else {
-            self.requested_once = false;
-            self.indexing = false;
         }
     }
 
@@ -204,6 +237,10 @@ impl ProjectionSession {
         let Some(update) = worker.poll_latest() else {
             return false;
         };
+        if update.generation < self.min_generation {
+            self.indexing = self.requested_once && worker.is_busy();
+            return false;
+        }
         self.indexing = worker.is_busy();
         match update.result {
             Ok(model) => {
@@ -267,6 +304,10 @@ impl ProjectionSession {
         });
         if !hit {
             let scene = ImpactScene::build(model, slice, pane_size).ok()?;
+            #[cfg(test)]
+            {
+                self.scene_build_count += 1;
+            }
             self.focused_card = self.focused_card.min(scene.cards.len().saturating_sub(1));
             self.scene_cache = Some(CachedImpactScene {
                 slice_key: key,
@@ -276,6 +317,23 @@ impl ProjectionSession {
             });
         }
         self.scene_cache.as_ref().map(|c| &c.scene)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scene_build_count(&self) -> usize {
+        self.scene_build_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn latest_worker_generation(&self) -> u64 {
+        self.worker
+            .as_ref()
+            .map_or(0, ImpactWorker::latest_generation)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn min_accepted_generation(&self) -> u64 {
+        self.min_generation
     }
 
     #[cfg(test)]

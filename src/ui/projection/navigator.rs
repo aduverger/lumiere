@@ -766,9 +766,10 @@ fn disambiguate_paths(slices: &[&TierFileSlice]) -> HashMap<String, String> {
             let mut chosen = path.to_owned();
             for depth in 2..=segments.len() {
                 let candidate = segments[segments.len() - depth..].join("/");
-                let collides = group
-                    .iter()
-                    .any(|&other| other != path && other.ends_with(&format!("/{candidate}")));
+                let collides = group.iter().any(|&other| {
+                    other != path
+                        && (other == candidate || other.ends_with(&format!("/{candidate}")))
+                });
                 if !collides {
                     chosen = candidate;
                     break;
@@ -778,4 +779,30 @@ fn disambiguate_paths(slices: &[&TierFileSlice]) -> HashMap<String, String> {
         }
     }
     result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn disambiguate_paths_separates_nested_matching_suffixes() {
+        let s1 = TierFileSlice {
+            tier: ImpactTier::Core,
+            path: "a/mod.rs".to_owned(),
+            max_priority: 20,
+            symbol_ids: Vec::new(),
+            hunk_spans: Vec::new(),
+        };
+        let s2 = TierFileSlice {
+            tier: ImpactTier::Core,
+            path: "x/a/mod.rs".to_owned(),
+            max_priority: 10,
+            symbol_ids: Vec::new(),
+            hunk_spans: Vec::new(),
+        };
+        let names = disambiguate_paths(&[&s1, &s2]);
+        assert_eq!(names["a/mod.rs"], "a/mod.rs");
+        assert_eq!(names["x/a/mod.rs"], "x/a/mod.rs");
+    }
 }

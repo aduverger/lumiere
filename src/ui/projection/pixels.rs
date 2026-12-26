@@ -171,13 +171,14 @@ impl GraphicsCanvas {
         scene: &ImpactScene,
         viewport: Position,
         focus_idx: usize,
+        model_generation: u64,
     ) -> Result<(), String> {
         if pane.is_empty() || scene.cards.is_empty() {
             return Ok(());
         }
         let t = theme::get();
         let offset = scene.card_offset(pane.as_size());
-        let base_key = scene.base_hash(viewport, theme_fingerprint(t));
+        let base_key = scene.base_hash(viewport, theme_fingerprint(t), model_generation);
         let focus_key = focus_idx as u64;
         let focus_strip = scene.focus_strip(pane, viewport, offset, focus_idx);
 
@@ -1300,6 +1301,11 @@ mod tests {
         assert_eq!(strip.x, pane.x);
         assert_eq!(strip.width, pane.width);
         assert!(strip.y >= pane.y && strip.bottom() <= pane.bottom());
+        assert_ne!(
+            scene.base_hash(Position::ORIGIN, 1, 1),
+            scene.base_hash(Position::ORIGIN, 1, 2),
+            "model_generation must invalidate BaseLayer cache across watch reloads"
+        );
 
         for theme in [Theme::lumiere_dark(), Theme::lumiere_light()] {
             let mut bitmap = Pixmap::new(800, 520).expect("pixmap");
