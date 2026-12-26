@@ -4205,20 +4205,28 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
         Some(&HashSet::from([1]))
     );
 
-    // Pressing `z` switches to full file: all 3 hunks visible and ONLY canonical hunk 1 viewed.
+    // Pressing `z` switches to full file: all 3 hunks visible, focus follows canonical hunk 1,
+    // and pressing `m` in full-file view toggles canonical hunk 1 (not hunk 0).
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 3);
+    assert_eq!(app.state.focused_hunk(), Some(1));
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
         Some(&HashSet::from([1]))
     );
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    assert!(!app.state.session.viewed_hunks.contains_key("a.rs"));
+    assert_eq!(app.state.focused_hunk(), Some(1));
 
-    // Pressing `z` again restores the filtered hunk view with canonical hunk 1 still viewed.
+    // Pressing `z` again restores the filtered hunk view with focus mapped back to hunk 0
+    // (canonical hunk 1), and `m` re-marks canonical hunk 1.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
+    assert_eq!(app.state.focused_hunk(), Some(0));
     assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
         Some(&HashSet::from([1]))

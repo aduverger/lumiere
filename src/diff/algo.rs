@@ -453,8 +453,9 @@ fn mark_selected_hunks(
             matched_any = true;
         }
         if matches_filter || has_pinned {
-            let last = (idx - 1 + context).min(len - 1);
-            shown[start.saturating_sub(context)..=last].fill(true);
+            shown[start..idx].fill(true);
+            mark_context_across_equal(rows, start, context, shown);
+            mark_context_across_equal(rows, idx - 1, context, shown);
         }
     }
     if matched_any {
@@ -1217,5 +1218,37 @@ mod tests {
         assert_eq!(one_canonical, vec![1]);
         assert_eq!(one_filtered[0].hidden_lines, 1);
         assert_eq!(one_filtered[0].hidden_kind, HiddenLinesKind::Filtered);
+
+        // Closely spaced hunks (1 unchanged line between edits, smaller than context = 3):
+        // context must stop at changed rows without slicing preceding or cascading following hunks.
+        let close_old = numbered_lines(9, &[]);
+        let close_new = numbered_lines(9, &[2, 4, 6]);
+        let (mid_filtered, mid_canonical) = hide_unselected_hunks(
+            compute_side_by_side(&close_old, &close_new, 4),
+            HUNK_CONTEXT_ROWS,
+            false,
+            &[(DiffSide::New, 4..=4)],
+            |_| false,
+        );
+        assert_eq!(mid_canonical, vec![1]);
+        assert_eq!(find_hunk_starts(&mid_filtered).len(), 1);
+        assert!(mid_filtered
+            .iter()
+            .all(|r| r.line_number(DiffSide::New) != Some(2)
+                && r.line_number(DiffSide::New) != Some(6)));
+
+        let (first_filtered, first_canonical) = hide_unselected_hunks(
+            compute_side_by_side(&close_old, &close_new, 4),
+            HUNK_CONTEXT_ROWS,
+            false,
+            &[(DiffSide::New, 2..=2)],
+            |_| false,
+        );
+        assert_eq!(first_canonical, vec![0]);
+        assert_eq!(find_hunk_starts(&first_filtered).len(), 1);
+        assert!(first_filtered
+            .iter()
+            .all(|r| r.line_number(DiffSide::New) != Some(4)
+                && r.line_number(DiffSide::New) != Some(6)));
     }
 }
