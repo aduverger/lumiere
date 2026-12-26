@@ -449,6 +449,7 @@ pub struct ImpactJob {
     pub cache_root: Option<PathBuf>,
 }
 
+#[cfg(test)]
 /// Indexes one [`TreeRef`] snapshot, resolving commit refs to immutable OIDs before
 /// reading/writing the commit-keyed disk cache and running in-place for `WorkingTree`.
 pub fn load_or_index_snapshot(
@@ -594,6 +595,7 @@ fn load_indexed_graphs(
     Ok((before, after))
 }
 
+#[cfg(test)]
 /// Executes a full [`ImpactJob`], optionally reusing an in-memory `before` graph across
 /// `--watch` refreshes.
 pub fn run_impact_job(

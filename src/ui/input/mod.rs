@@ -13,6 +13,7 @@ use crate::diff::{ActiveDiffLayout, DiffFullscreen, DiffLayout, DiffRows, DiffSi
 use crate::ui::coordinates::SelectionMode;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{help_initial_tab, Action};
+use crate::ui::projection::ActiveView;
 use crate::ui::state::{AppState, DiffFocus, FocusedPanel, SidebarItem};
 use crate::ui::text::{erase_word_backward, sanitize_single_line_paste};
 use crate::ui::views::{
@@ -140,7 +141,14 @@ impl App<'_> {
     pub(in crate::ui) fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
         self.state.ensure_cache();
         let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
-        DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache)
+        let top_inset = self.main_top_inset();
+        DiffViewport::with_main_top_inset(
+            &self.state,
+            editor,
+            term_size,
+            &mut self.overlay_cache,
+            top_inset,
+        )
     }
 
     fn max_scroll(&mut self, term_size: Rect) -> usize {
@@ -152,7 +160,8 @@ impl App<'_> {
         let viewport_height = DiffPaneGeometry::viewport_height_for(
             term_size.height,
             self.state.session.is_stacked(),
-        );
+        )
+        .saturating_sub(self.main_top_inset() as usize);
         if target <= DiffViewport::base_max_scroll(total_rows, viewport_height) {
             return target.min(u16::MAX as usize) as u16;
         }
@@ -567,7 +576,7 @@ impl App<'_> {
             Action::Help => {
                 self.active_modal = Some(Modal::keybindings(
                     "Keybindings",
-                    self.keymap.help_sections(),
+                    self.keymap.help_sections(self.projections_enabled()),
                     help_initial_tab(self.state.focused_panel),
                 ));
             }
@@ -591,6 +600,123 @@ impl App<'_> {
                 self.active_modal = Some(agent_picker(&self.agent));
                 self.agent.request_candidates();
             }
+            Action::ProjectionPicker => {
+                if let Some(ref proj) = self.projections {
+                    self.active_modal = Some(Modal::select(
+                        PickerKind::Projection,
+                        "Switch View",
+                        proj.view_picker_items(),
+                        proj.view_picker_selected(),
+                    ));
+                }
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    fn handle_projection_action(&mut self, action: Action) -> bool {
+        match action {
+            Action::ProjectionPicker => {
+                // Strict no-op when projections are disabled.
+                if self.projections_enabled() {
+                    self.open_modal_action(Action::ProjectionPicker);
+                }
+                true
+            }
+            Action::ProjectionDiff => {
+                if self.projections_enabled() {
+                    self.toggle_impact_diff_mode();
+                }
+                true
+            }
+            Action::PrevProjection | Action::NextProjection => {
+                if let Some(next_view) = self.projections.as_ref().map(|p| match p.active_view {
+                    ActiveView::CodeDiff => ActiveView::Impact,
+                    ActiveView::Impact => ActiveView::CodeDiff,
+                }) {
+                    self.set_active_view(next_view);
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn handle_impact_visual_action(&mut self, action: Action, visible_height: usize) -> bool {
+        if !self.is_impact_visual() {
+            return false;
+        }
+        match action {
+            Action::FocusDiff => self.state.focused_panel = FocusedPanel::DiffView,
+            Action::NextHunk => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.step_visual_focus(true);
+                }
+            }
+            Action::PrevHunk => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.step_visual_focus(false);
+                }
+            }
+            Action::ScrollDown => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(0, 2);
+                }
+            }
+            Action::ScrollUp => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(0, -2);
+                }
+            }
+            Action::ScrollLeft => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(-4, 0);
+                }
+            }
+            Action::ScrollRight => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(4, 0);
+                }
+            }
+            Action::HalfPageDown | Action::PageDown => {
+                let step = visible_height.div_ceil(2) as i32;
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(0, step);
+                }
+            }
+            Action::HalfPageUp | Action::PageUp => {
+                let step = visible_height.div_ceil(2) as i32;
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(0, -step);
+                }
+            }
+            Action::JumpTop => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.visual_scroll_x = 0;
+                    proj.visual_scroll_y = 0;
+                }
+            }
+            Action::Refresh => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.start_or_refresh_impact(&mut self.state, self.backend);
+                }
+            }
+            // Swallow diff-pane-only actions while showing the call graph.
+            Action::JumpBottom
+            | Action::LineSelect
+            | Action::ToggleHunkViewed
+            | Action::ToggleHunksOnly
+            | Action::OldOnly
+            | Action::NewOnly
+            | Action::ToggleLayout
+            | Action::Search
+            | Action::NextMatch
+            | Action::PrevMatch
+            | Action::Comment
+            | Action::DiscardDraft
+            | Action::ResolveThread
+            | Action::Open => {}
             _ => return false,
         }
         true
@@ -612,7 +738,8 @@ impl App<'_> {
         let visible_height = DiffPaneGeometry::viewport_height_for(
             term_size.height,
             self.state.session.is_stacked(),
-        );
+        )
+        .saturating_sub(self.main_top_inset() as usize);
         let in_line_select =
             self.state.line_select.is_some() && self.state.focused_panel == FocusedPanel::DiffView;
 
@@ -629,7 +756,9 @@ impl App<'_> {
             return LoopAction::Continue;
         }
 
-        if self.handle_navigator_action(action, term_size)
+        if self.handle_projection_action(action)
+            || self.handle_navigator_action(action, term_size)
+            || self.handle_impact_visual_action(action, visible_height)
             || self.handle_navigation_action(action, visible_height, term_size)
             || self.handle_view_and_search_action(action, visible_height, term_size)
         {
@@ -669,7 +798,10 @@ impl App<'_> {
                 self.handle_discard_draft_key();
             }
             Action::ResolveThread => match thread_id_at_cursor(&mut self.state) {
-                Some(thread_id) => self.state.toggle_thread_resolved(&thread_id),
+                Some(thread_id) => {
+                    self.state.toggle_thread_resolved(&thread_id);
+                    self.refresh_impact_threads();
+                }
                 None => self.set_notice("no thread here"),
             },
             Action::Refresh => self.state.session.needs_reload = true,

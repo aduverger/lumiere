@@ -194,6 +194,7 @@ fn test_app<'a>(backend: &'a GitBackend, host: Arc<dyn AgentHost>, root: &Path) 
         agent,
         hit_map: FrameHitMap::default(),
         overlay_cache: OverlayCache::default(),
+        projections: None,
         notice: None,
         noticed_file: None,
         dirty: true,
@@ -4231,4 +4232,342 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
         app.state.session.viewed_hunks.get("a.rs"),
         Some(&HashSet::from([1]))
     );
+}
+
+#[test]
+fn test_projections_disabled_makes_p_d_comma_dot_complete_noops() {
+    let (dir, backend) = init_repo_with_diff();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: dir.path().to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, dir.path());
+    let screen = Rect::new(0, 0, 120, 30);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    assert!(!app.projections_enabled());
+    for ch in ['P', 'D', ',', '.'] {
+        app.handle_event(key(KeyCode::Char(ch), KeyModifiers::NONE), screen);
+        assert!(
+            app.active_modal.is_none(),
+            "key {ch} must not open a modal when projections are disabled"
+        );
+        assert!(
+            app.notice.is_none(),
+            "key {ch} must not emit a notice when projections are disabled"
+        );
+    }
+
+    app.draw(&mut terminal).unwrap();
+    let rendered = terminal_text(&terminal);
+    assert!(!rendered.contains("P Code Diff"));
+    assert!(!rendered.contains("P Impact"));
+
+    // Help modal omits the Projections tab when projections are disabled.
+    app.handle_event(key(KeyCode::Char('?'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert!(!terminal_text(&terminal).contains("Projections"));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "end-to-end TestBackend integration test covering Impact view switching, D filtered code diff, navigator isolation, and watch refresh"
+)]
+fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
+    use crate::diff::DiffSide;
+    use crate::projection::{
+        ChangeKind, EdgeKind, GraphErosion, ImpactEdge, ImpactModel, ImpactSymbol, ImpactTier,
+        SymbolKind, SymbolQuality, TierFileSlice,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    std::fs::create_dir_all(p.join("payments")).unwrap();
+    std::fs::create_dir_all(p.join("orders")).unwrap();
+    let base_pay = numbered_lines("pay", 40);
+    let base_ord = numbered_lines("ord", 15);
+    std::fs::write(p.join("payments/mod.rs"), &base_pay).unwrap();
+    std::fs::write(p.join("orders/mod.rs"), &base_ord).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let new_pay = base_pay
+        .replace("pay 4\n", "pay 4 changed_charge\n")
+        .replace("pay 30\n", "pay 30 changed_helper\n");
+    let new_ord = base_ord.replace("ord 5\n", "ord 5 changed_order\n");
+    std::fs::write(p.join("payments/mod.rs"), &new_pay).unwrap();
+    std::fs::write(p.join("orders/mod.rs"), &new_ord).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    app.projections = Some(ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        start_in_impact: false,
+        indexer: None,
+        precomputed_scip: None,
+    }));
+
+    let screen = Rect::new(0, 0, 140, 32);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    // 1. Default code-diff view shows compact P pill and does not eagerly start indexing.
+    app.draw(&mut terminal).unwrap();
+    assert!(terminal_text(&terminal).contains("P Code Diff (1/2)"));
+    assert!(!app.projections.as_ref().unwrap().has_requested_impact());
+
+    // 2. Pressing P opens Switch View modal; choosing Impact enters Impact view.
+    app.handle_event(key(KeyCode::Char('P'), KeyModifiers::NONE), screen);
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Projection,
+                ..
+            }
+        })
+    ));
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert!(app.is_impact_active());
+    assert!(app.is_impact_visual());
+
+    // Inject deterministic multi-tier ImpactModel (payments/mod.rs appears in High impact & Deep helpers).
+    let mut symbols = BTreeMap::new();
+    symbols.insert(
+        "sym:charge".to_owned(),
+        ImpactSymbol {
+            id: "sym:charge".to_owned(),
+            label: "payments::charge".to_owned(),
+            kind: SymbolKind::Function,
+            path: "payments/mod.rs".to_owned(),
+            start_line: 4,
+            end_line: 4,
+            signature: "pub fn charge(amount: u64)".to_owned(),
+            exported: true,
+            fan_in: 4,
+            fan_out: 1,
+            depth: 1,
+            quality: SymbolQuality::default(),
+            change: Some(crate::projection::SymbolChange {
+                change_kind: ChangeKind::Modified,
+                edit_kind: crate::projection::EditKind::Contract,
+                priority: 72,
+                tier: ImpactTier::HighBlastRadius,
+                added_lines: 1,
+                deleted_lines: 1,
+                flags: vec!["sig".to_owned()],
+                hunk_spans: vec![(DiffSide::New, 4..=4), (DiffSide::Old, 4..=4)],
+            }),
+        },
+    );
+    symbols.insert(
+        "sym:order".to_owned(),
+        ImpactSymbol {
+            id: "sym:order".to_owned(),
+            label: "orders::submit".to_owned(),
+            kind: SymbolKind::Function,
+            path: "orders/mod.rs".to_owned(),
+            start_line: 5,
+            end_line: 5,
+            signature: "pub fn submit()".to_owned(),
+            exported: true,
+            fan_in: 0,
+            fan_out: 1,
+            depth: 0,
+            quality: SymbolQuality::default(),
+            change: Some(crate::projection::SymbolChange {
+                change_kind: ChangeKind::Modified,
+                edit_kind: crate::projection::EditKind::Modify,
+                priority: 44,
+                tier: ImpactTier::Entrypoint,
+                added_lines: 1,
+                deleted_lines: 1,
+                flags: Vec::new(),
+                hunk_spans: vec![(DiffSide::New, 5..=5), (DiffSide::Old, 5..=5)],
+            }),
+        },
+    );
+    symbols.insert(
+        "sym:helper".to_owned(),
+        ImpactSymbol {
+            id: "sym:helper".to_owned(),
+            label: "payments::format_cents".to_owned(),
+            kind: SymbolKind::Function,
+            path: "payments/mod.rs".to_owned(),
+            start_line: 30,
+            end_line: 30,
+            signature: "fn format_cents(v: u64)".to_owned(),
+            exported: false,
+            fan_in: 1,
+            fan_out: 0,
+            depth: 3,
+            quality: SymbolQuality::default(),
+            change: Some(crate::projection::SymbolChange {
+                change_kind: ChangeKind::Modified,
+                edit_kind: crate::projection::EditKind::Modify,
+                priority: 18,
+                tier: ImpactTier::DeepHelper,
+                added_lines: 1,
+                deleted_lines: 1,
+                flags: Vec::new(),
+                hunk_spans: vec![(DiffSide::New, 30..=30), (DiffSide::Old, 30..=30)],
+            }),
+        },
+    );
+    let model = ImpactModel {
+        symbols,
+        edges: vec![ImpactEdge {
+            from: "sym:order".to_owned(),
+            to: "sym:charge".to_owned(),
+            kind: EdgeKind::Calls,
+            path: "orders/mod.rs".to_owned(),
+            line: 5,
+            change_kind: None,
+        }],
+        tiers: vec![
+            crate::projection::TierGroup {
+                tier: ImpactTier::HighBlastRadius,
+                files: vec![TierFileSlice {
+                    tier: ImpactTier::HighBlastRadius,
+                    path: "payments/mod.rs".to_owned(),
+                    max_priority: 72,
+                    symbol_ids: vec!["sym:charge".to_owned()],
+                    hunk_spans: vec![(DiffSide::New, 4..=4), (DiffSide::Old, 4..=4)],
+                }],
+            },
+            crate::projection::TierGroup {
+                tier: ImpactTier::Entrypoint,
+                files: vec![TierFileSlice {
+                    tier: ImpactTier::Entrypoint,
+                    path: "orders/mod.rs".to_owned(),
+                    max_priority: 44,
+                    symbol_ids: vec!["sym:order".to_owned()],
+                    hunk_spans: vec![(DiffSide::New, 5..=5), (DiffSide::Old, 5..=5)],
+                }],
+            },
+            crate::projection::TierGroup {
+                tier: ImpactTier::DeepHelper,
+                files: vec![TierFileSlice {
+                    tier: ImpactTier::DeepHelper,
+                    path: "payments/mod.rs".to_owned(),
+                    max_priority: 18,
+                    symbol_ids: vec!["sym:helper".to_owned()],
+                    hunk_spans: vec![(DiffSide::New, 30..=30), (DiffSide::Old, 30..=30)],
+                }],
+            },
+        ],
+        before_erosion: GraphErosion::default(),
+        after_erosion: GraphErosion::default(),
+    };
+
+    app.state.add_thread(
+        "payments/mod.rs".to_owned(),
+        AnnotationTarget::File,
+        "review note".to_owned(),
+    );
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_model_for_test(model.clone(), &app.state.session.threads);
+
+    // 3. Visual mode renders [1] Impact (disambiguated basenames + ● thread dot) and [2] Call Graph text fallback.
+    app.draw(&mut terminal).unwrap();
+    let visual_txt = terminal_text(&terminal);
+    assert!(visual_txt.contains("[1] Impact"));
+    assert!(visual_txt.contains("[2] Call Graph"));
+    assert!(visual_txt.contains("High impact"));
+    assert!(visual_txt.contains("payments/mod.rs"));
+    assert!(visual_txt.contains("orders/mod.rs"));
+    assert!(visual_txt.contains("●"));
+    assert!(visual_txt.contains("payments::charge"));
+    assert!(visual_txt.contains("P72"));
+    assert!(visual_txt.contains("orders::submit"));
+    assert!(visual_txt.contains("P Impact (2/2)"));
+
+    // 4. `]` advances card focus in Visual mode.
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
+    assert_eq!(app.projections.as_ref().unwrap().focused_card, 1);
+
+    // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched.
+    app.handle_event(key(KeyCode::Char('D'), KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_visual());
+    assert_eq!(app.main_top_inset(), 1);
+    app.draw(&mut terminal).unwrap();
+    let diff_txt = terminal_text(&terminal);
+    assert!(diff_txt.contains("High impact › mod.rs"));
+    assert!(diff_txt.contains("D visual ›"));
+    assert!(diff_txt.contains("lines hidden · z full file"));
+    assert_eq!(app.state.active_hunks().len(), 1);
+
+    // 6. `z` toggles full file (both hunks visible) and back to tier hunks.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 2);
+    assert!(terminal_text(&terminal).contains("z tier hunks"));
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 1);
+
+    // 7. `=` switches filtered diff to Unified layout seamlessly.
+    app.handle_event(key(KeyCode::Char('='), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 1);
+
+    // 8. `Space` marks the active (tier, file) slice viewed and advances to next unviewed slice
+    // WITHOUT touching `state.session.viewed_files`.
+    app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
+    assert!(app.state.session.viewed_files.is_empty());
+    assert_eq!(
+        app.projections.as_ref().unwrap().navigator.active_slice,
+        Some((ImpactTier::Entrypoint, "orders/mod.rs".to_owned()))
+    );
+
+    // 9. `u` filters unviewed slices inside ImpactNavigator WITHOUT touching `state.unviewed_only`.
+    app.handle_event(key(KeyCode::Char('u'), KeyModifiers::NONE), screen);
+    assert!(!app.state.unviewed_only);
+    assert!(app.projections.as_ref().unwrap().navigator.unviewed_only);
+
+    // 10. `Ctrl+P` opens Impact slice picker and jumps directly to `format_cents` in Deep helpers.
+    app.handle_event(key(KeyCode::Char('p'), KeyModifiers::CONTROL), screen);
+    for ch in "format_cents".chars() {
+        app.handle_event(key(KeyCode::Char(ch), KeyModifiers::NONE), screen);
+    }
+    app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.projections.as_ref().unwrap().navigator.active_slice,
+        Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
+    );
+
+    // 11. Simulating a `--watch` model rebuild preserves the active `(DeepHelper, payments/mod.rs)` scope.
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_model_for_test(model, &app.state.session.threads);
+    assert_eq!(
+        app.projections.as_ref().unwrap().navigator.active_slice,
+        Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
+    );
+
+    // 12. `,` cycles back to Code Diff and clears hunk_filter.
+    app.handle_event(key(KeyCode::Char(','), KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_active());
+    assert_eq!(app.state.active_hunks().len(), 2);
+
+    // 13. Missing-indexer error state displays gracefully in Visual mode.
+    app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_error_for_test("Impact analysis needs `rust-analyzer` for Rust. Install it with: `rustup component add rust-analyzer`");
+    app.draw(&mut terminal).unwrap();
+    let err_txt = terminal_text(&terminal);
+    assert!(err_txt.contains("Impact analysis unavailable"));
+    assert!(err_txt.contains("rustup component add rust-analyzer"));
 }

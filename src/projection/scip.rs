@@ -272,7 +272,6 @@ pub struct SymbolNode {
 
 #[derive(Clone, Debug)]
 pub struct CallEdge {
-    pub id: String,
     pub from: String,
     pub to: String,
     pub kind: EdgeKind,
@@ -539,8 +538,7 @@ pub fn extract_call_graph(index: &ScipIndex) -> CallGraph {
                 _ => EdgeKind::Calls,
             };
             let edge_id = format!("call:{caller_id}->{callee_id}");
-            edges.entry(edge_id.clone()).or_insert(CallEdge {
-                id: edge_id,
+            edges.entry(edge_id).or_insert(CallEdge {
                 from: caller_id.clone(),
                 to: callee_id.clone(),
                 kind: edge_kind,
