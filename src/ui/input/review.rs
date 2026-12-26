@@ -228,6 +228,7 @@ impl App<'_> {
                 };
                 let is_new_thread = editor.thread_id.is_none();
                 let saved = save_comment(&mut self.state, &editor, comment_state);
+                self.refresh_impact_threads();
                 if let Some(ref mut modal) = self.active_modal {
                     modal.pin_thread_to_bottom();
                 } else if is_new_thread {
@@ -255,6 +256,7 @@ impl App<'_> {
             AnnotationEditorResult::Delete => {
                 if let Some(editor) = self.annotation_editor.take() {
                     remove_edited_comment(&mut self.state, &editor);
+                    self.refresh_impact_threads();
                 }
             }
             AnnotationEditorResult::Cancel => {

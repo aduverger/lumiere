@@ -2,7 +2,17 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const TUI_CRATES: &[&str] = &["ratatui", "ratatui_textarea", "crossterm", "terminal_light"];
+const TUI_CRATES: &[&str] = &[
+    "ratatui",
+    "ratatui_textarea",
+    "crossterm",
+    "terminal_light",
+    "graphlay",
+    "tiny_skia",
+    "fontdue",
+    "ratatui_image",
+    "image",
+];
 
 const VCS_CRATES: &[&str] = &["git2", "jj_lib"];
 
@@ -24,7 +34,14 @@ const MODULE_DAG: &[(&str, &[&str])] = &[
     (
         "ui",
         &[
-            "config", "diff", "error", "review", "search", "session", "vcs",
+            "config",
+            "diff",
+            "error",
+            "projection",
+            "review",
+            "search",
+            "session",
+            "vcs",
         ],
     ),
 ];
@@ -1196,6 +1213,7 @@ fn visibility_hygiene_prevents_accidental_pub_mod_leaks() {
         "session/mod.rs",
         "ui/mod.rs",
         "ui/input/mod.rs",
+        "ui/projection/mod.rs",
     ] {
         let content = fs::read_to_string(src_root.join(rel_path)).expect("read module root");
         for decl in extract_top_level_pub_mods(&tokenize(&content)) {

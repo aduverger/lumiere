@@ -99,11 +99,6 @@ impl ImpactWorker {
     }
 
     #[must_use]
-    pub fn latest_generation(&self) -> u64 {
-        self.generation
-    }
-
-    #[must_use]
     pub fn is_busy(&self) -> bool {
         let (lock, _) = &*self.shared;
         lock.lock()

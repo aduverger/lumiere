@@ -12,10 +12,6 @@ mod cli;
 mod config;
 mod diff;
 mod error;
-#[expect(
-    dead_code,
-    reason = "headless projection engine consumed by PR 3 TUI integration"
-)]
 mod projection;
 mod review;
 mod search;
@@ -28,12 +24,14 @@ use std::io::Read;
 
 use clap::Parser;
 
-use crate::cli::{Cli, Commands, ReviewAction, SkillAction, ThreadAction, ThreadSide};
-use crate::config::CoreConfig;
+use crate::cli::{
+    Cli, Commands, ProjectionKind, ReviewAction, SkillAction, ThreadAction, ThreadSide,
+};
+use crate::config::{CoreConfig, ProjectionDefault};
 use crate::diff::{DiffQuery, DiffSide};
 pub use crate::error::LumiereError;
 use crate::review::{cli as thread_cli, AnnotationTarget, Workspace};
-use crate::ui::{TuiConfig, UiLaunchOptions};
+use crate::ui::{ProjectionLaunchConfig, TuiConfig, UiLaunchOptions};
 use crate::vcs::VcsKind;
 
 #[doc(hidden)]
@@ -80,14 +78,16 @@ pub fn run() -> Result<(), LumiereError> {
             agent_host,
             agent_target,
             headless_permissions,
-            projection: _,
-            scip_before: _,
-            scip_after: _,
+            projection,
+            scip_before,
+            scip_after,
         } => {
             let mut tui_config = TuiConfig::from_core(&config, wrap)?;
             if layout.is_some() {
                 tui_config.ui_settings.layout = config.diff_layout(layout);
             }
+            let projections =
+                build_projection_launch_config(&config, projection, scip_before, scip_after);
             let options = UiLaunchOptions {
                 query: DiffQuery {
                     reference,
@@ -108,6 +108,7 @@ pub fn run() -> Result<(), LumiereError> {
                 headless_permissions: headless_permissions
                     .unwrap_or(config.agent.headless_permissions),
                 headless_agy: config.agent.headless_agy,
+                projections,
             };
             match Workspace::discover(&cwd, vcs_override) {
                 Some(workspace) => {
@@ -146,6 +147,33 @@ pub fn run() -> Result<(), LumiereError> {
     }
 
     Ok(())
+}
+
+fn build_projection_launch_config(
+    config: &CoreConfig,
+    projection: Option<ProjectionKind>,
+    scip_before: Option<std::path::PathBuf>,
+    scip_after: Option<std::path::PathBuf>,
+) -> ProjectionLaunchConfig {
+    let precomputed_scip = scip_before.zip(scip_after);
+    let enabled = config.projections.impact.enabled
+        || projection == Some(ProjectionKind::Impact)
+        || precomputed_scip.is_some();
+    let start_in_impact = enabled
+        && match projection {
+            Some(ProjectionKind::Impact) => true,
+            Some(ProjectionKind::CodeDiff) => false,
+            None => {
+                precomputed_scip.is_some()
+                    || config.projections.default == ProjectionDefault::Impact
+            }
+        };
+    ProjectionLaunchConfig {
+        enabled,
+        start_in_impact,
+        indexer: config.projections.impact.indexer.clone(),
+        precomputed_scip,
+    }
 }
 
 fn run_skill_action(action: SkillAction, cwd: &std::path::Path) -> Result<(), LumiereError> {
@@ -421,5 +449,57 @@ mod tests {
         assert_eq!(created_json["start_line"], 2);
         assert_eq!(created_json["anchored_code"], "fn b() {}");
         assert_eq!(created_json["awaiting_agent"], false);
+    }
+
+    #[test]
+    fn test_projection_launch_config_matrix() {
+        let mut cfg = CoreConfig::default();
+
+        // Default config: impact disabled -> P is inactive, does not start in impact.
+        let off = build_projection_launch_config(&cfg, None, None, None);
+        assert!(!off.enabled);
+        assert!(!off.start_in_impact);
+
+        // `default = "impact"` still stays off unless `impact.enabled = true`.
+        cfg.projections.default = ProjectionDefault::Impact;
+        let off_despite_default = build_projection_launch_config(&cfg, None, None, None);
+        assert!(!off_despite_default.enabled);
+        assert!(!off_despite_default.start_in_impact);
+
+        // `impact.enabled = true` with default `code-diff` starts in Code Diff with P active.
+        cfg.projections.default = ProjectionDefault::CodeDiff;
+        cfg.projections.impact.enabled = true;
+        let enabled_code_default = build_projection_launch_config(&cfg, None, None, None);
+        assert!(enabled_code_default.enabled);
+        assert!(!enabled_code_default.start_in_impact);
+
+        // `impact.enabled = true` + `default = "impact"` starts in Impact.
+        cfg.projections.default = ProjectionDefault::Impact;
+        let enabled_impact_default = build_projection_launch_config(&cfg, None, None, None);
+        assert!(enabled_impact_default.enabled);
+        assert!(enabled_impact_default.start_in_impact);
+
+        // CLI `--projection code-diff` overrides `default = "impact"`.
+        let cli_code =
+            build_projection_launch_config(&cfg, Some(ProjectionKind::CodeDiff), None, None);
+        assert!(cli_code.enabled);
+        assert!(!cli_code.start_in_impact);
+
+        // CLI `--projection impact` or `--scip-before`/`--scip-after` enables & activates Impact.
+        cfg.projections.impact.enabled = false;
+        cfg.projections.default = ProjectionDefault::CodeDiff;
+        let cli_impact =
+            build_projection_launch_config(&cfg, Some(ProjectionKind::Impact), None, None);
+        assert!(cli_impact.enabled);
+        assert!(cli_impact.start_in_impact);
+
+        let cli_scip = build_projection_launch_config(
+            &cfg,
+            None,
+            Some(std::path::PathBuf::from("a.scip")),
+            Some(std::path::PathBuf::from("b.scip")),
+        );
+        assert!(cli_scip.enabled);
+        assert!(cli_scip.start_in_impact);
     }
 }

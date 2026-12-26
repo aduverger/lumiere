@@ -78,19 +78,6 @@ pub enum EditKind {
     Move,
 }
 
-impl EditKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Contract => "contract",
-            Self::Modify => "modify",
-            Self::Remove => "remove",
-            Self::Add => "add",
-            Self::Move => "move",
-        }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ImpactTier {
     HighBlastRadius,
@@ -226,6 +213,7 @@ impl ImpactModel {
         }
     }
 
+    #[cfg(test)]
     #[must_use]
     pub fn changed_symbol_count(&self) -> usize {
         self.symbols.values().filter(|s| s.change.is_some()).count()
