@@ -1195,76 +1195,125 @@ fn theme_fingerprint(t: &Theme) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
+
     use super::*;
-    use crate::projection::{EdgeKind, SymbolKind};
+    use crate::diff::DiffSide;
+    use crate::projection::{
+        EditKind, GraphErosion, ImpactEdge, ImpactModel, ImpactSymbol, ImpactTier, SymbolChange,
+        SymbolKind, SymbolQuality, TierFileSlice, TierGroup,
+    };
 
-    #[test]
-    fn font_atlas_and_pixel_surface_render_cards_and_routes_in_dark_and_light_themes() {
-        let mut atlas = FontAtlas::new().expect("embedded font loads");
-        assert!(atlas.measure_width("charge(x)", 13.0) > 10.0);
-
-        let scene = ImpactScene {
-            cards: vec![
-                ImpactCard {
-                    symbol_id: "a".to_owned(),
-                    label: "checkout::charge".to_owned(),
-                    kind: SymbolKind::Function,
-                    path: "src/checkout.rs".to_owned(),
-                    start_line: 10,
-                    signature: "pub fn charge(amount: u64)".to_owned(),
-                    role: CardRole::Subject,
-                    area: Rect::new(2, 1, 28, 5),
-                    change_kind: Some(ChangeKind::Modified),
-                    priority: Some(74),
-                    fan_in: 4,
-                    depth: 1,
-                    cc: 7,
+    fn sample_model() -> (ImpactModel, TierFileSlice) {
+        let mut symbols = BTreeMap::new();
+        symbols.insert(
+            "a".to_owned(),
+            ImpactSymbol {
+                id: "a".to_owned(),
+                label: "checkout::charge".to_owned(),
+                kind: SymbolKind::Function,
+                path: "src/checkout.rs".to_owned(),
+                start_line: 10,
+                end_line: 20,
+                signature: "pub fn charge(amount: u64)".to_owned(),
+                exported: true,
+                fan_in: 4,
+                fan_out: 0,
+                depth: 1,
+                quality: SymbolQuality {
+                    complexity: 7,
+                    ..SymbolQuality::default()
+                },
+                change: Some(SymbolChange {
+                    change_kind: ChangeKind::Modified,
+                    edit_kind: EditKind::Contract,
+                    priority: 74,
+                    tier: ImpactTier::HighBlastRadius,
                     added_lines: 12,
                     deleted_lines: 3,
                     flags: vec!["sig".to_owned(), "cc+2".to_owned()],
-                },
-                ImpactCard {
-                    symbol_id: "b".to_owned(),
-                    label: "api::post_order".to_owned(),
-                    kind: SymbolKind::Function,
-                    path: "src/api.rs".to_owned(),
-                    start_line: 4,
-                    signature: "pub fn post_order()".to_owned(),
-                    role: CardRole::Neighbor,
-                    area: Rect::new(2, 9, 26, 4),
-                    change_kind: None,
-                    priority: None,
-                    fan_in: 0,
-                    depth: 0,
-                    cc: 2,
-                    added_lines: 0,
-                    deleted_lines: 0,
-                    flags: Vec::new(),
-                },
-            ],
-            routes: vec![ImpactRoute {
-                from_id: "b".to_owned(),
-                to_id: "a".to_owned(),
-                kind: EdgeKind::Calls,
-                change_kind: Some(ChangeKind::Added),
-                points: vec![Position::new(15, 9), Position::new(15, 6)],
-            }],
-            size: Size::new(34, 15),
-            subject_count: 1,
-            neighbor_count: 1,
+                    hunk_spans: vec![(DiffSide::New, 10..=20)],
+                }),
+            },
+        );
+        symbols.insert(
+            "b".to_owned(),
+            ImpactSymbol {
+                id: "b".to_owned(),
+                label: "api::post_order".to_owned(),
+                kind: SymbolKind::Function,
+                path: "src/api.rs".to_owned(),
+                start_line: 4,
+                end_line: 8,
+                signature: "pub fn post_order()".to_owned(),
+                exported: true,
+                fan_in: 0,
+                fan_out: 1,
+                depth: 0,
+                quality: SymbolQuality::default(),
+                change: None,
+            },
+        );
+        let slice = TierFileSlice {
+            tier: ImpactTier::HighBlastRadius,
+            path: "src/checkout.rs".to_owned(),
+            max_priority: 74,
+            symbol_ids: vec!["a".to_owned()],
+            hunk_spans: vec![(DiffSide::New, 10..=20)],
         };
+        let model = ImpactModel {
+            symbols,
+            edges: vec![ImpactEdge {
+                from: "b".to_owned(),
+                to: "a".to_owned(),
+                kind: EdgeKind::Calls,
+                path: "src/api.rs".to_owned(),
+                line: 6,
+                change_kind: Some(ChangeKind::Added),
+            }],
+            tiers: vec![TierGroup {
+                tier: ImpactTier::HighBlastRadius,
+                files: vec![slice.clone()],
+            }],
+            before_erosion: GraphErosion::default(),
+            after_erosion: GraphErosion::default(),
+        };
+        (model, slice)
+    }
+
+    #[test]
+    fn font_atlas_scene_layout_focus_strip_and_pixel_surface_render_in_dark_and_light_themes() {
+        let mut atlas = FontAtlas::new().expect("embedded font loads");
+        assert!(atlas.measure_width("charge(x)", 13.0) > 10.0);
+
+        let (model, slice) = sample_model();
+
+        let pane = Rect::new(30, 2, 80, 26);
+        let scene = ImpactScene::build(&model, &slice, pane.as_size()).expect("graphlay layout");
+        assert_eq!(scene.subject_count, 1);
+        assert_eq!(scene.neighbor_count, 1);
+        assert_eq!(scene.routes.len(), 1);
+        let offset = scene.card_offset(pane.as_size());
+        let strip = scene
+            .focus_strip(pane, Position::ORIGIN, offset, 0)
+            .expect("focus strip");
+        assert_eq!(strip.x, pane.x);
+        assert_eq!(strip.width, pane.width);
+        assert!(strip.y >= pane.y && strip.bottom() <= pane.bottom());
 
         for theme in [Theme::lumiere_dark(), Theme::lumiere_light()] {
-            let mut bitmap = Pixmap::new(400, 320).expect("pixmap");
+            let mut bitmap = Pixmap::new(800, 520).expect("pixmap");
             let (r, g, b) = color_rgb(theme.canvas_color(), &theme);
             bitmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
-            let mut surface = PixelSurface {
-                cell: FontSize::new(10, 20),
+            let mut surface = PixelSurface::new(
+                FontSize::new(10, 20),
                 bitmap,
-                atlas: &mut atlas,
-                origin: Point::from_xy(0.0, 0.0),
-                theme: &theme,
-            };
+                &mut atlas,
+                offset,
+                Position::ORIGIN,
+                0,
+                &theme,
+            );
             paint_static_scene(&mut surface, &scene, &theme);
             paint_focus_layer(&mut surface, &scene, 0, &theme);
 
