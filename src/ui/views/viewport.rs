@@ -1426,5 +1426,19 @@ mod tests {
             unified_inset.viewport_height(),
             unified_base.viewport_height() - 2
         );
+
+        let state = AppState::new(
+            vec![FileDiff::from_contents(
+                "a.rs".into(),
+                "a\n".into(),
+                "b\n".into(),
+            )],
+            None,
+        );
+        let mut cache = OverlayCache::default();
+        let term = Rect::new(0, 0, 120, 30);
+        let base_vp = DiffViewport::new(&state, None, term, &mut cache);
+        let inset_vp = DiffViewport::with_main_top_inset(&state, None, term, &mut cache, 1);
+        assert_eq!(inset_vp.height(), base_vp.height() - 1);
     }
 }

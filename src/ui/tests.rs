@@ -4169,10 +4169,7 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     std::fs::write(p.join("a.rs"), updated).unwrap();
 
     let backend = GitBackend::new(p).unwrap();
-    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
-        root: p.to_path_buf(),
-    });
-    let mut app = test_app(&backend, host, p);
+    let mut app = open_session(&backend);
     let screen = Rect::new(0, 0, 140, 24);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
@@ -4195,10 +4192,16 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     assert_eq!(app.state.session.canonical_hunk_index(0), 1);
     assert!(terminal_text(&terminal).contains("lines hidden · z full file"));
 
-    // Pressing `m` marks canonical hunk 1 (not displayed index 0).
+    // Pressing `m` marks canonical hunk 1 (not displayed index 0) and persists its canonical
+    // fingerprint so reopening the review restores hunk 1 rather than dropping it.
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
+        Some(&HashSet::from([1]))
+    );
+    let reopened = open_session(&backend);
+    assert_eq!(
+        reopened.state.session.viewed_hunks.get("a.rs"),
         Some(&HashSet::from([1]))
     );
 

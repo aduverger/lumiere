@@ -1205,16 +1205,17 @@ mod tests {
         assert!(fallback_canonical.is_empty());
         assert_eq!(find_hunk_starts(&fallback).len(), 3);
 
-        // A 1-line filtered-out change must still collapse behind a Filtered separator, never leak.
-        let one_line_old = "a\nb\nc\nd\ne\nf\n";
-        let one_line_new = "A\nb\nc\nd\ne\nF\n";
+        // A 1-line filtered-out change must still collapse behind a 1-line Filtered separator,
+        // never leaking into the active slice.
+        let one_line_old = "a\nb\nc\nd\ne\n";
+        let one_line_new = "A\nb\nc\nd\nE\n";
         let one_line_rows = compute_side_by_side(one_line_old, one_line_new, 4);
         let (one_filtered, one_canonical) =
-            hide_unselected_hunks(one_line_rows, 3, false, &[(DiffSide::New, 6..=6)], |_| {
+            hide_unselected_hunks(one_line_rows, 3, false, &[(DiffSide::New, 5..=5)], |_| {
                 false
             });
         assert_eq!(one_canonical, vec![1]);
-        assert_eq!(one_filtered[0].hidden_lines, 2);
+        assert_eq!(one_filtered[0].hidden_lines, 1);
         assert_eq!(one_filtered[0].hidden_kind, HiddenLinesKind::Filtered);
     }
 }
