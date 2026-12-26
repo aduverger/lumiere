@@ -699,13 +699,16 @@ mod tests {
             graph.edges[&format!("call:{svc_id}->{model_id}")].kind,
             EdgeKind::Uses
         );
-    }
 
-    #[test]
-    fn normalizes_symbol_identically_across_version_bumps() {
+        // Package version bumps must preserve symbol identity and label.
         let v1 = normalize_symbol("rust-analyzer cargo app 0.1.0 orders/impl#[Order]charge().");
         let v2 = normalize_symbol("rust-analyzer cargo app 0.2.0 orders/impl#[Order]charge().");
         assert_eq!(v1, v2);
         assert_eq!(v1.1, "Order::charge");
+
+        // Corrupt or truncated protobuf payloads return Err without panicking.
+        for bad in [&[0x80u8][..], &[0x12, 0x05, 0x01][..], &[0x0e][..]] {
+            assert!(parse_scip_index(bad).is_err());
+        }
     }
 }

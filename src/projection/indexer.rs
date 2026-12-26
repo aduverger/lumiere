@@ -604,18 +604,17 @@ mod tests {
             resolve_indexer(py_dir.path(), None).unwrap().program,
             "scip-python"
         );
-    }
 
-    #[test]
-    fn missing_indexer_error_gives_actionable_hint_without_scip_jargon() {
-        let spec = IndexerSpec {
+        // Missing binary yields a clear install hint without exposing SCIP jargon.
+        let missing = IndexerSpec {
             language: "Rust",
             program: "lumiere-nonexistent-indexer-bin-xyz".to_owned(),
             args: Vec::new(),
             install_hint: Some("rustup component add rust-analyzer"),
         };
-        let err = ensure_indexer_available(&spec).expect_err("missing");
-        let msg = err.to_string();
+        let msg = ensure_indexer_available(&missing)
+            .expect_err("missing")
+            .to_string();
         assert!(msg.contains("rustup component add rust-analyzer"));
         assert!(!msg.contains("SCIP"));
     }
