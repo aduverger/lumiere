@@ -23,6 +23,7 @@ use crate::review::Thread;
 use crate::search::fuzzy_filter_indices;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::KeyBindSection;
+use crate::ui::projection::{ImpactPickerEntry, SliceKey};
 use crate::ui::text::{erase_word_backward, sanitize_single_line_paste};
 use crate::ui::theme::{self, Theme};
 use crate::ui::UiSettings;
@@ -43,6 +44,7 @@ pub enum QuitPickerMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PickerKind {
     Repository,
+    Projection,
     Quit(QuitPickerMode),
 }
 
@@ -90,6 +92,13 @@ pub enum ModalContent {
         query: String,
         selected: usize,
     },
+    ImpactPicker {
+        title: String,
+        items: Vec<ImpactPickerEntry>,
+        filtered_indices: Vec<usize>,
+        query: String,
+        selected: usize,
+    },
     Annotations(ThreadsListState),
     ThreadView(ThreadViewState),
     Compare(CompareModalState),
@@ -113,6 +122,7 @@ pub enum ModalResult {
         index: usize,
     },
     FileSelected(usize),
+    ImpactSliceSelected(SliceKey),
     JumpToLine {
         file_index: usize,
         line_no: usize,
@@ -440,6 +450,19 @@ impl Modal {
         }
     }
 
+    pub(crate) fn impact_picker(title: impl Into<String>, items: Vec<ImpactPickerEntry>) -> Self {
+        let filtered_indices = (0..items.len()).collect();
+        Self {
+            content: ModalContent::ImpactPicker {
+                title: title.into(),
+                items,
+                filtered_indices,
+                query: String::new(),
+                selected: 0,
+            },
+        }
+    }
+
     pub fn global_search(title: impl Into<String>, state: GlobalSearchModalState) -> Self {
         Self {
             content: ModalContent::GlobalSearch {
@@ -573,6 +596,9 @@ impl Modal {
             }
             ModalContent::FilePicker {
                 filtered_indices, ..
+            }
+            | ModalContent::ImpactPicker {
+                filtered_indices, ..
             } => {
                 let width = 80.min(area.width.saturating_sub(4));
                 let items_count = filtered_indices.len().min(15) as u16;
@@ -661,6 +687,23 @@ impl Modal {
                     *selected,
                 );
             }
+            ModalContent::ImpactPicker {
+                title,
+                items,
+                filtered_indices,
+                query,
+                selected,
+            } => {
+                render_impact_picker(
+                    frame,
+                    modal_area,
+                    title,
+                    items,
+                    filtered_indices,
+                    query,
+                    *selected,
+                );
+            }
             ModalContent::Annotations(list) => {
                 list.render(frame, modal_area, threads);
             }
@@ -718,6 +761,7 @@ impl Modal {
         if !matches!(
             self.content,
             ModalContent::FilePicker { .. }
+                | ModalContent::ImpactPicker { .. }
                 | ModalContent::GlobalSearch { .. }
                 | ModalContent::Compare(_)
                 | ModalContent::AgentPicker(_)
@@ -753,7 +797,30 @@ impl Modal {
                 query,
                 selected,
                 ..
-            } => handle_file_picker_input(key, items, filtered_indices, query, selected),
+            } => handle_fuzzy_picker_input(
+                key,
+                items,
+                filtered_indices,
+                query,
+                selected,
+                |item| item.name.as_str(),
+                |item| ModalResult::FileSelected(item.file_index),
+            ),
+            ModalContent::ImpactPicker {
+                items,
+                filtered_indices,
+                query,
+                selected,
+                ..
+            } => handle_fuzzy_picker_input(
+                key,
+                items,
+                filtered_indices,
+                query,
+                selected,
+                |item| item.search_text.as_str(),
+                |item| ModalResult::ImpactSliceSelected((item.tier, item.path.clone())),
+            ),
             ModalContent::Annotations(list) => list.handle_input(key, threads),
             ModalContent::ThreadView(view) => {
                 view.handle_input(key, threads.iter().find(|t| t.id == view.thread_id))
@@ -779,6 +846,19 @@ impl Modal {
             } => {
                 query.push_str(&pasted);
                 update_filtered_indices(items, query, filtered_indices, selected);
+                true
+            }
+            ModalContent::ImpactPicker {
+                items,
+                filtered_indices,
+                query,
+                selected,
+                ..
+            } => {
+                query.push_str(&pasted);
+                *filtered_indices =
+                    fuzzy_filter_indices(items, query, |item| item.search_text.as_str());
+                *selected = 0;
                 true
             }
             ModalContent::GlobalSearch { state, .. } => {
@@ -925,13 +1005,19 @@ fn handle_keybindings_input(
     }
 }
 
-fn handle_file_picker_input(
+fn handle_fuzzy_picker_input<T>(
     key: KeyEvent,
-    items: &[FilePickerItem],
+    items: &[T],
     filtered_indices: &mut Vec<usize>,
     query: &mut String,
     selected: &mut usize,
+    key_fn: impl Fn(&T) -> &str,
+    on_confirm: impl FnOnce(&T) -> ModalResult,
 ) -> Option<ModalResult> {
+    let refilter = |query: &str, filtered: &mut Vec<usize>, sel: &mut usize| {
+        *filtered = fuzzy_filter_indices(items, query, &key_fn);
+        *sel = 0;
+    };
     match key.code {
         KeyCode::Esc => Some(ModalResult::Dismissed),
         KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -961,26 +1047,23 @@ fn handle_file_picker_input(
             *selected = selected.saturating_sub(1);
             None
         }
-        KeyCode::Enter => {
-            if let Some(&file_idx) = filtered_indices.get(*selected) {
-                Some(ModalResult::FileSelected(items[file_idx].file_index))
-            } else {
-                Some(ModalResult::Dismissed)
-            }
-        }
+        KeyCode::Enter => filtered_indices
+            .get(*selected)
+            .map(|&idx| on_confirm(&items[idx]))
+            .or(Some(ModalResult::Dismissed)),
         KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
             erase_word_backward(query);
-            update_filtered_indices(items, query, filtered_indices, selected);
+            refilter(query, filtered_indices, selected);
             None
         }
         KeyCode::Char('w') if key.modifiers.contains(KeyModifiers::CONTROL) => {
             erase_word_backward(query);
-            update_filtered_indices(items, query, filtered_indices, selected);
+            refilter(query, filtered_indices, selected);
             None
         }
         KeyCode::Backspace => {
             query.pop();
-            update_filtered_indices(items, query, filtered_indices, selected);
+            refilter(query, filtered_indices, selected);
             None
         }
         KeyCode::Char(c)
@@ -988,7 +1071,7 @@ fn handle_file_picker_input(
                 && !key.modifiers.contains(KeyModifiers::CONTROL) =>
         {
             query.push(c);
-            update_filtered_indices(items, query, filtered_indices, selected);
+            refilter(query, filtered_indices, selected);
             None
         }
         _ => None,
@@ -1127,16 +1210,14 @@ fn render_keybindings(
     tab_hits
 }
 
-fn render_file_picker(
+fn render_picker_frame(
     frame: &mut Frame,
     area: Rect,
     title: &str,
-    items: &[FilePickerItem],
-    filtered_indices: &[usize],
     query: &str,
-    selected: usize,
-) {
-    let t = theme::get();
+    placeholder: Option<&str>,
+    t: &Theme,
+) -> Rect {
     let block = rounded_block(title);
     let inner = block.inner(area);
     frame.render_widget(block, area);
@@ -1156,19 +1237,28 @@ fn render_file_picker(
         query,
         &QueryInputStyle {
             prompt: "> ",
-            placeholder: None,
+            placeholder,
             cursor: "_",
             cursor_color: t.ui.text_muted,
         },
         t,
     );
+    chunks[2]
+}
 
-    let visible_count = chunks[2].height as usize;
-    let scroll_offset = if selected >= visible_count {
-        selected - visible_count + 1
-    } else {
-        0
-    };
+fn render_file_picker(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    items: &[FilePickerItem],
+    filtered_indices: &[usize],
+    query: &str,
+    selected: usize,
+) {
+    let t = theme::get();
+    let list_area = render_picker_frame(frame, area, title, query, None, t);
+    let visible_count = list_area.height as usize;
+    let scroll_offset = (selected + 1).saturating_sub(visible_count);
 
     let list_items: Vec<ListItem> = filtered_indices
         .iter()
@@ -1209,7 +1299,7 @@ fn render_file_picker(
             ];
             if let Some(bg) = row_bg {
                 let pad =
-                    (chunks[2].width as usize).saturating_sub(5 + Span::raw(&item.name).width());
+                    (list_area.width as usize).saturating_sub(5 + Span::raw(&item.name).width());
                 if pad > 0 {
                     spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
                 }
@@ -1218,7 +1308,7 @@ fn render_file_picker(
         })
         .collect();
 
-    frame.render_widget(List::new(list_items), chunks[2]);
+    frame.render_widget(List::new(list_items), list_area);
 }
 
 fn update_filtered_indices(
@@ -1229,6 +1319,69 @@ fn update_filtered_indices(
 ) {
     *filtered_indices = fuzzy_filter_indices(items, query, |item| item.name.as_str());
     *selected = 0;
+}
+
+fn render_impact_picker(
+    frame: &mut Frame,
+    area: Rect,
+    title: &str,
+    items: &[ImpactPickerEntry],
+    filtered_indices: &[usize],
+    query: &str,
+    selected: usize,
+) {
+    let t = theme::get();
+    let list_area = render_picker_frame(
+        frame,
+        area,
+        title,
+        query,
+        Some("filter files or symbols…"),
+        t,
+    );
+    let visible_count = list_area.height as usize;
+    let scroll_offset = (selected + 1).saturating_sub(visible_count);
+
+    let list_items: Vec<ListItem> = filtered_indices
+        .iter()
+        .enumerate()
+        .skip(scroll_offset)
+        .take(visible_count)
+        .map(|(i, &idx)| {
+            let item = &items[idx];
+            let is_selected = i == selected;
+            let viewed_char = if item.viewed { "✓" } else { " " };
+            let row_bg = is_selected.then_some(t.ui.selection_bg);
+            let with_bg = |s: Style| row_bg.map_or(s, |bg| s.bg(bg));
+            let label_style = if is_selected {
+                with_bg(Style::default().fg(t.ui.text_primary).bold())
+            } else {
+                Style::default().fg(t.ui.text_primary)
+            };
+            let mut spans = vec![
+                if is_selected {
+                    Span::styled("▌", with_bg(Style::default().fg(t.ui.accent)))
+                } else {
+                    Span::raw(" ")
+                },
+                Span::styled(
+                    format!("{viewed_char} "),
+                    with_bg(Style::default().fg(t.ui.added)),
+                ),
+                Span::styled(item.label.as_str(), label_style),
+            ];
+            if let Some(bg) = row_bg {
+                let pad =
+                    (list_area.width as usize).saturating_sub(3 + Span::raw(&item.label).width());
+                if pad > 0 {
+                    spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
+                }
+            }
+            ListItem::new(Line::from(spans))
+        })
+        .collect();
+
+    frame.render_widget(List::new(list_items), list_area);
 }
 
 fn keybindings_modal_height(terminal_height: u16, sections: &[KeyBindSection]) -> u16 {

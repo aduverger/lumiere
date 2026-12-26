@@ -64,6 +64,14 @@ pub struct AgentConfig {
     pub headless_agy: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ProjectionDefault {
+    #[default]
+    CodeDiff,
+    Impact,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ImpactProjectionConfig {
@@ -74,6 +82,7 @@ pub struct ImpactProjectionConfig {
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct ProjectionsConfig {
+    pub default: ProjectionDefault,
     pub impact: ImpactProjectionConfig,
 }
 
@@ -118,13 +127,6 @@ pub struct CoreConfig {
     pub diff: DiffConfig,
     pub annotations: AnnotationsConfig,
     pub agent: AgentConfig,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projection config consumed by PR 3 TUI launch wiring"
-        )
-    )]
     pub projections: ProjectionsConfig,
     pub raw_keys: toml::Table,
 }
@@ -267,6 +269,9 @@ max_anchor_preview_lines = 4
 headless_permissions = "read-only"
 headless_agy = true
 
+[projections]
+default = "impact"
+
 [projections.impact]
 enabled = true
 indexer = ["rust-analyzer", "scip", ".", "--output", "{output}"]
@@ -294,6 +299,7 @@ next_file = ["}", "alt+down"]
             HeadlessPermissions::ReadOnly
         );
         assert!(config.agent.headless_agy);
+        assert_eq!(config.projections.default, ProjectionDefault::Impact);
         assert!(config.projections.impact.enabled);
         assert_eq!(
             config.projections.impact.indexer.as_deref(),
@@ -326,6 +332,7 @@ next_file = ["}", "alt+down"]
         assert!(empty.sidebar);
         assert_eq!(empty.agent.headless_permissions, HeadlessPermissions::Auto);
         assert!(!empty.agent.headless_agy);
+        assert_eq!(empty.projections.default, ProjectionDefault::CodeDiff);
         assert!(!empty.projections.impact.enabled);
         assert_eq!(empty.projections.impact.indexer, None);
         assert_eq!(empty.diff_settings(None), DiffSettings::default());
@@ -385,6 +392,7 @@ next_file = ["}", "alt+down"]
             "[diff]\nscroll_lines = 0",
             "[annotations]\nmax_inline_rows = 2",
             "[projections]\nunknown_section = 1",
+            "[projections]\ndefault = \"unknown\"",
             "[projections.impact]\nunknown_option = true",
             "[projections.impact]\nindexer = []",
             "[projections.impact]\nindexer = [\"  \"]",

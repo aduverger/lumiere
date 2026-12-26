@@ -6,11 +6,14 @@ mod line_select;
 mod markdown;
 mod mouse;
 mod program_status;
+mod projection;
 mod spinner;
 pub(crate) mod state;
 mod text;
 pub(crate) mod theme;
 pub(crate) mod views;
+
+pub use self::projection::ProjectionLaunchConfig;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
@@ -58,6 +61,9 @@ use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
+use crate::ui::projection::{
+    render_impact_frame, render_projection_pill, ActiveView, ImpactPaneMode, ProjectionSession,
+};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
@@ -320,6 +326,7 @@ pub struct UiLaunchOptions {
     pub agent_target: Option<String>,
     pub headless_permissions: HeadlessPermissions,
     pub headless_agy: bool,
+    pub projections: ProjectionLaunchConfig,
 }
 
 impl Default for UiLaunchOptions {
@@ -340,6 +347,7 @@ impl Default for UiLaunchOptions {
             agent_target: None,
             headless_permissions: HeadlessPermissions::default(),
             headless_agy: false,
+            projections: ProjectionLaunchConfig::default(),
         }
     }
 }
@@ -415,6 +423,7 @@ pub(crate) struct App<'a> {
     pub(crate) agent: AgentLink,
     pub(crate) hit_map: FrameHitMap,
     pub(crate) overlay_cache: OverlayCache,
+    pub(crate) projections: Option<ProjectionSession>,
     pub(crate) notice: Option<(String, Instant)>,
     pub(crate) noticed_file: Option<String>,
     pub(crate) dirty: bool,
@@ -482,6 +491,16 @@ impl<'a> App<'a> {
         );
         let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
+        let mut projections = options
+            .projections
+            .enabled
+            .then(|| ProjectionSession::new(options.projections));
+        if let Some(ref mut proj) = projections {
+            if proj.is_impact_active() && !state.session.file_diffs.is_empty() {
+                proj.start_or_refresh_impact(&mut state, backend);
+            }
+        }
+
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
             state,
@@ -501,12 +520,123 @@ impl<'a> App<'a> {
             agent,
             hit_map: FrameHitMap::default(),
             overlay_cache: OverlayCache::default(),
+            projections,
             notice: None,
             noticed_file: None,
             dirty: true,
         };
         app.start_stats_job();
         app
+    }
+
+    pub(in crate::ui) fn projections_enabled(&self) -> bool {
+        self.projections.is_some()
+    }
+
+    pub(in crate::ui) fn is_impact_active(&self) -> bool {
+        self.projections
+            .as_ref()
+            .is_some_and(ProjectionSession::is_impact_active)
+    }
+
+    pub(in crate::ui) fn is_impact_visual(&self) -> bool {
+        let current_filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|f| f.filename.as_str());
+        self.projections
+            .as_ref()
+            .is_some_and(|p| p.is_impact_visual_for_file(current_filename))
+    }
+
+    pub(in crate::ui) fn refresh_impact_threads(&mut self) {
+        if let Some(ref mut proj) = self.projections {
+            proj.refresh_thread_indicators(&self.state.session.threads);
+        }
+    }
+
+    pub(in crate::ui) fn main_top_inset(&self) -> u16 {
+        u16::from(self.is_impact_active())
+    }
+
+    pub(in crate::ui) fn sync_impact_hunk_filter(&mut self) {
+        let active_target = self
+            .projections
+            .as_ref()
+            .filter(|proj| proj.is_impact_code_diff())
+            .and_then(|proj| {
+                let slice = proj.active_slice()?;
+                let file_idx = self
+                    .state
+                    .session
+                    .file_diffs
+                    .iter()
+                    .position(|f| f.filename == slice.path)?;
+                Some((file_idx, slice.hunk_spans.clone()))
+            });
+
+        match active_target {
+            Some((file_idx, spans)) => {
+                let file_changed = self.state.current_file != file_idx;
+                if file_changed {
+                    self.state.select_file_loaded(file_idx, self.backend);
+                }
+                let filter_changed = self.state.session.set_hunk_filter(Some((file_idx, spans)));
+                if file_changed || filter_changed {
+                    self.state.scroll = 0;
+                    self.state.h_scroll = 0;
+                    self.state.clear_selection();
+                    self.state.ensure_cache();
+                    let hunks_len = self.state.active_hunks().len();
+                    self.state.diff_focus = (hunks_len > 0).then_some(DiffFocus::Hunk(0));
+                }
+            }
+            None => {
+                if self.state.session.set_hunk_filter(None) {
+                    self.state.clear_selection();
+                    self.state.ensure_cache();
+                    let hunks_len = self.state.active_hunks().len();
+                    self.state.diff_focus = (hunks_len > 0).then_some(DiffFocus::Hunk(0));
+                }
+            }
+        }
+    }
+
+    pub(in crate::ui) fn set_active_view(&mut self, view: ActiveView) {
+        let Some(ref mut proj) = self.projections else {
+            return;
+        };
+        if proj.active_view == view {
+            return;
+        }
+        proj.active_view = view;
+        self.state.clear_selection();
+        if view == ActiveView::Impact
+            && !proj.has_requested_impact()
+            && !self.state.session.file_diffs.is_empty()
+        {
+            proj.start_or_refresh_impact(&mut self.state, self.backend);
+        }
+        self.sync_impact_hunk_filter();
+        self.dirty = true;
+    }
+
+    pub(in crate::ui) fn toggle_impact_diff_mode(&mut self) {
+        let Some(ref mut proj) = self.projections else {
+            return;
+        };
+        if !proj.is_impact_active() || proj.active_slice().is_none() {
+            return;
+        }
+        proj.pane_mode = match proj.pane_mode {
+            ImpactPaneMode::Visual => ImpactPaneMode::CodeDiff,
+            ImpactPaneMode::CodeDiff => ImpactPaneMode::Visual,
+        };
+        self.state.clear_selection();
+        self.sync_impact_hunk_filter();
+        self.dirty = true;
     }
 
     #[must_use]
@@ -608,10 +738,39 @@ impl<'a> App<'a> {
         }
     }
 
+    fn refresh_projections_after_reload(&mut self) {
+        if let Some(ref mut proj) = self.projections {
+            if self.state.session.file_diffs.is_empty() {
+                proj.clear_for_empty_diff();
+            } else if proj.is_impact_active() || proj.has_requested_impact() {
+                proj.start_or_refresh_impact(&mut self.state, self.backend);
+            }
+        }
+        self.sync_impact_hunk_filter();
+    }
+
+    pub(in crate::ui) fn reload_diff_for_new_source(&mut self) -> ReloadOutcome {
+        let outcome = self.reload_diff_internal(None, false, false);
+        if let Some(ref mut proj) = self.projections {
+            proj.reset_for_new_source(&mut self.state, self.backend);
+        }
+        self.sync_impact_hunk_filter();
+        outcome
+    }
+
     pub(crate) fn reload_diff(
         &mut self,
         changed_files: Option<&HashSet<String>>,
         save_stacked_before: bool,
+    ) -> ReloadOutcome {
+        self.reload_diff_internal(changed_files, save_stacked_before, true)
+    }
+
+    fn reload_diff_internal(
+        &mut self,
+        changed_files: Option<&HashSet<String>>,
+        save_stacked_before: bool,
+        refresh_projections: bool,
     ) -> ReloadOutcome {
         let outcome =
             self.state
@@ -629,6 +788,9 @@ impl<'a> App<'a> {
                     &self.state.session.file_diffs,
                     self.state.session.diff_settings.tab_width,
                 );
+            }
+            if refresh_projections {
+                self.refresh_projections_after_reload();
             }
         }
         self.dirty = true;
@@ -679,7 +841,7 @@ impl<'a> App<'a> {
 
         self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        let outcome = self.reload_diff(None, false);
+        let outcome = self.reload_diff_for_new_source();
 
         let notice = outcome.warning.unwrap_or_else(|| {
             match self.state.session.vcs_query().reference.as_ref() {
@@ -701,7 +863,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_for_new_source();
                 if self.state.session.is_pr() {
                     self.sync_pr_viewed_if_unstacked();
                 }
@@ -724,7 +886,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_for_new_source();
                 let label = match &entry {
                     StackedEntry::Commit(c) => {
                         format!("commit {}/{total} · {}", index + 1, c.short_id)
@@ -749,7 +911,17 @@ impl<'a> App<'a> {
                 let open_id = view.thread_id.clone();
                 self.state.session.mark_thread_read(&open_id);
             }
+            if let Some(ref mut proj) = self.projections {
+                proj.refresh_thread_indicators(&self.state.session.threads);
+            }
             self.dirty = true;
+        }
+
+        if let Some(ref mut proj) = self.projections {
+            if proj.poll_worker(&self.state.session.threads) {
+                self.sync_impact_hunk_filter();
+                self.dirty = true;
+            }
         }
 
         self.poll_agent_worker();
@@ -893,17 +1065,19 @@ impl<'a> App<'a> {
         let mut modal_editor_rect = None;
 
         terminal.draw(|frame| {
-            hit_map = render_diff(
+            let render_input = DiffRenderInput {
+                state: &self.state,
+                repo_name,
+                commit_ref,
+                old_highlighter: old_hl,
+                new_highlighter: new_hl,
+                editor: inline_editor,
+                review: &review_status,
+            };
+            hit_map = render_main_view(
                 frame,
-                &DiffRenderInput {
-                    state: &self.state,
-                    repo_name,
-                    commit_ref,
-                    old_highlighter: old_hl,
-                    new_highlighter: new_hl,
-                    editor: inline_editor,
-                    review: &review_status,
-                },
+                self.projections.as_mut(),
+                &render_input,
                 &mut self.overlay_cache,
             );
 
@@ -925,13 +1099,34 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn run_external_editor(&mut self) {
-        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
-            return;
-        };
-        let filename = diff.filename.clone();
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+    pub(in crate::ui) fn active_external_filename(&self) -> Option<&str> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(|p| p.active_slice().map(|s| s.path.as_str()));
+        }
+        self.state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|d| d.filename.as_str())
+    }
 
+    pub(in crate::ui) fn active_external_target(&mut self) -> Option<(String, Option<usize>)> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(ProjectionSession::active_slice_target);
+        }
+        let filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)?
+            .filename
+            .clone();
         let line_arg = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => {
                 let hunk_idx = *hunk_idx;
@@ -958,6 +1153,14 @@ impl<'a> App<'a> {
                 }),
             None => None,
         };
+        Some((filename, line_arg))
+    }
+
+    fn run_external_editor(&mut self) {
+        let Some((filename, line_arg)) = self.active_external_target() else {
+            return;
+        };
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
 
         let words = editor_words(&editor);
         let mut cmd = std::process::Command::new(&words[0]);
@@ -987,6 +1190,26 @@ impl<'a> App<'a> {
             session.mark_parked_sent();
         }
         Ok(())
+    }
+}
+
+fn render_main_view(
+    frame: &mut Frame,
+    projections: Option<&mut ProjectionSession>,
+    render_input: &DiffRenderInput<'_>,
+    overlay_cache: &mut OverlayCache,
+) -> FrameHitMap {
+    match projections {
+        Some(proj) if proj.is_impact_active() => {
+            render_impact_frame(frame, proj, render_input, overlay_cache)
+        }
+        Some(proj) => {
+            let hit_map = render_diff(frame, render_input, overlay_cache);
+            let geom = DiffPaneGeometry::for_state(render_input.state, frame.area());
+            render_projection_pill(frame, geom.main, ActiveView::CodeDiff, proj.indexing);
+            hit_map
+        }
+        None => render_diff(frame, render_input, overlay_cache),
     }
 }
 
@@ -1023,6 +1246,9 @@ fn resolve_review_scope(
 
 fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
     let mut guard = TerminalGuard::enter()?;
+    if let Some(ref mut proj) = app.projections {
+        proj.probe_graphics_once();
+    }
     let mut status_tracker = ProgramStatusTracker::new();
 
     'main: loop {

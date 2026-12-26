@@ -4,6 +4,7 @@ use ratatui::layout::Rect;
 use crate::diff::watcher::setup_watcher;
 use crate::diff::{resolve_stacked_entries, DiffSide};
 use crate::ui::editor::AnnotationEditor;
+use crate::ui::projection::ActiveView;
 use crate::ui::state::AppState;
 use crate::ui::text::count_of;
 use crate::ui::views::{
@@ -37,6 +38,14 @@ impl App<'_> {
         match kind {
             PickerKind::Repository => {
                 self.switch_workspace_repository(selected_index, term_size);
+            }
+            PickerKind::Projection => {
+                let target = if selected_index == 1 {
+                    ActiveView::Impact
+                } else {
+                    ActiveView::CodeDiff
+                };
+                self.set_active_view(target);
             }
             PickerKind::Quit(mode) => match (mode, selected_index) {
                 (QuitPickerMode::KeepOnly, 0) => return LoopAction::Quit,
@@ -93,10 +102,29 @@ impl App<'_> {
             }
         }
         self.state.sync_after_session_swap(self.backend);
+        if let Some(ref mut proj) = self.projections {
+            proj.reset_for_new_source(&mut self.state, self.backend);
+        }
+        self.sync_impact_hunk_filter();
         let sidebar_height = self.sidebar_visible_height(term_size.height);
         ensure_sidebar_visible(&mut self.state, sidebar_height);
         clamp_sidebar_h_scroll(&mut self.state, term_size.width);
         self.start_stats_job();
+    }
+
+    fn leave_impact_if_jumping_outside_slice(&mut self, target_filename: Option<&str>) {
+        if !self.is_impact_active() {
+            return;
+        }
+        let stays_in_active_diff = !self.is_impact_visual()
+            && self
+                .projections
+                .as_ref()
+                .and_then(|p| p.active_slice())
+                .is_some_and(|slice| target_filename == Some(slice.path.as_str()));
+        if !stays_in_active_diff {
+            self.set_active_view(ActiveView::CodeDiff);
+        }
     }
 
     fn jump_to_search_line(
@@ -106,6 +134,13 @@ impl App<'_> {
         side: DiffSide,
         term_size: Rect,
     ) {
+        let target_filename = self
+            .state
+            .session
+            .file_diffs
+            .get(file_index)
+            .map(|f| f.filename.clone());
+        self.leave_impact_if_jumping_outside_slice(target_filename.as_deref());
         self.focus_file_in_sidebar(file_index, term_size.height);
         self.state.ensure_cache();
         let mut row = find_row_index_for_line(self.state.active_rows(), side, line_no);
@@ -119,6 +154,19 @@ impl App<'_> {
         } else {
             self.state.scroll = 0;
         }
+        self.active_modal = None;
+    }
+
+    fn jump_to_annotation(&mut self, annotation_id: &str) {
+        let target_filename = self
+            .state
+            .session
+            .thread_by_id(annotation_id)
+            .map(|t| t.filename.clone());
+        self.leave_impact_if_jumping_outside_slice(target_filename.as_deref());
+        self.state
+            .ensure_thread_file_loaded(annotation_id, self.backend);
+        show_thread(&mut self.state, annotation_id);
         self.active_modal = None;
     }
 
@@ -137,23 +185,38 @@ impl App<'_> {
                 self.focus_file_in_sidebar(file_index, term_height);
                 self.active_modal = None;
             }
+            ModalResult::ImpactSliceSelected(slice_key) => {
+                let visible_height = self.sidebar_visible_height(term_height);
+                if let Some(ref mut proj) = self.projections {
+                    if let Some(ref model) = proj.model {
+                        proj.navigator.select_slice(
+                            slice_key,
+                            model,
+                            &self.state.session.threads,
+                            visible_height,
+                        );
+                        proj.reset_visual_focus();
+                    }
+                }
+                self.sync_impact_hunk_filter();
+                self.active_modal = None;
+            }
             ModalResult::AnnotationOpen { annotation_id, tab } => {
                 self.open_thread_view(annotation_id, Some(tab));
             }
             ModalResult::AnnotationJump { annotation_id } => {
-                self.state
-                    .ensure_thread_file_loaded(&annotation_id, self.backend);
-                show_thread(&mut self.state, &annotation_id);
-                self.active_modal = None;
+                self.jump_to_annotation(&annotation_id);
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
+                self.refresh_impact_threads();
                 if self.state.session.threads.is_empty() {
                     self.active_modal = None;
                 }
             }
             ModalResult::AnnotationToggleResolved { annotation_id } => {
                 self.state.toggle_thread_resolved(&annotation_id);
+                self.refresh_impact_threads();
             }
             ModalResult::AnnotationToggleRead { annotation_id } => {
                 self.state.session.toggle_thread_read(&annotation_id);
@@ -165,6 +228,7 @@ impl App<'_> {
             }
             ModalResult::ThreadToggleResolved { thread_id } => {
                 self.state.toggle_thread_resolved(&thread_id);
+                self.refresh_impact_threads();
             }
             ModalResult::ThreadSwitch { thread_id, forward } => {
                 self.switch_thread_view(&thread_id, forward);

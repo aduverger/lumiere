@@ -64,8 +64,11 @@ pub enum ViewMode {
 
 /// Built-in diff projections offered via `--projection`.
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum ProjectionKind {
+    /// Standard side-by-side or unified code diff
+    #[value(name = "code-diff")]
+    CodeDiff,
     /// Call-graph and edit-impact priority lens
     Impact,
 }
@@ -931,6 +934,16 @@ mod tests {
 
     #[test]
     fn test_diff_projection_and_scip_override_flags_parse() {
+        let code_diff =
+            Cli::try_parse_from(["lumiere", "diff", "--projection", "code-diff"]).unwrap();
+        assert!(matches!(
+            code_diff.command,
+            Commands::Diff {
+                projection: Some(ProjectionKind::CodeDiff),
+                ..
+            }
+        ));
+
         let impact = Cli::try_parse_from(["lumiere", "diff", "--projection", "impact"]).unwrap();
         assert!(matches!(
             impact.command,
