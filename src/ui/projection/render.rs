@@ -7,7 +7,7 @@ use crate::projection::{ChangeKind, ImpactModel, TierFileSlice};
 use crate::ui::coordinates::FrameHitMap;
 use crate::ui::state::FocusedPanel;
 use crate::ui::theme::{self, Theme};
-use crate::ui::views::diff::render_diff_main_and_footer;
+use crate::ui::views::diff::{draw_sidebar_junctions, render_diff_main_and_footer};
 use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, SelectionFooter};
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::{DiffPaneGeometry, DiffRenderInput, OverlayCache};
@@ -148,11 +148,12 @@ pub(crate) fn render_impact_frame(
 
             render_visual_pane(frame, proj, &visual_geom, state.focused_panel);
             if let Some(sidebar_area) = visual_geom.sidebar {
-                draw_visual_sidebar_junctions(
+                draw_sidebar_junctions(
                     frame,
                     visual_geom.main,
-                    sidebar_area,
-                    state.focused_panel == FocusedPanel::DiffView,
+                    theme::get().ui.border_focused,
+                    state.focused_panel != FocusedPanel::DiffView,
+                    visual_geom.main.y > sidebar_area.y,
                 );
             }
             render_projection_pill(frame, visual_geom.main, ActiveView::Impact, proj.indexing);
@@ -580,41 +581,6 @@ fn push_text_card_lines(
             format!("    → {}", outgoing.join(", ")),
             Style::default().fg(t.ui.text_muted),
         )));
-    }
-}
-
-fn draw_visual_sidebar_junctions(
-    frame: &mut Frame,
-    main_area: Rect,
-    sidebar_area: Rect,
-    main_focused: bool,
-) {
-    let t = theme::get();
-    let border_color = t.ui.border_focused;
-    let junction_x = main_area.x;
-    let top_y = main_area.y;
-    let bottom_y = main_area.bottom().saturating_sub(1);
-    let buf = frame.buffer_mut();
-    if let Some(cell) = buf.cell_mut(Position::new(junction_x, top_y)) {
-        cell.set_char(if main_area.y > sidebar_area.y {
-            '├'
-        } else {
-            '┬'
-        });
-        cell.set_fg(border_color);
-    }
-    if !main_focused {
-        for y in (top_y + 1)..bottom_y {
-            if let Some(cell) = buf.cell_mut(Position::new(junction_x, y)) {
-                cell.set_fg(border_color);
-            }
-        }
-    }
-    if bottom_y > top_y {
-        if let Some(cell) = buf.cell_mut(Position::new(junction_x, bottom_y)) {
-            cell.set_char('┴');
-            cell.set_fg(border_color);
-        }
     }
 }
 

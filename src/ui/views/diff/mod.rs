@@ -398,7 +398,7 @@ pub fn render_diff_main_and_footer(
     hit_map
 }
 
-fn draw_sidebar_junctions(
+pub(in crate::ui) fn draw_sidebar_junctions(
     frame: &mut Frame,
     main_area: Rect,
     border_color: Color,
