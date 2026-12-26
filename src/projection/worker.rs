@@ -1,11 +1,10 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread;
-#[cfg(test)]
-use std::thread::JoinHandle;
+use std::thread::{self, JoinHandle};
 
 use super::impact::ImpactModel;
-use super::indexer::{run_impact_job, CachedBeforeGraph, ImpactJob, IndexerError};
+use super::indexer::{run_impact_job_cancellable, CachedBeforeGraph, ImpactJob, IndexerError};
 
 #[derive(Debug)]
 pub struct ImpactUpdate {
@@ -20,18 +19,23 @@ struct SharedState {
 }
 
 type RunnerFn = Box<
-    dyn FnMut(&ImpactJob, &mut Option<CachedBeforeGraph>) -> Result<ImpactModel, IndexerError>
+    dyn FnMut(
+            &ImpactJob,
+            &mut Option<CachedBeforeGraph>,
+            &AtomicBool,
+        ) -> Result<ImpactModel, IndexerError>
         + Send,
 >;
 
 /// Single-flight background worker that executes [`ImpactJob`]s without blocking the TUI
 /// event loop. If new watch events arrive while a job is running, only the latest pending
-/// snapshot is kept and executed once the current run finishes.
+/// snapshot is kept and executed once the current run finishes. Dropping the worker cancels
+/// any in-flight indexer process and joins so temporary Git worktrees are cleaned up cleanly.
 pub struct ImpactWorker {
     shared: Arc<(Mutex<SharedState>, Condvar)>,
+    cancel: Arc<AtomicBool>,
     rx: Receiver<ImpactUpdate>,
     generation: u64,
-    #[cfg(test)]
     handle: Option<JoinHandle<()>>,
 }
 
@@ -44,7 +48,7 @@ impl Default for ImpactWorker {
 impl ImpactWorker {
     #[must_use]
     pub fn new() -> Self {
-        Self::with_runner(Box::new(run_impact_job))
+        Self::with_runner(Box::new(run_impact_job_cancellable))
     }
 
     fn with_runner(runner: RunnerFn) -> Self {
@@ -56,18 +60,18 @@ impl ImpactWorker {
             }),
             Condvar::new(),
         ));
+        let cancel = Arc::new(AtomicBool::new(false));
         let (tx, rx) = mpsc::channel();
         let worker_shared = Arc::clone(&shared);
-        let handle = thread::spawn(move || worker_loop(&worker_shared, &tx, runner));
-
-        #[cfg(not(test))]
-        let _ = handle;
+        let worker_cancel = Arc::clone(&cancel);
+        let handle =
+            thread::spawn(move || worker_loop(&worker_shared, &worker_cancel, &tx, runner));
 
         Self {
             shared,
+            cancel,
             rx,
             generation: 0,
-            #[cfg(test)]
             handle: Some(handle),
         }
     }
@@ -109,13 +113,13 @@ impl ImpactWorker {
 
 impl Drop for ImpactWorker {
     fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
         let (lock, cvar) = &*self.shared;
         if let Ok(mut state) = lock.lock() {
             state.shutdown = true;
             state.pending = None;
             cvar.notify_all();
         }
-        #[cfg(test)]
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -139,16 +143,25 @@ fn wait_for_next_job(shared: &(Mutex<SharedState>, Condvar)) -> Option<(u64, Imp
 
 fn worker_loop(
     shared: &(Mutex<SharedState>, Condvar),
+    cancel: &AtomicBool,
     tx: &mpsc::Sender<ImpactUpdate>,
     mut runner: RunnerFn,
 ) {
     let mut cached_before: Option<CachedBeforeGraph> = None;
     while let Some((generation, job)) = wait_for_next_job(shared) {
-        let result = runner(&job, &mut cached_before);
+        let result = runner(&job, &mut cached_before, cancel);
+        if matches!(result, Err(IndexerError::Cancelled)) && cancel.load(Ordering::Relaxed) {
+            if let Ok(mut state) = shared.0.lock() {
+                state.running = false;
+            }
+            return;
+        }
+        // Send before clearing `running` so `!is_busy()` implies the update is readable.
+        let send_failed = tx.send(ImpactUpdate { generation, result }).is_err();
         if let Ok(mut state) = shared.0.lock() {
             state.running = false;
         }
-        if tx.send(ImpactUpdate { generation, result }).is_err() {
+        if send_failed {
             return;
         }
     }
@@ -191,7 +204,7 @@ mod tests {
         let runs = Arc::clone(&run_count);
         let roots = Arc::clone(&seen_roots);
 
-        let mut worker = ImpactWorker::with_runner(Box::new(move |job, _cache| {
+        let mut worker = ImpactWorker::with_runner(Box::new(move |job, _cache, _cancel| {
             let idx = runs.fetch_add(1, Ordering::SeqCst);
             roots.lock().unwrap().push(job.repo_root.clone());
             if idx == 0 {
@@ -234,5 +247,87 @@ mod tests {
             *seen_roots.lock().unwrap(),
             vec![PathBuf::from("v1"), PathBuf::from("v4")]
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drop_cancels_inflight_indexer_and_cleans_temp_worktree() {
+        use std::fs;
+        use std::os::unix::fs::PermissionsExt;
+        use std::process::Command;
+        use std::time::Instant;
+
+        use crate::vcs::test_utils::git;
+        use crate::vcs::{GitBackend, VcsBackend};
+
+        let repo_dir = tempfile::tempdir().expect("repo");
+        git(repo_dir.path(), &["init"]);
+        git(
+            repo_dir.path(),
+            &["config", "user.email", "test@example.com"],
+        );
+        git(repo_dir.path(), &["config", "user.name", "Test User"]);
+        fs::write(repo_dir.path().join("lib.rs"), "pub fn a() {}\n").unwrap();
+        git(repo_dir.path(), &["add", "."]);
+        git(repo_dir.path(), &["commit", "-m", "init"]);
+        let backend = GitBackend::new(repo_dir.path()).unwrap();
+
+        let scratch = tempfile::tempdir().expect("scratch");
+        let started_marker = scratch.path().join("started");
+        let slow_script = scratch.path().join("slow-indexer.sh");
+        fs::write(
+            &slow_script,
+            format!(
+                "#!/bin/sh\ntouch \"{}\"\nexec sleep 30\n",
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&slow_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let job = ImpactJob {
+            repo_root: repo_dir.path().to_path_buf(),
+            repo_common_dir: repo_dir.path().to_path_buf(),
+            git_dir: backend.git_dir(),
+            before_ref: TreeRef::Commit("HEAD".to_owned()),
+            after_ref: TreeRef::WorkingTree,
+            changed_files: Vec::new(),
+            override_indexer: Some(vec![
+                slow_script.to_string_lossy().into_owned(),
+                "{output}".to_owned(),
+            ]),
+            precomputed_scip: None,
+            cache_root: Some(scratch.path().join("cache")),
+        };
+
+        let mut worker = ImpactWorker::new();
+        worker.request(job);
+
+        for _ in 0..200 {
+            if started_marker.exists() {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_marker.exists(), "slow indexer should have started");
+
+        let start_drop = Instant::now();
+        drop(worker);
+        assert!(
+            start_drop.elapsed() < Duration::from_secs(3),
+            "drop must kill in-flight indexer promptly"
+        );
+
+        let wt_list = Command::new("git")
+            .arg("--git-dir")
+            .arg(backend.git_dir().unwrap())
+            .args(["worktree", "list", "--porcelain"])
+            .output()
+            .unwrap();
+        let wt_count = String::from_utf8_lossy(&wt_list.stdout)
+            .lines()
+            .filter(|line| line.starts_with("worktree "))
+            .count();
+        assert_eq!(wt_count, 1);
     }
 }

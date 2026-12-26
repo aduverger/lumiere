@@ -9,7 +9,11 @@ pub struct SymbolQuality {
     pub complexity: usize,
     pub max_nesting: usize,
     pub sloc: usize,
+    /// Identifier-normalized AST hash (rename-invariant) used for duplicate-body detection.
     pub body_hash: u64,
+    /// Identifier-preserving AST hash (comment-insensitive) used to distinguish pure moves
+    /// from in-place callee/field edits.
+    pub exact_hash: u64,
     pub trivial_wrapper: bool,
 }
 
@@ -129,7 +133,27 @@ struct WalkStats {
     max_nesting: usize,
     calls: usize,
     statements: usize,
-    hasher: FnvHasher,
+    body_hasher: FnvHasher,
+    exact_hasher: FnvHasher,
+}
+
+fn is_logical_binary_operator(node: Node<'_>, source: &[u8]) -> bool {
+    if let Some(op) = node.child_by_field_name("operator") {
+        return op
+            .utf8_text(source)
+            .is_ok_and(|text| matches!(text, "&&" | "||" | "and" | "or"));
+    }
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named()
+            && child
+                .utf8_text(source)
+                .is_ok_and(|text| matches!(text, "&&" | "||" | "and" | "or"))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn walk_span(
@@ -167,13 +191,9 @@ fn record_node_stats(
     nesting: usize,
     stats: &mut WalkStats,
 ) -> usize {
-    if is_branch_kind(kind) {
-        stats.branches += 1;
-    }
-    if (kind == "binary_expression" || kind == "boolean_operator")
-        && node
-            .utf8_text(source)
-            .is_ok_and(|text| text.contains("&&") || text.contains("||"))
+    if is_branch_kind(kind)
+        || kind == "boolean_operator"
+        || (kind == "binary_expression" && is_logical_binary_operator(node, source))
     {
         stats.branches += 1;
     }
@@ -190,15 +210,20 @@ fn record_node_stats(
     if kind.ends_with("_statement") || kind == "let_declaration" || kind == "return_expression" {
         stats.statements += 1;
     }
+    let leaf_text = (node.child_count() == 0)
+        .then(|| node.utf8_text(source).ok())
+        .flatten();
     if is_identifier_kind(kind) {
-        stats.hasher.write_bytes(b"$id");
+        stats.body_hasher.write_bytes(b"$id");
     } else {
-        stats.hasher.write_bytes(kind.as_bytes());
-        if node.child_count() == 0 {
-            if let Ok(text) = node.utf8_text(source) {
-                stats.hasher.write_bytes(text.as_bytes());
-            }
+        stats.body_hasher.write_bytes(kind.as_bytes());
+        if let Some(text) = leaf_text {
+            stats.body_hasher.write_bytes(text.as_bytes());
         }
+    }
+    stats.exact_hasher.write_bytes(kind.as_bytes());
+    if let Some(text) = leaf_text {
+        stats.exact_hasher.write_bytes(text.as_bytes());
     }
     next_nesting
 }
@@ -227,6 +252,7 @@ pub fn analyze_symbol_in_tree(
             max_nesting: 0,
             sloc,
             body_hash: 0,
+            exact_hash: 0,
             trivial_wrapper: false,
         };
     };
@@ -235,7 +261,8 @@ pub fn analyze_symbol_in_tree(
         max_nesting: 0,
         calls: 0,
         statements: 0,
-        hasher: FnvHasher::new(),
+        body_hasher: FnvHasher::new(),
+        exact_hasher: FnvHasher::new(),
     };
     walk_span(
         tree.root_node(),
@@ -251,7 +278,8 @@ pub fn analyze_symbol_in_tree(
         complexity,
         max_nesting: stats.max_nesting,
         sloc,
-        body_hash: stats.hasher.finish(),
+        body_hash: stats.body_hasher.finish(),
+        exact_hash: stats.exact_hasher.finish(),
         trivial_wrapper,
     }
 }
@@ -457,6 +485,27 @@ pub fn branchy_renamed(n: i32, flag: bool) -> i32 {
         assert!(!b1.trivial_wrapper);
         assert_ne!(b1.body_hash, 0);
         assert_eq!(b1.body_hash, b2.body_hash);
+        assert_ne!(b1.exact_hash, b2.exact_hash);
+
+        // Nested binary expressions and string literals containing "&&" must not inflate CC.
+        let expr_src = "\
+fn nested(a: bool, b: bool, s: &str) -> bool {
+    let x = (a && b) == true;
+    x && s == \"a && b\"
+}
+";
+        let expr_q = analyze_symbol_span("src/expr.rs", expr_src, 1, 4);
+        assert_eq!(expr_q.complexity, 3); // 1 base + 2 real `&&` operators
+
+        // Python `and` / `or` boolean operators increment complexity.
+        let py_src = "\
+def check(a, b, c):
+    if a and b or c:
+        return True
+    return False
+";
+        let py_q = analyze_symbol_span("src/check.py", py_src, 1, 4);
+        assert_eq!(py_q.complexity, 4); // 1 base + if + and + or
     }
 
     #[test]
@@ -466,6 +515,7 @@ pub fn branchy_renamed(n: i32, flag: bool) -> i32 {
             max_nesting: 4,
             sloc: 10,
             body_hash: 42,
+            exact_hash: 42,
             trivial_wrapper: false,
         };
         let q2 = SymbolQuality {
@@ -473,6 +523,7 @@ pub fn branchy_renamed(n: i32, flag: bool) -> i32 {
             max_nesting: 1,
             sloc: 10,
             body_hash: 42,
+            exact_hash: 99,
             trivial_wrapper: true,
         };
         let nodes = [("a", &q), ("b", &q2), ("c", &q2)];
