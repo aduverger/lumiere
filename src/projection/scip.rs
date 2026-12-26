@@ -326,11 +326,11 @@ impl CallGraph {
             }
         }
 
-        let callable_nodes: BTreeMap<String, &SymbolQuality> = self
+        let callable_nodes: Vec<(&str, &SymbolQuality)> = self
             .nodes
             .iter()
             .filter(|(_, n)| n.kind.is_callable())
-            .map(|(id, n)| (id.clone(), &n.quality))
+            .map(|(id, n)| (id.as_str(), &n.quality))
             .collect();
         let all_ids: Vec<&str> = self.nodes.keys().map(String::as_str).collect();
         let edge_pairs: Vec<(&str, &str)> = self

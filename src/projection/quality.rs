@@ -341,13 +341,13 @@ fn compute_propagation_cost(adj: &BTreeMap<&str, Vec<&str>>, all_ids: &[&str]) -
 }
 
 pub fn compute_graph_erosion(
-    callable_nodes: &BTreeMap<String, &SymbolQuality>,
+    callable_nodes: &[(&str, &SymbolQuality)],
     all_node_ids: &[&str],
     edges: &[(&str, &str)],
 ) -> GraphErosion {
     let mut erosion = GraphErosion::default();
     let mut by_hash: BTreeMap<u64, Vec<&str>> = BTreeMap::new();
-    for (id, q) in callable_nodes {
+    for &(id, q) in callable_nodes {
         erosion.max_cc = erosion.max_cc.max(q.complexity);
         if q.complexity > 10 {
             erosion.high_cc_count += 1;
@@ -359,7 +359,7 @@ pub fn compute_graph_erosion(
             erosion.trivial_wrapper_count += 1;
         }
         if q.body_hash != 0 && q.sloc >= 4 {
-            by_hash.entry(q.body_hash).or_default().push(id.as_str());
+            by_hash.entry(q.body_hash).or_default().push(id);
         }
     }
     for group in by_hash.values().filter(|g| g.len() >= 2) {
@@ -475,10 +475,7 @@ pub fn branchy_renamed(n: i32, flag: bool) -> i32 {
             body_hash: 42,
             trivial_wrapper: true,
         };
-        let mut nodes = BTreeMap::new();
-        nodes.insert("a".to_owned(), &q);
-        nodes.insert("b".to_owned(), &q2);
-        nodes.insert("c".to_owned(), &q2);
+        let nodes = [("a", &q), ("b", &q2), ("c", &q2)];
         let all_ids = ["a", "b", "c"];
         let edges = vec![("a", "b"), ("b", "a"), ("b", "c")];
         let e = compute_graph_erosion(&nodes, &all_ids, &edges);

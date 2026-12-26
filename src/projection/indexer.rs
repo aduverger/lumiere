@@ -84,6 +84,45 @@ impl IndexerSpec {
     }
 }
 
+struct BuiltinIndexer {
+    markers: &'static [&'static str],
+    language: &'static str,
+    program: &'static str,
+    args: &'static [&'static str],
+    install_hint: &'static str,
+}
+
+const BUILTIN_INDEXERS: &[BuiltinIndexer] = &[
+    BuiltinIndexer {
+        markers: &["Cargo.toml"],
+        language: "Rust",
+        program: "rust-analyzer",
+        args: &["scip", ".", "--output", "{output}"],
+        install_hint: "rustup component add rust-analyzer",
+    },
+    BuiltinIndexer {
+        markers: &["tsconfig.json", "package.json"],
+        language: "TypeScript/JavaScript",
+        program: "scip-typescript",
+        args: &["index", "--output", "{output}"],
+        install_hint: "npm install -g @sourcegraph/scip-typescript",
+    },
+    BuiltinIndexer {
+        markers: &["go.mod"],
+        language: "Go",
+        program: "scip-go",
+        args: &["--output", "{output}"],
+        install_hint: "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest",
+    },
+    BuiltinIndexer {
+        markers: &["pyproject.toml", "setup.py"],
+        language: "Python",
+        program: "scip-python",
+        args: &["index", ".", "--output", "{output}"],
+        install_hint: "npm install -g @sourcegraph/scip-python",
+    },
+];
+
 /// Detects the repository's language indexer from root marker files unless an explicit
 /// `[projections.impact] indexer = [...]` override was configured.
 pub fn resolve_indexer(
@@ -102,51 +141,19 @@ pub fn resolve_indexer(
         });
     }
 
-    if repo_root.join("Cargo.toml").is_file() {
-        return Ok(IndexerSpec {
-            language: "Rust",
-            program: "rust-analyzer".to_owned(),
-            args: vec![
-                "scip".to_owned(),
-                ".".to_owned(),
-                "--output".to_owned(),
-                "{output}".to_owned(),
-            ],
-            install_hint: Some("rustup component add rust-analyzer"),
-        });
-    }
-    if repo_root.join("tsconfig.json").is_file() || repo_root.join("package.json").is_file() {
-        return Ok(IndexerSpec {
-            language: "TypeScript/JavaScript",
-            program: "scip-typescript".to_owned(),
-            args: vec![
-                "index".to_owned(),
-                "--output".to_owned(),
-                "{output}".to_owned(),
-            ],
-            install_hint: Some("npm install -g @sourcegraph/scip-typescript"),
-        });
-    }
-    if repo_root.join("go.mod").is_file() {
-        return Ok(IndexerSpec {
-            language: "Go",
-            program: "scip-go".to_owned(),
-            args: vec!["--output".to_owned(), "{output}".to_owned()],
-            install_hint: Some("go install github.com/sourcegraph/scip-go/cmd/scip-go@latest"),
-        });
-    }
-    if repo_root.join("pyproject.toml").is_file() || repo_root.join("setup.py").is_file() {
-        return Ok(IndexerSpec {
-            language: "Python",
-            program: "scip-python".to_owned(),
-            args: vec![
-                "index".to_owned(),
-                ".".to_owned(),
-                "--output".to_owned(),
-                "{output}".to_owned(),
-            ],
-            install_hint: Some("npm install -g @sourcegraph/scip-python"),
-        });
+    for entry in BUILTIN_INDEXERS {
+        if entry
+            .markers
+            .iter()
+            .any(|marker| repo_root.join(marker).is_file())
+        {
+            return Ok(IndexerSpec {
+                language: entry.language,
+                program: entry.program.to_owned(),
+                args: entry.args.iter().map(|&arg| arg.to_owned()).collect(),
+                install_hint: Some(entry.install_hint),
+            });
+        }
     }
 
     Err(IndexerError::UnsupportedProject)
@@ -429,17 +436,29 @@ pub fn load_or_index_snapshot(
     }
 }
 
-fn enrich_graph_for_side(
-    graph: &mut CallGraph,
+fn extract_enriched_graph(
+    index: &ScipIndex,
     repo_root: &Path,
     changed_by_path: &HashMap<&str, &str>,
-) {
+) -> CallGraph {
+    let mut graph = extract_call_graph(index);
     graph.enrich_quality(|path| {
         if let Some(&content) = changed_by_path.get(path) {
             return Some(content.to_owned());
         }
         fs::read_to_string(repo_root.join(path)).ok()
     });
+    graph
+}
+
+fn load_graph_from_scip_file(
+    path: &Path,
+    repo_root: &Path,
+    changed_by_path: &HashMap<&str, &str>,
+) -> Result<CallGraph, IndexerError> {
+    let bytes = fs::read(path)?;
+    let index = parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)?;
+    Ok(extract_enriched_graph(&index, repo_root, changed_by_path))
 }
 
 /// Cached `before` graph keyed by `(commit_sha, indexer_fingerprint)` so `--watch` refreshes
@@ -448,6 +467,39 @@ fn enrich_graph_for_side(
 pub struct CachedBeforeGraph {
     pub key: String,
     pub graph: CallGraph,
+}
+
+fn load_indexed_graphs(
+    job: &ImpactJob,
+    old_by_path: &HashMap<&str, &str>,
+    new_by_path: &HashMap<&str, &str>,
+    cached_before: &mut Option<CachedBeforeGraph>,
+) -> Result<(CallGraph, CallGraph), IndexerError> {
+    let spec = resolve_indexer(&job.repo_root, job.override_indexer.as_deref())?;
+    let binary = ensure_indexer_available(&spec)?;
+
+    let before_cache_key = match &job.before_ref {
+        TreeRef::Commit(sha) => Some(format!("{sha}:{}", spec.fingerprint())),
+        TreeRef::Empty | TreeRef::WorkingTree => None,
+    };
+    let before = match (&before_cache_key, cached_before.as_ref()) {
+        (Some(key), Some(entry)) if &entry.key == key => entry.graph.clone(),
+        _ => {
+            let before_index = load_or_index_snapshot(job, &job.before_ref, &spec, &binary)?;
+            let graph = extract_enriched_graph(&before_index, &job.repo_root, old_by_path);
+            if let Some(key) = before_cache_key {
+                *cached_before = Some(CachedBeforeGraph {
+                    key,
+                    graph: graph.clone(),
+                });
+            }
+            graph
+        }
+    };
+
+    let after_index = load_or_index_snapshot(job, &job.after_ref, &spec, &binary)?;
+    let after = extract_enriched_graph(&after_index, &job.repo_root, new_by_path);
+    Ok((before, after))
 }
 
 /// Executes a full [`ImpactJob`], optionally reusing an in-memory `before` graph across
@@ -469,46 +521,12 @@ pub fn run_impact_job(
 
     let (before_graph, after_graph) = if let Some((before_path, after_path)) = &job.precomputed_scip
     {
-        let before_bytes = fs::read(before_path)?;
-        let after_bytes = fs::read(after_path)?;
-        let mut before = extract_call_graph(
-            &parse_scip_index(&before_bytes).map_err(IndexerError::InvalidIndex)?,
-        );
-        let mut after = extract_call_graph(
-            &parse_scip_index(&after_bytes).map_err(IndexerError::InvalidIndex)?,
-        );
-        enrich_graph_for_side(&mut before, &job.repo_root, &old_by_path);
-        enrich_graph_for_side(&mut after, &job.repo_root, &new_by_path);
-        (before, after)
+        (
+            load_graph_from_scip_file(before_path, &job.repo_root, &old_by_path)?,
+            load_graph_from_scip_file(after_path, &job.repo_root, &new_by_path)?,
+        )
     } else {
-        let spec = resolve_indexer(&job.repo_root, job.override_indexer.as_deref())?;
-        let binary = ensure_indexer_available(&spec)?;
-
-        let before_cache_key = match &job.before_ref {
-            TreeRef::Commit(sha) => Some(format!("{sha}:{}", spec.fingerprint())),
-            TreeRef::Empty | TreeRef::WorkingTree => None,
-        };
-
-        let before = match (&before_cache_key, cached_before.as_ref()) {
-            (Some(key), Some(entry)) if &entry.key == key => entry.graph.clone(),
-            _ => {
-                let before_index = load_or_index_snapshot(job, &job.before_ref, &spec, &binary)?;
-                let mut graph = extract_call_graph(&before_index);
-                enrich_graph_for_side(&mut graph, &job.repo_root, &old_by_path);
-                if let Some(key) = before_cache_key {
-                    *cached_before = Some(CachedBeforeGraph {
-                        key,
-                        graph: graph.clone(),
-                    });
-                }
-                graph
-            }
-        };
-
-        let after_index = load_or_index_snapshot(job, &job.after_ref, &spec, &binary)?;
-        let mut after = extract_call_graph(&after_index);
-        enrich_graph_for_side(&mut after, &job.repo_root, &new_by_path);
-        (before, after)
+        load_indexed_graphs(job, &old_by_path, &new_by_path, cached_before)?
     };
 
     let spans = DiffLineSpans::from_file_contents(job.changed_files.iter().map(|f| {
