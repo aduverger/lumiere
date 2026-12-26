@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.12](https://github.com/aduverger/lumiere/compare/v0.4.11...v0.4.12) - 2026-12-26
+
+### Added
+
+- *(herdr)* add native Herdr plugin ([#237](https://github.com/aduverger/lumiere/pull/237))
+
+### Other
+
+- Update README.md
+
 ## [0.4.11](https://github.com/aduverger/lumiere/compare/v0.4.10...v0.4.11) - 2026-12-25
 
 ### Added
