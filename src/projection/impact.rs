@@ -531,15 +531,66 @@ mod tests {
 
     const DEF: i32 = 1;
 
+    const SYM_ENTRY: &str = "rust-analyzer cargo app 0.1.0 api/entry().";
+    const SYM_MID1: &str = "rust-analyzer cargo app 0.1.0 svc/mid1().";
+    const SYM_MID2: &str = "rust-analyzer cargo app 0.1.0 svc/mid2().";
+    const SYM_MID3: &str = "rust-analyzer cargo app 0.1.0 svc/mid3().";
+    const SYM_HOT: &str = "rust-analyzer cargo app 0.1.0 core/charge().";
+    const SYM_DEEP: &str = "rust-analyzer cargo app 0.1.0 core/format_cents().";
+    const SYM_REMOVED: &str = "rust-analyzer cargo app 0.1.0 core/legacy_fee().";
+
+    fn fixture_index(
+        charge_sig: &str,
+        include_removed: bool,
+    ) -> crate::projection::scip::ScipIndex {
+        let mut occs = vec![
+            encode_occurrence(&[0, 0, 5], &[0, 0, 0, 40], SYM_ENTRY, DEF),
+            encode_occurrence(&[0, 17, 21], &[], SYM_MID1, 0),
+            encode_occurrence(&[0, 25, 29], &[], SYM_MID2, 0),
+            encode_occurrence(&[0, 33, 37], &[], SYM_MID3, 0),
+            encode_occurrence(&[1, 0, 4], &[1, 0, 1, 24], SYM_MID1, DEF),
+            encode_occurrence(&[1, 12, 18], &[], SYM_HOT, 0),
+            encode_occurrence(&[2, 0, 4], &[2, 0, 2, 24], SYM_MID2, DEF),
+            encode_occurrence(&[2, 12, 18], &[], SYM_HOT, 0),
+            encode_occurrence(&[3, 0, 4], &[3, 0, 3, 24], SYM_MID3, DEF),
+            encode_occurrence(&[3, 12, 18], &[], SYM_HOT, 0),
+            encode_occurrence(&[4, 0, 6], &[4, 0, 4, 42], SYM_HOT, DEF),
+            encode_occurrence(&[4, 24, 36], &[], SYM_DEEP, 0),
+            encode_occurrence(&[5, 0, 12], &[5, 0, 5, 36], SYM_DEEP, DEF),
+        ];
+        let mut syms = vec![
+            encode_symbol_info(SYM_ENTRY, 17, "entry", "pub fn entry()"),
+            encode_symbol_info(SYM_MID1, 17, "mid1", "fn mid1()"),
+            encode_symbol_info(SYM_MID2, 17, "mid2", "fn mid2()"),
+            encode_symbol_info(SYM_MID3, 17, "mid3", "fn mid3()"),
+            encode_symbol_info(SYM_HOT, 17, "charge", charge_sig),
+            encode_symbol_info(
+                SYM_DEEP,
+                17,
+                "format_cents",
+                "fn format_cents(x: i32) -> i32",
+            ),
+        ];
+        if include_removed {
+            occs.push(encode_occurrence(
+                &[6, 7, 17],
+                &[6, 0, 6, 38],
+                SYM_REMOVED,
+                DEF,
+            ));
+            syms.push(encode_symbol_info(
+                SYM_REMOVED,
+                17,
+                "legacy_fee",
+                "pub fn legacy_fee(x: i32) -> i32",
+            ));
+        }
+        let doc = encode_document("src/core.rs", &occs, &syms);
+        parse_scip_index(&encode_index(&[doc])).expect("parse")
+    }
+
     #[test]
     fn groups_changed_symbols_by_tier_and_file_with_priority_and_hunk_spans() {
-        let sym_entry = "rust-analyzer cargo app 0.1.0 api/entry().";
-        let sym_mid1 = "rust-analyzer cargo app 0.1.0 svc/mid1().";
-        let sym_mid2 = "rust-analyzer cargo app 0.1.0 svc/mid2().";
-        let sym_mid3 = "rust-analyzer cargo app 0.1.0 svc/mid3().";
-        let sym_hot = "rust-analyzer cargo app 0.1.0 core/charge().";
-        let sym_deep = "rust-analyzer cargo app 0.1.0 core/format_cents().";
-
         let before_src = "\
 pub fn entry() { mid1(); mid2(); mid3(); }
 fn mid1() { charge(1); }
@@ -547,6 +598,7 @@ fn mid2() { charge(2); }
 fn mid3() { charge(3); }
 pub fn charge(x: i32) { format_cents(x); }
 fn format_cents(x: i32) -> i32 { x }
+pub fn legacy_fee(x: i32) -> i32 { x }
 ";
         let after_src = "\
 pub fn entry() { mid1(); mid2(); mid3(); }
@@ -557,51 +609,17 @@ pub fn charge(x: i32, strict: bool) { format_cents(x); }
 fn format_cents(x: i32) -> i32 { x + 1 }
 ";
 
-        let make_index = |charge_sig: &str| {
-            let doc = encode_document(
-                "src/core.rs",
-                &[
-                    encode_occurrence(&[0, 0, 5], &[0, 0, 0, 40], sym_entry, DEF),
-                    encode_occurrence(&[0, 17, 21], &[], sym_mid1, 0),
-                    encode_occurrence(&[0, 25, 29], &[], sym_mid2, 0),
-                    encode_occurrence(&[0, 33, 37], &[], sym_mid3, 0),
-                    encode_occurrence(&[1, 0, 4], &[1, 0, 1, 24], sym_mid1, DEF),
-                    encode_occurrence(&[1, 12, 18], &[], sym_hot, 0),
-                    encode_occurrence(&[2, 0, 4], &[2, 0, 2, 24], sym_mid2, DEF),
-                    encode_occurrence(&[2, 12, 18], &[], sym_hot, 0),
-                    encode_occurrence(&[3, 0, 4], &[3, 0, 3, 24], sym_mid3, DEF),
-                    encode_occurrence(&[3, 12, 18], &[], sym_hot, 0),
-                    encode_occurrence(&[4, 0, 6], &[4, 0, 4, 42], sym_hot, DEF),
-                    encode_occurrence(&[4, 24, 36], &[], sym_deep, 0),
-                    encode_occurrence(&[5, 0, 12], &[5, 0, 5, 36], sym_deep, DEF),
-                ],
-                &[
-                    encode_symbol_info(sym_entry, 17, "entry", "pub fn entry()"),
-                    encode_symbol_info(sym_mid1, 17, "mid1", "fn mid1()"),
-                    encode_symbol_info(sym_mid2, 17, "mid2", "fn mid2()"),
-                    encode_symbol_info(sym_mid3, 17, "mid3", "fn mid3()"),
-                    encode_symbol_info(sym_hot, 17, "charge", charge_sig),
-                    encode_symbol_info(
-                        sym_deep,
-                        17,
-                        "format_cents",
-                        "fn format_cents(x: i32) -> i32",
-                    ),
-                ],
-            );
-            parse_scip_index(&encode_index(&[doc])).expect("parse")
-        };
-
-        let mut before = extract_call_graph(&make_index("pub fn charge(x: i32)"));
+        let mut before = extract_call_graph(&fixture_index("pub fn charge(x: i32)", true));
         before.enrich_quality(|_| Some(before_src.to_owned()));
-        let mut after = extract_call_graph(&make_index("pub fn charge(x: i32, strict: bool)"));
+        let mut after =
+            extract_call_graph(&fixture_index("pub fn charge(x: i32, strict: bool)", false));
         after.enrich_quality(|_| Some(after_src.to_owned()));
 
         let spans = DiffLineSpans::from_file_contents([("src/core.rs", before_src, after_src)]);
         let model = ImpactModel::build(&before, &after, &spans);
 
-        // `entry` is unchanged and excluded from tiers.
-        assert_eq!(model.changed_symbol_count(), 5);
+        // `entry` is unchanged and excluded from tiers; 5 modified + 1 removed = 6 changed symbols.
+        assert_eq!(model.changed_symbol_count(), 6);
         assert!(model
             .tiers
             .iter()
@@ -625,6 +643,13 @@ fn format_cents(x: i32) -> i32 { x + 1 }
             .expect("deep slice");
         assert_eq!(deep_slice.hunk_spans, vec![(DiffSide::New, 6..=6)]);
         assert_eq!(deep_slice.symbol_ids.len(), 1);
+
+        // Removed exported symbol anchors on DiffSide::Old with Contract severity.
+        let (removed_id, _) = crate::projection::scip::normalize_symbol(SYM_REMOVED);
+        let removed_change = model.symbols[&removed_id].change.as_ref().expect("removed");
+        assert_eq!(removed_change.change_kind, ChangeKind::Removed);
+        assert_eq!(removed_change.edit_kind, EditKind::Contract);
+        assert_eq!(removed_change.hunk_span, (DiffSide::Old, 7..=7));
 
         // 1-hop neighborhood of `charge` returns its 3 callers + 1 callee.
         let (neighbors, edges) = model.neighborhood(&high_slice.symbol_ids);
