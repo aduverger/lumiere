@@ -14,6 +14,7 @@ const MODULE_DAG: &[(&str, &[&str])] = &[
     ("vcs", &[]),
     ("error", &["vcs"]),
     ("diff", &["vcs"]),
+    ("projection", &["diff", "vcs"]),
     ("review", &["vcs", "diff"]),
     ("skill", &["review"]),
     ("search", &["diff"]),
@@ -1190,6 +1191,7 @@ fn visibility_hygiene_prevents_accidental_pub_mod_leaks() {
 
     // 2. Internal module roots that must never expose bare `pub mod`.
     for rel_path in [
+        "projection/mod.rs",
         "review/agent/mod.rs",
         "session/mod.rs",
         "ui/mod.rs",

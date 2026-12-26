@@ -62,6 +62,14 @@ pub enum ViewMode {
     Full,
 }
 
+/// Built-in diff projections offered via `--projection`.
+#[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ProjectionKind {
+    /// Call-graph and edit-impact priority lens
+    Impact,
+}
+
 /// How changed lines are arranged in the diff viewer.
 #[derive(Copy, Clone, PartialEq, Eq, ValueEnum, Debug, Default, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -162,6 +170,28 @@ pub enum Commands {
         /// Tool permission policy for forked headless agent sessions [default: auto]
         #[arg(value_enum, long = "headless-permissions")]
         headless_permissions: Option<HeadlessPermissions>,
+
+        /// Open with a built-in projection enabled (e.g. `impact`)
+        #[arg(value_enum, short = 'p', long = "projection")]
+        projection: Option<ProjectionKind>,
+
+        /// Pre-computed base SCIP index for impact analysis (advanced / CI)
+        #[arg(
+            long = "scip-before",
+            hide = true,
+            value_name = "PATH",
+            requires = "scip_after"
+        )]
+        scip_before: Option<PathBuf>,
+
+        /// Pre-computed target SCIP index for impact analysis (advanced / CI)
+        #[arg(
+            long = "scip-after",
+            hide = true,
+            value_name = "PATH",
+            requires = "scip_before"
+        )]
+        scip_after: Option<PathBuf>,
     },
     /// Inspect, create, reply to, resolve, and reopen review threads
     Thread {
@@ -897,5 +927,45 @@ mod tests {
         ] {
             assert!(parse(bad).is_err(), "expected parse error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn test_diff_projection_and_scip_override_flags_parse() {
+        let impact = Cli::try_parse_from(["lumiere", "diff", "--projection", "impact"]).unwrap();
+        assert!(matches!(
+            impact.command,
+            Commands::Diff {
+                projection: Some(ProjectionKind::Impact),
+                scip_before: None,
+                scip_after: None,
+                ..
+            }
+        ));
+
+        let short = Cli::try_parse_from([
+            "lumiere",
+            "diff",
+            "-p",
+            "impact",
+            "--scip-before",
+            "a.scip",
+            "--scip-after",
+            "b.scip",
+        ])
+        .unwrap();
+        assert!(matches!(
+            short.command,
+            Commands::Diff {
+                projection: Some(ProjectionKind::Impact),
+                scip_before: Some(ref before),
+                scip_after: Some(ref after),
+                ..
+            } if before == &PathBuf::from("a.scip") && after == &PathBuf::from("b.scip")
+        ));
+
+        // Half-specified SCIP overrides are rejected at parse time.
+        assert!(Cli::try_parse_from(["lumiere", "diff", "--scip-before", "a.scip"]).is_err());
+        assert!(Cli::try_parse_from(["lumiere", "diff", "--scip-after", "b.scip"]).is_err());
+        assert!(Cli::try_parse_from(["lumiere", "diff", "--projection", "unknown"]).is_err());
     }
 }
