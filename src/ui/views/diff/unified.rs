@@ -206,8 +206,13 @@ fn resolve_unified_row_flags(
     let state = row_ctx.input.state;
     let row_side = diff_line.unified_side();
     let change_type = diff_line.change_type();
-    let hunk_viewed =
-        is_row_hunk_viewed(row_ctx.hunks, row_ctx.viewed_hunks, line_idx, change_type);
+    let hunk_viewed = is_row_hunk_viewed(
+        state,
+        row_ctx.hunks,
+        row_ctx.viewed_hunks,
+        line_idx,
+        change_type,
+    );
     let focus_bar = match row_ctx.focused_thread_span {
         Some((s, e, side)) => {
             line_idx >= s && line_idx <= e && diff_line.line_number(side).is_some()
@@ -246,7 +251,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
     let bg = t.ui.bg;
     let hidden_lines = diff_line.hidden_lines();
     if hidden_lines > 0 {
-        let label = hidden_lines_label(hidden_lines);
+        let label = hidden_lines_label(hidden_lines, diff_line.hidden_kind());
         buffers
             .lines
             .push(separator_line(&label, row_ctx.row_target_width, t));

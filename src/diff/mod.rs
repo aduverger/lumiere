@@ -15,14 +15,14 @@ use crate::vcs::{ChangedFile, CommitReference, StackedEntry, TreeRef, VcsBackend
 pub use crate::vcs::FileStatus;
 pub use algo::{
     compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, count_added_removed,
-    find_hunk_starts, hide_unchanged_rows, hunk_comment_lines, hunk_lines_on, match_viewed_hunks,
-    project_unified_rows, HunkFingerprint, HUNK_CONTEXT_ROWS,
+    find_hunk_starts, hide_unchanged_rows, hide_unselected_hunks, hunk_comment_lines,
+    hunk_lines_on, match_viewed_hunks, project_unified_rows, HunkFingerprint, HUNK_CONTEXT_ROWS,
 };
 pub use context::ContextConfig;
 pub use github::PrInfo;
 pub use rows::{
     ActiveDiffLayout, ChangeType, ComputedDiff, DiffFullscreen, DiffLayout, DiffLine, DiffRowRef,
-    DiffRows, DiffSide, InlineSegment, LineStats, UnifiedRow,
+    DiffRows, DiffSide, HiddenLinesKind, HunkLineSpan, InlineSegment, LineStats, UnifiedRow,
 };
 
 /// Pure VCS diff selection query (independent of UI, theme, or agent settings).

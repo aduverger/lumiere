@@ -542,9 +542,10 @@ impl App<'_> {
         let Some(hunk_idx) = self.state.focused_hunk().filter(|&i| i < hunks.len()) else {
             return;
         };
+        let canonical_hunk_idx = self.state.session.canonical_hunk_index(hunk_idx);
         let now_viewed = self.state.session.toggle_hunk_viewed(
             self.state.current_file,
-            hunk_idx,
+            canonical_hunk_idx,
             Some(self.backend),
         );
         if now_viewed && hunk_idx + 1 < hunks.len() {

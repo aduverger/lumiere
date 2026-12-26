@@ -96,6 +96,17 @@ impl FileCache {
         }
     }
 
+    /// Drops only the cached `ComputedDiff` for `file_index`, preserving warm syntax
+    /// highlighters and Tree-sitter ASTs.
+    pub fn clear_diff(&mut self, file_index: usize) {
+        if let Some(pos) = self.position(file_index) {
+            let old_bytes = self.entries[pos].diff_bytes;
+            self.entries[pos].diff = None;
+            self.entries[pos].diff_bytes = 0;
+            self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+        }
+    }
+
     /// Marks `file_index` as the active file, promotes it to most-recently-used,
     /// and evicts older non-active entries over budget. Returns `true` if the
     /// active file changed.
@@ -264,7 +275,7 @@ mod tests {
             let _ = writeln!(new, "let b_{i} = {};", i + 1);
         }
         let diff = FileDiff::from_contents(format!("file_{file_index}.rs"), old, new);
-        ComputedDiff::build(&diff, &DiffSettings::default(), Vec::new())
+        ComputedDiff::build(&diff, &DiffSettings::default(), Vec::new(), Vec::new())
     }
 
     #[test]
@@ -348,5 +359,29 @@ mod tests {
         cache.remove(0);
         assert_eq!(cache.total_bytes(), 0);
         assert!(cache.diff(0).is_none());
+    }
+
+    #[test]
+    fn test_clear_diff_preserves_highlighters_and_trees_and_updates_bytes() {
+        let mut cache = FileCache::with_budget(DEFAULT_CACHE_BUDGET_BYTES);
+        let diff = sample_computed(0, 12);
+        cache.set_diff(0, diff);
+        cache.get_or_insert_highlighters(0, || {
+            (
+                FileHighlighter::new("fn a() {}\n", "a.rs"),
+                FileHighlighter::new("fn b() {}\n", "a.rs"),
+            )
+        });
+        cache.set_trees(0, None, None, 128);
+        let hl_bytes = cache
+            .active_highlighters()
+            .map(|(o, n)| o.estimated_bytes() + n.estimated_bytes())
+            .unwrap();
+
+        cache.clear_diff(0);
+        assert!(cache.diff(0).is_none());
+        assert!(cache.has_highlighters(0));
+        assert!(cache.has_trees(0));
+        assert_eq!(cache.total_bytes(), hl_bytes + 128);
     }
 }

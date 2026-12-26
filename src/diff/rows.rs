@@ -4,8 +4,11 @@ use std::sync::OnceLock;
 
 use super::{
     compute_line_stats, compute_side_by_side, find_hunk_starts, hide_unchanged_rows,
-    project_unified_rows, DiffSettings, FileDiff,
+    hide_unselected_hunks, project_unified_rows, DiffSettings, FileDiff,
 };
+
+/// Side and inclusive 1-based line range used to pin or filter diff hunks.
+pub type HunkLineSpan = (DiffSide, RangeInclusive<usize>);
 
 #[derive(Clone, Debug)]
 pub struct InlineSegment {
@@ -34,6 +37,16 @@ impl DiffSide {
     }
 }
 
+/// Reason a separator row hides lines in the diff view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenLinesKind {
+    /// Unchanged lines folded outside hunk context (`z` hunks-only).
+    #[default]
+    Unchanged,
+    /// Lines hidden by an active hunk filter (may contain hunks outside the active scope).
+    Filtered,
+}
+
 #[derive(Debug)]
 pub struct DiffLine {
     pub old_line: Option<(usize, String)>,
@@ -41,12 +54,21 @@ pub struct DiffLine {
     pub change_type: ChangeType,
     pub old_segments: Option<Vec<InlineSegment>>,
     pub new_segments: Option<Vec<InlineSegment>>,
-    /// Above zero on a separator row standing for folded unchanged lines.
+    /// Above zero on a separator row standing for folded lines.
     pub hidden_lines: usize,
+    pub hidden_kind: HiddenLinesKind,
 }
 
 impl DiffLine {
     pub fn separator(hidden_lines: usize) -> Self {
+        Self::separator_with_kind(hidden_lines, HiddenLinesKind::Unchanged)
+    }
+
+    pub fn filtered_separator(hidden_lines: usize) -> Self {
+        Self::separator_with_kind(hidden_lines, HiddenLinesKind::Filtered)
+    }
+
+    fn separator_with_kind(hidden_lines: usize, hidden_kind: HiddenLinesKind) -> Self {
         Self {
             old_line: None,
             new_line: None,
@@ -54,6 +76,7 @@ impl DiffLine {
             old_segments: None,
             new_segments: None,
             hidden_lines,
+            hidden_kind,
         }
     }
 
@@ -207,6 +230,14 @@ impl<'a> DiffRowRef<'a> {
     }
 
     #[must_use]
+    pub const fn hidden_kind(&self) -> HiddenLinesKind {
+        match self.mode {
+            RowMode::Full => self.row.hidden_kind,
+            RowMode::DeleteOnly | RowMode::InsertOnly => HiddenLinesKind::Unchanged,
+        }
+    }
+
+    #[must_use]
     pub const fn line(&self, side: DiffSide) -> Option<&'a (usize, String)> {
         match side {
             DiffSide::Old => self.old_line(),
@@ -297,10 +328,14 @@ pub struct ComputedDiff {
     pub settings: DiffSettings,
     pub rows: Vec<DiffLine>,
     pub hunks: Vec<usize>,
+    /// Maps each displayed hunk index to its canonical (unfiltered) hunk index.
+    /// Empty when unfiltered (identity mapping).
+    canonical_hunk_indices: Vec<usize>,
     pub stats: LineStats,
     pub max_old_width: usize,
     pub max_new_width: usize,
-    pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    pub pinned_ranges: Vec<HunkLineSpan>,
+    pub filter_spans: Vec<HunkLineSpan>,
     estimated_bytes: usize,
     unified: OnceLock<UnifiedDiff>,
 }
@@ -315,6 +350,15 @@ fn inline_segments_bytes(segments: Option<&Vec<InlineSegment>>) -> usize {
 impl ComputedDiff {
     pub const fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
+    }
+
+    /// Maps a displayed hunk index to its canonical (unfiltered) hunk index in the file.
+    #[must_use]
+    pub fn canonical_hunk_index(&self, displayed_idx: usize) -> usize {
+        self.canonical_hunk_indices
+            .get(displayed_idx)
+            .copied()
+            .unwrap_or(displayed_idx)
     }
 
     pub fn unified(&self) -> &UnifiedDiff {
@@ -338,24 +382,39 @@ impl ComputedDiff {
     pub fn build(
         diff: &FileDiff,
         settings: &DiffSettings,
-        pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+        pinned_ranges: Vec<HunkLineSpan>,
+        filter_spans: Vec<HunkLineSpan>,
     ) -> Self {
         let mut rows =
             compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
         let stats = compute_line_stats(&rows);
+        let mut canonical_hunk_indices = Vec::new();
         if settings.hunks_only {
-            rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
+            let always_shown = |row: &DiffLine| {
                 pinned_ranges.iter().any(|(side, lines)| {
                     row.line_number(*side)
                         .is_some_and(|line| lines.contains(&line))
                 })
-            });
+            };
+            if filter_spans.is_empty() {
+                rows = hide_unchanged_rows(rows, settings.hunk_context, always_shown);
+            } else {
+                let whole_file_single_hunk = diff.is_new_file() || diff.is_deleted_file();
+                (rows, canonical_hunk_indices) = hide_unselected_hunks(
+                    rows,
+                    settings.hunk_context,
+                    whole_file_single_hunk,
+                    &filter_spans,
+                    always_shown,
+                );
+            }
         }
         let hunks = find_hunk_starts(&rows);
         let mut max_old_width = 0usize;
         let mut max_new_width = 0usize;
-        let mut estimated_bytes =
-            rows.capacity() * size_of::<DiffLine>() + hunks.capacity() * size_of::<usize>();
+        let mut estimated_bytes = rows.capacity() * size_of::<DiffLine>()
+            + hunks.capacity() * size_of::<usize>()
+            + canonical_hunk_indices.capacity() * size_of::<usize>();
         for row in &rows {
             if let Some((_, text)) = &row.old_line {
                 estimated_bytes += text.capacity();
@@ -382,10 +441,12 @@ impl ComputedDiff {
             settings: settings.clone(),
             rows,
             hunks,
+            canonical_hunk_indices,
             stats,
             max_old_width,
             max_new_width,
             pinned_ranges,
+            filter_spans,
             estimated_bytes,
             unified: OnceLock::new(),
         }

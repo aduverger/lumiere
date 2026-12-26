@@ -4146,3 +4146,78 @@ fn test_bracketed_paste_routes_safely_across_modes() {
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert_eq!(current_name(&app), "b.rs");
 }
+
+#[test]
+fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file() {
+    use crate::diff::DiffSide;
+
+    let dir = TempDir::new().unwrap();
+    let p = dir.path();
+    git(p, &["init"]);
+    git(p, &["config", "user.email", "test@example.com"]);
+    git(p, &["config", "user.name", "Test User"]);
+
+    let base = numbered_lines("fn line", 40);
+    std::fs::write(p.join("a.rs"), &base).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "init"]);
+
+    let updated = base
+        .replace("fn line 4\n", "fn line 4 edited\n")
+        .replace("fn line 20\n", "fn line 20 edited\n")
+        .replace("fn line 36\n", "fn line 36 edited\n");
+    std::fs::write(p.join("a.rs"), updated).unwrap();
+
+    let backend = GitBackend::new(p).unwrap();
+    let host: Arc<dyn AgentHost> = Arc::new(StubHost {
+        root: p.to_path_buf(),
+    });
+    let mut app = test_app(&backend, host, p);
+    let screen = Rect::new(0, 0, 140, 24);
+    let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
+
+    // Prime diff, highlighters, and syntax trees.
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.session.file_cache_presence(0), (true, true, true));
+    assert_eq!(app.state.active_hunks().len(), 3);
+
+    // Filter to hunk 1 (line 20): only diff is invalidated; highlighters & ASTs stay cached.
+    assert!(app
+        .state
+        .session
+        .set_hunk_filter(Some((0, vec![(DiffSide::New, 19..=21)]))));
+    assert_eq!(
+        app.state.session.file_cache_presence(0),
+        (false, true, true)
+    );
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 1);
+    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    assert!(terminal_text(&terminal).contains("lines hidden · z full file"));
+
+    // Pressing `m` marks canonical hunk 1 (not displayed index 0).
+    app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
+    assert_eq!(
+        app.state.session.viewed_hunks.get("a.rs"),
+        Some(&HashSet::from([1]))
+    );
+
+    // Pressing `z` switches to full file: all 3 hunks visible and ONLY canonical hunk 1 viewed.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 3);
+    assert_eq!(
+        app.state.session.viewed_hunks.get("a.rs"),
+        Some(&HashSet::from([1]))
+    );
+
+    // Pressing `z` again restores the filtered hunk view with canonical hunk 1 still viewed.
+    app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
+    app.draw(&mut terminal).unwrap();
+    assert_eq!(app.state.active_hunks().len(), 1);
+    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    assert_eq!(
+        app.state.session.viewed_hunks.get("a.rs"),
+        Some(&HashSet::from([1]))
+    );
+}

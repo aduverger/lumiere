@@ -1,4 +1,5 @@
 mod modals;
+mod navigator;
 mod review;
 
 use std::fmt::Write;
@@ -318,29 +319,6 @@ impl App<'_> {
         }
     }
 
-    fn focus_sidebar_panel(&mut self, term_size: Rect) {
-        let was_shown = self.state.show_sidebar;
-        self.state.focused_panel = FocusedPanel::Sidebar;
-        self.state.show_sidebar = true;
-        if !was_shown {
-            self.sync_after_layout_change(term_size);
-        }
-        let on_file = matches!(
-            self.state
-                .sidebar_item_at_visible(self.state.sidebar_selected),
-            Some(SidebarItem::File { .. })
-        );
-        if !on_file {
-            if let Some(idx) =
-                self.state.sidebar_visible.iter().position(|idx| {
-                    matches!(self.state.sidebar_items[*idx], SidebarItem::File { .. })
-                })
-            {
-                self.state.sidebar_selected = idx;
-            }
-        }
-    }
-
     fn toggle_diff_fullscreen(&mut self, target: DiffFullscreen, term_size: Rect) {
         let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
             return;
@@ -418,28 +396,7 @@ impl App<'_> {
         }
     }
 
-    fn handle_enter_key(&mut self, term_size: Rect) {
-        if self.state.focused_panel == FocusedPanel::Sidebar {
-            let Some(item) = self
-                .state
-                .sidebar_item_at_visible(self.state.sidebar_selected)
-                .cloned()
-            else {
-                return;
-            };
-            match item {
-                SidebarItem::File { file_index, .. } => {
-                    self.state.select_file_loaded(file_index, self.backend);
-                    self.state.focused_panel = FocusedPanel::DiffView;
-                }
-                SidebarItem::Directory { path, .. } => {
-                    self.state.toggle_directory(&path);
-                    let sidebar_height = self.sidebar_visible_height(term_size.height);
-                    ensure_sidebar_visible(&mut self.state, sidebar_height);
-                }
-            }
-            return;
-        }
+    fn handle_diff_enter_key(&mut self, term_size: Rect) {
         let Some(thread_id) = thread_id_at_cursor(&mut self.state) else {
             return;
         };
@@ -476,7 +433,7 @@ impl App<'_> {
         let _ = open_url(&file_url);
     }
 
-    fn handle_horizontal_scroll_key(&mut self, forward: bool, term_width: u16) {
+    fn handle_diff_horizontal_scroll_key(&mut self, forward: bool, term_width: u16) {
         if self.state.focused_panel == FocusedPanel::DiffView && !self.state.ui_settings.wrap {
             if forward {
                 self.state.h_scroll = self.state.h_scroll.saturating_add(4);
@@ -484,28 +441,11 @@ impl App<'_> {
             } else {
                 self.state.h_scroll = self.state.h_scroll.saturating_sub(4);
             }
-        } else if self.state.focused_panel == FocusedPanel::Sidebar {
-            if forward {
-                self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_add(4);
-                clamp_sidebar_h_scroll(&mut self.state, term_width);
-            } else {
-                self.state.sidebar_h_scroll = self.state.sidebar_h_scroll.saturating_sub(4);
-            }
         }
     }
 
-    fn handle_vertical_step_key(&mut self, down: bool, term_size: Rect) {
-        if self.state.focused_panel == FocusedPanel::Sidebar {
-            if down {
-                if self.state.sidebar_selected + 1 < self.state.sidebar_visible_len() {
-                    self.state.sidebar_selected += 1;
-                }
-            } else {
-                self.state.sidebar_selected = self.state.sidebar_selected.saturating_sub(1);
-            }
-            let sidebar_height = self.sidebar_visible_height(term_size.height);
-            ensure_sidebar_visible(&mut self.state, sidebar_height);
-        } else if down {
+    fn handle_diff_vertical_step_key(&mut self, down: bool, term_size: Rect) {
+        if down {
             let target = (self.state.scroll as usize).saturating_add(1);
             self.state.scroll = self.clamp_scroll(target, term_size);
         } else {
@@ -520,8 +460,6 @@ impl App<'_> {
         term_size: Rect,
     ) -> bool {
         match action {
-            Action::NextFile => self.select_adjacent_file(true, term_size.height),
-            Action::PrevFile => self.select_adjacent_file(false, term_size.height),
             Action::NextCommit => {
                 if let Some(stacked) = self.state.session.stacked() {
                     if stacked.index < stacked.len().saturating_sub(1) {
@@ -547,10 +485,10 @@ impl App<'_> {
                 let half_screen = visible_height.div_ceil(2) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(half_screen);
             }
-            Action::ScrollDown => self.handle_vertical_step_key(true, term_size),
-            Action::ScrollUp => self.handle_vertical_step_key(false, term_size),
-            Action::ScrollLeft => self.handle_horizontal_scroll_key(false, term_size.width),
-            Action::ScrollRight => self.handle_horizontal_scroll_key(true, term_size.width),
+            Action::ScrollDown => self.handle_diff_vertical_step_key(true, term_size),
+            Action::ScrollUp => self.handle_diff_vertical_step_key(false, term_size),
+            Action::ScrollLeft => self.handle_diff_horizontal_scroll_key(false, term_size.width),
+            Action::ScrollRight => self.handle_diff_horizontal_scroll_key(true, term_size.width),
             Action::PageDown => {
                 let full_page = visible_height.saturating_sub(2).max(1);
                 let target = (self.state.scroll as usize).saturating_add(full_page);
@@ -560,16 +498,9 @@ impl App<'_> {
                 let full_page = visible_height.saturating_sub(2).max(1) as u16;
                 self.state.scroll = self.state.scroll.saturating_sub(full_page);
             }
-            Action::JumpTop => self.jump_to_top(term_size.height),
+            Action::JumpTop => self.state.scroll = 0,
             Action::JumpBottom => {
-                if self.state.focused_panel == FocusedPanel::Sidebar {
-                    self.state.sidebar_selected =
-                        self.state.sidebar_visible_len().saturating_sub(1);
-                    let sidebar_height = self.sidebar_visible_height(term_size.height);
-                    ensure_sidebar_visible(&mut self.state, sidebar_height);
-                } else {
-                    self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
-                }
+                self.state.scroll = self.max_scroll(term_size).min(u16::MAX as usize) as u16;
             }
             Action::NextHunk => self.step_focus(true, term_size),
             Action::PrevHunk => self.step_focus(false, term_size),
@@ -585,16 +516,7 @@ impl App<'_> {
         term_size: Rect,
     ) -> bool {
         match action {
-            Action::FocusSidebar => self.focus_sidebar_panel(term_size),
             Action::FocusDiff => self.state.focused_panel = FocusedPanel::DiffView,
-            Action::ToggleSidebar => {
-                self.state.show_sidebar = !self.state.show_sidebar;
-                if !self.state.show_sidebar {
-                    self.state.focused_panel = FocusedPanel::DiffView;
-                }
-                self.sync_after_layout_change(term_size);
-            }
-            Action::FilePicker => self.open_file_picker(),
             Action::NewOnly => {
                 self.toggle_diff_fullscreen(DiffFullscreen::NewOnly, term_size);
             }
@@ -609,18 +531,6 @@ impl App<'_> {
                     "hunks only"
                 } else {
                     "full file"
-                });
-            }
-            Action::ToggleUnviewedOnly => {
-                let unviewed_only = !self.state.unviewed_only;
-                self.state.set_unviewed_only(unviewed_only);
-                let sidebar_height = self.sidebar_visible_height(term_size.height);
-                ensure_sidebar_visible(&mut self.state, sidebar_height);
-                clamp_sidebar_h_scroll(&mut self.state, term_size.width);
-                self.set_notice(if unviewed_only {
-                    "unviewed files only"
-                } else {
-                    "all files"
                 });
             }
             Action::ToggleWatch => self.toggle_watching(),
@@ -719,7 +629,8 @@ impl App<'_> {
             return LoopAction::Continue;
         }
 
-        if self.handle_navigation_action(action, visible_height, term_size)
+        if self.handle_navigator_action(action, term_size)
+            || self.handle_navigation_action(action, visible_height, term_size)
             || self.handle_view_and_search_action(action, visible_height, term_size)
         {
             return LoopAction::Continue;
@@ -748,8 +659,7 @@ impl App<'_> {
                     return self.handle_quit_key();
                 }
             }
-            Action::Open => self.handle_enter_key(term_size),
-            Action::ToggleViewed => self.handle_toggle_viewed(term_size),
+            Action::Open => self.handle_diff_enter_key(term_size),
             Action::LineSelect if self.state.focused_panel == FocusedPanel::DiffView => {
                 self.enter_line_select(term_size);
             }
@@ -788,68 +698,6 @@ impl App<'_> {
             .scroll_to_search_match(row, current)
         {
             self.state.scroll = target.min(u16::MAX as usize) as u16;
-        }
-    }
-
-    fn jump_to_top(&mut self, term_height: u16) {
-        if self.state.focused_panel == FocusedPanel::Sidebar {
-            self.state.sidebar_selected = 0;
-            let sidebar_height = self.sidebar_visible_height(term_height);
-            ensure_sidebar_visible(&mut self.state, sidebar_height);
-        } else {
-            self.state.scroll = 0;
-        }
-    }
-
-    fn select_adjacent_file(&mut self, forward: bool, term_height: u16) {
-        if self.state.session.file_diffs.is_empty() || self.state.sidebar_visible.is_empty() {
-            return;
-        }
-        let anchor_item_idx = if self
-            .state
-            .sidebar_visible_index_for_file(self.state.current_file)
-            .is_some()
-        {
-            self.state
-                .sidebar_visible
-                .get(self.state.sidebar_selected)
-                .copied()
-        } else {
-            self.state
-                .sidebar_item_index_for_file(self.state.current_file)
-        };
-        let Some(anchor_item_idx) = anchor_item_idx else {
-            return;
-        };
-        let visible_files =
-            self.state
-                .sidebar_visible
-                .iter()
-                .enumerate()
-                .filter_map(
-                    |(vis_idx, &item_idx)| match &self.state.sidebar_items[item_idx] {
-                        SidebarItem::File { file_index, .. } => {
-                            Some((vis_idx, item_idx, *file_index))
-                        }
-                        SidebarItem::Directory { .. } => None,
-                    },
-                );
-        let found = if forward {
-            visible_files
-                .filter(|&(_, item_idx, _)| item_idx > anchor_item_idx)
-                .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
-                .next()
-        } else {
-            visible_files
-                .filter(|&(_, item_idx, _)| item_idx < anchor_item_idx)
-                .map(|(vis_idx, _, file_index)| (vis_idx, file_index))
-                .next_back()
-        };
-        if let Some((visible_idx, file_index)) = found {
-            self.state.sidebar_selected = visible_idx;
-            self.state.select_file_loaded(file_index, self.backend);
-            let sidebar_height = self.sidebar_visible_height(term_height);
-            ensure_sidebar_visible(&mut self.state, sidebar_height);
         }
     }
 

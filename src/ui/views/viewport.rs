@@ -16,6 +16,20 @@ pub const BOTTOM_OVERSCROLL: usize = 5;
 pub const EDITOR_BOTTOM_PADDING: usize = 4;
 pub const EDITOR_TOP_CONTEXT: usize = 5;
 
+const fn shift_rect_down(rect: Rect, rows: u16) -> Rect {
+    let inset = if rows < rect.height {
+        rows
+    } else {
+        rect.height
+    };
+    Rect::new(
+        rect.x,
+        rect.y.saturating_add(inset),
+        rect.width,
+        rect.height.saturating_sub(inset),
+    )
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DiffPaneGeometry {
     pub header: Option<Rect>,
@@ -144,6 +158,16 @@ impl DiffPaneGeometry {
         }
     }
 
+    /// Shifts the main diff pane(s) downward by `rows`, leaving `header`, `sidebar`, and `footer`
+    /// untouched so a top scope bar can sit directly above `[2]`.
+    #[must_use]
+    pub fn with_main_top_inset(mut self, rows: u16) -> Self {
+        self.main = shift_rect_down(self.main, rows);
+        self.old = self.old.map(|r| shift_rect_down(r, rows));
+        self.new = self.new.map(|r| shift_rect_down(r, rows));
+        self
+    }
+
     pub fn viewport_height_for(term_height: u16, stacked_mode: bool) -> usize {
         term_height.saturating_sub(3 + u16::from(stacked_mode)) as usize
     }
@@ -164,10 +188,11 @@ impl DiffPaneGeometry {
     }
 
     pub fn is_sidebar_border(&self, column: u16, row: u16) -> bool {
-        self.sidebar.is_some()
-            && column == self.main.x
-            && row >= self.main.y
-            && row < self.main.y.saturating_add(self.main.height)
+        self.sidebar.is_some_and(|sidebar| {
+            column == self.main.x
+                && row >= sidebar.y
+                && row < sidebar.y.saturating_add(sidebar.height)
+        })
     }
 
     pub fn viewport_height(&self) -> usize {
@@ -438,8 +463,19 @@ impl<'a> DiffViewport<'a> {
         term_size: Rect,
         overlay_cache: &mut OverlayCache,
     ) -> Self {
+        Self::with_main_top_inset(state, editor, term_size, overlay_cache, 0)
+    }
+
+    pub fn with_main_top_inset(
+        state: &'a AppState,
+        editor: Option<&AnnotationEditor>,
+        term_size: Rect,
+        overlay_cache: &mut OverlayCache,
+        main_top_inset: u16,
+    ) -> Self {
         let diff = state.session.file_diffs.get(state.current_file);
-        let geometry = DiffPaneGeometry::for_state(state, term_size);
+        let geometry =
+            DiffPaneGeometry::for_state(state, term_size).with_main_top_inset(main_top_inset);
         let viewport_height = geometry.viewport_height();
 
         let (file_slots_height_total, row_overlay_heights, editor_anchor) =
@@ -1344,6 +1380,55 @@ mod tests {
                 VisualColumnSpan::default()
             ),
             4
+        );
+    }
+
+    #[test]
+    fn test_with_main_top_inset_shifts_diff_panes_and_preserves_sidebar_edge() {
+        let split_base = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 180, 30),
+            false,
+            true,
+            Some(30),
+            DiffFullscreen::None,
+            DiffLayout::Split,
+        );
+        let split_inset = split_base.with_main_top_inset(1);
+        assert_eq!(split_inset.sidebar, split_base.sidebar);
+        assert_eq!(split_inset.footer, split_base.footer);
+        assert_eq!(split_inset.main.y, split_base.main.y + 1);
+        assert_eq!(split_inset.main.height, split_base.main.height - 1);
+        assert_eq!(split_inset.old.unwrap().y, split_base.old.unwrap().y + 1);
+        assert_eq!(split_inset.new.unwrap().y, split_base.new.unwrap().y + 1);
+        assert_eq!(
+            split_inset.viewport_height(),
+            split_base.viewport_height() - 1
+        );
+        assert_eq!(
+            split_inset.diff_content_top_y(),
+            split_base.diff_content_top_y() + 1
+        );
+        // Sidebar divider stays draggable even on the top inset row.
+        assert!(split_inset.is_sidebar_border(split_inset.main.x, split_base.main.y));
+
+        let unified_base = DiffPaneGeometry::calculate(
+            Rect::new(0, 0, 120, 30),
+            false,
+            true,
+            Some(25),
+            DiffFullscreen::None,
+            DiffLayout::Unified,
+        );
+        let unified_inset = unified_base.with_main_top_inset(2);
+        assert!(unified_inset.is_unified());
+        assert_eq!(unified_inset.main.y, unified_base.main.y + 2);
+        assert_eq!(
+            unified_inset.unified_inner_rect().y,
+            unified_base.unified_inner_rect().y + 2
+        );
+        assert_eq!(
+            unified_inset.viewport_height(),
+            unified_base.viewport_height() - 2
         );
     }
 }

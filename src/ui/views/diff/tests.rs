@@ -532,3 +532,88 @@ fn test_render_diff_highlights_focused_thread_and_updates_footer_label() {
     assert_eq!(focused_bar.symbol(), "▎");
     assert_eq!(focused_bar.fg, t.ui.accent);
 }
+
+#[test]
+fn test_render_filtered_hunks_and_main_top_inset_across_split_and_unified() {
+    use crate::diff::DiffLayout;
+    use std::fmt::Write;
+
+    let mut old = String::new();
+    let mut new = String::new();
+    for line in 1..=35 {
+        let _ = writeln!(old, "line {line}");
+        if matches!(line, 4 | 18 | 32) {
+            let _ = writeln!(new, "edited {line}");
+        } else {
+            let _ = writeln!(new, "line {line}");
+        }
+    }
+    let mut state = AppState::new(
+        vec![FileDiff::from_contents("src/lib.rs".into(), old, new)],
+        None,
+    );
+    state.set_diff_layout(DiffLayout::Split);
+    state
+        .session
+        .set_hunk_filter(Some((0, vec![(DiffSide::New, 17..=19)])));
+    state.ensure_cache();
+
+    assert_eq!(state.active_hunks().len(), 1);
+    assert_eq!(state.session.canonical_hunk_index(0), 1);
+
+    // Split view renders the honest filtered separator label.
+    let (split_screen, _) = render_state(&mut state, 140, 24);
+    assert!(split_screen.contains("lines hidden · z full file"));
+    assert!(!split_screen.contains("unchanged lines"));
+    assert!(split_screen.contains("edited 18"));
+    assert!(!split_screen.contains("edited 4"));
+
+    // Unified view automatically shares the same filtered rows and separator label.
+    state.set_diff_layout(DiffLayout::Unified);
+    let (unified_screen, _) = render_state(&mut state, 100, 24);
+    assert!(unified_screen.contains("lines hidden · z full file"));
+    assert!(unified_screen.contains("edited 18"));
+    assert!(!unified_screen.contains("edited 4"));
+
+    // render_diff_main_and_footer with a 1-row top inset draws '├' on the shared sidebar border
+    // and reflects the caller-supplied footer_viewed flag independently of session.viewed_files.
+    state.show_sidebar = true;
+    state.set_diff_layout(DiffLayout::Split);
+    let area = Rect::new(0, 0, 140, 20);
+    let inset_geom = DiffPaneGeometry::for_state(&state, area).with_main_top_inset(1);
+    let mut overlay_cache = OverlayCache::default();
+    let mut terminal = Terminal::new(TestBackend::new(area.width, area.height)).unwrap();
+    let review = ReviewStatus {
+        agent: "no agent",
+        queued_comments: 0,
+        draft_comments: 0,
+        unread_threads: 0,
+        notice: None,
+    };
+    terminal
+        .draw(|frame| {
+            let (old_hl, new_hl) = (FileHighlighter::default(), FileHighlighter::default());
+            let input = DiffRenderInput {
+                state: &state,
+                repo_name: None,
+                commit_ref: "main",
+                old_highlighter: &old_hl,
+                new_highlighter: &new_hl,
+                editor: None,
+                review: &review,
+            };
+            render_diff_main_and_footer(frame, &input, &inset_geom, true, &mut overlay_cache);
+        })
+        .unwrap();
+    let buf = terminal.backend().buffer();
+    assert_eq!(
+        buf.cell((inset_geom.main.x, inset_geom.main.y))
+            .unwrap()
+            .symbol(),
+        "├"
+    );
+    let footer_row: String = (0..area.width)
+        .map(|x| buf.cell((x, inset_geom.footer.y)).unwrap().symbol())
+        .collect();
+    assert!(footer_row.contains('✓'));
+}

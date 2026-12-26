@@ -187,6 +187,7 @@ fn resolve_row_focus_and_style(
     );
     let hunk_viewed = !row_ctx.whole_file_single_panel
         && is_row_hunk_viewed(
+            row_ctx.input.state,
             row_ctx.hunks,
             row_ctx.viewed_hunks,
             line_idx,
@@ -316,7 +317,7 @@ fn push_diff_row<'s, 'c, 'a, 'e>(
 ) {
     let bg = t.ui.bg;
     if diff_line.hidden_lines > 0 {
-        let label = hidden_lines_label(diff_line.hidden_lines);
+        let label = hidden_lines_label(diff_line.hidden_lines, diff_line.hidden_kind);
         if row_ctx.has_old {
             buffers
                 .old_lines
