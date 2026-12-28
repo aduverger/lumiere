@@ -1,7 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+
+use tree_sitter::Parser;
 
 use super::quality::{
-    analyze_symbol_in_tree, compute_graph_erosion, parse_source_tree, GraphErosion, SymbolQuality,
+    analyze_symbol_in_tree_lines, compute_graph_erosion, parse_source_tree_with, GraphErosion,
+    SymbolQuality,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -175,42 +178,72 @@ fn parse_signature_doc(bytes: &[u8]) -> Result<String, String> {
     Ok(String::new())
 }
 
-fn parse_symbol_info(bytes: &[u8]) -> Result<ScipSymbolInfo, String> {
-    let mut info = ScipSymbolInfo::default();
+fn parse_symbol_info(bytes: &[u8]) -> Result<Option<ScipSymbolInfo>, String> {
+    let mut symbol_raw: &[u8] = &[];
+    let mut kind = 0_i32;
+    let mut display_raw: &[u8] = &[];
+    let mut sig_raw: Option<&[u8]> = None;
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         match (tag >> 3, tag & 7) {
-            (1, 2) => info.symbol = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into(),
-            (5, 0) => info.kind = read_varint(bytes, &mut pos)? as i32,
-            (6, 2) => {
-                info.display_name = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into();
-            }
-            (7, 2) => info.signature = parse_signature_doc(read_bytes(bytes, &mut pos)?)?,
+            (1, 2) => symbol_raw = read_bytes(bytes, &mut pos)?,
+            (5, 0) => kind = read_varint(bytes, &mut pos)? as i32,
+            (6, 2) => display_raw = read_bytes(bytes, &mut pos)?,
+            (7, 2) => sig_raw = Some(read_bytes(bytes, &mut pos)?),
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
-    Ok(info)
+    if symbol_raw.is_empty() || symbol_raw.starts_with(b"local ") {
+        return Ok(None);
+    }
+    let signature = match sig_raw {
+        Some(raw) => parse_signature_doc(raw)?,
+        None => String::new(),
+    };
+    Ok(Some(ScipSymbolInfo {
+        symbol: String::from_utf8_lossy(symbol_raw).into_owned(),
+        kind,
+        display_name: String::from_utf8_lossy(display_raw).into_owned(),
+        signature,
+    }))
 }
 
-fn parse_occurrence(bytes: &[u8]) -> Result<ScipOccurrence, String> {
-    let mut occ = ScipOccurrence::default();
+fn parse_occurrence(bytes: &[u8]) -> Result<Option<ScipOccurrence>, String> {
+    let mut symbol_raw: &[u8] = &[];
+    let mut symbol_roles = 0_i32;
+    let mut range_packed: Option<&[u8]> = None;
+    let mut enclosing_packed: Option<&[u8]> = None;
+    let mut range_unpacked = Vec::new();
+    let mut enclosing_unpacked = Vec::new();
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         match (tag >> 3, tag & 7) {
-            (1, 2) => read_packed_i32s(read_bytes(bytes, &mut pos)?, &mut occ.range)?,
-            (1, 0) => occ.range.push(read_varint(bytes, &mut pos)? as i32),
-            (2, 2) => occ.symbol = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into(),
-            (3, 0) => occ.symbol_roles = read_varint(bytes, &mut pos)? as i32,
-            (7, 2) => read_packed_i32s(read_bytes(bytes, &mut pos)?, &mut occ.enclosing_range)?,
-            (7, 0) => occ
-                .enclosing_range
-                .push(read_varint(bytes, &mut pos)? as i32),
+            (1, 2) => range_packed = Some(read_bytes(bytes, &mut pos)?),
+            (1, 0) => range_unpacked.push(read_varint(bytes, &mut pos)? as i32),
+            (2, 2) => symbol_raw = read_bytes(bytes, &mut pos)?,
+            (3, 0) => symbol_roles = read_varint(bytes, &mut pos)? as i32,
+            (7, 2) => enclosing_packed = Some(read_bytes(bytes, &mut pos)?),
+            (7, 0) => enclosing_unpacked.push(read_varint(bytes, &mut pos)? as i32),
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
-    Ok(occ)
+    if symbol_raw.is_empty() || symbol_raw.starts_with(b"local ") {
+        return Ok(None);
+    }
+    if let Some(raw) = range_packed {
+        read_packed_i32s(raw, &mut range_unpacked)?;
+    }
+    if let Some(raw) = enclosing_packed {
+        read_packed_i32s(raw, &mut enclosing_unpacked)?;
+    }
+    Ok(Some(ScipOccurrence {
+        range: range_unpacked,
+        enclosing_range: enclosing_unpacked,
+        symbol: String::from_utf8_lossy(symbol_raw).into_owned(),
+        symbol_roles,
+    }))
 }
 
 fn parse_document(bytes: &[u8]) -> Result<ScipDocument, String> {
@@ -222,12 +255,16 @@ fn parse_document(bytes: &[u8]) -> Result<ScipDocument, String> {
             (1, 2) => {
                 doc.relative_path = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into();
             }
-            (2, 2) => doc
-                .occurrences
-                .push(parse_occurrence(read_bytes(bytes, &mut pos)?)?),
-            (3, 2) => doc
-                .symbols
-                .push(parse_symbol_info(read_bytes(bytes, &mut pos)?)?),
+            (2, 2) => {
+                if let Some(occ) = parse_occurrence(read_bytes(bytes, &mut pos)?)? {
+                    doc.occurrences.push(occ);
+                }
+            }
+            (3, 2) => {
+                if let Some(sym) = parse_symbol_info(read_bytes(bytes, &mut pos)?)? {
+                    doc.symbols.push(sym);
+                }
+            }
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
@@ -287,10 +324,48 @@ pub struct CallGraph {
     pub erosion: GraphErosion,
 }
 
+fn try_reuse_file_quality(
+    nodes: &mut BTreeMap<String, SymbolNode>,
+    ids: &[String],
+    prev_nodes: &BTreeMap<String, SymbolNode>,
+) -> bool {
+    let all_match = ids.iter().all(|id| {
+        matches!(
+            (nodes.get(id), prev_nodes.get(id)),
+            (Some(cur), Some(prev))
+                if cur.path == prev.path
+                    && cur.start_line == prev.start_line
+                    && cur.end_line == prev.end_line
+                    && cur.fan_out == prev.fan_out
+        )
+    });
+    if !all_match {
+        return false;
+    }
+    for id in ids {
+        if let (Some(cur), Some(prev)) = (nodes.get_mut(id), prev_nodes.get(id)) {
+            cur.quality = prev.quality.clone();
+        }
+    }
+    true
+}
+
 impl CallGraph {
+    #[cfg(test)]
     /// Populates per-symbol Tree-sitter quality metrics (parsing each source file at most once)
     /// and graph-level erosion metrics (SCC cycles, duplicate bodies, propagation cost).
-    pub fn enrich_quality(&mut self, mut read_file: impl FnMut(&str) -> Option<String>) {
+    pub fn enrich_quality(&mut self, read_file: impl FnMut(&str) -> Option<String>) {
+        self.enrich_quality_reusing_unmodified(read_file, None, &HashSet::new());
+    }
+
+    /// Populates per-symbol Tree-sitter quality metrics while reusing previously computed
+    /// `SymbolQuality` for unmodified files whose symbol locations and fan-out match `reusable`.
+    pub(crate) fn enrich_quality_reusing_unmodified(
+        &mut self,
+        mut read_file: impl FnMut(&str) -> Option<String>,
+        reusable: Option<&BTreeMap<String, SymbolNode>>,
+        changed_paths: &HashSet<&str>,
+    ) {
         let mut calls_out: BTreeMap<&str, usize> = BTreeMap::new();
         for edge in self.edges.values().filter(|e| e.kind == EdgeKind::Calls) {
             *calls_out.entry(edge.from.as_str()).or_default() += 1;
@@ -306,16 +381,24 @@ impl CallGraph {
             }
         }
 
+        let mut parser = Parser::new();
         for (path, ids) in node_ids_by_path {
+            if let Some(prev_nodes) = reusable.filter(|_| !changed_paths.contains(path.as_str())) {
+                if try_reuse_file_quality(&mut self.nodes, &ids, prev_nodes) {
+                    continue;
+                }
+            }
             let Some(source) = read_file(&path) else {
                 continue;
             };
-            let tree = parse_source_tree(&path, &source);
+            let tree = parse_source_tree_with(&mut parser, &path, &source);
+            let lines: Vec<&str> = source.lines().collect();
             for id in ids {
                 if let Some(node) = self.nodes.get_mut(&id) {
-                    let mut quality = analyze_symbol_in_tree(
+                    let mut quality = analyze_symbol_in_tree_lines(
                         tree.as_ref(),
                         &source,
+                        &lines,
                         node.start_line,
                         node.end_line,
                     );
@@ -507,8 +590,11 @@ pub fn extract_call_graph(index: &ScipIndex) -> CallGraph {
     let Definitions {
         raw_to_id,
         mut nodes,
-        callable_spans_by_file,
+        mut callable_spans_by_file,
     } = collect_definitions(index);
+    for spans in callable_spans_by_file.values_mut() {
+        spans.sort_unstable_by_key(|(start, _, _)| *start);
+    }
     let mut edges = BTreeMap::new();
 
     for doc in &index.documents {
@@ -527,7 +613,8 @@ pub fn extract_call_graph(index: &ScipIndex) -> CallGraph {
             };
             let caller = spans
                 .iter()
-                .filter(|(s, e, _)| ref_line >= *s && ref_line <= *e)
+                .take_while(|(s, _, _)| *s <= ref_line)
+                .filter(|(_, e, _)| ref_line <= *e)
                 .min_by_key(|(s, e, _)| e - s)
                 .map(|(_, _, id)| id);
             let Some(caller_id) = caller.filter(|c| *c != callee_id) else {
@@ -708,5 +795,70 @@ mod tests {
         for bad in [&[0x80u8][..], &[0x12, 0x05, 0x01][..], &[0x0e][..]] {
             assert!(parse_scip_index(bad).is_err());
         }
+    }
+
+    #[test]
+    fn parser_skips_local_symbols_and_reuses_unmodified_file_quality() {
+        let sym_a = "rust-analyzer cargo app 0.1.0 a/unchanged().";
+        let sym_b = "rust-analyzer cargo app 0.1.0 b/changed().";
+        let doc_a = encode_document(
+            "src/a.rs",
+            &[
+                encode_occurrence(&[0, 0, 9], &[0, 0, 2, 1], sym_a, ROLE_DEFINITION),
+                encode_occurrence(&[1, 4, 5], &[], "local 0", ROLE_DEFINITION),
+                encode_occurrence(&[1, 8, 9], &[], "local 0", 0),
+            ],
+            &[
+                encode_symbol_info(sym_a, 17, "unchanged", "pub fn unchanged()"),
+                encode_symbol_info("local 0", 0, "x", ""),
+            ],
+        );
+        let doc_b = encode_document(
+            "src/b.rs",
+            &[encode_occurrence(
+                &[0, 0, 7],
+                &[0, 0, 2, 1],
+                sym_b,
+                ROLE_DEFINITION,
+            )],
+            &[encode_symbol_info(sym_b, 17, "changed", "pub fn changed()")],
+        );
+        let bytes = encode_index(&[doc_a, doc_b]);
+        let index = parse_scip_index(&bytes).expect("decode scip");
+        assert_eq!(index.documents[0].occurrences.len(), 1);
+        assert_eq!(index.documents[0].symbols.len(), 1);
+
+        let src_a = "pub fn unchanged() {\n    let x = 1;\n}\n";
+        let src_b_old = "pub fn changed() {\n    let y = 1;\n}\n";
+        let src_b_new = "pub fn changed() {\n    if true { let y = 2; }\n}\n";
+
+        let mut before = extract_call_graph(&index);
+        before.enrich_quality(|p| match p {
+            "src/a.rs" => Some(src_a.to_owned()),
+            "src/b.rs" => Some(src_b_old.to_owned()),
+            _ => None,
+        });
+
+        let mut after = extract_call_graph(&index);
+        let mut read_paths = Vec::new();
+        let changed = HashSet::from(["src/b.rs"]);
+        after.enrich_quality_reusing_unmodified(
+            |p| {
+                read_paths.push(p.to_owned());
+                match p {
+                    "src/a.rs" => Some(src_a.to_owned()),
+                    "src/b.rs" => Some(src_b_new.to_owned()),
+                    _ => None,
+                }
+            },
+            Some(&before.nodes),
+            &changed,
+        );
+
+        assert_eq!(read_paths, vec!["src/b.rs"]);
+        let (id_a, _) = normalize_symbol(sym_a);
+        let (id_b, _) = normalize_symbol(sym_b);
+        assert_eq!(after.nodes[&id_a].quality, before.nodes[&id_a].quality);
+        assert!(after.nodes[&id_b].quality.complexity > before.nodes[&id_b].quality.complexity);
     }
 }

@@ -1,6 +1,6 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 
-use tree_sitter::{Node, Parser, Tree};
+use tree_sitter::{Node, Parser, Point, Tree};
 
 use crate::diff::context::get_language_context;
 
@@ -112,11 +112,11 @@ fn is_identifier_kind(kind: &str) -> bool {
     )
 }
 
-fn count_sloc(source: &str, start_row: usize, end_row: usize) -> usize {
-    source
-        .lines()
-        .skip(start_row)
-        .take(end_row.saturating_sub(start_row) + 1)
+fn count_sloc_lines(lines: &[&str], start_row: usize, end_row: usize) -> usize {
+    let start = start_row.min(lines.len());
+    let end = (end_row + 1).min(lines.len());
+    lines[start..end]
+        .iter()
         .filter(|line| {
             let trimmed = line.trim();
             !trimmed.is_empty()
@@ -228,24 +228,37 @@ fn record_node_stats(
     next_nesting
 }
 
-/// Parses `source` once using Lumiere's embedded Tree-sitter grammar for `path`.
-pub fn parse_source_tree(path: &str, source: &str) -> Option<Tree> {
+/// Parses `source` once using Lumiere's embedded Tree-sitter grammar for `path`, reusing
+/// `parser` across files to avoid repeated parser allocation.
+pub(crate) fn parse_source_tree_with(
+    parser: &mut Parser,
+    path: &str,
+    source: &str,
+) -> Option<Tree> {
     let ctx = get_language_context(path)?;
-    let mut parser = Parser::new();
     parser.set_language(&ctx.language).ok()?;
     parser.parse(source, None)
 }
 
-/// Computes quality metrics for a 1-based inclusive line span using a pre-parsed Tree-sitter tree.
-pub fn analyze_symbol_in_tree(
+#[cfg(test)]
+/// Parses `source` once using Lumiere's embedded Tree-sitter grammar for `path`.
+pub fn parse_source_tree(path: &str, source: &str) -> Option<Tree> {
+    let mut parser = Parser::new();
+    parse_source_tree_with(&mut parser, path, source)
+}
+
+/// Computes quality metrics for a 1-based inclusive line span using a pre-parsed Tree-sitter tree
+/// and pre-split source lines.
+pub(crate) fn analyze_symbol_in_tree_lines(
     tree: Option<&Tree>,
     source: &str,
+    lines: &[&str],
     start_line: usize,
     end_line: usize,
 ) -> SymbolQuality {
     let start_row = start_line.saturating_sub(1);
     let end_row = end_line.saturating_sub(1).max(start_row);
-    let sloc = count_sloc(source, start_row, end_row);
+    let sloc = count_sloc_lines(lines, start_row, end_row);
     let Some(tree) = tree else {
         return SymbolQuality {
             complexity: 1,
@@ -264,8 +277,12 @@ pub fn analyze_symbol_in_tree(
         body_hasher: FnvHasher::new(),
         exact_hasher: FnvHasher::new(),
     };
+    let start_node = tree
+        .root_node()
+        .descendant_for_point_range(Point::new(start_row, 0), Point::new(end_row, usize::MAX))
+        .unwrap_or_else(|| tree.root_node());
     walk_span(
-        tree.root_node(),
+        start_node,
         source.as_bytes(),
         start_row,
         end_row,
@@ -293,47 +310,66 @@ pub fn analyze_symbol_span(
     end_line: usize,
 ) -> SymbolQuality {
     let tree = parse_source_tree(path, source);
-    analyze_symbol_in_tree(tree.as_ref(), source, start_line, end_line)
+    let lines: Vec<&str> = source.lines().collect();
+    analyze_symbol_in_tree_lines(tree.as_ref(), source, &lines, start_line, end_line)
 }
 
-struct Tarjan<'a> {
-    adj: &'a BTreeMap<&'a str, Vec<&'a str>>,
-    index: usize,
-    indices: BTreeMap<&'a str, usize>,
-    lowlink: BTreeMap<&'a str, usize>,
-    on_stack: BTreeSet<&'a str>,
-    stack: Vec<&'a str>,
-    sccs: Vec<Vec<&'a str>>,
+struct DenseTarjan<'a> {
+    adj: &'a [Vec<usize>],
+    next_index: usize,
+    indices: Vec<Option<usize>>,
+    lowlink: Vec<usize>,
+    on_stack: Vec<bool>,
+    stack: Vec<usize>,
+    sccs: Vec<Vec<usize>>,
 }
 
-impl<'a> Tarjan<'a> {
-    fn strongconnect(&mut self, v: &'a str) {
-        let idx = self.index;
-        self.index += 1;
-        self.indices.insert(v, idx);
-        self.lowlink.insert(v, idx);
+impl<'a> DenseTarjan<'a> {
+    fn new(adj: &'a [Vec<usize>]) -> Self {
+        let n = adj.len();
+        Self {
+            adj,
+            next_index: 0,
+            indices: vec![None; n],
+            lowlink: vec![0; n],
+            on_stack: vec![false; n],
+            stack: Vec::with_capacity(n.min(256)),
+            sccs: Vec::new(),
+        }
+    }
+
+    fn run(mut self) -> Vec<Vec<usize>> {
+        for v in 0..self.adj.len() {
+            if self.indices[v].is_none() {
+                self.strongconnect(v);
+            }
+        }
+        self.sccs
+    }
+
+    fn strongconnect(&mut self, v: usize) {
+        let idx = self.next_index;
+        self.next_index += 1;
+        self.indices[v] = Some(idx);
+        self.lowlink[v] = idx;
         self.stack.push(v);
-        self.on_stack.insert(v);
+        self.on_stack[v] = true;
 
-        let neighbors = self.adj.get(v).map_or(&[][..], Vec::as_slice);
-        for &w in neighbors {
-            let candidate = if !self.indices.contains_key(w) {
+        for &w in &self.adj[v] {
+            if self.indices[w].is_none() {
                 self.strongconnect(w);
-                self.lowlink.get(w).copied()
-            } else if self.on_stack.contains(w) {
-                self.indices.get(w).copied()
-            } else {
-                None
-            };
-            if let (Some(cand), Some(lv)) = (candidate, self.lowlink.get_mut(v)) {
-                *lv = (*lv).min(cand);
+                self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+            } else if self.on_stack[w] {
+                if let Some(w_idx) = self.indices[w] {
+                    self.lowlink[v] = self.lowlink[v].min(w_idx);
+                }
             }
         }
 
-        if self.lowlink.get(v) == self.indices.get(v) {
+        if self.indices[v] == Some(self.lowlink[v]) {
             let mut comp = Vec::new();
             while let Some(w) = self.stack.pop() {
-                self.on_stack.remove(w);
+                self.on_stack[w] = false;
                 comp.push(w);
                 if w == v {
                     break;
@@ -344,27 +380,61 @@ impl<'a> Tarjan<'a> {
     }
 }
 
-fn compute_propagation_cost(adj: &BTreeMap<&str, Vec<&str>>, all_ids: &[&str]) -> f64 {
-    let n = all_ids.len();
-    if n == 0 {
+fn or_bitset_row(reach: &mut [u64], dst_row: usize, src_row: usize, words: usize) {
+    for w in 0..words {
+        reach[dst_row + w] |= reach[src_row + w];
+    }
+}
+
+fn count_reachable_in_row(reach_row: &[u64], sccs: &[Vec<usize>]) -> usize {
+    let mut reachable_nodes = 0_usize;
+    for (w, &word) in reach_row.iter().enumerate() {
+        let mut bits = word;
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            reachable_nodes += sccs[w * 64 + tz].len();
+            bits &= bits - 1;
+        }
+    }
+    reachable_nodes
+}
+
+/// Computes exact propagation cost (fraction of ordered node pairs `(u, v)` with a path
+/// `u ->* v`, including `u == v`) in `O((S + E) * S / 64)` via SCC condensation bitsets.
+/// Tarjan emits `sccs` in reverse topological order (sinks first), so every cross-SCC target
+/// `target_scc < scc_idx` already has its complete reachability bitset computed.
+fn compute_propagation_cost_condensed(
+    adj: &[Vec<usize>],
+    sccs: &[Vec<usize>],
+    node_scc: &[usize],
+) -> f64 {
+    let n = adj.len();
+    let num_sccs = sccs.len();
+    if n == 0 || num_sccs == 0 {
         return 0.0;
     }
-    let mut total_reachable = 0usize;
-    for &start in all_ids {
-        let mut visited = BTreeSet::from([start]);
-        let mut queue = VecDeque::from([start]);
-        while let Some(curr) = queue.pop_front() {
-            let Some(nexts) = adj.get(curr) else {
-                continue;
-            };
-            for &nxt in nexts {
-                if visited.insert(nxt) {
-                    queue.push_back(nxt);
+
+    let words = num_sccs.div_ceil(64);
+    let mut reach = vec![0_u64; num_sccs * words];
+    let mut total_reachable = 0_usize;
+
+    for (scc_idx, comp) in sccs.iter().enumerate() {
+        let row_start = scc_idx * words;
+        reach[row_start + (scc_idx / 64)] |= 1_u64 << (scc_idx % 64);
+
+        for &u in comp {
+            for &v in &adj[u] {
+                let target_scc = node_scc[v];
+                if target_scc != scc_idx {
+                    or_bitset_row(&mut reach, row_start, target_scc * words, words);
                 }
             }
         }
-        total_reachable += visited.len();
+
+        let reachable_nodes = count_reachable_in_row(&reach[row_start..row_start + words], sccs);
+        total_reachable += comp.len() * reachable_nodes;
     }
+
     total_reachable as f64 / (n * n) as f64
 }
 
@@ -397,47 +467,53 @@ pub fn compute_graph_erosion(
         }
     }
 
-    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut idx_to_id: Vec<&str> = Vec::with_capacity(all_node_ids.len());
     for &id in all_node_ids {
-        adj.entry(id).or_default();
-    }
-    for &(from, to) in edges {
-        adj.entry(from).or_default().push(to);
-    }
-
-    let mut tarjan = Tarjan {
-        adj: &adj,
-        index: 0,
-        indices: BTreeMap::new(),
-        lowlink: BTreeMap::new(),
-        on_stack: BTreeSet::new(),
-        stack: Vec::new(),
-        sccs: Vec::new(),
-    };
-    for &id in all_node_ids {
-        if !tarjan.indices.contains_key(id) {
-            tarjan.strongconnect(id);
+        let next = idx_to_id.len();
+        if id_to_idx.entry(id).or_insert(next) == &next {
+            idx_to_id.push(id);
         }
     }
-
-    let mut node_scc: BTreeMap<&str, usize> = BTreeMap::new();
-    for (scc_idx, comp) in tarjan.sccs.iter().enumerate() {
-        if comp.len() >= 2 {
-            for &id in comp {
-                node_scc.insert(id, scc_idx);
-                erosion.in_cycle.insert(id.to_owned());
+    for &(from, to) in edges {
+        for id in [from, to] {
+            let next = idx_to_id.len();
+            if id_to_idx.entry(id).or_insert(next) == &next {
+                idx_to_id.push(id);
             }
         }
     }
-    if !edges.is_empty() {
-        let cyclic_edges = edges
-            .iter()
-            .filter(|&&(u, v)| node_scc.contains_key(u) && node_scc.get(u) == node_scc.get(v))
-            .count();
-        erosion.cyclic_dependency_mass = cyclic_edges as f64 / edges.len() as f64;
+
+    let n = idx_to_id.len();
+    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut dense_edges: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
+    for &(from, to) in edges {
+        if let (Some(&u), Some(&v)) = (id_to_idx.get(from), id_to_idx.get(to)) {
+            adj[u].push(v);
+            dense_edges.push((u, v));
+        }
     }
 
-    erosion.propagation_cost = compute_propagation_cost(&adj, all_node_ids);
+    let sccs = DenseTarjan::new(&adj).run();
+    let mut node_scc = vec![0_usize; n];
+    for (scc_idx, comp) in sccs.iter().enumerate() {
+        let in_cycle = comp.len() >= 2;
+        for &u in comp {
+            node_scc[u] = scc_idx;
+            if in_cycle {
+                erosion.in_cycle.insert(idx_to_id[u].to_owned());
+            }
+        }
+    }
+    if !dense_edges.is_empty() {
+        let cyclic_edges = dense_edges
+            .iter()
+            .filter(|&&(u, v)| node_scc[u] == node_scc[v] && sccs[node_scc[u]].len() >= 2)
+            .count();
+        erosion.cyclic_dependency_mass = cyclic_edges as f64 / dense_edges.len() as f64;
+    }
+
+    erosion.propagation_cost = compute_propagation_cost_condensed(&adj, &sccs, &node_scc);
     erosion
 }
 
@@ -539,5 +615,46 @@ def check(a, b, c):
         assert!(!e.in_cycle.contains("c"));
         assert!((e.cyclic_dependency_mass - (2.0 / 3.0)).abs() < 1e-6);
         assert!(e.propagation_cost > 0.6);
+    }
+
+    #[test]
+    fn condensed_propagation_cost_matches_naive_bfs_across_cycles_and_diamonds() {
+        let ids: Vec<String> = (0..80).map(|i| format!("n{i}")).collect();
+        let all_ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+        // Mix of cycles, diamonds, chains, and isolated nodes crossing a 64-bit word boundary.
+        let mut edges: Vec<(&str, &str)> = Vec::new();
+        for i in 0..70 {
+            edges.push((all_ids[i], all_ids[i + 1]));
+        }
+        edges.push((all_ids[10], all_ids[5])); // cycle 5..=10
+        edges.push((all_ids[40], all_ids[20])); // large cycle 20..=40
+        edges.push((all_ids[0], all_ids[30])); // diamond shortcut
+        edges.push((all_ids[65], all_ids[60])); // cycle crossing bit 64
+
+        let erosion = compute_graph_erosion(&[], &all_ids, &edges);
+
+        // Naive all-pairs BFS reference.
+        let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+        for &(u, v) in &edges {
+            adj.entry(u).or_default().push(v);
+        }
+        let bfs_count = |start: &str| {
+            let mut visited = BTreeSet::from([start]);
+            let mut queue = std::collections::VecDeque::from([start]);
+            while let Some(curr) = queue.pop_front() {
+                if let Some(nexts) = adj.get(curr) {
+                    queue.extend(nexts.iter().copied().filter(|&n| visited.insert(n)));
+                }
+            }
+            visited.len()
+        };
+        let total: usize = all_ids.iter().map(|&s| bfs_count(s)).sum();
+        let expected = total as f64 / (all_ids.len() * all_ids.len()) as f64;
+        assert!(
+            (erosion.propagation_cost - expected).abs() < 1e-12,
+            "condensed={} expected={}",
+            erosion.propagation_cost,
+            expected
+        );
     }
 }
