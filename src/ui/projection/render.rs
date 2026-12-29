@@ -12,51 +12,8 @@ use crate::ui::views::footer::{render_footer, FooterData, FooterFocus, Selection
 use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::{DiffPaneGeometry, DiffRenderInput, OverlayCache};
 
-use super::navigator::tier_accent;
 use super::scene::{CardRole, ImpactCard, ImpactScene};
-use super::{ActiveView, ImpactPaneMode, ProjectionSession};
-
-/// Draws the compact `P <View> (i/N)` pill (and optional `indexing…` badge) on the bottom
-/// border of `[2]` whenever projections are enabled.
-pub(crate) fn render_projection_pill(
-    frame: &mut Frame,
-    main_area: Rect,
-    active_view: ActiveView,
-    indexing: bool,
-) {
-    if main_area.height == 0 || main_area.width < 16 {
-        return;
-    }
-    let t = theme::get();
-    let y = main_area.bottom().saturating_sub(1);
-    let label = match active_view {
-        ActiveView::CodeDiff => " P Code Diff (1/2) ",
-        ActiveView::Impact => " P Impact (2/2) ",
-    };
-    let status = if indexing { " indexing… " } else { "" };
-    let total_w = (label.chars().count() + status.chars().count()) as u16;
-    if total_w + 2 >= main_area.width {
-        return;
-    }
-    let start_x = main_area.right().saturating_sub(total_w + 2);
-    let pill_rect = Rect::new(start_x, y, total_w, 1);
-
-    let mut spans = Vec::with_capacity(2);
-    if !status.is_empty() {
-        spans.push(Span::styled(
-            status,
-            Style::default().fg(t.ui.modified).bg(t.ui.surface_raised),
-        ));
-    }
-    spans.push(Span::styled(
-        label,
-        Style::default()
-            .fg(t.ui.accent)
-            .bg(t.ui.surface_raised)
-            .bold(),
-    ));
-    frame.render_widget(Paragraph::new(Line::from(spans)), pill_rect);
-}
+use super::ProjectionSession;
 
 /// Renders the complete Impact view (either Pixel/Text Call Graph or Tier-Filtered Code Diff).
 pub(crate) fn render_impact_frame(
@@ -64,6 +21,7 @@ pub(crate) fn render_impact_frame(
     proj: &mut ProjectionSession,
     input: &DiffRenderInput<'_>,
     overlay_cache: &mut OverlayCache,
+    suppress_graphics: bool,
 ) -> FrameHitMap {
     let state = input.state;
     let base_geom = DiffPaneGeometry::for_state(state, frame.area());
@@ -99,72 +57,30 @@ pub(crate) fn render_impact_frame(
         .map(|f| f.filename.as_str());
 
     if proj.is_impact_code_diff_for_file(current_filename) {
-        let scope_bar = Rect::new(
-            base_geom.main.x,
-            base_geom.main.y,
-            base_geom.main.width,
-            1.min(base_geom.main.height),
-        );
-        let inset_geom = base_geom.with_main_top_inset(1);
-        if let Some(ref slice) = active_slice {
-            render_scope_bar(
-                frame,
-                scope_bar,
-                slice,
-                ImpactPaneMode::CodeDiff,
-                state.session.diff_settings.hunks_only,
-                None,
-            );
-        }
-        let hit_map =
-            render_diff_main_and_footer(frame, input, &inset_geom, footer_viewed, overlay_cache);
-        render_projection_pill(frame, inset_geom.main, ActiveView::Impact, proj.indexing);
-        return hit_map;
+        return render_diff_main_and_footer(frame, input, &base_geom, footer_viewed, overlay_cache);
     }
 
-    let scope_bar = Rect::new(
-        base_geom.main.x,
-        base_geom.main.y,
-        base_geom.main.width,
-        1.min(base_geom.main.height),
+    render_visual_pane(
+        frame,
+        proj,
+        &base_geom,
+        state.focused_panel,
+        suppress_graphics,
     );
-    let visual_geom = base_geom.with_main_top_inset(1);
-    let inner_size = Size::new(
-        visual_geom.main.width.saturating_sub(2),
-        visual_geom.main.height.saturating_sub(2),
-    );
-    let counts = proj
-        .ensure_scene(inner_size)
-        .map(|scene| (scene.subject_count, scene.neighbor_count));
-    if let Some(ref slice) = active_slice {
-        render_scope_bar(
-            frame,
-            scope_bar,
-            slice,
-            ImpactPaneMode::Visual,
-            true,
-            counts,
-        );
-    } else {
-        render_empty_scope_bar(frame, scope_bar, proj.indexing, proj.error.is_some());
-    }
-
-    render_visual_pane(frame, proj, &visual_geom, state.focused_panel);
-    if let Some(sidebar_area) = visual_geom.sidebar {
+    if base_geom.sidebar.is_some() {
         draw_sidebar_junctions(
             frame,
-            visual_geom.main,
+            base_geom.main,
             theme::get().ui.border_focused,
             state.focused_panel != FocusedPanel::DiffView,
-            visual_geom.main.y > sidebar_area.y,
+            false,
         );
     }
-    render_projection_pill(frame, visual_geom.main, ActiveView::Impact, proj.indexing);
 
     FrameHitMap {
         footer_hits: render_impact_footer(
             frame,
-            visual_geom.footer,
+            base_geom.footer,
             input,
             footer_viewed,
             active_slice.as_ref(),
@@ -174,130 +90,12 @@ pub(crate) fn render_impact_frame(
     }
 }
 
-fn render_scope_bar(
-    frame: &mut Frame,
-    area: Rect,
-    slice: &TierFileSlice,
-    mode: ImpactPaneMode,
-    hunks_only: bool,
-    counts: Option<(usize, usize)>,
-) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let t = theme::get();
-    let bg = t.ui.surface_raised;
-    let tier_color = tier_accent(slice.tier, t);
-    let file_short = slice.path.rsplit('/').next().unwrap_or(&slice.path);
-
-    let mut left = vec![
-        Span::styled(" ", Style::default().bg(bg)),
-        Span::styled(
-            slice.tier.title(),
-            Style::default().fg(tier_color).bg(bg).bold(),
-        ),
-        Span::styled(" › ", Style::default().fg(t.ui.text_muted).bg(bg)),
-        Span::styled(
-            file_short,
-            Style::default().fg(t.ui.text_primary).bg(bg).bold(),
-        ),
-    ];
-    match mode {
-        ImpactPaneMode::CodeDiff => {
-            if file_short != slice.path {
-                left.push(Span::styled(
-                    format!("   {}", slice.path),
-                    Style::default().fg(t.ui.text_muted).bg(bg),
-                ));
-            }
-        }
-        ImpactPaneMode::Visual => {
-            if let Some((subjects, neighbors)) = counts {
-                let sym_noun = if subjects == 1 { "symbol" } else { "symbols" };
-                let nb_noun = if neighbors == 1 {
-                    "neighbor"
-                } else {
-                    "neighbors"
-                };
-                left.push(Span::styled(
-                    format!("   {subjects} {sym_noun} · {neighbors} {nb_noun}"),
-                    Style::default().fg(t.ui.text_muted).bg(bg),
-                ));
-            }
-        }
-    }
-
-    let right = match mode {
-        ImpactPaneMode::CodeDiff => {
-            let scope_toggle = if hunks_only {
-                "z full file"
-            } else {
-                "z tier hunks"
-            };
-            vec![
-                Span::styled(
-                    scope_toggle,
-                    Style::default().fg(t.ui.text_secondary).bg(bg),
-                ),
-                Span::styled("  ·  ", Style::default().fg(t.ui.text_muted).bg(bg)),
-                Span::styled("D", Style::default().fg(t.ui.accent).bg(bg).bold()),
-                Span::styled(
-                    " visual › ",
-                    Style::default().fg(t.ui.text_secondary).bg(bg),
-                ),
-            ]
-        }
-        ImpactPaneMode::Visual => vec![
-            Span::styled("[/]", Style::default().fg(t.ui.text_secondary).bg(bg)),
-            Span::styled(" focus  ·  ", Style::default().fg(t.ui.text_muted).bg(bg)),
-            Span::styled("D", Style::default().fg(t.ui.accent).bg(bg).bold()),
-            Span::styled(
-                " code diff › ",
-                Style::default().fg(t.ui.text_secondary).bg(bg),
-            ),
-        ],
-    };
-
-    let left_w: usize = left.iter().map(Span::width).sum();
-    let right_w: usize = right.iter().map(Span::width).sum();
-    let pad = (area.width as usize).saturating_sub(left_w + right_w);
-    let mut spans = left;
-    if pad > 0 {
-        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
-    }
-    spans.extend(right);
-    frame.render_widget(
-        Paragraph::new(Line::from(spans)).style(Style::default().bg(bg)),
-        area,
-    );
-}
-
-fn render_empty_scope_bar(frame: &mut Frame, area: Rect, indexing: bool, has_error: bool) {
-    if area.height == 0 || area.width == 0 {
-        return;
-    }
-    let t = theme::get();
-    let bg = t.ui.surface_raised;
-    let status = if indexing {
-        " Impact · Indexing call graph… "
-    } else if has_error {
-        " Impact · Indexer unavailable "
-    } else {
-        " Impact · No changed symbols "
-    };
-    let pad = (area.width as usize).saturating_sub(status.chars().count());
-    let spans = vec![
-        Span::styled(status, Style::default().fg(t.ui.text_secondary).bg(bg)),
-        Span::styled(" ".repeat(pad), Style::default().bg(bg)),
-    ];
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
 fn render_visual_pane(
     frame: &mut Frame,
     proj: &mut ProjectionSession,
     geom: &DiffPaneGeometry,
     focused_panel: FocusedPanel,
+    suppress_graphics: bool,
 ) {
     let t = theme::get();
     let is_focused = focused_panel == FocusedPanel::DiffView;
@@ -343,12 +141,14 @@ fn render_visual_pane(
     let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
     let model_generation = proj.model_generation();
 
-    if let Some(canvas) = proj.graphics.canvas_mut() {
-        if canvas
-            .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
-            .is_ok()
-        {
-            return;
+    if !suppress_graphics {
+        if let Some(canvas) = proj.graphics.canvas_mut() {
+            if canvas
+                .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
+                .is_ok()
+            {
+                return;
+            }
         }
     }
 

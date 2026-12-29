@@ -6,7 +6,6 @@ use ratatui::{
 };
 
 use crate::projection::{ImpactModel, ImpactTier, TierFileSlice};
-use crate::review::Thread;
 use crate::ui::state::FocusedPanel;
 use crate::ui::theme;
 
@@ -26,7 +25,6 @@ pub(crate) enum ImpactSidebarRow {
         display_name: String,
         symbol_count: usize,
         viewed: bool,
-        has_open_thread: bool,
     },
 }
 
@@ -52,13 +50,7 @@ pub(crate) struct ImpactNavigator {
 }
 
 impl ImpactNavigator {
-    pub(crate) fn rebuild(&mut self, model: &ImpactModel, threads: &[Thread]) {
-        let open_thread_files: HashSet<&str> = threads
-            .iter()
-            .filter(|t| !t.resolved)
-            .map(|t| t.filename.as_str())
-            .collect();
-
+    pub(crate) fn rebuild(&mut self, model: &ImpactModel) {
         let all_slices: Vec<&TierFileSlice> = model
             .tiers
             .iter()
@@ -114,7 +106,6 @@ impl ImpactNavigator {
                         display_name,
                         symbol_count: slice.symbol_ids.len(),
                         viewed: self.viewed_slices.contains(&key),
-                        has_open_thread: open_thread_files.contains(slice.path.as_str()),
                     });
                 }
             }
@@ -253,7 +244,6 @@ impl ImpactNavigator {
         &mut self,
         row_idx: usize,
         model: &ImpactModel,
-        threads: &[Thread],
         visible_height: usize,
     ) -> Option<SliceKey> {
         let row = self.rows.get(row_idx)?.clone();
@@ -263,7 +253,7 @@ impl ImpactNavigator {
                 if !self.collapsed_tiers.remove(&tier) {
                     self.collapsed_tiers.insert(tier);
                 }
-                self.rebuild(model, threads);
+                self.rebuild(model);
                 self.selected = self
                     .rows
                     .iter()
@@ -285,12 +275,11 @@ impl ImpactNavigator {
         &mut self,
         key: SliceKey,
         model: &ImpactModel,
-        threads: &[Thread],
         visible_height: usize,
     ) {
         self.collapsed_tiers.remove(&key.0);
         self.active_slice = Some(key);
-        self.rebuild(model, threads);
+        self.rebuild(model);
         self.sync_cursor_to_active(visible_height);
     }
 
@@ -334,7 +323,6 @@ impl ImpactNavigator {
         &mut self,
         focused_panel: FocusedPanel,
         model: &ImpactModel,
-        threads: &[Thread],
         visible_height: usize,
     ) -> Option<SliceKey> {
         if focused_panel == FocusedPanel::Sidebar {
@@ -349,7 +337,7 @@ impl ImpactNavigator {
                 }
             }
             let prev_selected = self.selected;
-            self.rebuild(model, threads);
+            self.rebuild(model);
             if !self.rows.is_empty() {
                 self.selected = prev_selected.min(self.rows.len() - 1);
                 self.ensure_visible(visible_height);
@@ -373,7 +361,7 @@ impl ImpactNavigator {
             self.collapsed_tiers.remove(&next_key.0);
             self.active_slice = Some(next_key);
         }
-        self.rebuild(model, threads);
+        self.rebuild(model);
         self.sync_cursor_to_active(visible_height);
         next_unviewed
     }
@@ -601,7 +589,6 @@ impl ImpactNavigator {
                 display_name,
                 symbol_count,
                 viewed,
-                has_open_thread,
             } => {
                 let is_active = self
                     .active_slice
@@ -612,7 +599,6 @@ impl ImpactNavigator {
                         display_name,
                         symbol_count: *symbol_count,
                         viewed: *viewed,
-                        has_open_thread: *has_open_thread,
                         is_active,
                         is_selected,
                         is_focused,
@@ -679,7 +665,6 @@ struct SliceRowView<'a> {
     display_name: &'a str,
     symbol_count: usize,
     viewed: bool,
-    has_open_thread: bool,
     is_active: bool,
     is_selected: bool,
     is_focused: bool,
@@ -706,7 +691,7 @@ fn render_slice_row_spans(view: &SliceRowView<'_>, t: &theme::Theme) -> Vec<Span
     } else {
         Style::default().fg(t.ui.text_primary)
     };
-    let mut row_spans = vec![
+    vec![
         Span::styled(
             marker,
             if view.viewed {
@@ -720,17 +705,10 @@ fn render_slice_row_spans(view: &SliceRowView<'_>, t: &theme::Theme) -> Vec<Span
             format!(" ({})", view.symbol_count),
             with_bg(Style::default().fg(t.ui.text_muted)),
         ),
-    ];
-    if view.has_open_thread {
-        row_spans.push(Span::styled(
-            " ●",
-            with_bg(Style::default().fg(t.ui.accent)),
-        ));
-    }
-    row_spans
+    ]
 }
 
-pub(crate) fn tier_accent(tier: ImpactTier, t: &theme::Theme) -> Color {
+fn tier_accent(tier: ImpactTier, t: &theme::Theme) -> Color {
     match tier {
         ImpactTier::HighBlastRadius => t.ui.deleted,
         ImpactTier::Entrypoint => t.ui.accent,

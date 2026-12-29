@@ -61,9 +61,7 @@ use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
-use crate::ui::projection::{
-    render_impact_frame, render_projection_pill, ActiveView, ImpactPaneMode, ProjectionSession,
-};
+use crate::ui::projection::{render_impact_frame, ActiveView, ImpactPaneMode, ProjectionSession};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
@@ -491,15 +489,10 @@ impl<'a> App<'a> {
         );
         let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
-        let mut projections = options
+        let projections = options
             .projections
             .enabled
             .then(|| ProjectionSession::new(options.projections));
-        if let Some(ref mut proj) = projections {
-            if proj.is_impact_active() && !state.session.file_diffs.is_empty() {
-                proj.start_or_refresh_impact(&mut state, backend);
-            }
-        }
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
@@ -549,16 +542,6 @@ impl<'a> App<'a> {
         self.projections
             .as_ref()
             .is_some_and(|p| p.is_impact_visual_for_file(current_filename))
-    }
-
-    pub(in crate::ui) fn refresh_impact_threads(&mut self) {
-        if let Some(ref mut proj) = self.projections {
-            proj.refresh_thread_indicators(&self.state.session.threads);
-        }
-    }
-
-    pub(in crate::ui) fn main_top_inset(&self) -> u16 {
-        u16::from(self.is_impact_active())
     }
 
     pub(in crate::ui) fn sync_impact_hunk_filter(&mut self) {
@@ -911,14 +894,11 @@ impl<'a> App<'a> {
                 let open_id = view.thread_id.clone();
                 self.state.session.mark_thread_read(&open_id);
             }
-            if let Some(ref mut proj) = self.projections {
-                proj.refresh_thread_indicators(&self.state.session.threads);
-            }
             self.dirty = true;
         }
 
         if let Some(ref mut proj) = self.projections {
-            if proj.poll_worker(&self.state.session.threads) {
+            if proj.poll_worker() {
                 self.sync_impact_hunk_filter();
                 self.dirty = true;
             }
@@ -992,7 +972,19 @@ impl<'a> App<'a> {
         }
     }
 
+    fn clear_direct_kitty_if_needed(&mut self, suppress_graphics: bool) {
+        if self.state.session.file_diffs.is_empty() || !self.is_impact_visual() || suppress_graphics
+        {
+            if let Some(ref mut proj) = self.projections {
+                proj.clear_direct_kitty_if_visible();
+            }
+        }
+    }
+
     fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        let suppress_graphics = self.active_modal.is_some();
+        self.clear_direct_kitty_if_needed(suppress_graphics);
+
         if self.state.session.file_diffs.is_empty() {
             let repo_name = self
                 .workspace_session
@@ -1079,6 +1071,7 @@ impl<'a> App<'a> {
                 self.projections.as_mut(),
                 &render_input,
                 &mut self.overlay_cache,
+                suppress_graphics,
             );
 
             if let Some(ref mut modal) = self.active_modal {
@@ -1198,18 +1191,13 @@ fn render_main_view(
     projections: Option<&mut ProjectionSession>,
     render_input: &DiffRenderInput<'_>,
     overlay_cache: &mut OverlayCache,
+    suppress_graphics: bool,
 ) -> FrameHitMap {
     match projections {
         Some(proj) if proj.is_impact_active() => {
-            render_impact_frame(frame, proj, render_input, overlay_cache)
+            render_impact_frame(frame, proj, render_input, overlay_cache, suppress_graphics)
         }
-        Some(proj) => {
-            let hit_map = render_diff(frame, render_input, overlay_cache);
-            let geom = DiffPaneGeometry::for_state(render_input.state, frame.area());
-            render_projection_pill(frame, geom.main, ActiveView::CodeDiff, proj.indexing);
-            hit_map
-        }
-        None => render_diff(frame, render_input, overlay_cache),
+        _ => render_diff(frame, render_input, overlay_cache),
     }
 }
 
@@ -1275,6 +1263,9 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
                 LoopAction::Continue => {}
                 LoopAction::Quit => break 'main,
                 LoopAction::OpenExternalEditor => {
+                    if let Some(ref mut proj) = app.projections {
+                        proj.clear_direct_kitty_if_visible();
+                    }
                     guard.suspend()?;
                     status_tracker.reset();
                     app.run_external_editor();
@@ -1285,6 +1276,9 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
         }
     }
 
+    if let Some(ref mut proj) = app.projections {
+        proj.clear_direct_kitty_if_visible();
+    }
     drop(guard);
 
     if app.send_annotations_on_exit {

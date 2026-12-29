@@ -4342,7 +4342,6 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let mut app = test_app(&backend, host, p);
     app.projections = Some(ProjectionSession::new(ProjectionLaunchConfig {
         enabled: true,
-        start_in_impact: false,
         indexer: None,
         precomputed_scip: None,
     }));
@@ -4350,9 +4349,11 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let screen = Rect::new(0, 0, 140, 32);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
-    // 1. Default code-diff view shows compact P pill and does not eagerly start indexing.
+    // 1. Default code-diff view stays clean (no bottom-right P pill) and does not eagerly start indexing.
     app.draw(&mut terminal).unwrap();
-    assert!(terminal_text(&terminal).contains("P Code Diff (1/2)"));
+    let initial_txt = terminal_text(&terminal);
+    assert!(!initial_txt.contains("P Code Diff"));
+    assert!(!initial_txt.contains("P Impact"));
     assert!(!app.projections.as_ref().unwrap().has_requested_impact());
 
     // 2. Pressing P opens Switch View modal; choosing Impact enters Impact view.
@@ -4508,9 +4509,9 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.projections
         .as_mut()
         .unwrap()
-        .set_model_for_test(model.clone(), &app.state.session.threads);
+        .set_model_for_test(model.clone());
 
-    // 3. Visual mode renders [1] Impact (disambiguated basenames + ● thread dot) and [2] Call Graph text fallback.
+    // 3. Visual mode renders [1] Impact (disambiguated basenames, no thread dot) and [2] Call Graph text fallback.
     // Two consecutive Visual renders at the same terminal size must hit `scene_cache` (only 1 build).
     app.draw(&mut terminal).unwrap();
     let builds_after_first = app.projections.as_ref().unwrap().scene_build_count();
@@ -4526,11 +4527,12 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(visual_txt.contains("High impact"));
     assert!(visual_txt.contains("payments/mod.rs"));
     assert!(visual_txt.contains("orders/mod.rs"));
-    assert!(visual_txt.contains("●"));
+    assert!(!visual_txt.contains("●"));
     assert!(visual_txt.contains("payments::charge"));
     assert!(visual_txt.contains("P72"));
     assert!(visual_txt.contains("orders::submit"));
-    assert!(visual_txt.contains("P Impact (2/2)"));
+    assert!(!visual_txt.contains("P Impact"));
+    assert!(!visual_txt.contains("High impact ›"));
 
     // 4. `]` advances card focus in Visual mode; `e`/`o` target the active Impact slice (not stale `current_file`).
     assert_eq!(
@@ -4544,14 +4546,13 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(app.projections.as_ref().unwrap().focused_card, 1);
 
-    // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched.
+    // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched (no top scope bar).
     app.handle_event(key(KeyCode::Char('D'), KeyModifiers::NONE), screen);
     assert!(!app.is_impact_visual());
-    assert_eq!(app.main_top_inset(), 1);
     app.draw(&mut terminal).unwrap();
     let diff_txt = terminal_text(&terminal);
-    assert!(diff_txt.contains("High impact › mod.rs"));
-    assert!(diff_txt.contains("D visual ›"));
+    assert!(!diff_txt.contains("High impact ›"));
+    assert!(!diff_txt.contains("D visual ›"));
     assert!(diff_txt.contains("lines hidden · z full file"));
     assert_eq!(app.state.active_hunks().len(), 1);
 
@@ -4559,7 +4560,6 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 2);
-    assert!(terminal_text(&terminal).contains("z tier hunks"));
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
@@ -4622,10 +4622,7 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
 
     // 11. Simulating a `--watch` model rebuild preserves the active `(DeepHelper, payments/mod.rs)` scope.
-    app.projections
-        .as_mut()
-        .unwrap()
-        .set_model_for_test(model, &app.state.session.threads);
+    app.projections.as_mut().unwrap().set_model_for_test(model);
     assert_eq!(
         app.projections.as_ref().unwrap().navigator.active_slice,
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))

@@ -27,7 +27,7 @@ use clap::Parser;
 use crate::cli::{
     Cli, Commands, ProjectionKind, ReviewAction, SkillAction, ThreadAction, ThreadSide,
 };
-use crate::config::{CoreConfig, ProjectionDefault};
+use crate::config::CoreConfig;
 use crate::diff::{DiffQuery, DiffSide};
 pub use crate::error::LumiereError;
 use crate::review::{cli as thread_cli, AnnotationTarget, Workspace};
@@ -159,18 +159,8 @@ fn build_projection_launch_config(
     let enabled = config.projections.impact.enabled
         || projection == Some(ProjectionKind::Impact)
         || precomputed_scip.is_some();
-    let start_in_impact = enabled
-        && match projection {
-            Some(ProjectionKind::Impact) => true,
-            Some(ProjectionKind::CodeDiff) => false,
-            None => {
-                precomputed_scip.is_some()
-                    || config.projections.default == ProjectionDefault::Impact
-            }
-        };
     ProjectionLaunchConfig {
         enabled,
-        start_in_impact,
         indexer: config.projections.impact.indexer.clone(),
         precomputed_scip,
     }
@@ -455,43 +445,20 @@ mod tests {
     fn test_projection_launch_config_matrix() {
         let mut cfg = CoreConfig::default();
 
-        // Default config: impact disabled -> P is inactive, does not start in impact.
+        // Default config: impact disabled -> P is inactive.
         let off = build_projection_launch_config(&cfg, None, None, None);
         assert!(!off.enabled);
-        assert!(!off.start_in_impact);
 
-        // `default = "impact"` still stays off unless `impact.enabled = true`.
-        cfg.projections.default = ProjectionDefault::Impact;
-        let off_despite_default = build_projection_launch_config(&cfg, None, None, None);
-        assert!(!off_despite_default.enabled);
-        assert!(!off_despite_default.start_in_impact);
-
-        // `impact.enabled = true` with default `code-diff` starts in Code Diff with P active.
-        cfg.projections.default = ProjectionDefault::CodeDiff;
+        // `impact.enabled = true` enables projections (always starts in Code Diff).
         cfg.projections.impact.enabled = true;
-        let enabled_code_default = build_projection_launch_config(&cfg, None, None, None);
-        assert!(enabled_code_default.enabled);
-        assert!(!enabled_code_default.start_in_impact);
+        let enabled = build_projection_launch_config(&cfg, None, None, None);
+        assert!(enabled.enabled);
 
-        // `impact.enabled = true` + `default = "impact"` starts in Impact.
-        cfg.projections.default = ProjectionDefault::Impact;
-        let enabled_impact_default = build_projection_launch_config(&cfg, None, None, None);
-        assert!(enabled_impact_default.enabled);
-        assert!(enabled_impact_default.start_in_impact);
-
-        // CLI `--projection code-diff` overrides `default = "impact"`.
-        let cli_code =
-            build_projection_launch_config(&cfg, Some(ProjectionKind::CodeDiff), None, None);
-        assert!(cli_code.enabled);
-        assert!(!cli_code.start_in_impact);
-
-        // CLI `--projection impact` or `--scip-before`/`--scip-after` enables & activates Impact.
+        // CLI `--projection impact` or `--scip-before`/`--scip-after` enables projections.
         cfg.projections.impact.enabled = false;
-        cfg.projections.default = ProjectionDefault::CodeDiff;
         let cli_impact =
             build_projection_launch_config(&cfg, Some(ProjectionKind::Impact), None, None);
         assert!(cli_impact.enabled);
-        assert!(cli_impact.start_in_impact);
 
         let cli_scip = build_projection_launch_config(
             &cfg,
@@ -500,6 +467,5 @@ mod tests {
             Some(std::path::PathBuf::from("b.scip")),
         );
         assert!(cli_scip.enabled);
-        assert!(cli_scip.start_in_impact);
     }
 }

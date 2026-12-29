@@ -16,8 +16,7 @@ impl App<'_> {
             return;
         }
 
-        let geometry = DiffPaneGeometry::for_state(&self.state, term_size)
-            .with_main_top_inset(self.main_top_inset());
+        let geometry = DiffPaneGeometry::for_state(&self.state, term_size);
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {

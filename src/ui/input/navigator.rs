@@ -228,12 +228,7 @@ impl App<'_> {
     fn activate_impact_row(&mut self, row_idx: usize, visible_height: usize) {
         let activated_slice = self.projections.as_mut().and_then(|proj| {
             let model = proj.model.as_ref()?;
-            let key = proj.navigator.activate_row(
-                row_idx,
-                model,
-                &self.state.session.threads,
-                visible_height,
-            );
+            let key = proj.navigator.activate_row(row_idx, model, visible_height);
             if key.is_some() {
                 proj.reset_visual_focus();
             }
@@ -271,12 +266,9 @@ impl App<'_> {
             let Some(model) = proj.model.as_ref() else {
                 return false;
             };
-            let next = proj.navigator.toggle_viewed(
-                self.state.focused_panel,
-                model,
-                &self.state.session.threads,
-                visible_height,
-            );
+            let next =
+                proj.navigator
+                    .toggle_viewed(self.state.focused_panel, model, visible_height);
             if next.is_some() {
                 proj.reset_visual_focus();
                 true
@@ -300,7 +292,7 @@ impl App<'_> {
             proj.navigator.unviewed_only = !proj.navigator.unviewed_only;
             let flag = proj.navigator.unviewed_only;
             if let Some(ref model) = proj.model {
-                proj.navigator.rebuild(model, &self.state.session.threads);
+                proj.navigator.rebuild(model);
             }
             proj.navigator.ensure_visible(visible_height);
             proj.navigator

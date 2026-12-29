@@ -141,14 +141,7 @@ impl App<'_> {
     pub(in crate::ui) fn diff_viewport(&mut self, term_size: Rect) -> DiffViewport<'_> {
         self.state.ensure_cache();
         let editor = inline_editor_for(self.active_modal.as_ref(), self.annotation_editor.as_ref());
-        let top_inset = self.main_top_inset();
-        DiffViewport::with_main_top_inset(
-            &self.state,
-            editor,
-            term_size,
-            &mut self.overlay_cache,
-            top_inset,
-        )
+        DiffViewport::new(&self.state, editor, term_size, &mut self.overlay_cache)
     }
 
     fn max_scroll(&mut self, term_size: Rect) -> usize {
@@ -160,8 +153,7 @@ impl App<'_> {
         let viewport_height = DiffPaneGeometry::viewport_height_for(
             term_size.height,
             self.state.session.is_stacked(),
-        )
-        .saturating_sub(self.main_top_inset() as usize);
+        );
         if target <= DiffViewport::base_max_scroll(total_rows, viewport_height) {
             return target.min(u16::MAX as usize) as u16;
         }
@@ -733,8 +725,7 @@ impl App<'_> {
         let visible_height = DiffPaneGeometry::viewport_height_for(
             term_size.height,
             self.state.session.is_stacked(),
-        )
-        .saturating_sub(self.main_top_inset() as usize);
+        );
         let in_line_select =
             self.state.line_select.is_some() && self.state.focused_panel == FocusedPanel::DiffView;
 
@@ -795,7 +786,6 @@ impl App<'_> {
             Action::ResolveThread => match thread_id_at_cursor(&mut self.state) {
                 Some(thread_id) => {
                     self.state.toggle_thread_resolved(&thread_id);
-                    self.refresh_impact_threads();
                 }
                 None => self.set_notice("no thread here"),
             },

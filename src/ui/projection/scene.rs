@@ -49,8 +49,6 @@ pub(crate) struct ImpactScene {
     pub(crate) cards: Vec<ImpactCard>,
     pub(crate) routes: Vec<ImpactRoute>,
     pub(crate) size: Size,
-    pub(crate) subject_count: usize,
-    pub(crate) neighbor_count: usize,
 }
 
 impl ImpactScene {
@@ -68,7 +66,6 @@ impl ImpactScene {
                 ordered_symbols.push((sym, CardRole::Subject));
             }
         }
-        let subject_count = ordered_symbols.len();
 
         let mut neighbors: Vec<&ImpactSymbol> = neighbor_ids
             .iter()
@@ -85,7 +82,6 @@ impl ImpactScene {
         for sym in neighbors {
             ordered_symbols.push((sym, CardRole::Neighbor));
         }
-        let neighbor_count = ordered_symbols.len().saturating_sub(subject_count);
 
         if ordered_symbols.is_empty() {
             return Ok(Self::default());
@@ -150,8 +146,6 @@ impl ImpactScene {
             cards,
             routes,
             size: Size::new(max_right.max(1), max_bottom.max(1)),
-            subject_count,
-            neighbor_count,
         })
     }
 
@@ -159,44 +153,6 @@ impl ImpactScene {
         let ox = pane.width.saturating_sub(self.size.width) / 2;
         let oy = pane.height.saturating_sub(self.size.height) / 2;
         Position::new(ox, oy)
-    }
-
-    /// Computes a compact full-width horizontal strip enclosing the focused card (and any
-    /// incident routes if they stay compact) so Kitty can transmit a tiny `U=1` focus patch
-    /// instead of re-encoding the entire viewport.
-    pub(crate) fn focus_strip(
-        &self,
-        pane: Rect,
-        viewport: Position,
-        offset: Position,
-        focus_idx: usize,
-    ) -> Option<Rect> {
-        let card = self.cards.get(focus_idx)?;
-        let mut min_y = i32::from(card.area.y);
-        let mut max_y = i32::from(card.area.bottom());
-
-        for route in &self.routes {
-            if route.from_id == card.symbol_id || route.to_id == card.symbol_id {
-                for p in &route.points {
-                    min_y = min_y.min(i32::from(p.y).saturating_sub(1));
-                    max_y = max_y.max(i32::from(p.y).saturating_add(2));
-                }
-            }
-        }
-        // Include connected neighbor endpoint rings in the strip as well.
-        for other in &self.cards {
-            if self.is_endpoint_of(focus_idx, &other.symbol_id) {
-                min_y = min_y.min(i32::from(other.area.y));
-                max_y = max_y.max(i32::from(other.area.bottom()));
-            }
-        }
-
-        let shift_y = i32::from(pane.y) + i32::from(offset.y) - i32::from(viewport.y);
-        let top = (min_y - 1 + shift_y).clamp(i32::from(pane.y), i32::from(pane.bottom())) as u16;
-        let bottom =
-            (max_y + 1 + shift_y).clamp(i32::from(pane.y), i32::from(pane.bottom())) as u16;
-        let height = bottom.saturating_sub(top);
-        (height > 0).then(|| Rect::new(pane.x, top, pane.width, height))
     }
 
     pub(crate) fn is_endpoint_of(&self, focus_idx: usize, symbol_id: &str) -> bool {

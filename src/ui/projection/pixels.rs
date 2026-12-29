@@ -1,13 +1,19 @@
 use std::collections::{HashMap, VecDeque};
-use std::io::IsTerminal;
+use std::fmt::Write as _;
+use std::io::{IsTerminal, Write as _};
+use std::num::NonZeroU16;
+use std::time::Duration;
 
 use fontdue::{Font, FontSettings, Metrics};
+use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+use image::ImageEncoder;
+use ratatui::buffer::{Buffer, CellDiffOption};
 use ratatui::layout::{Position, Rect, Size};
 use ratatui::style::Color;
 use ratatui::Frame;
 use ratatui_image::{
-    picker::{cap_parser::QueryStdioOptions, Capability, Picker, ProtocolType},
-    protocol::{kitty::Kitty as KittyProtocol, Protocol},
+    picker::{cap_parser::QueryStdioOptions, Picker, ProtocolType},
+    protocol::Protocol,
     FontSize, Image, Resize,
 };
 use tiny_skia::{Paint, Path, PathBuilder, Pixmap, Point, Stroke, StrokeDash, Transform};
@@ -21,14 +27,20 @@ use super::scene::{CardRole, ImpactCard, ImpactRoute, ImpactScene};
 /// zero-system-font-dependency glyph rasterization across macOS and Linux.
 const EMBEDDED_MONO_TTF: &[u8] = include_bytes!("fonts/NotoMono-Regular.ttf");
 
-const MAX_PATCH_CACHE: usize = 32;
+const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
+const DIRECT_KITTY_IMAGE_ID: u32 = 1;
+const DIRECT_KITTY_DELETE_SEQ: &str = "\x1b_Ga=d,d=i,i=1,q=2\x1b\\";
 const MAX_FULL_CACHE: usize = 16;
 
 struct BaseLayer {
     key: u64,
     pane_size: Size,
     pixmap: Pixmap,
-    protocol: Protocol,
+}
+
+enum RenderedFrame {
+    DirectKitty(String),
+    RatatuiImage(Protocol),
 }
 
 pub(crate) struct FontAtlas {
@@ -91,30 +103,38 @@ impl GraphicsProbe {
             Self::Unprobed | Self::Unavailable => None,
         }
     }
+
+    pub(crate) fn clear_direct_kitty_if_visible(&mut self) {
+        if let Self::Available(canvas) = self {
+            canvas.clear_direct_kitty_if_visible();
+        }
+    }
 }
 
 pub(crate) struct GraphicsCanvas {
     picker: Picker,
     protocol_type: ProtocolType,
-    compress: bool,
-    next_id: u32,
     atlas: FontAtlas,
     base: Option<BaseLayer>,
-    patch_cache: VecDeque<(u64, Rect, Protocol)>,
-    full_cache: VecDeque<(u64, Protocol)>,
+    full_cache: VecDeque<(u64, Size, RenderedFrame)>,
+    kitty_visible: bool,
+}
+
+impl Drop for GraphicsCanvas {
+    fn drop(&mut self) {
+        self.clear_direct_kitty_if_visible();
+    }
 }
 
 impl GraphicsCanvas {
-    /// Lazily probes terminal graphics support (`Kitty`, `iTerm2`, `Sixel`), explicitly rejecting
-    /// blurry `Halfblocks`, tmux panes, redirected stdout, and terminals with no graphics
-    /// environment hints (avoiding `ratatui-image`'s 2-second blocking stdin probe on non-graphics
-    /// terminals or headless PTYs).
+    /// Probes terminal graphics support via `ratatui-image` (`Kitty`, `iTerm2`, `Sixel`) with a
+    /// short timeout, rejecting `Halfblocks` and non-TTY stdio.
     pub(crate) fn probe() -> Option<Self> {
-        if !std::io::stdout().is_terminal() || is_tmux_env() || !terminal_may_support_graphics() {
+        if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
             return None;
         }
         let options = QueryStdioOptions {
-            kitty_compression: true,
+            timeout: PROBE_TIMEOUT,
             ..QueryStdioOptions::default()
         };
         let picker = Picker::from_query_stdio_with_options(options).ok()?;
@@ -123,45 +143,38 @@ impl GraphicsCanvas {
             return None;
         }
         let atlas = FontAtlas::new().ok()?;
-        let compress = picker
-            .capabilities()
-            .contains(&Capability::KittyCompression);
         Some(Self {
             picker,
             protocol_type,
-            compress,
-            next_id: 1,
             atlas,
             base: None,
-            patch_cache: VecDeque::with_capacity(MAX_PATCH_CACHE),
             full_cache: VecDeque::with_capacity(MAX_FULL_CACHE),
+            kitty_visible: false,
         })
     }
 
-    fn alloc_id(&mut self) -> u32 {
-        let id = self.next_id;
-        self.next_id = if self.next_id >= 0x00FF_FFFE {
-            1
-        } else {
-            self.next_id + 1
-        };
-        id
+    pub(crate) fn clear_direct_kitty_if_visible(&mut self) {
+        if !self.kitty_visible {
+            return;
+        }
+        self.kitty_visible = false;
+        let stdout = std::io::stdout();
+        let mut handle = stdout.lock();
+        let _ = handle.write_all(DIRECT_KITTY_DELETE_SEQ.as_bytes());
+        let _ = handle.flush();
     }
 
-    fn encode_protocol(&mut self, bitmap: Pixmap, size: Size) -> Result<Protocol, String> {
+    fn encode_frame(&mut self, bitmap: Pixmap, size: Size) -> Result<RenderedFrame, String> {
+        if self.protocol_type == ProtocolType::Kitty {
+            return encode_direct_kitty_png(&bitmap, size).map(RenderedFrame::DirectKitty);
+        }
         let (w, h) = (bitmap.width(), bitmap.height());
         let image = image::RgbaImage::from_raw(w, h, bitmap.take()).ok_or("Invalid RGBA buffer")?;
-        if self.protocol_type == ProtocolType::Kitty {
-            let id = self.alloc_id();
-            Ok(Protocol::Kitty(
-                KittyProtocol::new(image.into(), size, id, false, self.compress)
-                    .map_err(|e| e.to_string())?,
-            ))
-        } else {
-            self.picker
-                .new_protocol(image.into(), size, Resize::Fit(None))
-                .map_err(|e| e.to_string())
-        }
+        let protocol = self
+            .picker
+            .new_protocol(image.into(), size, Resize::Fit(None))
+            .map_err(|e| e.to_string())?;
+        Ok(RenderedFrame::RatatuiImage(protocol))
     }
 
     pub(crate) fn draw_scene(
@@ -180,35 +193,12 @@ impl GraphicsCanvas {
         let offset = scene.card_offset(pane.as_size());
         let base_key = scene.base_hash(viewport, theme_fingerprint(t), model_generation);
         let focus_key = focus_idx as u64;
-        let focus_strip = scene.focus_strip(pane, viewport, offset, focus_idx);
 
         self.ensure_base(pane, viewport, offset, base_key, t, |surface| {
             paint_static_scene(surface, scene, t);
         })?;
 
         let combined_key = base_key.rotate_left(17) ^ focus_key.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-
-        if let Some(strip) = focus_strip.filter(|s| {
-            self.protocol_type == ProtocolType::Kitty
-                && s.x == pane.x
-                && s.width == pane.width
-                && s.y >= pane.y
-                && s.bottom() <= pane.bottom()
-                && s.height > 0
-                && u32::from(s.height) * 3 < u32::from(pane.height) * 2
-        }) {
-            return self.draw_strip_patch(
-                frame,
-                pane,
-                viewport,
-                offset,
-                combined_key,
-                strip,
-                |s| {
-                    paint_focus_layer(s, scene, focus_idx, t);
-                },
-            );
-        }
 
         self.draw_full_with_focus(frame, pane, viewport, offset, combined_key, |s| {
             paint_focus_layer(s, scene, focus_idx, t);
@@ -245,15 +235,11 @@ impl GraphicsCanvas {
         bitmap.fill(tiny_skia::Color::from_rgba8(r, g, b, 255));
         let mut surface = PixelSurface::new(cell, bitmap, &mut self.atlas, offset, viewport, 0, t);
         paint_base(&mut surface);
-        let pixmap = surface.bitmap;
-        let protocol = self.encode_protocol(pixmap.clone(), pane.as_size())?;
         self.base = Some(BaseLayer {
             key: base_key,
             pane_size: pane.as_size(),
-            pixmap,
-            protocol,
+            pixmap: surface.bitmap,
         });
-        self.patch_cache.clear();
         self.full_cache.clear();
         Ok(())
     }
@@ -267,12 +253,17 @@ impl GraphicsCanvas {
         combined_key: u64,
         paint_focus: impl FnOnce(&mut PixelSurface<'_>),
     ) -> Result<(), String> {
-        if let Some(pos) = self.full_cache.iter().position(|(k, _)| *k == combined_key) {
+        let pane_size = pane.as_size();
+        if let Some(pos) = self
+            .full_cache
+            .iter()
+            .position(|(k, s, _)| *k == combined_key && *s == pane_size)
+        {
             if let Some(entry) = self.full_cache.remove(pos) {
                 self.full_cache.push_back(entry);
             }
-            if let Some((_, protocol)) = self.full_cache.back() {
-                frame.render_widget(Image::new(protocol), pane);
+            if let Some((_, _, rendered)) = self.full_cache.back() {
+                self.kitty_visible = render_cached_frame(frame, pane, rendered);
                 return Ok(());
             }
         }
@@ -292,121 +283,117 @@ impl GraphicsCanvas {
             paint_focus(&mut surface);
             surface.bitmap
         };
-        let protocol = self.encode_protocol(bitmap, pane.as_size())?;
+        let rendered = self.encode_frame(bitmap, pane_size)?;
         if self.full_cache.len() >= MAX_FULL_CACHE {
             self.full_cache.pop_front();
         }
-        self.full_cache.push_back((combined_key, protocol));
-        if let Some((_, protocol)) = self.full_cache.back() {
-            frame.render_widget(Image::new(protocol), pane);
+        self.full_cache
+            .push_back((combined_key, pane_size, rendered));
+        if let Some((_, _, rendered)) = self.full_cache.back() {
+            self.kitty_visible = render_cached_frame(frame, pane, rendered);
         }
-        Ok(())
-    }
-
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "strip patch rendering needs frame, pane/strip rects, viewport/offset, cache key, and painter"
-    )]
-    fn draw_strip_patch(
-        &mut self,
-        frame: &mut Frame,
-        pane: Rect,
-        viewport: Position,
-        offset: Position,
-        combined_key: u64,
-        strip: Rect,
-        paint_focus: impl FnOnce(&mut PixelSurface<'_>),
-    ) -> Result<(), String> {
-        if let Some(pos) = self
-            .patch_cache
-            .iter()
-            .position(|(k, r, _)| *k == combined_key && *r == strip)
-        {
-            if let Some(entry) = self.patch_cache.remove(pos) {
-                self.patch_cache.push_back(entry);
-            }
-            render_base_and_strip(
-                frame,
-                pane,
-                self.base.as_ref().map(|b| &b.protocol),
-                self.patch_cache.back().map(|(_, r, p)| (*r, p)),
-            );
-            return Ok(());
-        }
-        let cell = self.picker.font_size();
-        let dy_cells = strip.y - pane.y;
-        let y_px = usize::from(dy_cells) * usize::from(cell.height);
-        let w_px = u32::from(strip.width) * u32::from(cell.width);
-        let h_px = u32::from(strip.height) * u32::from(cell.height);
-        let mut patch_bitmap = Pixmap::new(w_px, h_px).ok_or("Invalid strip pixel dimensions")?;
-        if let Some(base) = &self.base {
-            let row_bytes = (w_px as usize) * 4;
-            let start = y_px * row_bytes;
-            let end = start + (h_px as usize) * row_bytes;
-            if end <= base.pixmap.data().len() {
-                patch_bitmap
-                    .data_mut()
-                    .copy_from_slice(&base.pixmap.data()[start..end]);
-            }
-        }
-        let bitmap = {
-            let mut surface = PixelSurface::new(
-                cell,
-                patch_bitmap,
-                &mut self.atlas,
-                offset,
-                viewport,
-                dy_cells,
-                theme::get(),
-            );
-            paint_focus(&mut surface);
-            surface.bitmap
-        };
-        let protocol = self.encode_protocol(bitmap, strip.as_size())?;
-        if self.patch_cache.len() >= MAX_PATCH_CACHE {
-            self.patch_cache.pop_front();
-        }
-        self.patch_cache.push_back((combined_key, strip, protocol));
-        render_base_and_strip(
-            frame,
-            pane,
-            self.base.as_ref().map(|b| &b.protocol),
-            self.patch_cache.back().map(|(_, r, p)| (*r, p)),
-        );
         Ok(())
     }
 }
 
-fn render_base_and_strip(
-    frame: &mut Frame,
-    pane: Rect,
-    base: Option<&Protocol>,
-    strip: Option<(Rect, &Protocol)>,
-) {
-    if let Some(base_proto) = base {
-        frame.render_widget(Image::new(base_proto), pane);
-    }
-    let Some((rect, strip_proto)) = strip else {
-        return;
-    };
-    // Preserve any first-frame base transmit escape sequence at (pane.x, pane.y)
-    // before the strip overwrites that cell.
-    let preserved_prefix = (rect.x == pane.x && rect.y == pane.y)
-        .then(|| {
-            frame.buffer_mut().cell((pane.x, pane.y)).and_then(|cell| {
-                let sym = cell.symbol();
-                sym.find('\u{10EEEE}')
-                    .filter(|&pos| pos > 0)
-                    .map(|pos| sym[..pos].to_owned())
-            })
-        })
-        .flatten();
-    frame.render_widget(Image::new(strip_proto), rect);
-    if let Some(prefix) = preserved_prefix {
-        if let Some(cell) = frame.buffer_mut().cell_mut((pane.x, pane.y)) {
-            let combined = format!("{prefix}{}", cell.symbol());
-            cell.set_symbol(&combined);
+fn render_cached_frame(frame: &mut Frame, pane: Rect, rendered: &RenderedFrame) -> bool {
+    match rendered {
+        RenderedFrame::DirectKitty(seq) => {
+            render_direct_kitty(seq, pane, frame.buffer_mut());
+            true
         }
+        RenderedFrame::RatatuiImage(protocol) => {
+            frame.render_widget(Image::new(protocol), pane);
+            false
+        }
+    }
+}
+
+/// Encodes a premultiplied-opaque RGBA pixmap as a direct Kitty graphics PNG sequence
+/// (`a=T,f=100,q=2`) with no `U=1` Unicode placeholders so every Kitty-capable terminal renders
+/// it immediately.
+fn encode_direct_kitty_png(bitmap: &Pixmap, size: Size) -> Result<String, String> {
+    const RAW_CHUNK: usize = 3072; // 4096 base64 chars per Kitty chunk
+    let mut png = Vec::with_capacity((bitmap.width() * bitmap.height() / 8) as usize);
+    let encoder = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub);
+    encoder
+        .write_image(
+            bitmap.data(),
+            bitmap.width(),
+            bitmap.height(),
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(|e| format!("PNG encode failed: {e}"))?;
+
+    let chunks: Vec<&[u8]> = png.chunks(RAW_CHUNK).collect();
+    let chunk_count = chunks.len().max(1);
+    let mut out = String::with_capacity(
+        DIRECT_KITTY_DELETE_SEQ.len() + (png.len() * 4 / 3) + chunk_count * 48,
+    );
+    out.push_str(DIRECT_KITTY_DELETE_SEQ);
+
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let more = u8::from(idx + 1 < chunks.len());
+        if idx == 0 {
+            let _ = write!(
+                out,
+                "\x1b_Ga=T,f=100,q=2,i={DIRECT_KITTY_IMAGE_ID},p=1,c={},r={},C=1,m={more};",
+                size.width, size.height
+            );
+        } else {
+            let _ = write!(out, "\x1b_Gm={more};");
+        }
+        append_base64(chunk, &mut out);
+        out.push_str("\x1b\\");
+    }
+    Ok(out)
+}
+
+fn render_direct_kitty(seq: &str, area: Rect, buf: &mut Buffer) {
+    if area.is_empty() {
+        return;
+    }
+    if let Some(cell) = buf.cell_mut((area.x, area.y)) {
+        cell.set_symbol(seq)
+            .set_diff_option(CellDiffOption::ForcedWidth(NonZeroU16::MIN));
+    }
+    for y in area.top()..area.bottom() {
+        for x in area.left()..area.right() {
+            if x == area.x && y == area.y {
+                continue;
+            }
+            if let Some(cell) = buf.cell_mut((x, y)) {
+                cell.set_diff_option(CellDiffOption::Skip);
+            }
+        }
+    }
+}
+
+fn append_base64(bytes: &[u8], out: &mut String) {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let (chunks, remainder) = bytes.as_chunks::<3>();
+    for chunk in chunks {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+        out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+        out.push(TABLE[(n & 0x3F) as usize] as char);
+    }
+    match remainder {
+        [b0] => {
+            let n = u32::from(*b0) << 16;
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push_str("==");
+        }
+        [b0, b1] => {
+            let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.push(TABLE[((n >> 18) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 12) & 0x3F) as usize] as char);
+            out.push(TABLE[((n >> 6) & 0x3F) as usize] as char);
+            out.push('=');
+        }
+        _ => {}
     }
 }
 
@@ -1135,54 +1122,6 @@ fn blit_glyph(
     }
 }
 
-fn is_tmux_env() -> bool {
-    std::env::var_os("TMUX").is_some()
-        || std::env::var("TERM").is_ok_and(|s| s.starts_with("tmux"))
-        || std::env::var("TERM_PROGRAM").is_ok_and(|s| s == "tmux")
-}
-
-fn terminal_may_support_graphics() -> bool {
-    const GRAPHICS_ENV_VARS: &[&str] = &[
-        "KITTY_WINDOW_ID",
-        "GHOSTTY_RESOURCES_DIR",
-        "WEZTERM_EXECUTABLE",
-        "WEZTERM_PANE",
-        "ITERM_SESSION_ID",
-        "KONSOLE_VERSION",
-        "WT_SESSION",
-    ];
-    if GRAPHICS_ENV_VARS
-        .iter()
-        .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
-    {
-        return true;
-    }
-    if let Ok(term) = std::env::var("TERM") {
-        let lower = term.to_ascii_lowercase();
-        if [
-            "kitty", "ghostty", "wezterm", "foot", "sixel", "mlterm", "contour", "rio", "yaft",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        {
-            return true;
-        }
-    }
-    if let Ok(program) = std::env::var("TERM_PROGRAM") {
-        let lower = program.to_ascii_lowercase();
-        if [
-            "kitty", "ghostty", "wezterm", "iterm", "warp", "rio", "bobcat", "contour", "tabby",
-            "vscode",
-        ]
-        .iter()
-        .any(|needle| lower.contains(needle))
-        {
-            return true;
-        }
-    }
-    std::env::var("LC_TERMINAL").is_ok_and(|s| s.to_ascii_lowercase().contains("iterm"))
-}
-
 fn theme_fingerprint(t: &Theme) -> u64 {
     let (r1, g1, b1) = color_rgb(t.canvas_color(), t);
     let (r2, g2, b2) = color_rgb(t.ui.accent, t);
@@ -1283,7 +1222,7 @@ mod tests {
     }
 
     #[test]
-    fn font_atlas_scene_layout_focus_strip_and_pixel_surface_render_in_dark_and_light_themes() {
+    fn font_atlas_scene_layout_and_direct_kitty_png_render_in_dark_and_light_themes() {
         let mut atlas = FontAtlas::new().expect("embedded font loads");
         assert!(atlas.measure_width("charge(x)", 13.0) > 10.0);
 
@@ -1291,16 +1230,9 @@ mod tests {
 
         let pane = Rect::new(30, 2, 80, 26);
         let scene = ImpactScene::build(&model, &slice, pane.as_size()).expect("graphlay layout");
-        assert_eq!(scene.subject_count, 1);
-        assert_eq!(scene.neighbor_count, 1);
+        assert_eq!(scene.cards.len(), 2);
         assert_eq!(scene.routes.len(), 1);
         let offset = scene.card_offset(pane.as_size());
-        let strip = scene
-            .focus_strip(pane, Position::ORIGIN, offset, 0)
-            .expect("focus strip");
-        assert_eq!(strip.x, pane.x);
-        assert_eq!(strip.width, pane.width);
-        assert!(strip.y >= pane.y && strip.bottom() <= pane.bottom());
         assert_ne!(
             scene.base_hash(Position::ORIGIN, 1, 1),
             scene.base_hash(Position::ORIGIN, 1, 2),
@@ -1329,6 +1261,21 @@ mod tests {
                 pixels.contains(&[ar, ag, ab, 255]),
                 "accent color should appear in rendered pixels for {:?}",
                 theme.mode
+            );
+
+            let seq =
+                encode_direct_kitty_png(&surface.bitmap, pane.as_size()).expect("direct kitty PNG");
+            assert!(seq.starts_with(DIRECT_KITTY_DELETE_SEQ));
+            assert!(seq.contains("a=T,f=100,q=2,i=1,p=1,c=80,r=26,C=1"));
+            assert!(!seq.contains("U=1"));
+            assert!(seq.ends_with("\x1b\\"));
+
+            let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
+            render_direct_kitty(&seq, pane, &mut buf);
+            assert_eq!(buf.cell((pane.x, pane.y)).unwrap().symbol(), seq);
+            assert_eq!(
+                buf.cell((pane.x + 1, pane.y)).unwrap().diff_option,
+                CellDiffOption::Skip
             );
         }
     }

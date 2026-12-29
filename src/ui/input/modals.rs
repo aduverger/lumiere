@@ -189,12 +189,8 @@ impl App<'_> {
                 let visible_height = self.sidebar_visible_height(term_height);
                 if let Some(ref mut proj) = self.projections {
                     if let Some(ref model) = proj.model {
-                        proj.navigator.select_slice(
-                            slice_key,
-                            model,
-                            &self.state.session.threads,
-                            visible_height,
-                        );
+                        proj.navigator
+                            .select_slice(slice_key, model, visible_height);
                         proj.reset_visual_focus();
                     }
                 }
@@ -209,14 +205,12 @@ impl App<'_> {
             }
             ModalResult::AnnotationDelete { annotation_id } => {
                 self.state.remove_thread(&annotation_id);
-                self.refresh_impact_threads();
                 if self.state.session.threads.is_empty() {
                     self.active_modal = None;
                 }
             }
             ModalResult::AnnotationToggleResolved { annotation_id } => {
                 self.state.toggle_thread_resolved(&annotation_id);
-                self.refresh_impact_threads();
             }
             ModalResult::AnnotationToggleRead { annotation_id } => {
                 self.state.session.toggle_thread_read(&annotation_id);
@@ -228,7 +222,6 @@ impl App<'_> {
             }
             ModalResult::ThreadToggleResolved { thread_id } => {
                 self.state.toggle_thread_resolved(&thread_id);
-                self.refresh_impact_threads();
             }
             ModalResult::ThreadSwitch { thread_id, forward } => {
                 self.switch_thread_view(&thread_id, forward);

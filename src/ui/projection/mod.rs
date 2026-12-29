@@ -9,12 +9,11 @@ use ratatui::layout::Size;
 
 use crate::diff::DiffSource;
 use crate::projection::{ChangedFileSnapshot, ImpactJob, ImpactModel, ImpactWorker, TierFileSlice};
-use crate::review::Thread;
 use crate::ui::state::AppState;
 use crate::vcs::{TreeRef, VcsBackend};
 
 pub(crate) use self::navigator::{ImpactPickerEntry, SliceKey};
-pub(crate) use self::render::{render_impact_frame, render_projection_pill};
+pub(crate) use self::render::render_impact_frame;
 
 use self::navigator::ImpactNavigator;
 use self::pixels::GraphicsProbe;
@@ -23,7 +22,6 @@ use self::scene::ImpactScene;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionLaunchConfig {
     pub enabled: bool,
-    pub start_in_impact: bool,
     pub indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
 }
@@ -71,13 +69,8 @@ pub(crate) struct ProjectionSession {
 
 impl ProjectionSession {
     pub(crate) fn new(config: ProjectionLaunchConfig) -> Self {
-        let active_view = if config.start_in_impact {
-            ActiveView::Impact
-        } else {
-            ActiveView::CodeDiff
-        };
         Self {
-            active_view,
+            active_view: ActiveView::CodeDiff,
             pane_mode: ImpactPaneMode::Visual,
             navigator: ImpactNavigator::default(),
             model: None,
@@ -101,6 +94,10 @@ impl ProjectionSession {
 
     pub(crate) fn probe_graphics_once(&mut self) {
         self.graphics.probe_once();
+    }
+
+    pub(crate) fn clear_direct_kitty_if_visible(&mut self) {
+        self.graphics.clear_direct_kitty_if_visible();
     }
 
     pub(crate) fn is_impact_active(&self) -> bool {
@@ -248,7 +245,7 @@ impl ProjectionSession {
         }
     }
 
-    pub(crate) fn poll_worker(&mut self, threads: &[Thread]) -> bool {
+    pub(crate) fn poll_worker(&mut self) -> bool {
         let Some(worker) = self.worker.as_mut() else {
             return false;
         };
@@ -263,7 +260,7 @@ impl ProjectionSession {
         match update.result {
             Ok(model) => {
                 self.model_generation = update.generation;
-                self.navigator.rebuild(&model, threads);
+                self.navigator.rebuild(&model);
                 self.model = Some(model);
                 self.error = None;
                 self.scene_cache = None;
@@ -273,12 +270,6 @@ impl ProjectionSession {
             }
         }
         true
-    }
-
-    pub(crate) fn refresh_thread_indicators(&mut self, threads: &[Thread]) {
-        if let Some(ref model) = self.model {
-            self.navigator.rebuild(model, threads);
-        }
     }
 
     pub(crate) fn reset_visual_focus(&mut self) {
@@ -355,9 +346,9 @@ impl ProjectionSession {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_model_for_test(&mut self, model: ImpactModel, threads: &[Thread]) {
+    pub(crate) fn set_model_for_test(&mut self, model: ImpactModel) {
         self.model_generation += 1;
-        self.navigator.rebuild(&model, threads);
+        self.navigator.rebuild(&model);
         self.model = Some(model);
         self.error = None;
         self.indexing = false;
