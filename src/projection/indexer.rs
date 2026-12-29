@@ -671,6 +671,35 @@ pub struct ImpactJob {
     pub cache_root: Option<PathBuf>,
 }
 
+struct SnapshotContext<'a> {
+    job: &'a ImpactJob,
+    spec: &'a IndexerSpec,
+    binary: &'a Path,
+    cache_root: Option<&'a Path>,
+    before_oid: Option<&'a str>,
+    opts: IndexerRunOpts<'a>,
+}
+
+fn read_cached_scip(cache_path: Option<&Path>) -> Option<ScipIndex> {
+    let bytes = fs::read(cache_path?).ok()?;
+    parse_scip_index(&bytes).ok()
+}
+
+fn read_snapshot_file(
+    repo_root: &Path,
+    changed_by_path: &HashMap<&str, &str>,
+    only_changed: bool,
+    path: &str,
+) -> Option<String> {
+    if let Some(&content) = changed_by_path.get(path) {
+        return Some(content.to_owned());
+    }
+    if only_changed {
+        return None;
+    }
+    fs::read_to_string(repo_root.join(path)).ok()
+}
+
 #[cfg(test)]
 /// Indexes one [`TreeRef`] snapshot, resolving commit refs to immutable OIDs before
 /// reading/writing the commit-keyed disk cache and running in-place for `WorkingTree`.
@@ -687,52 +716,38 @@ pub fn load_or_index_snapshot(
     };
     let cache_root = job.cache_root.clone().or_else(default_cache_root);
     let cargo_target = resolve_cargo_target_dir(job, cache_root.as_deref());
-    let opts = IndexerRunOpts {
-        cargo_target_dir: cargo_target.as_deref(),
-        rust_threads: None,
-    };
-    load_or_index_snapshot_cancellable(
+    let ctx = SnapshotContext {
         job,
-        tree_ref,
         spec,
         binary,
-        cache_root.as_deref(),
-        None,
-        &opts,
-        &cancel,
-    )
+        cache_root: cache_root.as_deref(),
+        before_oid: None,
+        opts: IndexerRunOpts {
+            cargo_target_dir: cargo_target.as_deref(),
+            rust_threads: None,
+        },
+    };
+    load_or_index_snapshot_cancellable(&ctx, tree_ref, &cancel)
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal snapshot loader passes immutable indexing context without extra wrapper structs"
-)]
 fn load_or_index_snapshot_cancellable(
-    job: &ImpactJob,
+    ctx: &SnapshotContext<'_>,
     tree_ref: &TreeRef,
-    spec: &IndexerSpec,
-    binary: &Path,
-    cache_root: Option<&Path>,
-    before_oid: Option<&str>,
-    opts: &IndexerRunOpts<'_>,
     cancel: &CancelSignal<'_>,
 ) -> Result<ScipIndex, IndexerError> {
     match tree_ref {
         TreeRef::Empty => Ok(ScipIndex::default()),
         TreeRef::WorkingTree => {
-            let wt_cache_path = cache_root.and_then(|root| {
-                let git_dir = job.git_dir.as_deref()?;
+            let wt_cache_path = ctx.cache_root.and_then(|root| {
+                let git_dir = ctx.job.git_dir.as_deref()?;
                 let head_oid = resolve_commit_oid(git_dir, "HEAD").ok()?;
-                working_tree_cache_path(root, job, &head_oid, before_oid, spec)
+                working_tree_cache_path(root, ctx.job, &head_oid, ctx.before_oid, ctx.spec)
             });
-            if let Some(path) = wt_cache_path.as_deref() {
-                if let Ok(bytes) = fs::read(path) {
-                    if let Ok(index) = parse_scip_index(&bytes) {
-                        return Ok(index);
-                    }
-                }
+            if let Some(index) = read_cached_scip(wt_cache_path.as_deref()) {
+                return Ok(index);
             }
-            let bytes = run_indexer_to_bytes(spec, binary, &job.repo_root, opts, cancel)?;
+            let bytes =
+                run_indexer_to_bytes(ctx.spec, ctx.binary, &ctx.job.repo_root, &ctx.opts, cancel)?;
             let index = parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)?;
             if let Some(path) = wt_cache_path.as_deref() {
                 if write_cache_atomic(path, &bytes).is_ok() {
@@ -744,7 +759,7 @@ fn load_or_index_snapshot_cancellable(
             Ok(index)
         }
         TreeRef::Commit(rev) => {
-            let Some(git_dir) = job.git_dir.as_deref() else {
+            let Some(git_dir) = ctx.job.git_dir.as_deref() else {
                 return Err(IndexerError::UnsupportedCommitSnapshot(
                     "historical commit indexing requires a Git-backed repository (or pass \
                      --scip-before and --scip-after)"
@@ -752,22 +767,18 @@ fn load_or_index_snapshot_cancellable(
                 ));
             };
             let oid = resolve_commit_oid(git_dir, rev)?;
-            let cache_path =
-                cache_root.map(|root| scip_cache_path(root, &job.repo_common_dir, &oid, spec));
-
-            if let Some(path) = cache_path.as_deref() {
-                if let Ok(bytes) = fs::read(path) {
-                    if let Ok(index) = parse_scip_index(&bytes) {
-                        return Ok(index);
-                    }
-                }
+            let cache_path = ctx
+                .cache_root
+                .map(|root| scip_cache_path(root, &ctx.job.repo_common_dir, &oid, ctx.spec));
+            if let Some(index) = read_cached_scip(cache_path.as_deref()) {
+                return Ok(index);
             }
-
             if cancel.is_cancelled() {
                 return Err(IndexerError::Cancelled);
             }
-            let worktree = TempWorktree::checkout(git_dir, &oid, &job.repo_root)?;
-            let bytes = run_indexer_to_bytes(spec, binary, worktree.path(), opts, cancel)?;
+            let worktree = TempWorktree::checkout(git_dir, &oid, &ctx.job.repo_root)?;
+            let bytes =
+                run_indexer_to_bytes(ctx.spec, ctx.binary, worktree.path(), &ctx.opts, cancel)?;
             let index = parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)?;
             if let Some(path) = cache_path.as_deref() {
                 let _ = write_cache_atomic(path, &bytes);
@@ -787,15 +798,7 @@ fn extract_enriched_graph(
 ) -> CallGraph {
     let mut graph = extract_call_graph(index);
     graph.enrich_quality_reusing_unmodified(
-        |path| {
-            if let Some(&content) = changed_by_path.get(path) {
-                return Some(content.to_owned());
-            }
-            if only_changed {
-                return None;
-            }
-            fs::read_to_string(repo_root.join(path)).ok()
-        },
+        |path| read_snapshot_file(repo_root, changed_by_path, only_changed, path),
         reusable,
         changed_paths,
         only_changed,
@@ -844,23 +847,13 @@ fn enrich_graph_pair(
         (before, after)
     });
     before.enrich_quality_reusing_unmodified(
-        |path| {
-            if let Some(&content) = old_by_path.get(path) {
-                return Some(content.to_owned());
-            }
-            fs::read_to_string(repo_root.join(path)).ok()
-        },
+        |path| read_snapshot_file(repo_root, old_by_path, false, path),
         None,
         changed_paths,
         false,
     );
     after.enrich_quality_reusing_unmodified(
-        |path| {
-            if let Some(&content) = new_by_path.get(path) {
-                return Some(content.to_owned());
-            }
-            fs::read_to_string(repo_root.join(path)).ok()
-        },
+        |path| read_snapshot_file(repo_root, new_by_path, false, path),
         Some(&before.nodes),
         changed_paths,
         false,
@@ -894,35 +887,11 @@ pub struct CachedBeforeGraph {
     pub enriched_paths: HashSet<String>,
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "internal parallel snapshot runner threads immutable indexing context across scoped threads"
-)]
 fn load_before_and_after_indices(
-    job: &ImpactJob,
+    ctx: &SnapshotContext<'_>,
     before_ref: &TreeRef,
-    before_oid: Option<&str>,
-    spec: &IndexerSpec,
-    binary: &Path,
-    cache_root: Option<&Path>,
-    cargo_target: Option<&Path>,
     outer_cancel: &AtomicBool,
 ) -> Result<(ScipIndex, ScipIndex), IndexerError> {
-    let before_on_disk = before_oid.is_some_and(|oid| {
-        cache_root
-            .is_some_and(|root| scip_cache_path(root, &job.repo_common_dir, oid, spec).is_file())
-    });
-    let rust_threads = (!before_on_disk)
-        .then(|| {
-            thread::available_parallelism()
-                .map(|n| (n.get() / 2).max(1))
-                .ok()
-        })
-        .flatten();
-    let run_opts = IndexerRunOpts {
-        cargo_target_dir: cargo_target,
-        rust_threads,
-    };
     let local_abort = AtomicBool::new(false);
     let signal = CancelSignal {
         outer: outer_cancel,
@@ -931,24 +900,13 @@ fn load_before_and_after_indices(
 
     let (before_res, after_res) = thread::scope(|scope| {
         let before_handle = scope.spawn(|| {
-            let res = load_or_index_snapshot_cancellable(
-                job, before_ref, spec, binary, cache_root, before_oid, &run_opts, &signal,
-            );
+            let res = load_or_index_snapshot_cancellable(ctx, before_ref, &signal);
             if res.is_err() {
                 local_abort.store(true, Ordering::Relaxed);
             }
             res
         });
-        let after_res = load_or_index_snapshot_cancellable(
-            job,
-            &job.after_ref,
-            spec,
-            binary,
-            cache_root,
-            before_oid,
-            &run_opts,
-            &signal,
-        );
+        let after_res = load_or_index_snapshot_cancellable(ctx, &ctx.job.after_ref, &signal);
         if after_res.is_err() {
             local_abort.store(true, Ordering::Relaxed);
         }
@@ -1025,20 +983,18 @@ fn load_indexed_graphs(
                 outer: cancel,
                 local: &local_abort,
             };
-            let opts = IndexerRunOpts {
-                cargo_target_dir: cargo_target.as_deref(),
-                rust_threads: None,
-            };
-            let after_index = load_or_index_snapshot_cancellable(
+            let ctx = SnapshotContext {
                 job,
-                &job.after_ref,
-                &spec,
-                &binary,
-                cache_root.as_deref(),
-                before_resolved.as_deref(),
-                &opts,
-                &signal,
-            )?;
+                spec: &spec,
+                binary: &binary,
+                cache_root: cache_root.as_deref(),
+                before_oid: before_resolved.as_deref(),
+                opts: IndexerRunOpts {
+                    cargo_target_dir: cargo_target.as_deref(),
+                    rust_threads: None,
+                },
+            };
+            let after_index = load_or_index_snapshot_cancellable(&ctx, &job.after_ref, &signal)?;
             let before = entry.graph.clone();
             let after = extract_enriched_graph(
                 &after_index,
@@ -1052,16 +1008,31 @@ fn load_indexed_graphs(
         }
     }
 
-    let (before_index, after_index) = load_before_and_after_indices(
+    let before_on_disk = before_resolved.as_deref().is_some_and(|oid| {
+        cache_root
+            .as_deref()
+            .is_some_and(|root| scip_cache_path(root, &job.repo_common_dir, oid, &spec).is_file())
+    });
+    let rust_threads = (!before_on_disk)
+        .then(|| {
+            thread::available_parallelism()
+                .map(|n| (n.get() / 2).max(1))
+                .ok()
+        })
+        .flatten();
+    let ctx = SnapshotContext {
         job,
-        &before_ref_resolved,
-        before_resolved.as_deref(),
-        &spec,
-        &binary,
-        cache_root.as_deref(),
-        cargo_target.as_deref(),
-        cancel,
-    )?;
+        spec: &spec,
+        binary: &binary,
+        cache_root: cache_root.as_deref(),
+        before_oid: before_resolved.as_deref(),
+        opts: IndexerRunOpts {
+            cargo_target_dir: cargo_target.as_deref(),
+            rust_threads,
+        },
+    };
+    let (before_index, after_index) =
+        load_before_and_after_indices(&ctx, &before_ref_resolved, cancel)?;
     let (before, after) = enrich_graph_pair(
         &before_index,
         &after_index,
