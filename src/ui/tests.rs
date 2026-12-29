@@ -4750,7 +4750,8 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
     assert!(app.state.session.needs_reload);
 
-    // 12e2. Burst of `--watch` reloads debounces Impact indexing (0 jobs during burst, 1 after quiet).
+    // 12e2. Burst of `--watch` reloads debounces Impact indexing (0 jobs during burst, 1 after quiet),
+    // while switching from Code Diff to Impact flushes a pending watch refresh immediately.
     let gen_before_burst = app.projections.as_ref().unwrap().latest_worker_generation();
     let watched = HashSet::from(["payments/mod.rs".to_owned()]);
     app.reload_diff(Some(&watched), false);
@@ -4760,6 +4761,15 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         gen_before_burst
     );
     assert!(app.projections.as_ref().unwrap().is_indexing_or_pending());
+    assert!(!app.projections.as_mut().unwrap().flush_due_watch_refresh(
+        Instant::now(),
+        &mut app.state,
+        app.backend,
+    ));
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst
+    );
     let flushed = app.projections.as_mut().unwrap().flush_due_watch_refresh(
         Instant::now() + projection::IMPACT_WATCH_DEBOUNCE,
         &mut app.state,
@@ -4769,6 +4779,32 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert_eq!(
         app.projections.as_ref().unwrap().latest_worker_generation(),
         gen_before_burst + 1
+    );
+
+    // Watch reload while in Code Diff queues a pending refresh; returning to Impact flushes immediately.
+    app.handle_event(key(KeyCode::Char(','), KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_active());
+    let gen_in_code_diff = app.projections.as_ref().unwrap().latest_worker_generation();
+    app.reload_diff(Some(&watched), false);
+    assert!(app
+        .projections
+        .as_ref()
+        .unwrap()
+        .has_pending_watch_refresh());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_in_code_diff
+    );
+    app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    assert!(app.is_impact_active());
+    assert!(!app
+        .projections
+        .as_ref()
+        .unwrap()
+        .has_pending_watch_refresh());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_in_code_diff + 1
     );
 
     // 12f. Stepping stacked commits via `navigate_stacked_commit` resets Impact state and enqueues one job.
@@ -4814,8 +4850,8 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         .set_refresh_error_for_test("syntax error mid-edit");
     app.draw(&mut terminal).unwrap();
     let refresh_err_txt = terminal_text(&terminal);
-    assert!(refresh_err_txt.contains("[2] Call Graph"));
-    assert!(refresh_err_txt.contains("payments::charge"));
+    assert!(refresh_err_txt.contains("[1] Impact"));
+    assert!(refresh_err_txt.contains("payments/mod.rs"));
     assert!(!refresh_err_txt.contains("Impact analysis unavailable"));
 
     // 13. Missing-indexer error state displays gracefully in Visual mode and disables `e` when no slice is active.
@@ -4852,7 +4888,6 @@ fn test_impact_job_resolves_empty_before_for_unborn_git_head() {
     let mut state = AppState::from_session(session, UiSettings::default(), true, None);
     let proj = ProjectionSession::new(ProjectionLaunchConfig {
         enabled: true,
-        start_in_impact: true,
         ..ProjectionLaunchConfig::default()
     });
     let job = proj.build_impact_job(&mut state, &backend);
@@ -4871,7 +4906,6 @@ fn test_impact_job_resolves_real_endpoints_for_jj_eager_diffs() {
     };
     let proj = ProjectionSession::new(ProjectionLaunchConfig {
         enabled: true,
-        start_in_impact: true,
         ..ProjectionLaunchConfig::default()
     });
 
