@@ -4356,16 +4356,17 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(!initial_txt.contains("P Impact"));
     assert!(!app.projections.as_ref().unwrap().has_requested_impact());
 
-    // 2. Pressing P opens Switch View modal; choosing Impact enters Impact view.
+    // 2. Pressing P opens Projections modal; choosing Impact enters Impact view.
     app.handle_event(key(KeyCode::Char('P'), KeyModifiers::NONE), screen);
     assert!(matches!(
         app.active_modal,
         Some(Modal {
             content: ModalContent::Select {
                 kind: PickerKind::Projection,
+                ref title,
                 ..
             }
-        })
+        }) if title == "Projections"
     ));
     app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);

@@ -596,7 +596,7 @@ impl App<'_> {
                 if let Some(ref proj) = self.projections {
                     self.active_modal = Some(Modal::select(
                         PickerKind::Projection,
-                        "Switch View",
+                        "Projections",
                         proj.view_picker_items(),
                         proj.view_picker_selected(),
                     ));
