@@ -48,7 +48,7 @@ pub(crate) fn render_impact_frame(
             sidebar_area,
             state.focused_panel,
             proj.model.as_ref(),
-            proj.indexing,
+            proj.is_indexing_or_pending(),
         );
     }
 
@@ -127,7 +127,13 @@ fn render_visual_pane(
     }
 
     if proj.model.is_none() {
-        render_visual_status_message(frame, inner, proj.indexing, proj.error.as_deref(), t);
+        render_visual_status_message(
+            frame,
+            inner,
+            proj.is_indexing_or_pending(),
+            proj.error.as_deref(),
+            t,
+        );
         return;
     }
 

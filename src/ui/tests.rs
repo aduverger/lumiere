@@ -4750,6 +4750,27 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
     assert!(app.state.session.needs_reload);
 
+    // 12e2. Burst of `--watch` reloads debounces Impact indexing (0 jobs during burst, 1 after quiet).
+    let gen_before_burst = app.projections.as_ref().unwrap().latest_worker_generation();
+    let watched = HashSet::from(["payments/mod.rs".to_owned()]);
+    app.reload_diff(Some(&watched), false);
+    app.reload_diff(Some(&watched), false);
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst
+    );
+    assert!(app.projections.as_ref().unwrap().is_indexing_or_pending());
+    let flushed = app.projections.as_mut().unwrap().flush_due_watch_refresh(
+        Instant::now() + projection::IMPACT_WATCH_DEBOUNCE,
+        &mut app.state,
+        app.backend,
+    );
+    assert!(flushed);
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst + 1
+    );
+
     // 12f. Stepping stacked commits via `navigate_stacked_commit` resets Impact state and enqueues one job.
     let head_sha = backend.resolve_ref("HEAD").unwrap();
     app.state.session.enter_stacked_mode(

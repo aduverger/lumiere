@@ -4,6 +4,7 @@ mod render;
 mod scene;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::layout::Size;
 
@@ -14,6 +15,10 @@ use crate::projection::{
 };
 use crate::ui::state::AppState;
 use crate::vcs::{TreeRef, VcsBackend};
+
+/// Trailing quiet window before `--watch` reloads kick off a fresh Impact indexer run,
+/// preventing wasted CPU while a coding agent streams a burst of edits.
+pub(crate) const IMPACT_WATCH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub(crate) use self::navigator::{ImpactPickerEntry, SliceKey};
 pub(crate) use self::render::render_impact_frame;
@@ -92,6 +97,7 @@ pub(crate) struct ProjectionSession {
     precomputed_scip: Option<(PathBuf, PathBuf)>,
     worker: Option<ImpactWorker>,
     requested_once: bool,
+    pending_watch_refresh: Option<Instant>,
     min_generation: u64,
     model_generation: u64,
     scene_cache: Option<CachedImpactScene>,
@@ -121,6 +127,7 @@ impl ProjectionSession {
             precomputed_scip: config.precomputed_scip,
             worker: None,
             requested_once: false,
+            pending_watch_refresh: None,
             min_generation: 0,
             model_generation: 0,
             scene_cache: None,
@@ -166,6 +173,14 @@ impl ProjectionSession {
 
     pub(crate) fn has_requested_impact(&self) -> bool {
         self.requested_once
+    }
+
+    pub(crate) fn has_pending_watch_refresh(&self) -> bool {
+        self.pending_watch_refresh.is_some()
+    }
+
+    pub(crate) fn is_indexing_or_pending(&self) -> bool {
+        self.indexing || self.pending_watch_refresh.is_some()
     }
 
     pub(crate) fn active_slice(&self) -> Option<&TierFileSlice> {
@@ -355,6 +370,7 @@ impl ProjectionSession {
         state: &mut AppState,
         backend: &dyn VcsBackend,
     ) {
+        self.pending_watch_refresh = None;
         let job = self.build_impact_job(state, backend);
         let worker = self.worker.get_or_insert_with(ImpactWorker::new);
         let gen = worker.request(job);
@@ -362,6 +378,36 @@ impl ProjectionSession {
         self.requested_once = true;
         self.indexing = true;
         self.error = None;
+    }
+
+    /// Defers a `--watch` refresh until edits stay quiet for [`IMPACT_WATCH_DEBOUNCE`],
+    /// invalidating any stale in-flight run so bursts of agent edits spawn at most one index.
+    pub(crate) fn schedule_watch_refresh(&mut self, now: Instant) {
+        self.invalidate_inflight();
+        self.pending_watch_refresh = Some(now + IMPACT_WATCH_DEBOUNCE);
+        self.error = None;
+    }
+
+    /// Starts a deferred `--watch` refresh once its quiet deadline has elapsed.
+    pub(crate) fn flush_due_watch_refresh(
+        &mut self,
+        now: Instant,
+        state: &mut AppState,
+        backend: &dyn VcsBackend,
+    ) -> bool {
+        let Some(due) = self.pending_watch_refresh else {
+            return false;
+        };
+        if now < due {
+            return false;
+        }
+        self.pending_watch_refresh = None;
+        if state.session.file_diffs.is_empty() {
+            self.clear_for_empty_diff();
+            return true;
+        }
+        self.start_or_refresh_impact(state, backend);
+        true
     }
 
     fn invalidate_inflight(&mut self) {
@@ -385,6 +431,7 @@ impl ProjectionSession {
         self.visual_focus_dirty = false;
         self.applied_diff_slice = None;
         self.requested_once = false;
+        self.pending_watch_refresh = None;
         self.indexing = false;
     }
 

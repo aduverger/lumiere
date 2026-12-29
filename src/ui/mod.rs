@@ -714,7 +714,7 @@ impl<'a> App<'a> {
             proj.active_view = view;
             self.state.clear_selection();
             if view == ActiveView::Impact
-                && !proj.has_requested_impact()
+                && (!proj.has_requested_impact() || proj.has_pending_watch_refresh())
                 && !self.state.session.file_diffs.is_empty()
             {
                 proj.start_or_refresh_impact(&mut self.state, self.backend);
@@ -886,12 +886,16 @@ impl<'a> App<'a> {
         }
     }
 
-    fn refresh_projections_after_reload(&mut self) {
+    fn refresh_projections_after_reload(&mut self, from_watch: bool) {
         if let Some(ref mut proj) = self.projections {
             if self.state.session.file_diffs.is_empty() {
                 proj.clear_for_empty_diff();
             } else if proj.is_impact_active() || proj.has_requested_impact() {
-                proj.start_or_refresh_impact(&mut self.state, self.backend);
+                if from_watch {
+                    proj.schedule_watch_refresh(Instant::now());
+                } else {
+                    proj.start_or_refresh_impact(&mut self.state, self.backend);
+                }
             }
         }
         self.sync_projection_picker_modal();
@@ -957,7 +961,7 @@ impl<'a> App<'a> {
                 );
             }
             if refresh_projections {
-                self.refresh_projections_after_reload();
+                self.refresh_projections_after_reload(changed_files.is_some());
             }
         }
         self.dirty = true;
@@ -1084,6 +1088,9 @@ impl<'a> App<'a> {
         let mut refresh_error_notice = None;
         let mut worker_updated = false;
         if let Some(ref mut proj) = self.projections {
+            if proj.flush_due_watch_refresh(Instant::now(), &mut self.state, self.backend) {
+                self.dirty = true;
+            }
             if proj.poll_worker() {
                 if let Some(err) = proj.error.as_deref().filter(|_| proj.model.is_some()) {
                     let first_line = err.lines().next().unwrap_or(err);
