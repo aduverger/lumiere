@@ -68,7 +68,7 @@ use crate::ui::text::count_of;
 use crate::ui::theme::ThemePreset;
 use crate::ui::views::{
     render_diff, render_empty_state, DiffPaneGeometry, DiffRenderInput, Modal, ModalContent,
-    OverlayCache, ReviewStatus,
+    OverlayCache, PickerKind, ReviewStatus,
 };
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
@@ -726,7 +726,25 @@ impl<'a> App<'a> {
                 proj.start_or_refresh_impact(&mut self.state, self.backend);
             }
         }
+        self.sync_projection_picker_modal();
         self.sync_impact_hunk_filter();
+    }
+
+    fn sync_projection_picker_modal(&mut self) {
+        let Some(ref proj) = self.projections else {
+            return;
+        };
+        if let Some(Modal {
+            content:
+                ModalContent::Select {
+                    kind: PickerKind::Projection,
+                    items,
+                    ..
+                },
+        }) = self.active_modal.as_mut()
+        {
+            *items = proj.view_picker_items();
+        }
     }
 
     pub(in crate::ui) fn reload_diff_for_new_source(&mut self) -> ReloadOutcome {
@@ -734,6 +752,7 @@ impl<'a> App<'a> {
         if let Some(ref mut proj) = self.projections {
             proj.reset_for_new_source(&mut self.state, self.backend);
         }
+        self.sync_projection_picker_modal();
         self.sync_impact_hunk_filter();
         outcome
     }
@@ -894,11 +913,14 @@ impl<'a> App<'a> {
             self.dirty = true;
         }
 
-        if let Some(ref mut proj) = self.projections {
-            if proj.poll_worker() {
-                self.sync_impact_hunk_filter();
-                self.dirty = true;
-            }
+        if self
+            .projections
+            .as_mut()
+            .is_some_and(ProjectionSession::poll_worker)
+        {
+            self.sync_projection_picker_modal();
+            self.sync_impact_hunk_filter();
+            self.dirty = true;
         }
 
         self.poll_agent_worker();

@@ -4361,19 +4361,34 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(!app.is_impact_active());
     assert!(app.projections.as_ref().unwrap().has_requested_impact());
 
-    // 2. Pressing P opens Projections modal; choosing Impact enters Impact view.
+    // 2. Pressing P opens Projections modal showing "(indexing…)" while indexing;
+    // syncing once indexing finishes refreshes items in place without resetting selection.
     app.handle_event(key(KeyCode::Char('P'), KeyModifiers::NONE), screen);
+    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     assert!(matches!(
         app.active_modal,
         Some(Modal {
             content: ModalContent::Select {
                 kind: PickerKind::Projection,
                 ref title,
+                ref items,
+                selected: 1,
+            }
+        }) if title == "Projections" && items[1].contains("indexing…")
+    ));
+    app.projections.as_mut().unwrap().indexing = false;
+    app.sync_projection_picker_modal();
+    assert!(matches!(
+        app.active_modal,
+        Some(Modal {
+            content: ModalContent::Select {
+                kind: PickerKind::Projection,
+                ref items,
+                selected: 1,
                 ..
             }
-        }) if title == "Projections"
+        }) if items[1] == "Impact"
     ));
-    app.handle_event(key(KeyCode::Down, KeyModifiers::NONE), screen);
     app.handle_event(key(KeyCode::Enter, KeyModifiers::NONE), screen);
     assert!(app.is_impact_active());
     assert!(app.is_impact_visual());
