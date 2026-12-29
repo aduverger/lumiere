@@ -4554,7 +4554,8 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let diff_txt = terminal_text(&terminal);
     assert!(!diff_txt.contains("High impact ›"));
     assert!(!diff_txt.contains("D visual ›"));
-    assert!(diff_txt.contains("lines hidden · z full file"));
+    assert!(diff_txt.contains("lines hidden"));
+    assert!(!diff_txt.contains("z full file"));
     assert_eq!(app.state.active_hunks().len(), 1);
 
     // 6. `z` toggles full file (both hunks visible) and back to tier hunks.

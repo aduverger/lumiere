@@ -312,7 +312,7 @@ impl ProjectionSession {
             c.slice_key == key && c.pane_size == pane_size && c.model_gen == self.model_generation
         });
         if !hit {
-            let scene = ImpactScene::build(model, slice, pane_size).ok()?;
+            let scene = ImpactScene::build(model, slice, pane_size);
             #[cfg(test)]
             {
                 self.scene_build_count += 1;

@@ -7,7 +7,6 @@ const TUI_CRATES: &[&str] = &[
     "ratatui_textarea",
     "crossterm",
     "terminal_light",
-    "graphlay",
     "tiny_skia",
     "fontdue",
     "ratatui_image",

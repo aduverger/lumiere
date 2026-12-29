@@ -1880,16 +1880,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "graphlay"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "53ad7b7788fb94dcd4a1a7838303ac9407cd46ee0374bb419aad4ed3a1de58f6"
-dependencies = [
- "libm",
- "serde",
-]
-
-[[package]]
 name = "gungraun"
 version = "0.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2692,7 +2682,6 @@ dependencies = [
  "fontdue",
  "futures",
  "git2",
- "graphlay",
  "gungraun",
  "image",
  "jiff 1.1.1",

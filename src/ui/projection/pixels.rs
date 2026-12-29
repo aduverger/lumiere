@@ -18,10 +18,10 @@ use ratatui_image::{
 };
 use tiny_skia::{Paint, Path, PathBuilder, Pixmap, Point, Stroke, StrokeDash, Transform};
 
-use crate::projection::{ChangeKind, EdgeKind};
+use crate::projection::ChangeKind;
 use crate::ui::theme::{self, Theme};
 
-use super::scene::{CardRole, ImpactCard, ImpactRoute, ImpactScene};
+use super::scene::{CardRole, ColumnHeader, ImpactCard, ImpactRoute, ImpactScene};
 
 /// Embedded Noto Mono Regular (SIL Open Font License 1.1, 107 KB) for deterministic,
 /// zero-system-font-dependency glyph rasterization across macOS and Linux.
@@ -59,7 +59,7 @@ impl FontAtlas {
     }
 
     fn rasterize(&mut self, ch: char, px: f32) -> (&Metrics, &[u8]) {
-        let key_px = (px * 10.0).round().clamp(40.0, 640.0) as u16;
+        let key_px = (px * 10.0).round().clamp(40.0, 1200.0) as u16;
         let font = &self.font;
         let entry = self
             .glyphs
@@ -406,6 +406,9 @@ pub(crate) struct PixelSurface<'a> {
 }
 
 pub(crate) fn paint_static_scene(surface: &mut PixelSurface<'_>, scene: &ImpactScene, t: &Theme) {
+    for header in &scene.headers {
+        surface.draw_column_header(header, t);
+    }
     for route in &scene.routes {
         surface.draw_route(route, false, t);
     }
@@ -481,6 +484,35 @@ impl<'a> PixelSurface<'a> {
         )
     }
 
+    fn cell_pt_f(&self, x_cells: f32, y_cells: f32) -> Point {
+        Point::from_xy(
+            (self.origin.x + x_cells) * f32::from(self.cell.width),
+            (self.origin.y + y_cells) * f32::from(self.cell.height),
+        )
+    }
+
+    fn dpi_scale(&self) -> f32 {
+        (f32::from(self.cell.height) / 20.0).max(0.85)
+    }
+
+    fn draw_column_header(&mut self, header: &ColumnHeader, t: &Theme) {
+        let at = self.cell_pt(Position::new(header.x, header.y));
+        let w = f32::from(header.width) * f32::from(self.cell.width);
+        let row = f32::from(self.cell.height);
+        let px = (diff_body_font_px(self.cell) * 0.78).max(10.0);
+        self.draw_text(
+            Point::from_xy(at.x + f32::from(self.cell.width) * 0.5, at.y + row * 0.45),
+            w,
+            &header.title,
+            TextStyle {
+                px,
+                color: t.ui.text_muted,
+                bold: true,
+                center: false,
+            },
+        );
+    }
+
     fn fill(&mut self, path: &Path, color: Color) {
         self.bitmap.fill_path(
             path,
@@ -524,6 +556,7 @@ impl<'a> PixelSurface<'a> {
             origin.x
         };
         let baseline_y = origin.y + style.px * 0.92;
+        let bold_dx = self.dpi_scale().round().max(1.0) as i32;
         for ch in fitted.chars() {
             let (metrics, coverage) = self.atlas.rasterize(ch, style.px);
             let gx = (pen_x + metrics.xmin as f32).round() as i32;
@@ -541,7 +574,7 @@ impl<'a> PixelSurface<'a> {
             if style.bold {
                 blit_glyph(
                     &mut self.bitmap,
-                    gx + 1,
+                    gx + bold_dx,
                     gy,
                     metrics.width,
                     metrics.height,
@@ -606,10 +639,12 @@ impl<'a> PixelSurface<'a> {
     }
 
     fn draw_pill(&mut self, rx: &mut f32, spec: &PillSpec, text: &str, fg: Color, blend_pct: u16) {
-        let pw = (text.chars().count() as f32 * spec.col * 0.72 + 10.0).max(24.0);
+        let scale = self.dpi_scale();
+        let text_w = self.atlas.measure_width(text, spec.font_px);
+        let pw = (text_w + spec.col * 0.9).max(spec.col * 2.4);
         *rx -= pw;
         let bg = blend_color(self.theme.ui.surface_code, fg, blend_pct, self.theme);
-        if let Some(pill) = rounded(*rx, spec.y, pw, spec.h, 4.0) {
+        if let Some(pill) = rounded(*rx, spec.y, pw, spec.h, 4.0 * scale) {
             self.fill(&pill, bg);
         }
         let text_y = spec.y + (spec.h - spec.font_px) * 0.42;
@@ -624,7 +659,7 @@ impl<'a> PixelSurface<'a> {
                 center: true,
             },
         );
-        *rx -= 4.0;
+        *rx -= 4.0 * scale;
     }
 
     fn draw_impact_pills(
@@ -634,13 +669,14 @@ impl<'a> PixelSurface<'a> {
         row: f32,
         col: f32,
         card: &ImpactCard,
-    ) {
+    ) -> f32 {
         let mut rx = right_x;
-        let pill_h = (row * 0.76).max(12.0);
+        let pill_h = (row * 0.86).max(14.0);
+        let body_px = diff_body_font_px(self.cell);
         let spec = PillSpec {
             y: top_y + (row - pill_h) * 0.12,
             h: pill_h,
-            font_px: (row * 0.56).clamp(8.5, 13.0),
+            font_px: (body_px * 0.74).max(10.0),
             col,
         };
         let depth_fg = if card.depth == 0 {
@@ -677,25 +713,33 @@ impl<'a> PixelSurface<'a> {
             };
             self.draw_pill(&mut rx, &spec, &format!("P{p}"), fg, pct);
         }
+        rx
     }
 
     fn draw_card(&mut self, card: &ImpactCard, active: bool, endpoint: bool, t: &Theme) {
         let at = self.cell_pt(card.area.as_position());
         let row = f32::from(self.cell.height);
         let col = f32::from(self.cell.width);
+        let scale = self.dpi_scale();
         let w = f32::from(card.area.width) * col;
         let h = f32::from(card.area.height) * row;
-        let Some(outline) = rounded(at.x + 2.0, at.y + 2.0, w - 4.0, h - 4.0, 9.0) else {
+        let inset = 2.0 * scale;
+        let Some(outline) = rounded(
+            at.x + inset,
+            at.y + inset,
+            w - 2.0 * inset,
+            h - 2.0 * inset,
+            6.0 * scale,
+        ) else {
             return;
         };
 
-        let removed = card.change_kind == Some(ChangeKind::Removed);
         let is_subject = card.role == CardRole::Subject;
         let base_fill = card
             .change_kind
             .map_or(t.ui.surface_code, |ck| change_surface(ck, t));
         let card_fill = if !is_subject && !active {
-            blend_color(t.canvas_color(), base_fill, 62, t)
+            blend_color(t.canvas_color(), base_fill, 68, t)
         } else if is_subject {
             blend_color(base_fill, t.ui.accent, 12, t)
         } else {
@@ -704,52 +748,53 @@ impl<'a> PixelSurface<'a> {
         self.fill(&outline, card_fill);
 
         if is_subject {
-            if let Some(bar) = rounded(at.x + 2.0, at.y + 2.0, 4.5, h - 4.0, 2.0) {
+            if let Some(bar) = rounded(
+                at.x + inset,
+                at.y + inset,
+                3.5 * scale,
+                h - 2.0 * inset,
+                2.0 * scale,
+            ) {
                 self.fill(&bar, t.ui.accent);
             }
+            self.draw_subject_contents(at, w, h, card, t);
+        } else {
+            self.draw_neighbor_contents(at, w, card, t);
         }
 
-        let pad = col * 1.15;
+        self.stroke_card_frame(at, w, h, &outline, card, active, endpoint, t);
+    }
+
+    fn draw_subject_contents(&mut self, at: Point, w: f32, h: f32, card: &ImpactCard, t: &Theme) {
+        let row = f32::from(self.cell.height);
+        let col = f32::from(self.cell.width);
+        let pad = col * 1.1;
         let text_w = (w - 2.0 * pad).max(4.0);
-        let mut y = at.y + row * if card.area.height >= 4 { 0.36 } else { 0.14 };
-        let body_px = (row * 0.70).min(col * 1.48).clamp(9.0, 16.0);
-        let sub_px = (row * 0.58).clamp(8.5, 13.0);
+        let body_px = diff_body_font_px(self.cell);
+        let sub_px = (body_px * 0.82).max(10.0);
 
-        self.draw_impact_pills(at.x + w - pad, y, row, col, card);
-
-        let kind_x = if is_subject {
-            if let Some(dot) = PathBuilder::from_circle(at.x + pad + 3.5, y + row * 0.42, 3.0) {
-                self.fill(&dot, t.ui.accent);
-            }
-            at.x + pad + 10.0
-        } else {
-            at.x + pad
-        };
-        let kind_color = if is_subject {
-            t.ui.accent
-        } else {
-            t.ui.text_muted
-        };
+        let top_y = at.y + row * 0.30;
+        let pills_left = self.draw_impact_pills(at.x + w - pad, top_y, row, col, card);
+        let kind_max_w = (pills_left - (at.x + pad) - col * 0.5).max(4.0);
         self.draw_text(
-            Point::from_xy(kind_x, y),
-            text_w * 0.48,
+            Point::from_xy(at.x + pad, top_y),
+            kind_max_w,
             card.kind.as_str(),
             TextStyle {
                 px: sub_px,
-                color: kind_color,
-                bold: is_subject,
+                color: t.ui.accent,
+                bold: true,
                 center: false,
             },
         );
-        y += row * 0.88;
 
-        let name_color = if removed {
+        let name_color = if card.change_kind == Some(ChangeKind::Removed) {
             t.ui.text_muted
         } else {
             t.ui.text_primary
         };
         self.draw_text(
-            Point::from_xy(at.x + pad, y),
+            Point::from_xy(at.x + pad, at.y + row * 1.38),
             text_w,
             &card.label,
             TextStyle {
@@ -760,18 +805,87 @@ impl<'a> PixelSurface<'a> {
             },
         );
 
-        if card.area.height >= 5 {
-            let signals = build_signal_segments(card, t);
-            if !signals.is_empty() {
-                y += row * 0.96;
-                self.draw_signal_segments(at.x + pad, y, text_w, sub_px, &signals);
-            }
+        let signals = build_signal_segments(card, t);
+        if !signals.is_empty() {
+            self.draw_signal_segments(at.x + pad, at.y + row * 2.58, text_w, sub_px, &signals);
         }
 
         if let Some(ck) = card.change_kind {
             self.draw_card_badge(at, w, h, row, sub_px, ck, t);
         }
-        self.stroke_card_frame(at, w, h, &outline, card, active, endpoint, t);
+    }
+
+    fn draw_neighbor_contents(&mut self, at: Point, w: f32, card: &ImpactCard, t: &Theme) {
+        let row = f32::from(self.cell.height);
+        let col = f32::from(self.cell.width);
+        let pad = col * 1.0;
+        let text_w = (w - 2.0 * pad).max(4.0);
+        let body_px = diff_body_font_px(self.cell);
+        let sub_px = (body_px * 0.80).max(10.0);
+
+        let top_y = at.y + row * 0.34;
+        let mut title_right = at.x + w - pad;
+        let pill_h = (row * 0.84).max(14.0);
+        let spec = PillSpec {
+            y: top_y + (row - pill_h) * 0.08,
+            h: pill_h,
+            font_px: (body_px * 0.72).max(10.0),
+            col,
+        };
+        if card.cluster_count > 1 {
+            self.draw_pill(
+                &mut title_right,
+                &spec,
+                &format!("{}×", card.cluster_count),
+                t.ui.text_secondary,
+                16,
+            );
+        } else if let Some(p) = card.priority.filter(|&v| v > 0) {
+            let (fg, pct) = if p >= 65 {
+                (t.ui.deleted, 34)
+            } else if p >= 45 {
+                (t.ui.modified, 30)
+            } else {
+                (t.ui.text_muted, 16)
+            };
+            self.draw_pill(&mut title_right, &spec, &format!("P{p}"), fg, pct);
+        }
+
+        let title_w = (title_right - (at.x + pad) - col * 0.3).max(4.0);
+        let title_color = if card.change_kind == Some(ChangeKind::Removed) {
+            t.ui.text_muted
+        } else if card.symbol_id.starts_with("overflow:") {
+            t.ui.text_secondary
+        } else {
+            t.ui.text_primary
+        };
+        self.draw_text(
+            Point::from_xy(at.x + pad, top_y),
+            title_w,
+            &card.label,
+            TextStyle {
+                px: body_px,
+                color: title_color,
+                bold: !card.symbol_id.starts_with("overflow:"),
+                center: false,
+            },
+        );
+
+        let sub = card
+            .subtitle
+            .as_deref()
+            .unwrap_or_else(|| card.kind.as_str());
+        self.draw_text(
+            Point::from_xy(at.x + pad, at.y + row * 1.52),
+            text_w,
+            sub,
+            TextStyle {
+                px: sub_px,
+                color: t.ui.text_muted,
+                bold: false,
+                center: false,
+            },
+        );
     }
 
     #[expect(
@@ -788,13 +902,20 @@ impl<'a> PixelSurface<'a> {
         ck: ChangeKind,
         t: &Theme,
     ) {
-        let badge_h = (row * 0.90).max(12.0);
-        let badge_top = at.y + h - badge_h - 2.5;
+        let scale = self.dpi_scale();
+        let badge_h = (row * 0.94).max(14.0);
+        let badge_top = at.y + h - badge_h - 2.5 * scale;
         let (badge_label, badge_fg, badge_bg) = change_badge(ck, t);
-        if let Some(band) = rounded(at.x + 3.0, badge_top, w - 6.0, badge_h, 5.0) {
+        if let Some(band) = rounded(
+            at.x + 3.0 * scale,
+            badge_top,
+            w - 6.0 * scale,
+            badge_h,
+            4.0 * scale,
+        ) {
             self.fill(&band, badge_bg);
         }
-        let badge_y = badge_top + (badge_h - sub_px) * 0.40;
+        let badge_y = badge_top + (badge_h - sub_px) * 0.36;
         self.draw_text(
             Point::from_xy(at.x, badge_y),
             w,
@@ -823,6 +944,7 @@ impl<'a> PixelSurface<'a> {
         endpoint: bool,
         t: &Theme,
     ) {
+        let scale = self.dpi_scale();
         let removed = card.change_kind == Some(ChangeKind::Removed);
         let border = card
             .change_kind
@@ -831,125 +953,112 @@ impl<'a> PixelSurface<'a> {
         self.stroke(
             outline,
             border,
-            if card.change_kind.is_some() { 1.6 } else { 1.0 },
+            if card.change_kind.is_some() {
+                1.5 * scale
+            } else {
+                1.0 * scale
+            },
             removed,
         );
         if active || endpoint {
-            if let Some(ring) = rounded(at.x, at.y, w, h, 11.0) {
-                self.stroke(&ring, t.ui.accent, if active { 2.4 } else { 1.5 }, false);
+            if let Some(ring) = rounded(at.x, at.y, w, h, 8.0 * scale) {
+                self.stroke(
+                    &ring,
+                    t.ui.accent,
+                    (if active { 2.4 } else { 1.5 }) * scale,
+                    false,
+                );
             }
         }
     }
 
     fn draw_route(&mut self, route: &ImpactRoute, active: bool, t: &Theme) {
-        let mut points: Vec<Point> = route.points.iter().map(|&p| self.cell_pt(p)).collect();
-        points.dedup();
-        if points.len() < 2 {
-            return;
-        }
+        let scale = self.dpi_scale();
+        let start = self.cell_pt_f(route.from_pt.0, route.from_pt.1);
+        let end = self.cell_pt_f(route.to_pt.0, route.to_pt.1);
+        let base_color = route
+            .change_kind
+            .map_or(t.ui.border, |ck| change_color(ck, t));
         let color = if active {
             t.ui.accent
         } else {
-            route
-                .change_kind
-                .map_or(t.ui.border, |ck| change_color(ck, t))
+            blend_color(t.canvas_color(), base_color, 55, t)
         };
-        let start = points[0];
-        let end = points[points.len() - 1];
-        let mut direction = end - points[points.len() - 2];
-        if !direction.set_length(8.0) {
-            return;
-        }
+        let stroke_w = if active {
+            2.4 * scale
+        } else if route.change_kind.is_some() {
+            1.6 * scale
+        } else {
+            1.2 * scale
+        };
 
+        let arrow_len = 6.5 * scale;
+        let arrow_half = 3.5 * scale;
         let mut path = PathBuilder::new();
-        path.move_to(start.x, start.y);
-        for bend in points.windows(3) {
-            let b = bend[1];
-            let mut u = bend[0] - b;
-            let mut v = bend[2] - b;
-            let radius = 16.0_f32.min(u.length() * 0.5).min(v.length() * 0.5);
-            u.set_length(radius);
-            v.set_length(radius);
-            path.line_to(b.x + u.x, b.y + u.y);
-            path.quad_to(b.x, b.y, b.x + v.x, b.y + v.y);
-        }
-        let foot = end - direction;
-        path.line_to(foot.x, foot.y);
+        let (tip, foot, perp) = if route.intra_column {
+            let bulge = (f32::from(self.cell.width) * 2.2).max(16.0 * scale);
+            path.move_to(start.x, start.y);
+            path.cubic_to(
+                start.x + bulge,
+                start.y,
+                end.x + bulge,
+                end.y,
+                end.x + arrow_len,
+                end.y,
+            );
+            (
+                end,
+                Point::from_xy(end.x + arrow_len, end.y),
+                Point::from_xy(0.0, arrow_half),
+            )
+        } else {
+            let dx = (end.x - start.x).abs();
+            let pull = (dx * 0.48).max(10.0 * scale);
+            let dir = if end.x >= start.x { 1.0 } else { -1.0 };
+            let target_x = end.x - dir * arrow_len;
+            path.move_to(start.x, start.y);
+            path.cubic_to(
+                start.x + dir * pull,
+                start.y,
+                target_x - dir * pull,
+                end.y,
+                target_x,
+                end.y,
+            );
+            (
+                end,
+                Point::from_xy(target_x, end.y),
+                Point::from_xy(0.0, arrow_half),
+            )
+        };
+
         if let Some(p) = path.finish() {
-            let width = if active {
-                2.8
-            } else if route.change_kind.is_some() {
-                2.0
-            } else {
-                1.3
-            };
             self.stroke(
                 &p,
                 color,
-                width,
+                stroke_w,
                 route.change_kind == Some(ChangeKind::Removed),
             );
         }
 
-        let mut side = Point::from_xy(-direction.y, direction.x);
-        side.set_length(4.5);
         let mut arrow = PathBuilder::new();
-        arrow.push_circle(start.x, start.y, 2.5);
-        arrow.move_to(end.x, end.y);
-        arrow.line_to(foot.x + side.x, foot.y + side.y);
-        arrow.line_to(foot.x - side.x, foot.y - side.y);
+        arrow.push_circle(start.x, start.y, 2.2 * scale);
+        arrow.move_to(tip.x, tip.y);
+        arrow.line_to(foot.x + perp.x, foot.y + perp.y);
+        arrow.line_to(foot.x - perp.x, foot.y - perp.y);
         arrow.close();
         if let Some(p) = arrow.finish() {
             self.fill(&p, color);
         }
-
-        self.draw_edge_label(&points, route.kind, color, active, t);
     }
+}
 
-    fn draw_edge_label(
-        &mut self,
-        points: &[Point],
-        kind: EdgeKind,
-        color: Color,
-        active: bool,
-        t: &Theme,
-    ) {
-        let Some((a, b)) = points
-            .windows(2)
-            .map(|w| (w[0], w[1]))
-            .max_by(|(a1, b1), (a2, b2)| (*b1 - *a1).length().total_cmp(&(*b2 - *a2).length()))
-        else {
-            return;
-        };
-        let label = kind.as_str();
-        let pw = (label.len() as f32 * 6.8 + 12.0).clamp(36.0, 96.0);
-        if (b - a).length() < pw + 10.0 {
-            return;
-        }
-        let mid = Point::from_xy(f32::midpoint(a.x, b.x), f32::midpoint(a.y, b.y));
-        let ph = 15.0_f32;
-        if let Some(pill) = rounded(mid.x - pw * 0.5, mid.y - ph * 0.5, pw, ph, ph * 0.45) {
-            self.fill(&pill, t.canvas_color());
-            self.stroke(
-                &pill,
-                if active { t.ui.accent } else { t.ui.border },
-                1.0,
-                false,
-            );
-        }
-        let font_px = 10.0;
-        self.draw_text(
-            Point::from_xy(mid.x - pw * 0.5, mid.y - font_px * 0.55),
-            pw,
-            label,
-            TextStyle {
-                px: font_px,
-                color: if active { t.ui.accent } else { color },
-                bold: active,
-                center: true,
-            },
-        );
-    }
+/// Computes card body font size in physical pixels matching the terminal diff view 1:1 across
+/// 1x, 2x Retina, and 3x displays (Noto Mono advance width is ~0.60 * px).
+fn diff_body_font_px(cell: FontSize) -> f32 {
+    (f32::from(cell.width) / 0.60)
+        .min(f32::from(cell.height) * 0.86)
+        .max(11.0)
 }
 
 fn build_signal_segments(card: &ImpactCard, t: &Theme) -> Vec<(String, Color, bool)> {
@@ -1140,8 +1249,8 @@ mod tests {
     use super::*;
     use crate::diff::DiffSide;
     use crate::projection::{
-        EditKind, GraphErosion, ImpactEdge, ImpactModel, ImpactSymbol, ImpactTier, SymbolChange,
-        SymbolKind, SymbolQuality, TierFileSlice, TierGroup,
+        EdgeKind, EditKind, GraphErosion, ImpactEdge, ImpactModel, ImpactSymbol, ImpactTier,
+        SymbolChange, SymbolKind, SymbolQuality, TierFileSlice, TierGroup,
     };
 
     fn sample_model() -> (ImpactModel, TierFileSlice) {
@@ -1229,7 +1338,7 @@ mod tests {
         let (model, slice) = sample_model();
 
         let pane = Rect::new(30, 2, 80, 26);
-        let scene = ImpactScene::build(&model, &slice, pane.as_size()).expect("graphlay layout");
+        let scene = ImpactScene::build(&model, &slice, pane.as_size());
         assert_eq!(scene.cards.len(), 2);
         assert_eq!(scene.routes.len(), 1);
         let offset = scene.card_offset(pane.as_size());
@@ -1278,5 +1387,155 @@ mod tests {
                 CellDiffOption::Skip
             );
         }
+    }
+
+    fn unchanged_fn(id: &str, label: String, path: String, line: usize) -> ImpactSymbol {
+        ImpactSymbol {
+            id: id.to_owned(),
+            label,
+            kind: SymbolKind::Function,
+            path,
+            start_line: line,
+            end_line: line + 4,
+            signature: format!("fn {id}()"),
+            exported: false,
+            fan_in: 0,
+            fan_out: 1,
+            depth: 0,
+            quality: SymbolQuality::default(),
+            change: None,
+        }
+    }
+
+    fn sample_hub_model() -> (ImpactModel, TierFileSlice) {
+        let mut symbols = BTreeMap::new();
+        let mut edges = Vec::new();
+        symbols.insert(
+            "hub".to_owned(),
+            ImpactSymbol {
+                id: "hub".to_owned(),
+                label: "modal::ModalContent".to_owned(),
+                kind: SymbolKind::Enum,
+                path: "src/ui/views/modal/mod.rs".to_owned(),
+                start_line: 10,
+                end_line: 40,
+                signature: "pub enum ModalContent".to_owned(),
+                exported: true,
+                fan_in: 60,
+                fan_out: 2,
+                depth: 1,
+                quality: SymbolQuality::default(),
+                change: Some(SymbolChange {
+                    change_kind: ChangeKind::Modified,
+                    edit_kind: EditKind::Contract,
+                    priority: 81,
+                    tier: ImpactTier::HighBlastRadius,
+                    added_lines: 10,
+                    deleted_lines: 2,
+                    flags: vec!["model".to_owned()],
+                    hunk_spans: vec![(DiffSide::New, 10..=40)],
+                }),
+            },
+        );
+        for i in 0..60 {
+            let id = format!("caller_{i}");
+            let file_idx = i % 20;
+            let path = format!("src/ui/file_{file_idx}.rs");
+            symbols.insert(
+                id.clone(),
+                unchanged_fn(&id, format!("mod_{file_idx}::fn_{i}"), path.clone(), i + 1),
+            );
+            edges.push(ImpactEdge {
+                from: id,
+                to: "hub".to_owned(),
+                kind: EdgeKind::Uses,
+                path,
+                line: i + 1,
+                change_kind: None,
+            });
+        }
+        for i in 0..2 {
+            let id = format!("callee_{i}");
+            symbols.insert(
+                id.clone(),
+                unchanged_fn(
+                    &id,
+                    format!("helper::h_{i}"),
+                    "src/ui/helper.rs".to_owned(),
+                    i + 1,
+                ),
+            );
+            edges.push(ImpactEdge {
+                from: "hub".to_owned(),
+                to: id,
+                kind: EdgeKind::Calls,
+                path: "src/ui/views/modal/mod.rs".to_owned(),
+                line: 15 + i,
+                change_kind: None,
+            });
+        }
+        let slice = TierFileSlice {
+            tier: ImpactTier::HighBlastRadius,
+            path: "src/ui/views/modal/mod.rs".to_owned(),
+            symbol_ids: vec!["hub".to_owned()],
+            max_priority: 81,
+            hunk_spans: vec![(DiffSide::New, 10..=40)],
+        };
+        let model = ImpactModel {
+            symbols,
+            edges,
+            tiers: vec![TierGroup {
+                tier: ImpactTier::HighBlastRadius,
+                files: vec![slice.clone()],
+            }],
+            before_erosion: GraphErosion::default(),
+            after_erosion: GraphErosion::default(),
+        };
+        (model, slice)
+    }
+
+    #[test]
+    fn high_fan_in_hub_fits_pane_width_groups_callers_and_matches_diff_font_scale() {
+        let (model, slice) = sample_hub_model();
+        let pane = Size::new(110, 32);
+        let scene = ImpactScene::build(&model, &slice, pane);
+        assert!(
+            scene.size.width <= pane.width,
+            "3-column scene width {} must fit pane width {}",
+            scene.size.width,
+            pane.width
+        );
+        let subjects: Vec<_> = scene
+            .cards
+            .iter()
+            .filter(|c| c.role == CardRole::Subject)
+            .collect();
+        assert_eq!(subjects.len(), 1);
+        let callers: Vec<_> = scene
+            .cards
+            .iter()
+            .filter(|c| c.role == CardRole::Neighbor && c.area.right() < subjects[0].area.x)
+            .collect();
+        let callees: Vec<_> = scene
+            .cards
+            .iter()
+            .filter(|c| c.role == CardRole::Neighbor && c.area.x > subjects[0].area.right())
+            .collect();
+        assert!(
+            callers.len() <= 12,
+            "60 callers must be grouped & capped (got {})",
+            callers.len()
+        );
+        assert_eq!(callees.len(), 2);
+        assert!(
+            callers.iter().any(|c| c.symbol_id.starts_with("overflow:")),
+            "20 caller files should summarize overflow"
+        );
+
+        let retina_px = diff_body_font_px(FontSize::new(18, 36));
+        assert!(
+            retina_px >= 28.0,
+            "expected Retina body font >= 28px, got {retina_px}"
+        );
     }
 }
