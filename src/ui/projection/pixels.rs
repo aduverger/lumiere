@@ -28,8 +28,6 @@ use super::scene::{CardRole, ColumnHeader, ImpactCard, ImpactRoute, ImpactScene}
 const EMBEDDED_MONO_TTF: &[u8] = include_bytes!("fonts/NotoMono-Regular.ttf");
 
 const PROBE_TIMEOUT: Duration = Duration::from_millis(150);
-const DIRECT_KITTY_IMAGE_ID: u32 = 1;
-const DIRECT_KITTY_DELETE_SEQ: &str = "\x1b_Ga=d,d=i,i=1,q=2\x1b\\";
 const MAX_FULL_CACHE: usize = 16;
 
 struct BaseLayer {
@@ -39,7 +37,7 @@ struct BaseLayer {
 }
 
 enum RenderedFrame {
-    DirectKitty(String),
+    DirectKittyPng(Vec<u8>),
     RatatuiImage(Protocol),
 }
 
@@ -117,7 +115,9 @@ pub(crate) struct GraphicsCanvas {
     atlas: FontAtlas,
     base: Option<BaseLayer>,
     full_cache: VecDeque<(u64, Size, RenderedFrame)>,
-    kitty_visible: bool,
+    next_kitty_id: u32,
+    active_kitty_id: Option<u32>,
+    last_kitty_frame: Option<(u64, Size, String)>,
 }
 
 impl Drop for GraphicsCanvas {
@@ -149,24 +149,37 @@ impl GraphicsCanvas {
             atlas,
             base: None,
             full_cache: VecDeque::with_capacity(MAX_FULL_CACHE),
-            kitty_visible: false,
+            next_kitty_id: 1,
+            active_kitty_id: None,
+            last_kitty_frame: None,
         })
     }
 
+    fn alloc_kitty_id(&mut self) -> u32 {
+        let id = self.next_kitty_id;
+        self.next_kitty_id = if self.next_kitty_id >= 0x00FF_FFFE {
+            1
+        } else {
+            self.next_kitty_id + 1
+        };
+        id
+    }
+
     pub(crate) fn clear_direct_kitty_if_visible(&mut self) {
-        if !self.kitty_visible {
+        self.last_kitty_frame = None;
+        let Some(id) = self.active_kitty_id.take() else {
             return;
-        }
-        self.kitty_visible = false;
+        };
+        let seq = format!("\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
         let stdout = std::io::stdout();
         let mut handle = stdout.lock();
-        let _ = handle.write_all(DIRECT_KITTY_DELETE_SEQ.as_bytes());
+        let _ = handle.write_all(seq.as_bytes());
         let _ = handle.flush();
     }
 
     fn encode_frame(&mut self, bitmap: Pixmap, size: Size) -> Result<RenderedFrame, String> {
         if self.protocol_type == ProtocolType::Kitty {
-            return encode_direct_kitty_png(&bitmap, size).map(RenderedFrame::DirectKitty);
+            return encode_png_bytes(&bitmap).map(RenderedFrame::DirectKittyPng);
         }
         let (w, h) = (bitmap.width(), bitmap.height());
         let image = image::RgbaImage::from_raw(w, h, bitmap.take()).ok_or("Invalid RGBA buffer")?;
@@ -254,6 +267,14 @@ impl GraphicsCanvas {
         paint_focus: impl FnOnce(&mut PixelSurface<'_>),
     ) -> Result<(), String> {
         let pane_size = pane.as_size();
+        if self.active_kitty_id.is_some() {
+            if let Some((k, s, seq)) = self.last_kitty_frame.as_ref() {
+                if *k == combined_key && *s == pane_size {
+                    render_direct_kitty(seq, pane, frame.buffer_mut());
+                    return Ok(());
+                }
+            }
+        }
         if let Some(pos) = self
             .full_cache
             .iter()
@@ -262,10 +283,8 @@ impl GraphicsCanvas {
             if let Some(entry) = self.full_cache.remove(pos) {
                 self.full_cache.push_back(entry);
             }
-            if let Some((_, _, rendered)) = self.full_cache.back() {
-                self.kitty_visible = render_cached_frame(frame, pane, rendered);
-                return Ok(());
-            }
+            self.present_latest_cached_frame(frame, pane, combined_key);
+            return Ok(());
         }
         let Some(base_pixmap) = self.base.as_ref().map(|b| b.pixmap.clone()) else {
             return Ok(());
@@ -289,31 +308,36 @@ impl GraphicsCanvas {
         }
         self.full_cache
             .push_back((combined_key, pane_size, rendered));
-        if let Some((_, _, rendered)) = self.full_cache.back() {
-            self.kitty_visible = render_cached_frame(frame, pane, rendered);
-        }
+        self.present_latest_cached_frame(frame, pane, combined_key);
         Ok(())
     }
-}
 
-fn render_cached_frame(frame: &mut Frame, pane: Rect, rendered: &RenderedFrame) -> bool {
-    match rendered {
-        RenderedFrame::DirectKitty(seq) => {
-            render_direct_kitty(seq, pane, frame.buffer_mut());
-            true
-        }
-        RenderedFrame::RatatuiImage(protocol) => {
-            frame.render_widget(Image::new(protocol), pane);
-            false
+    fn present_latest_cached_frame(&mut self, frame: &mut Frame, pane: Rect, combined_key: u64) {
+        let pane_size = pane.as_size();
+        let next_kitty_seq = match self.full_cache.back() {
+            Some((_, _, RenderedFrame::DirectKittyPng(png))) => {
+                let prev_id = self.active_kitty_id;
+                let clear_text = prev_id.is_none();
+                let new_id = self.next_kitty_id;
+                let seq = format_direct_kitty_sequence(png, pane_size, new_id, prev_id, clear_text);
+                Some((new_id, seq))
+            }
+            Some((_, _, RenderedFrame::RatatuiImage(protocol))) => {
+                frame.render_widget(Image::new(protocol), pane);
+                None
+            }
+            None => None,
+        };
+        if let Some((new_id, seq)) = next_kitty_seq {
+            let _ = self.alloc_kitty_id();
+            render_direct_kitty(&seq, pane, frame.buffer_mut());
+            self.active_kitty_id = Some(new_id);
+            self.last_kitty_frame = Some((combined_key, pane_size, seq));
         }
     }
 }
 
-/// Encodes a premultiplied-opaque RGBA pixmap as a direct Kitty graphics PNG sequence
-/// (`a=T,f=100,q=2`) with no `U=1` Unicode placeholders so every Kitty-capable terminal renders
-/// it immediately.
-fn encode_direct_kitty_png(bitmap: &Pixmap, size: Size) -> Result<String, String> {
-    const RAW_CHUNK: usize = 3072; // 4096 base64 chars per Kitty chunk
+fn encode_png_bytes(bitmap: &Pixmap) -> Result<Vec<u8>, String> {
     let mut png = Vec::with_capacity((bitmap.width() * bitmap.height() / 8) as usize);
     let encoder = PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Sub);
     encoder
@@ -324,29 +348,61 @@ fn encode_direct_kitty_png(bitmap: &Pixmap, size: Size) -> Result<String, String
             image::ExtendedColorType::Rgba8,
         )
         .map_err(|e| format!("PNG encode failed: {e}"))?;
+    Ok(png)
+}
 
+/// Formats a direct Kitty graphics PNG sequence (`a=T,f=100,q=2`) with a fresh image ID and no
+/// `U=1` Unicode placeholders. On first paint (`clear_text`), clears underlying terminal text
+/// cells with ECH (`CSI {w}X`) so prior loading/fallback text cannot bleed through; on updates
+/// (`delete_prev_id`), frees the prior image with uppercase `d=I` after placing the new one.
+fn format_direct_kitty_sequence(
+    png: &[u8],
+    size: Size,
+    image_id: u32,
+    delete_prev_id: Option<u32>,
+    clear_text: bool,
+) -> String {
+    const RAW_CHUNK: usize = 3072; // 4096 base64 chars per Kitty chunk
     let chunks: Vec<&[u8]> = png.chunks(RAW_CHUNK).collect();
     let chunk_count = chunks.len().max(1);
-    let mut out = String::with_capacity(
-        DIRECT_KITTY_DELETE_SEQ.len() + (png.len() * 4 / 3) + chunk_count * 48,
-    );
-    out.push_str(DIRECT_KITTY_DELETE_SEQ);
+    let clear_reserve = if clear_text {
+        usize::from(size.height) * 16 + 16
+    } else {
+        0
+    };
+    let mut out =
+        String::with_capacity(clear_reserve + (png.len() * 4 / 3) + chunk_count * 48 + 32);
+
+    if clear_text && size.width > 0 && size.height > 0 {
+        if size.height == 1 {
+            let _ = write!(out, "\x1b[{}X", size.width);
+        } else {
+            for _ in 0..size.height {
+                let _ = write!(out, "\x1b[{}X\x1b[1B", size.width);
+            }
+            let _ = write!(out, "\x1b[{}A", size.height);
+        }
+    }
 
     for (idx, chunk) in chunks.iter().enumerate() {
         let more = u8::from(idx + 1 < chunks.len());
         if idx == 0 {
             let _ = write!(
                 out,
-                "\x1b_Ga=T,f=100,q=2,i={DIRECT_KITTY_IMAGE_ID},p=1,c={},r={},C=1,m={more};",
+                "\x1b_Ga=T,f=100,q=2,i={image_id},c={},r={},C=1,m={more};",
                 size.width, size.height
             );
         } else {
-            let _ = write!(out, "\x1b_Gm={more};");
+            let _ = write!(out, "\x1b_Gq=2,m={more};");
         }
         append_base64(chunk, &mut out);
         out.push_str("\x1b\\");
     }
-    Ok(out)
+
+    if let Some(prev_id) = delete_prev_id {
+        let _ = write!(out, "\x1b_Ga=d,d=I,i={prev_id},q=2\x1b\\");
+    }
+    out
 }
 
 fn render_direct_kitty(seq: &str, area: Rect, buf: &mut Buffer) {
@@ -1372,16 +1428,22 @@ mod tests {
                 theme.mode
             );
 
-            let seq =
-                encode_direct_kitty_png(&surface.bitmap, pane.as_size()).expect("direct kitty PNG");
-            assert!(seq.starts_with(DIRECT_KITTY_DELETE_SEQ));
-            assert!(seq.contains("a=T,f=100,q=2,i=1,p=1,c=80,r=26,C=1"));
-            assert!(!seq.contains("U=1"));
-            assert!(seq.ends_with("\x1b\\"));
+            let png = encode_png_bytes(&surface.bitmap).expect("PNG bytes");
+            let first = format_direct_kitty_sequence(&png, pane.as_size(), 1, None, true);
+            assert!(first.starts_with("\x1b[80X\x1b[1B"));
+            assert!(first.contains("a=T,f=100,q=2,i=1,c=80,r=26,C=1"));
+            assert!(!first.contains("U=1"));
+            assert!(!first.contains("a=d"));
+            assert!(first.ends_with("\x1b\\"));
+
+            let second = format_direct_kitty_sequence(&png, pane.as_size(), 2, Some(1), false);
+            assert!(!second.starts_with("\x1b[80X"));
+            assert!(second.contains("a=T,f=100,q=2,i=2,c=80,r=26,C=1"));
+            assert!(second.ends_with("\x1b_Ga=d,d=I,i=1,q=2\x1b\\"));
 
             let mut buf = Buffer::empty(Rect::new(0, 0, 120, 30));
-            render_direct_kitty(&seq, pane, &mut buf);
-            assert_eq!(buf.cell((pane.x, pane.y)).unwrap().symbol(), seq);
+            render_direct_kitty(&first, pane, &mut buf);
+            assert_eq!(buf.cell((pane.x, pane.y)).unwrap().symbol(), first);
             assert_eq!(
                 buf.cell((pane.x + 1, pane.y)).unwrap().diff_option,
                 CellDiffOption::Skip

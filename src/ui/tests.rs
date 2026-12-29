@@ -4340,21 +4340,26 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         root: p.to_path_buf(),
     });
     let mut app = test_app(&backend, host, p);
-    app.projections = Some(ProjectionSession::new(ProjectionLaunchConfig {
-        enabled: true,
-        indexer: None,
-        precomputed_scip: None,
-    }));
+    app.projections = init_projections(
+        ProjectionLaunchConfig {
+            enabled: true,
+            indexer: None,
+            precomputed_scip: None,
+        },
+        &mut app.state,
+        &backend,
+    );
 
     let screen = Rect::new(0, 0, 140, 32);
     let mut terminal = Terminal::new(TestBackend::new(screen.width, screen.height)).unwrap();
 
-    // 1. Default code-diff view stays clean (no bottom-right P pill) and does not eagerly start indexing.
+    // 1. Starts in clean Code Diff view (no bottom-right P pill) while eagerly pre-indexing Impact in background.
     app.draw(&mut terminal).unwrap();
     let initial_txt = terminal_text(&terminal);
     assert!(!initial_txt.contains("P Code Diff"));
     assert!(!initial_txt.contains("P Impact"));
-    assert!(!app.projections.as_ref().unwrap().has_requested_impact());
+    assert!(!app.is_impact_active());
+    assert!(app.projections.as_ref().unwrap().has_requested_impact());
 
     // 2. Pressing P opens Projections modal; choosing Impact enters Impact view.
     app.handle_event(key(KeyCode::Char('P'), KeyModifiers::NONE), screen);

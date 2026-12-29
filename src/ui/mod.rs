@@ -489,10 +489,7 @@ impl<'a> App<'a> {
         );
         let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
-        let projections = options
-            .projections
-            .enabled
-            .then(|| ProjectionSession::new(options.projections));
+        let projections = init_projections(options.projections, &mut state, backend);
 
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
@@ -1184,6 +1181,21 @@ impl<'a> App<'a> {
         }
         Ok(())
     }
+}
+
+fn init_projections(
+    config: ProjectionLaunchConfig,
+    state: &mut AppState,
+    backend: &dyn VcsBackend,
+) -> Option<ProjectionSession> {
+    if !config.enabled {
+        return None;
+    }
+    let mut proj = ProjectionSession::new(config);
+    if !state.session.file_diffs.is_empty() {
+        proj.start_or_refresh_impact(state, backend);
+    }
+    Some(proj)
 }
 
 fn render_main_view(
