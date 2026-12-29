@@ -395,10 +395,7 @@ impl ProjectionSession {
         state: &mut AppState,
         backend: &dyn VcsBackend,
     ) -> bool {
-        let Some(due) = self.pending_watch_refresh else {
-            return false;
-        };
-        if now < due {
+        if self.pending_watch_refresh.is_none_or(|due| now < due) {
             return false;
         }
         self.pending_watch_refresh = None;
@@ -422,13 +419,8 @@ impl ProjectionSession {
         self.invalidate_inflight();
         self.model = None;
         self.error = None;
-        self.scene_cache = None;
         self.navigator = ImpactNavigator::default();
-        self.focused_card = 0;
-        self.visual_scroll_x = 0;
-        self.visual_scroll_y = 0;
-        self.visual_max_scroll_y = 0;
-        self.visual_focus_dirty = false;
+        self.reset_visual_focus();
         self.applied_diff_slice = None;
         self.requested_once = false;
         self.pending_watch_refresh = None;
@@ -515,6 +507,23 @@ impl ProjectionSession {
             scroll_range_into_view(self.visual_scroll_x, left, right, pane.width).min(max_x);
         self.visual_scroll_y =
             scroll_range_into_view(self.visual_scroll_y, top, bottom, pane.height).min(max_y);
+    }
+
+    pub(crate) fn prepare_graphics_viewport(
+        &mut self,
+        scene: &ImpactScene,
+        inner: Size,
+    ) -> ratatui::layout::Position {
+        let max_x = scene.size.width.saturating_sub(inner.width);
+        let max_y = scene.size.height.saturating_sub(inner.height);
+        self.visual_max_scroll_y = max_y;
+        if self.visual_focus_dirty {
+            self.scroll_focused_card_into_view_graphics();
+            self.visual_focus_dirty = false;
+        }
+        self.visual_scroll_x = self.visual_scroll_x.min(max_x);
+        self.visual_scroll_y = self.visual_scroll_y.min(max_y);
+        ratatui::layout::Position::new(self.visual_scroll_x, self.visual_scroll_y)
     }
 
     pub(crate) fn pan_visual(&mut self, dx: i32, dy: i32) {

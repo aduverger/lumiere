@@ -137,30 +137,20 @@ fn render_visual_pane(
         return;
     }
 
-    let scene = proj.ensure_scene(inner.as_size()).cloned();
-    let Some(scene) = scene else {
+    let Some(scene) = proj
+        .ensure_scene(inner.as_size())
+        .filter(|s| !s.cards.is_empty())
+        .cloned()
+    else {
         render_visual_status_message(frame, inner, false, None, t);
         return;
     };
-    if scene.cards.is_empty() {
-        render_visual_status_message(frame, inner, false, None, t);
-        return;
-    }
 
     let focus_idx = proj.focused_card.min(scene.cards.len().saturating_sub(1));
     let model_generation = proj.model_generation();
 
     if !suppress_graphics && proj.graphics.canvas_mut().is_some() {
-        let max_x = scene.size.width.saturating_sub(inner.width);
-        let max_y = scene.size.height.saturating_sub(inner.height);
-        proj.visual_max_scroll_y = max_y;
-        if proj.visual_focus_dirty {
-            proj.scroll_focused_card_into_view_graphics();
-            proj.visual_focus_dirty = false;
-        }
-        proj.visual_scroll_x = proj.visual_scroll_x.min(max_x);
-        proj.visual_scroll_y = proj.visual_scroll_y.min(max_y);
-        let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
+        let viewport = proj.prepare_graphics_viewport(&scene, inner.as_size());
         if let Some(canvas) = proj.graphics.canvas_mut() {
             if canvas
                 .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
