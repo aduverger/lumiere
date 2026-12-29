@@ -942,4 +942,37 @@ mod tests {
         assert_eq!(fast.nodes[&id_b].quality, after.nodes[&id_b].quality);
         assert_eq!(fast.nodes[&id_a].quality.body_hash, 0);
     }
+
+    #[test]
+    fn parallel_file_quality_enrichment_populates_all_files() {
+        let mut docs = Vec::new();
+        let mut expected_ids = Vec::new();
+        for i in 0..5 {
+            let sym = format!("rust-analyzer cargo app 0.1.0 m{i}/work{i}().");
+            docs.push(encode_document(
+                &format!("src/m{i}.rs"),
+                &[encode_occurrence(
+                    &[0, 0, 5],
+                    &[0, 0, 2, 1],
+                    &sym,
+                    ROLE_DEFINITION,
+                )],
+                &[encode_symbol_info(
+                    &sym,
+                    17,
+                    &format!("work{i}"),
+                    &format!("pub fn work{i}()"),
+                )],
+            ));
+            expected_ids.push(normalize_symbol(&sym).0);
+        }
+        let multi_idx = parse_scip_index(&encode_index(&docs)).expect("decode multi");
+        let mut multi_graph = extract_call_graph(&multi_idx);
+        multi_graph.enrich_quality(|_| {
+            Some("pub fn work() {\n    if true { let x = 1; }\n}\n".to_owned())
+        });
+        for id in &expected_ids {
+            assert_eq!(multi_graph.nodes[id].quality.complexity, 2);
+        }
+    }
 }

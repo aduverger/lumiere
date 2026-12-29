@@ -1621,4 +1621,100 @@ mod tests {
             Some(target_dir)
         );
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_mode_cached_before_incrementally_enriches_newly_edited_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let a_old = "pub fn a() -> i32 { 1 }\n";
+        let a_new = "pub fn a() -> i32 { 2 }\n";
+        let b_old = "pub fn b(x: i32) -> i32 {\n    if x > 0 { x } else { 0 }\n}\n";
+        let b_new =
+            "pub fn b(x: i32) -> i32 {\n    if x > 10 { x } else if x > 0 { 1 } else { 0 }\n}\n";
+        let (repo_dir, backend) = init_git_repo("src/a.rs", a_old);
+        fs::write(repo_dir.path().join("src/b.rs"), b_old).unwrap();
+        git(repo_dir.path(), &["add", "."]);
+        git(repo_dir.path(), &["commit", "-m", "add b"]);
+        let head = backend.resolve_ref("HEAD").unwrap();
+
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sym_a = "rust-analyzer cargo app 0.1.0 a/a().";
+        let sym_b = "rust-analyzer cargo app 0.1.0 b/b().";
+        let fixture_scip = scratch.path().join("fixture.scip");
+        let bytes = encode_index(&[
+            encode_document(
+                "src/a.rs",
+                &[encode_occurrence(&[0, 7, 8], &[0, 0, 0, 23], sym_a, 1)],
+                &[encode_symbol_info(sym_a, 17, "a", "pub fn a() -> i32")],
+            ),
+            encode_document(
+                "src/b.rs",
+                &[encode_occurrence(&[0, 7, 8], &[0, 0, 2, 1], sym_b, 1)],
+                &[encode_symbol_info(
+                    sym_b,
+                    17,
+                    "b",
+                    "pub fn b(x: i32) -> i32",
+                )],
+            ),
+        ]);
+        fs::write(&fixture_scip, bytes).unwrap();
+
+        let count_file = scratch.path().join("count.log");
+        let script = scratch.path().join("fake.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\necho x >> \"{}\"\ncp \"{}\" \"$1\"\n",
+                count_file.display(),
+                fixture_scip.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut job = ImpactJob {
+            repo_root: repo_dir.path().to_path_buf(),
+            repo_common_dir: repo_dir.path().to_path_buf(),
+            git_dir: backend.git_dir(),
+            before_ref: TreeRef::Commit(head),
+            after_ref: TreeRef::WorkingTree,
+            changed_files: vec![ChangedFileSnapshot {
+                path: "src/a.rs".to_owned(),
+                old_content: a_old.to_owned(),
+                new_content: a_new.to_owned(),
+            }],
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Cache,
+            override_indexer: Some(vec![
+                script.to_string_lossy().into_owned(),
+                "{output}".to_owned(),
+            ]),
+            precomputed_scip: None,
+            cache_root: Some(scratch.path().join("cache")),
+        };
+
+        // Run 1: only src/a.rs changed -> before caches enriched_paths = {"src/a.rs"}.
+        let mut before_cache = None;
+        let _ = run_impact_job(&job, &mut before_cache).expect("run 1");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 2);
+
+        // Run 2 (`--watch`): user now edits src/b.rs too -> before hits cache (only after runs),
+        // and src/b.rs's baseline complexity is incrementally enriched so `cc+1` fires accurately.
+        job.changed_files.push(ChangedFileSnapshot {
+            path: "src/b.rs".to_owned(),
+            old_content: b_old.to_owned(),
+            new_content: b_new.to_owned(),
+        });
+        let model = run_impact_job(&job, &mut before_cache).expect("run 2");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 3);
+        let (id_b, _) = crate::projection::scip::normalize_symbol(sym_b);
+        let b_change = model.symbols[&id_b].change.as_ref().expect("b changed");
+        assert!(
+            b_change.flags.iter().any(|f| f == "cc+1"),
+            "expected cc+1 from incrementally enriched before baseline, got {:?}",
+            b_change.flags
+        );
+    }
 }
