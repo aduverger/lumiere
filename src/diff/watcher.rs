@@ -102,12 +102,16 @@ impl WatchedTree {
 }
 
 fn ignored_metadata_roots(spec: &WatchSpec) -> Vec<PathBuf> {
+    let mut candidates = spec.metadata_non_recursive.clone();
+    candidates.push(spec.root.join(".git"));
+    candidates.push(spec.root.join(".jj").join("repo").join("store").join("git"));
+
     let mut dirs = Vec::new();
-    for meta in &spec.metadata_non_recursive {
-        if !dirs.contains(meta) {
+    for meta in candidates {
+        if !dirs.contains(&meta) {
             dirs.push(meta.clone());
         }
-        if let Ok(canon) = fs::canonicalize(meta) {
+        if let Ok(canon) = fs::canonicalize(&meta) {
             if !dirs.contains(&canon) {
                 dirs.push(canon);
             }
@@ -117,6 +121,17 @@ fn ignored_metadata_roots(spec: &WatchSpec) -> Vec<PathBuf> {
 }
 
 fn is_ignored_metadata_event(path: &Path, metadata_roots: &[PathBuf]) -> bool {
+    // Recognise Lumiere's own temporary worktree entries regardless of metadata root layout
+    // (covers recursive watchers on macOS and non-colocated Jujutsu repositories).
+    let mut prev_was_worktrees = false;
+    for comp in path.components() {
+        let name = comp.as_os_str().to_str();
+        if prev_was_worktrees && name.is_some_and(|s| s.starts_with("lumiere-impact-wt-")) {
+            return true;
+        }
+        prev_was_worktrees = name == Some("worktrees");
+    }
+
     for meta_root in metadata_roots {
         let Ok(rel) = path.strip_prefix(meta_root) else {
             continue;
@@ -466,5 +481,46 @@ mod tests {
         fs::create_dir_all(root_path.join(".git/objects/ab")).expect("create an object folder");
         fs::write(root_path.join(".git/objects/ab/cdef"), "").expect("write an object");
         assert_eq!(changed_files(&events), None);
+    }
+
+    #[test]
+    fn test_recursive_watcher_ignores_lumiere_impact_worktree_events() {
+        let (_root, root_path, _backend) = repository_with_an_ignored_folder();
+        git(&root_path, &["config", "user.email", "test@example.com"]);
+        git(&root_path, &["config", "user.name", "Test User"]);
+        git(&root_path, &["add", "."]);
+        git(&root_path, &["commit", "-m", "init"]);
+
+        // Recursive watch spec whose metadata_non_recursive omits `.git` (mirrors macOS & jj).
+        let (_handle, events) = setup_watcher(plain_spec(&root_path)).expect("watcher");
+
+        // Flush any pre-watch setup events on macOS FSEvents by writing & observing a source file.
+        fs::write(root_path.join("src/a.rs"), "one\n").expect("write source");
+        wait_for_path(&events, "src/a.rs");
+
+        let wt_parent = tempfile::tempdir().expect("temp worktree parent");
+        let wt_path = wt_parent.path().join("lumiere-impact-wt-recursive");
+        let wt_str = wt_path.to_str().expect("utf8 path");
+        for args in [
+            &["worktree", "add", "--detach", "--quiet", wt_str, "HEAD"][..],
+            &["worktree", "remove", "--force", wt_str][..],
+        ] {
+            let status = std::process::Command::new("git")
+                .current_dir(&root_path)
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        }
+        if let Ok(event) = events.recv_timeout(MAX_GATHERING_TIME) {
+            panic!(
+                "internal worktree operation triggered recursive watch: {:?}",
+                event.changed_files
+            );
+        }
+
+        // Normal source edit is still reported.
+        fs::write(root_path.join("src/a.rs"), "two\n").expect("write source again");
+        wait_for_path(&events, "src/a.rs");
     }
 }

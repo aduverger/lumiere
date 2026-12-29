@@ -142,10 +142,19 @@ fn render_visual_pane(
     }
 
     let focus_idx = proj.focused_card.min(scene.cards.len().saturating_sub(1));
-    let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
     let model_generation = proj.model_generation();
 
-    if !suppress_graphics {
+    if !suppress_graphics && proj.graphics.canvas_mut().is_some() {
+        let max_x = scene.size.width.saturating_sub(inner.width);
+        let max_y = scene.size.height.saturating_sub(inner.height);
+        proj.visual_max_scroll_y = max_y;
+        if proj.visual_focus_dirty {
+            proj.scroll_focused_card_into_view_graphics();
+            proj.visual_focus_dirty = false;
+        }
+        proj.visual_scroll_x = proj.visual_scroll_x.min(max_x);
+        proj.visual_scroll_y = proj.visual_scroll_y.min(max_y);
+        let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
         if let Some(canvas) = proj.graphics.canvas_mut() {
             if canvas
                 .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
@@ -156,15 +165,7 @@ fn render_visual_pane(
         }
     }
 
-    render_text_fallback(
-        frame,
-        inner,
-        &scene,
-        focus_idx,
-        proj.visual_scroll_y,
-        proj.model.as_ref(),
-        t,
-    );
+    render_text_fallback(frame, inner, &scene, focus_idx, proj, t);
 }
 
 fn render_visual_status_message(
@@ -236,11 +237,11 @@ fn render_text_fallback(
     inner: Rect,
     scene: &ImpactScene,
     focus_idx: usize,
-    scroll_y: u16,
-    model: Option<&ImpactModel>,
+    proj: &mut ProjectionSession,
     t: &Theme,
 ) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut focused_span: Option<(u16, u16)> = None;
 
     lines.push(Line::from(Span::styled(
         "  CHANGED SYMBOLS",
@@ -252,7 +253,11 @@ fn render_text_fallback(
         .enumerate()
         .filter(|(_, c)| c.role == CardRole::Subject)
     {
+        let start = lines.len() as u16;
         push_text_card_lines(&mut lines, card, idx == focus_idx, scene, t);
+        if idx == focus_idx {
+            focused_span = Some((start, lines.len() as u16));
+        }
     }
 
     let has_neighbors = scene.cards.iter().any(|c| c.role == CardRole::Neighbor);
@@ -268,11 +273,15 @@ fn render_text_fallback(
             .enumerate()
             .filter(|(_, c)| c.role == CardRole::Neighbor)
         {
+            let start = lines.len() as u16;
             push_text_card_lines(&mut lines, card, idx == focus_idx, scene, t);
+            if idx == focus_idx {
+                focused_span = Some((start, lines.len() as u16));
+            }
         }
     }
 
-    if let Some(m) = model {
+    if let Some(m) = proj.model.as_ref() {
         if m.after_erosion.cyclic_dependency_mass > 0.0
             || !m.after_erosion.duplicate_nodes.is_empty()
         {
@@ -289,9 +298,23 @@ fn render_text_fallback(
         }
     }
 
+    let max_scroll = (lines.len() as u16).saturating_sub(inner.height);
+    proj.visual_max_scroll_y = max_scroll;
+    if proj.visual_focus_dirty {
+        if let Some((top, bottom)) = focused_span {
+            if top < proj.visual_scroll_y {
+                proj.visual_scroll_y = top;
+            } else if bottom > proj.visual_scroll_y.saturating_add(inner.height) {
+                proj.visual_scroll_y = bottom.saturating_sub(inner.height);
+            }
+        }
+        proj.visual_focus_dirty = false;
+    }
+    proj.visual_scroll_y = proj.visual_scroll_y.min(max_scroll);
+
     frame.render_widget(
         Paragraph::new(lines)
-            .scroll((scroll_y, 0))
+            .scroll((proj.visual_scroll_y, 0))
             .style(Style::default().bg(t.ui.bg)),
         inner,
     );

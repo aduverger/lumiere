@@ -67,6 +67,9 @@ pub(crate) struct ProjectionSession {
     pub(crate) focused_card: usize,
     pub(crate) visual_scroll_x: u16,
     pub(crate) visual_scroll_y: u16,
+    pub(crate) visual_max_scroll_y: u16,
+    pub(crate) visual_focus_dirty: bool,
+    pub(crate) applied_diff_slice: Option<SliceKey>,
     pub(crate) graphics: GraphicsProbe,
     mode: ImpactMode,
     cargo_target: CargoTargetMode,
@@ -93,6 +96,9 @@ impl ProjectionSession {
             focused_card: 0,
             visual_scroll_x: 0,
             visual_scroll_y: 0,
+            visual_max_scroll_y: 0,
+            visual_focus_dirty: false,
+            applied_diff_slice: None,
             graphics: GraphicsProbe::Unprobed,
             mode: config.mode,
             cargo_target: config.cargo_target,
@@ -284,15 +290,19 @@ impl ProjectionSession {
             ),
         };
         let resolve_tree = |tree: TreeRef| match tree {
-            TreeRef::Commit(rev) => {
-                let resolved = backend.resolve_ref(&rev).unwrap_or(rev);
-                // Jujutsu represents the virtual root commit as all-zero hex; Git has no such object.
-                if !resolved.is_empty() && resolved.bytes().all(|b| b == b'0') {
-                    TreeRef::Empty
-                } else {
-                    TreeRef::Commit(resolved)
+            TreeRef::Commit(rev) => match backend.resolve_ref(&rev) {
+                Ok(resolved) => {
+                    // Jujutsu represents the virtual root commit as all-zero hex; Git has no such object.
+                    if !resolved.is_empty() && resolved.bytes().all(|b| b == b'0') {
+                        TreeRef::Empty
+                    } else {
+                        TreeRef::Commit(resolved)
+                    }
                 }
-            }
+                // Unborn Git HEAD has no commit yet; compare against an empty tree just like ordinary diff.
+                Err(_) if rev == backend.working_copy_parent_ref() => TreeRef::Empty,
+                Err(_) => TreeRef::Commit(rev),
+            },
             other => other,
         };
         let before_ref = resolve_tree(raw_before);
@@ -356,6 +366,9 @@ impl ProjectionSession {
         self.focused_card = 0;
         self.visual_scroll_x = 0;
         self.visual_scroll_y = 0;
+        self.visual_max_scroll_y = 0;
+        self.visual_focus_dirty = false;
+        self.applied_diff_slice = None;
         self.requested_once = false;
         self.indexing = false;
     }
@@ -401,6 +414,8 @@ impl ProjectionSession {
         self.focused_card = 0;
         self.visual_scroll_x = 0;
         self.visual_scroll_y = 0;
+        self.visual_max_scroll_y = 0;
+        self.visual_focus_dirty = false;
         self.scene_cache = None;
     }
 
@@ -414,6 +429,38 @@ impl ProjectionSession {
         } else {
             self.focused_card = self.focused_card.saturating_sub(1);
         }
+        self.visual_focus_dirty = true;
+        self.scroll_focused_card_into_view_graphics();
+    }
+
+    pub(crate) fn scroll_focused_card_into_view_graphics(&mut self) {
+        let Some(cache) = self.scene_cache.as_ref() else {
+            return;
+        };
+        let Some(card) = cache.scene.cards.get(self.focused_card) else {
+            return;
+        };
+        let pane = cache.pane_size;
+        let offset = cache.scene.card_offset(pane);
+        let left = card.area.x.saturating_add(offset.x);
+        let right = left.saturating_add(card.area.width);
+        let top = card.area.y.saturating_add(offset.y);
+        let bottom = top.saturating_add(card.area.height);
+
+        if left < self.visual_scroll_x {
+            self.visual_scroll_x = left;
+        } else if right > self.visual_scroll_x.saturating_add(pane.width) {
+            self.visual_scroll_x = right.saturating_sub(pane.width);
+        }
+        if top < self.visual_scroll_y {
+            self.visual_scroll_y = top;
+        } else if bottom > self.visual_scroll_y.saturating_add(pane.height) {
+            self.visual_scroll_y = bottom.saturating_sub(pane.height);
+        }
+        let max_x = cache.scene.size.width.saturating_sub(pane.width);
+        let max_y = cache.scene.size.height.saturating_sub(pane.height);
+        self.visual_scroll_x = self.visual_scroll_x.min(max_x);
+        self.visual_scroll_y = self.visual_scroll_y.min(max_y);
     }
 
     pub(crate) fn pan_visual(&mut self, dx: i32, dy: i32) {
@@ -427,6 +474,12 @@ impl ProjectionSession {
         } else {
             self.visual_scroll_y = self.visual_scroll_y.saturating_sub((-dy) as u16);
         }
+        if let Some(cache) = self.scene_cache.as_ref() {
+            let max_x = cache.scene.size.width.saturating_sub(cache.pane_size.width);
+            self.visual_scroll_x = self.visual_scroll_x.min(max_x);
+        }
+        self.visual_scroll_y = self.visual_scroll_y.min(self.visual_max_scroll_y);
+        self.visual_focus_dirty = false;
     }
 
     pub(crate) fn ensure_scene(&mut self, pane_size: Size) -> Option<&ImpactScene> {

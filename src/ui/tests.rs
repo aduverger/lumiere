@@ -4579,6 +4579,24 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
     assert_eq!(app.projections.as_ref().unwrap().focused_card, 0);
 
+    // 4b. Panning clamps to content bounds and focus stepping brings off-screen cards into view.
+    let short_rect = Rect::new(0, 0, 120, 8);
+    let mut short_terminal =
+        Terminal::new(TestBackend::new(short_rect.width, short_rect.height)).unwrap();
+    app.draw(&mut short_terminal).unwrap();
+    for _ in 0..20 {
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), short_rect);
+    }
+    let proj_ref = app.projections.as_ref().unwrap();
+    assert!(proj_ref.visual_max_scroll_y > 0);
+    assert!(proj_ref.visual_scroll_y <= proj_ref.visual_max_scroll_y);
+    app.projections.as_mut().unwrap().visual_scroll_y = 0;
+    app.projections.as_mut().unwrap().focused_card = 0;
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), short_rect);
+    app.draw(&mut short_terminal).unwrap();
+    assert!(app.projections.as_ref().unwrap().visual_scroll_y > 0);
+    app.draw(&mut terminal).unwrap();
+
     // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched (no top scope bar).
     app.handle_event(key(KeyCode::Char('D'), KeyModifiers::NONE), screen);
     assert!(!app.is_impact_visual());
@@ -4589,6 +4607,14 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(diff_txt.contains("lines hidden"));
     assert!(!diff_txt.contains("z full file"));
     assert_eq!(app.state.active_hunks().len(), 1);
+
+    // 5b. `--watch` reload leaving the active Impact slice intact preserves scroll and hunk focus.
+    app.state.scroll = 2;
+    app.state.h_scroll = 4;
+    app.reload_diff(None, false);
+    assert_eq!(app.state.scroll, 2);
+    assert_eq!(app.state.h_scroll, 4);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(0)));
 
     // 6. `z` toggles full file (both hunks visible) and back to tier hunks.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
@@ -4785,6 +4811,32 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let err_txt = terminal_text(&terminal);
     assert!(err_txt.contains("Impact analysis unavailable"));
     assert!(err_txt.contains("rustup component add rust-analyzer"));
+}
+
+#[test]
+fn test_impact_job_resolves_empty_before_for_unborn_git_head() {
+    use crate::vcs::test_utils::git;
+    use crate::vcs::{GitBackend, TreeRef};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init"]);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+    let backend = GitBackend::new(dir.path()).expect("git backend");
+    let query = DiffQuery::default();
+    let (diffs, source) = load_lazy_file_diffs(&query, &backend);
+    let session =
+        RepoSession::for_repo_lazy(query, DiffSettings::default(), diffs, source, &backend);
+    let mut state = AppState::from_session(session, UiSettings::default(), true, None);
+    let proj = ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        start_in_impact: true,
+        ..ProjectionLaunchConfig::default()
+    });
+    let job = proj.build_impact_job(&mut state, &backend);
+    assert_eq!(job.before_ref, TreeRef::Empty);
+    assert_eq!(job.after_ref, TreeRef::WorkingTree);
 }
 
 #[cfg(feature = "jj")]
