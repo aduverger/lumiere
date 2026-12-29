@@ -189,6 +189,7 @@ mod tests {
             changed_files: Vec::new(),
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: None,
             precomputed_scip: None,
             cache_root: None,
@@ -297,6 +298,7 @@ mod tests {
             changed_files: Vec::new(),
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: Some(vec![
                 slow_script.to_string_lossy().into_owned(),
                 "{output}".to_owned(),

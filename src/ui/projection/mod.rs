@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ratatui::layout::Size;
 
-use crate::diff::{DiffSide, DiffSource, HunkLineSpan};
+use crate::diff::{resolve_diff_tree_pair, DiffSide, DiffSource, HunkLineSpan};
 use crate::projection::{
     CargoTargetMode, ChangedFileSnapshot, ImpactJob, ImpactMode, ImpactModel, ImpactWorker,
     TierFileSlice,
@@ -269,16 +269,28 @@ impl ProjectionSession {
         }
     }
 
-    pub(crate) fn start_or_refresh_impact(
-        &mut self,
+    pub(crate) fn build_impact_job(
+        &self,
         state: &mut AppState,
         backend: &dyn VcsBackend,
-    ) {
+    ) -> ImpactJob {
         state.ensure_all_loaded(backend);
-        let (before_ref, after_ref) = match &state.session.diff_source {
+        let (raw_before, raw_after) = match &state.session.diff_source {
             DiffSource::Vcs { from, to } => (from.clone(), to.clone()),
-            DiffSource::Eager => (TreeRef::Empty, TreeRef::WorkingTree),
+            DiffSource::Eager => resolve_diff_tree_pair(
+                state.session.vcs_query().reference.as_ref(),
+                state.session.current_stacked_entry(),
+                backend,
+            ),
         };
+        let resolve_tree = |tree: TreeRef| match tree {
+            TreeRef::Commit(rev) => backend
+                .resolve_ref(&rev)
+                .map_or(TreeRef::Commit(rev), TreeRef::Commit),
+            other => other,
+        };
+        let before_ref = resolve_tree(raw_before);
+        let after_ref = resolve_tree(raw_after);
         let changed_files: Vec<ChangedFileSnapshot> = state
             .session
             .file_diffs
@@ -291,7 +303,7 @@ impl ProjectionSession {
             })
             .collect();
 
-        let job = ImpactJob {
+        ImpactJob {
             repo_root: backend.working_tree_root().to_path_buf(),
             repo_common_dir: backend.repository_common_dir().to_path_buf(),
             git_dir: backend.git_dir(),
@@ -300,11 +312,19 @@ impl ProjectionSession {
             changed_files,
             mode: self.mode,
             cargo_target: self.cargo_target,
+            skip_working_tree_cache: state.session.vcs_query().file_filter.is_some(),
             override_indexer: self.override_indexer.clone(),
             precomputed_scip: self.precomputed_scip.clone(),
             cache_root: None,
-        };
+        }
+    }
 
+    pub(crate) fn start_or_refresh_impact(
+        &mut self,
+        state: &mut AppState,
+        backend: &dyn VcsBackend,
+    ) {
+        let job = self.build_impact_job(state, backend);
         let worker = self.worker.get_or_insert_with(ImpactWorker::new);
         let gen = worker.request(job);
         self.min_generation = self.min_generation.max(gen);
@@ -462,5 +482,11 @@ impl ProjectionSession {
         self.indexing = false;
         self.requested_once = true;
         self.scene_cache = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_refresh_error_for_test(&mut self, error: impl Into<String>) {
+        self.error = Some(error.into());
+        self.indexing = false;
     }
 }

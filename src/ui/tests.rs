@@ -4656,7 +4656,10 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
 
     // 11. Simulating a `--watch` model rebuild preserves the active `(DeepHelper, payments/mod.rs)` scope.
-    app.projections.as_mut().unwrap().set_model_for_test(model);
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_model_for_test(model.clone());
     assert_eq!(
         app.projections.as_ref().unwrap().navigator.active_slice,
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
@@ -4756,6 +4759,18 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
     app.state.session.exit_stacked_mode();
 
+    // 12g. Refresh failure while a model is already loaded keeps the loaded model and view intact.
+    app.projections.as_mut().unwrap().set_model_for_test(model);
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_refresh_error_for_test("syntax error mid-edit");
+    app.draw(&mut terminal).unwrap();
+    let refresh_err_txt = terminal_text(&terminal);
+    assert!(refresh_err_txt.contains("[2] Call Graph"));
+    assert!(refresh_err_txt.contains("payments::charge"));
+    assert!(!refresh_err_txt.contains("Impact analysis unavailable"));
+
     // 13. Missing-indexer error state displays gracefully in Visual mode and disables `e` when no slice is active.
     app.projections
         .as_mut()
@@ -4770,4 +4785,38 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let err_txt = terminal_text(&terminal);
     assert!(err_txt.contains("Impact analysis unavailable"));
     assert!(err_txt.contains("rustup component add rust-analyzer"));
+}
+
+#[cfg(feature = "jj")]
+#[test]
+fn test_impact_job_resolves_real_endpoints_for_jj_eager_diffs() {
+    use crate::vcs::test_utils::{jj, JjRepoGuard};
+    use crate::vcs::{JjBackend, TreeRef};
+
+    let Some(repo) = JjRepoGuard::new() else {
+        return;
+    };
+    std::fs::create_dir_all(repo.dir.join("src")).unwrap();
+    std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    assert!(jj(&repo.dir, &["commit", "-m", "init"]));
+    std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n").unwrap();
+    assert!(jj(&repo.dir, &["status"]));
+
+    let backend = JjBackend::new(&repo.dir).expect("jj backend");
+    let expected_parent = backend.resolve_ref("@-").expect("resolve @-");
+    let query = DiffQuery::default();
+    let (diffs, source) = load_lazy_file_diffs(&query, &backend);
+    let session =
+        RepoSession::for_repo_lazy(query, DiffSettings::default(), diffs, source, &backend);
+    let mut state = AppState::from_session(session, UiSettings::default(), true, None);
+    assert!(matches!(state.session.diff_source, DiffSource::Eager));
+
+    let proj = ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        start_in_impact: true,
+        ..ProjectionLaunchConfig::default()
+    });
+    let job = proj.build_impact_job(&mut state, &backend);
+    assert_eq!(job.before_ref, TreeRef::Commit(expected_parent));
+    assert_eq!(job.after_ref, TreeRef::WorkingTree);
 }

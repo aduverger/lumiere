@@ -15,6 +15,18 @@ use crate::ui::views::{DiffPaneGeometry, DiffRenderInput, OverlayCache};
 use super::scene::{CardRole, ImpactCard, ImpactScene};
 use super::ProjectionSession;
 
+fn render_impact_header(frame: &mut Frame, area: Rect, state: &crate::ui::state::AppState) {
+    let stacked = state.session.stacked();
+    render_stacked_header(
+        frame,
+        area,
+        state.session.current_stacked_entry(),
+        stacked.map_or(0, |s| s.index),
+        stacked.map_or(0, crate::session::StackedState::len),
+        state.session.vcs_name,
+    );
+}
+
 /// Renders the complete Impact view (either Pixel/Text Call Graph or Tier-Filtered Code Diff).
 pub(crate) fn render_impact_frame(
     frame: &mut Frame,
@@ -27,15 +39,7 @@ pub(crate) fn render_impact_frame(
     let base_geom = DiffPaneGeometry::for_state(state, frame.area());
 
     if let Some(header_area) = base_geom.header {
-        let stacked = state.session.stacked();
-        render_stacked_header(
-            frame,
-            header_area,
-            state.session.current_stacked_entry(),
-            stacked.map_or(0, |s| s.index),
-            stacked.map_or(0, crate::session::StackedState::len),
-            state.session.vcs_name,
-        );
+        render_impact_header(frame, header_area, state);
     }
 
     if let Some(sidebar_area) = base_geom.sidebar {

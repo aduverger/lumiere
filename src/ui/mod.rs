@@ -1055,14 +1055,24 @@ impl<'a> App<'a> {
             self.dirty = true;
         }
 
-        if self
-            .projections
-            .as_mut()
-            .is_some_and(ProjectionSession::poll_worker)
-        {
+        let mut refresh_error_notice = None;
+        let mut worker_updated = false;
+        if let Some(ref mut proj) = self.projections {
+            if proj.poll_worker() {
+                if let Some(err) = proj.error.as_deref().filter(|_| proj.model.is_some()) {
+                    let first_line = err.lines().next().unwrap_or(err);
+                    refresh_error_notice = Some(format!("impact refresh failed: {first_line}"));
+                }
+                worker_updated = true;
+            }
+        }
+        if worker_updated {
             self.sync_projection_picker_modal();
             self.sync_impact_hunk_filter();
             self.dirty = true;
+        }
+        if let Some(notice) = refresh_error_notice {
+            self.set_notice(notice);
         }
 
         self.poll_agent_worker();

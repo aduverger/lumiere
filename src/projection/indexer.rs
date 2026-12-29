@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::Write;
 use std::fs;
-use std::io::Read;
+use std::io::{BufRead, BufReader, Read, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -666,6 +666,7 @@ pub struct ImpactJob {
     pub changed_files: Vec<ChangedFileSnapshot>,
     pub mode: ImpactMode,
     pub cargo_target: CargoTargetMode,
+    pub skip_working_tree_cache: bool,
     pub override_indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
     pub cache_root: Option<PathBuf>,
@@ -685,19 +686,111 @@ fn read_cached_scip(cache_path: Option<&Path>) -> Option<ScipIndex> {
     parse_scip_index(&bytes).ok()
 }
 
-fn read_snapshot_file(
-    repo_root: &Path,
+fn read_commit_blobs(git_dir: &Path, oid: &str, paths: &[&str]) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    if paths.is_empty() {
+        return out;
+    }
+    let Ok(mut child) = Command::new("git")
+        .arg("--git-dir")
+        .arg(git_dir)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return out;
+    };
+    let Some(mut stdin) = child.stdin.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+    let Some(stdout) = child.stdout.take() else {
+        drop(stdin);
+        let _ = child.kill();
+        let _ = child.wait();
+        return out;
+    };
+
+    thread::scope(|scope| {
+        let writer = scope.spawn(move || {
+            for &path in paths {
+                if writeln!(stdin, "{oid}:{path}").is_err() {
+                    break;
+                }
+            }
+        });
+        let mut reader = BufReader::new(stdout);
+        let mut header = String::new();
+        for &path in paths {
+            header.clear();
+            let Ok(read_len) = reader.read_line(&mut header) else {
+                break;
+            };
+            if read_len == 0 {
+                break;
+            }
+            let parts: Vec<&str> = header.split_whitespace().collect();
+            if parts.len() == 3 && parts[1] == "blob" {
+                let Ok(size) = parts[2].parse::<usize>() else {
+                    break;
+                };
+                let mut buf = vec![0_u8; size];
+                if reader.read_exact(&mut buf).is_err() {
+                    break;
+                }
+                let mut nl = [0_u8; 1];
+                if reader.read_exact(&mut nl).is_err() {
+                    break;
+                }
+                out.insert(path.to_owned(), String::from_utf8_lossy(&buf).into_owned());
+            }
+        }
+        let _ = writer.join();
+    });
+    let _ = child.wait();
+    out
+}
+
+fn read_snapshot_files(
+    job: &ImpactJob,
+    tree_ref: &TreeRef,
     changed_by_path: &HashMap<&str, &str>,
     only_changed: bool,
-    path: &str,
-) -> Option<String> {
-    if let Some(&content) = changed_by_path.get(path) {
-        return Some(content.to_owned());
+    paths: &[&str],
+) -> HashMap<String, String> {
+    let mut out = HashMap::with_capacity(paths.len());
+    let mut unmodified: Vec<&str> = Vec::new();
+    for &path in paths {
+        if let Some(&content) = changed_by_path.get(path) {
+            out.insert(path.to_owned(), content.to_owned());
+        } else if !only_changed {
+            unmodified.push(path);
+        }
     }
-    if only_changed {
-        return None;
+    if unmodified.is_empty() {
+        return out;
     }
-    fs::read_to_string(repo_root.join(path)).ok()
+    match tree_ref {
+        TreeRef::Empty => {}
+        TreeRef::WorkingTree => {
+            for path in unmodified {
+                if let Ok(content) = fs::read_to_string(job.repo_root.join(path)) {
+                    out.insert(path.to_owned(), content);
+                }
+            }
+        }
+        TreeRef::Commit(rev) => {
+            if let Some(git_dir) = job.git_dir.as_deref() {
+                if let Ok(oid) = resolve_commit_oid(git_dir, rev) {
+                    out.extend(read_commit_blobs(git_dir, &oid, &unmodified));
+                }
+            }
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -738,11 +831,15 @@ fn load_or_index_snapshot_cancellable(
     match tree_ref {
         TreeRef::Empty => Ok(ScipIndex::default()),
         TreeRef::WorkingTree => {
-            let wt_cache_path = ctx.cache_root.and_then(|root| {
-                let git_dir = ctx.job.git_dir.as_deref()?;
-                let head_oid = resolve_commit_oid(git_dir, "HEAD").ok()?;
-                working_tree_cache_path(root, ctx.job, &head_oid, ctx.before_oid, ctx.spec)
-            });
+            let wt_cache_path = (!ctx.job.skip_working_tree_cache)
+                .then(|| {
+                    ctx.cache_root.and_then(|root| {
+                        let git_dir = ctx.job.git_dir.as_deref()?;
+                        let head_oid = resolve_commit_oid(git_dir, "HEAD").ok()?;
+                        working_tree_cache_path(root, ctx.job, &head_oid, ctx.before_oid, ctx.spec)
+                    })
+                })
+                .flatten();
             if let Some(index) = read_cached_scip(wt_cache_path.as_deref()) {
                 return Ok(index);
             }
@@ -790,7 +887,8 @@ fn load_or_index_snapshot_cancellable(
 
 fn extract_enriched_graph(
     index: &ScipIndex,
-    repo_root: &Path,
+    job: &ImpactJob,
+    tree_ref: &TreeRef,
     changed_by_path: &HashMap<&str, &str>,
     reusable: Option<&BTreeMap<String, SymbolNode>>,
     changed_paths: &HashSet<&str>,
@@ -798,7 +896,7 @@ fn extract_enriched_graph(
 ) -> CallGraph {
     let mut graph = extract_call_graph(index);
     graph.enrich_quality_reusing_unmodified(
-        |path| read_snapshot_file(repo_root, changed_by_path, only_changed, path),
+        |paths| read_snapshot_files(job, tree_ref, changed_by_path, only_changed, paths),
         reusable,
         changed_paths,
         only_changed,
@@ -809,18 +907,20 @@ fn extract_enriched_graph(
 fn enrich_graph_pair(
     before_index: &ScipIndex,
     after_index: &ScipIndex,
-    repo_root: &Path,
+    job: &ImpactJob,
+    before_ref: &TreeRef,
     old_by_path: &HashMap<&str, &str>,
     new_by_path: &HashMap<&str, &str>,
     changed_paths: &HashSet<&str>,
-    only_changed: bool,
 ) -> (CallGraph, CallGraph) {
+    let only_changed = job.mode == ImpactMode::Fast;
     if only_changed {
         return thread::scope(|scope| {
             let before_h = scope.spawn(|| {
                 extract_enriched_graph(
                     before_index,
-                    repo_root,
+                    job,
+                    before_ref,
                     old_by_path,
                     None,
                     changed_paths,
@@ -829,7 +929,8 @@ fn enrich_graph_pair(
             });
             let after = extract_enriched_graph(
                 after_index,
-                repo_root,
+                job,
+                &job.after_ref,
                 new_by_path,
                 None,
                 changed_paths,
@@ -847,13 +948,13 @@ fn enrich_graph_pair(
         (before, after)
     });
     before.enrich_quality_reusing_unmodified(
-        |path| read_snapshot_file(repo_root, old_by_path, false, path),
+        |paths| read_snapshot_files(job, before_ref, old_by_path, false, paths),
         None,
         changed_paths,
         false,
     );
     after.enrich_quality_reusing_unmodified(
-        |path| read_snapshot_file(repo_root, new_by_path, false, path),
+        |paths| read_snapshot_files(job, &job.after_ref, new_by_path, false, paths),
         Some(&before.nodes),
         changed_paths,
         false,
@@ -913,7 +1014,13 @@ fn load_before_and_after_indices(
         let before_res = before_handle.join().unwrap_or(Err(IndexerError::Cancelled));
         (before_res, after_res)
     });
-    Ok((before_res?, after_res?))
+    match (before_res, after_res) {
+        (Ok(before), Ok(after)) => Ok((before, after)),
+        (Err(IndexerError::Cancelled), Err(err)) | (Err(err), Err(IndexerError::Cancelled)) => {
+            Err(err)
+        }
+        (Err(err), _) | (_, Err(err)) => Err(err),
+    }
 }
 
 fn enrich_missing_before_paths(
@@ -930,7 +1037,12 @@ fn enrich_missing_before_paths(
         return;
     }
     entry.graph.enrich_quality_reusing_unmodified(
-        |path| old_by_path.get(path).copied().map(str::to_owned),
+        |paths| {
+            paths
+                .iter()
+                .filter_map(|&p| old_by_path.get(p).map(|&c| (p.to_owned(), c.to_owned())))
+                .collect()
+        },
         None,
         &missing,
         true,
@@ -938,6 +1050,15 @@ fn enrich_missing_before_paths(
     entry
         .enriched_paths
         .extend(missing.into_iter().map(str::to_owned));
+}
+
+fn parallel_rust_threads(before_on_disk: bool) -> Option<usize> {
+    if before_on_disk {
+        return None;
+    }
+    thread::available_parallelism()
+        .map(|n| (n.get() / 2).max(1))
+        .ok()
 }
 
 fn load_indexed_graphs(
@@ -998,7 +1119,8 @@ fn load_indexed_graphs(
             let before = entry.graph.clone();
             let after = extract_enriched_graph(
                 &after_index,
-                &job.repo_root,
+                job,
+                &job.after_ref,
                 new_by_path,
                 (!only_changed).then_some(&before.nodes),
                 changed_paths,
@@ -1013,13 +1135,6 @@ fn load_indexed_graphs(
             .as_deref()
             .is_some_and(|root| scip_cache_path(root, &job.repo_common_dir, oid, &spec).is_file())
     });
-    let rust_threads = (!before_on_disk)
-        .then(|| {
-            thread::available_parallelism()
-                .map(|n| (n.get() / 2).max(1))
-                .ok()
-        })
-        .flatten();
     let ctx = SnapshotContext {
         job,
         spec: &spec,
@@ -1028,7 +1143,7 @@ fn load_indexed_graphs(
         before_oid: before_resolved.as_deref(),
         opts: IndexerRunOpts {
             cargo_target_dir: cargo_target.as_deref(),
-            rust_threads,
+            rust_threads: parallel_rust_threads(before_on_disk),
         },
     };
     let (before_index, after_index) =
@@ -1036,11 +1151,11 @@ fn load_indexed_graphs(
     let (before, after) = enrich_graph_pair(
         &before_index,
         &after_index,
-        &job.repo_root,
+        job,
+        &before_ref_resolved,
         old_by_path,
         new_by_path,
         changed_paths,
-        only_changed,
     );
     if let Some(key) = before_cache_key {
         *cached_before = Some(CachedBeforeGraph {
@@ -1078,7 +1193,6 @@ pub(crate) fn run_impact_job_cancellable(
         .map(|f| (f.path.as_str(), f.new_content.as_str()))
         .collect();
     let changed_paths: HashSet<&str> = job.changed_files.iter().map(|f| f.path.as_str()).collect();
-    let only_changed = job.mode == ImpactMode::Fast;
 
     let (graphs_res, spans) = thread::scope(|scope| {
         let spans_h = scope.spawn(|| {
@@ -1095,11 +1209,11 @@ pub(crate) fn run_impact_job_cancellable(
                 enrich_graph_pair(
                     &bi,
                     &ai,
-                    &job.repo_root,
+                    job,
+                    &job.before_ref,
                     &old_by_path,
                     &new_by_path,
                     &changed_paths,
-                    only_changed,
                 )
             })
         } else {
@@ -1271,6 +1385,7 @@ mod tests {
             changed_files: Vec::new(),
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Repo,
+            skip_working_tree_cache: false,
             override_indexer: None,
             precomputed_scip: None,
             cache_root: Some(cache_dir.path().to_path_buf()),
@@ -1321,6 +1436,7 @@ mod tests {
             }],
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Repo,
+            skip_working_tree_cache: false,
             override_indexer: None,
             precomputed_scip: Some((before_path, after_path)),
             cache_root: None,
@@ -1386,6 +1502,7 @@ mod tests {
             }],
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: Some(vec![
                 script.to_string_lossy().into_owned(),
                 "{output}".to_owned(),
@@ -1444,17 +1561,53 @@ mod tests {
         git(repo_dir.path(), &["commit", "-m", "advance HEAD"]);
         let _ = run_impact_job(&head_job, &mut before_cache).expect("HEAD advanced");
         assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 5);
+    }
 
-        // Failing indexer surfaces stderr via IndexerError::IndexerFailed.
+    #[cfg(unix)]
+    #[test]
+    fn parallel_after_failure_is_not_masked_by_sibling_cancellation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let before_src = "pub fn total(x: i32) -> i32 { x }\n";
+        let after_src = "pub fn total(x: i32) -> i32 { x + 1 }\n";
+        let (repo_dir, backend) = init_git_repo("src/lib.rs", before_src);
+        fs::write(repo_dir.path().join("src/lib.rs"), after_src).unwrap();
+        let head = backend.resolve_ref("HEAD").unwrap();
+
+        let scratch = tempfile::tempdir().expect("scratch");
         let fail_script = scratch.path().join("fail-indexer.sh");
-        fs::write(&fail_script, "#!/bin/sh\necho 'boom' >&2\nexit 1\n").unwrap();
+        let repo_canon = fs::canonicalize(repo_dir.path()).unwrap();
+        fs::write(
+            &fail_script,
+            format!(
+                "#!/bin/sh\nif [ \"$(pwd -P)\" = \"{}\" ]; then echo 'boom' >&2; exit 1; else sleep 10; fi\n",
+                repo_canon.display()
+            ),
+        )
+        .unwrap();
         fs::set_permissions(&fail_script, fs::Permissions::from_mode(0o755)).unwrap();
-        let mut fail_job = job;
-        fail_job.changed_files[0].new_content = "pub fn total(x: i32) -> i32 { x + 99 }\n".into();
-        fail_job.override_indexer = Some(vec![
-            fail_script.to_string_lossy().into_owned(),
-            "{output}".to_owned(),
-        ]);
+
+        let fail_job = ImpactJob {
+            repo_root: repo_dir.path().to_path_buf(),
+            repo_common_dir: repo_dir.path().to_path_buf(),
+            git_dir: backend.git_dir(),
+            before_ref: TreeRef::Commit(head),
+            after_ref: TreeRef::WorkingTree,
+            changed_files: vec![ChangedFileSnapshot {
+                path: "src/lib.rs".to_owned(),
+                old_content: before_src.to_owned(),
+                new_content: after_src.to_owned(),
+            }],
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
+            override_indexer: Some(vec![
+                fail_script.to_string_lossy().into_owned(),
+                "{output}".to_owned(),
+            ]),
+            precomputed_scip: None,
+            cache_root: Some(scratch.path().join("cache")),
+        };
         let err = run_impact_job(&fail_job, &mut None).expect_err("must fail");
         assert!(matches!(err, IndexerError::IndexerFailed { ref stderr, .. } if stderr == "boom"));
     }
@@ -1605,6 +1758,7 @@ mod tests {
             changed_files: Vec::new(),
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Repo,
+            skip_working_tree_cache: false,
             override_indexer: None,
             precomputed_scip: None,
             cache_root: Some(cache_root.clone()),
@@ -1687,6 +1841,7 @@ mod tests {
             }],
             mode: ImpactMode::Fast,
             cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: Some(vec![
                 script.to_string_lossy().into_owned(),
                 "{output}".to_owned(),
@@ -1716,5 +1871,87 @@ mod tests {
             "expected cc+1 from incrementally enriched before baseline, got {:?}",
             b_change.flags
         );
+
+        // With a file filter active (`skip_working_tree_cache = true`), repeated runs re-index
+        // the working tree instead of serving a stale cache entry.
+        job.skip_working_tree_cache = true;
+        let _ = run_impact_job(&job, &mut before_cache).expect("filtered run 1");
+        let _ = run_impact_job(&job, &mut before_cache).expect("filtered run 2");
+        assert_eq!(fs::read_to_string(&count_file).unwrap().lines().count(), 5);
+    }
+
+    #[test]
+    fn full_mode_reads_unmodified_files_from_commit_snapshot_not_live_checkout() {
+        let helper_v1 = "pub fn helper(x: i32) -> i32 {\n    if x > 0 { x } else { 0 }\n}\n";
+        let helper_live = "pub fn helper(x: i32) -> i32 {\n    if x > 10 { 1 } else if x > 5 { 2 } else if x > 0 { 3 } else { 0 }\n}\n";
+        let changed_v1 = "pub fn entry() -> i32 { 1 }\n";
+        let changed_v2 = "pub fn entry() -> i32 { 2 }\n";
+
+        let (repo_dir, backend) = init_git_repo("src/helper.rs", helper_v1);
+        fs::write(repo_dir.path().join("src/entry.rs"), changed_v1).unwrap();
+        git(repo_dir.path(), &["add", "."]);
+        git(repo_dir.path(), &["commit", "-m", "c1"]);
+        let c1 = backend.resolve_ref("HEAD").unwrap();
+
+        fs::write(repo_dir.path().join("src/entry.rs"), changed_v2).unwrap();
+        git(repo_dir.path(), &["add", "."]);
+        git(repo_dir.path(), &["commit", "-m", "c2"]);
+        let c2 = backend.resolve_ref("HEAD").unwrap();
+
+        // Advance checkout to a third state where unmodified `src/helper.rs` has higher complexity.
+        fs::write(repo_dir.path().join("src/helper.rs"), helper_live).unwrap();
+
+        let scratch = tempfile::tempdir().expect("scratch");
+        let sym_entry = "rust-analyzer cargo app 0.1.0 entry/entry().";
+        let sym_helper = "rust-analyzer cargo app 0.1.0 helper/helper().";
+        let scip_bytes = encode_index(&[
+            encode_document(
+                "src/entry.rs",
+                &[encode_occurrence(&[0, 7, 12], &[0, 0, 0, 27], sym_entry, 1)],
+                &[encode_symbol_info(
+                    sym_entry,
+                    17,
+                    "entry",
+                    "pub fn entry() -> i32",
+                )],
+            ),
+            encode_document(
+                "src/helper.rs",
+                &[encode_occurrence(&[0, 7, 13], &[0, 0, 2, 1], sym_helper, 1)],
+                &[encode_symbol_info(
+                    sym_helper,
+                    17,
+                    "helper",
+                    "pub fn helper(x: i32) -> i32",
+                )],
+            ),
+        ]);
+        let before_scip = scratch.path().join("c1.scip");
+        let after_scip = scratch.path().join("c2.scip");
+        fs::write(&before_scip, &scip_bytes).unwrap();
+        fs::write(&after_scip, &scip_bytes).unwrap();
+
+        let job = ImpactJob {
+            repo_root: repo_dir.path().to_path_buf(),
+            repo_common_dir: repo_dir.path().to_path_buf(),
+            git_dir: backend.git_dir(),
+            before_ref: TreeRef::Commit(c1),
+            after_ref: TreeRef::Commit(c2),
+            changed_files: vec![ChangedFileSnapshot {
+                path: "src/entry.rs".to_owned(),
+                old_content: changed_v1.to_owned(),
+                new_content: changed_v2.to_owned(),
+            }],
+            mode: ImpactMode::Full,
+            cargo_target: CargoTargetMode::Repo,
+            skip_working_tree_cache: false,
+            override_indexer: None,
+            precomputed_scip: Some((before_scip, after_scip)),
+            cache_root: None,
+        };
+        let model = run_impact_job(&job, &mut None).expect("full mode commit range");
+        let (id_helper, _) = crate::projection::scip::normalize_symbol(sym_helper);
+        // Must reflect `helper_v1` (cc == 2 from commits c1/c2), NOT `helper_live` (cc == 4).
+        assert_eq!(model.symbols[&id_helper].quality.complexity, 2);
     }
 }

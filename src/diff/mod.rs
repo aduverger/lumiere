@@ -430,23 +430,35 @@ pub fn load_lazy_file_diffs_with_warning(
     (diffs, source, warning)
 }
 
+pub fn resolve_diff_tree_pair(
+    reference: Option<&CommitReference>,
+    stacked: Option<&StackedEntry>,
+    backend: &dyn VcsBackend,
+) -> (TreeRef, TreeRef) {
+    if let Some(entry) = stacked {
+        return match entry {
+            StackedEntry::Commit(commit) => (
+                backend
+                    .parent_tree_ref(&commit.commit_id)
+                    .unwrap_or(TreeRef::Empty),
+                TreeRef::Commit(commit.commit_id.clone()),
+            ),
+            StackedEntry::WorkingTree => (
+                TreeRef::Commit(backend.working_copy_parent_ref().to_string()),
+                TreeRef::WorkingTree,
+            ),
+        };
+    }
+    let (from, to, _) = resolve_tree_pair(reference, backend);
+    (from, to)
+}
+
 pub fn load_lazy_stacked_entry_diffs(
     entry: &StackedEntry,
     file_filter: Option<&[String]>,
     backend: &dyn VcsBackend,
 ) -> (Vec<FileDiff>, DiffSource) {
-    let (from, to) = match entry {
-        StackedEntry::Commit(commit) => (
-            backend
-                .parent_tree_ref(&commit.commit_id)
-                .unwrap_or(TreeRef::Empty),
-            TreeRef::Commit(commit.commit_id.clone()),
-        ),
-        StackedEntry::WorkingTree => (
-            TreeRef::Commit(backend.working_copy_parent_ref().to_string()),
-            TreeRef::WorkingTree,
-        ),
-    };
+    let (from, to) = resolve_diff_tree_pair(None, Some(entry), backend);
     load_lazy_for_pair(from, to, file_filter, backend)
 }
 

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use tree_sitter::Parser;
 
@@ -404,17 +404,28 @@ impl CallGraph {
     #[cfg(test)]
     /// Populates per-symbol Tree-sitter quality metrics (parsing each source file at most once)
     /// and graph-level erosion metrics (SCC cycles, duplicate bodies, propagation cost).
-    pub fn enrich_quality(&mut self, read_file: impl FnMut(&str) -> Option<String>) {
-        self.enrich_quality_reusing_unmodified(read_file, None, &HashSet::new(), false);
+    pub fn enrich_quality(&mut self, mut read_file: impl FnMut(&str) -> Option<String>) {
+        self.enrich_quality_reusing_unmodified(
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| read_file(p).map(|s| (p.to_owned(), s)))
+                    .collect()
+            },
+            None,
+            &HashSet::new(),
+            false,
+        );
     }
 
     /// Populates per-symbol Tree-sitter quality metrics in parallel across files.
     /// When `only_changed` is `true` (`ImpactMode::Fast`), only files in `changed_paths`
     /// are parsed by Tree-sitter; otherwise untouched files reuse matching `SymbolQuality`
-    /// from `reusable` when available.
+    /// from `reusable` when available. `read_files` receives all non-reused paths at once
+    /// so commit snapshots can batch-read blobs in a single VCS call.
     pub(crate) fn enrich_quality_reusing_unmodified(
         &mut self,
-        mut read_file: impl FnMut(&str) -> Option<String>,
+        read_files: impl FnOnce(&[&str]) -> HashMap<String, String>,
         reusable: Option<&BTreeMap<String, SymbolNode>>,
         changed_paths: &HashSet<&str>,
         only_changed: bool,
@@ -436,7 +447,7 @@ impl CallGraph {
             }
         }
 
-        let mut tasks = Vec::new();
+        let mut to_fetch: Vec<(String, Vec<String>)> = Vec::new();
         for (path, ids) in node_ids_by_path {
             let can_reuse = !only_changed && !changed_paths.contains(path.as_str());
             if let Some(prev_nodes) = reusable.filter(|_| can_reuse) {
@@ -444,7 +455,19 @@ impl CallGraph {
                     continue;
                 }
             }
-            let Some(source) = read_file(&path) else {
+            to_fetch.push((path, ids));
+        }
+
+        let path_refs: Vec<&str> = to_fetch.iter().map(|(p, _)| p.as_str()).collect();
+        let mut sources = if path_refs.is_empty() {
+            HashMap::new()
+        } else {
+            read_files(&path_refs)
+        };
+
+        let mut tasks = Vec::new();
+        for (path, ids) in to_fetch {
+            let Some(source) = sources.remove(&path) else {
                 continue;
             };
             let symbols = ids
@@ -903,13 +926,18 @@ mod tests {
         let mut read_paths = Vec::new();
         let changed = HashSet::from(["src/b.rs"]);
         after.enrich_quality_reusing_unmodified(
-            |p| {
-                read_paths.push(p.to_owned());
-                match p {
-                    "src/a.rs" => Some(src_a.to_owned()),
-                    "src/b.rs" => Some(src_b_new.to_owned()),
-                    _ => None,
-                }
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| {
+                        read_paths.push(p.to_owned());
+                        match p {
+                            "src/a.rs" => Some((p.to_owned(), src_a.to_owned())),
+                            "src/b.rs" => Some((p.to_owned(), src_b_new.to_owned())),
+                            _ => None,
+                        }
+                    })
+                    .collect()
             },
             Some(&before.nodes),
             &changed,
@@ -926,13 +954,18 @@ mod tests {
         let mut fast = extract_call_graph(&index);
         let mut fast_reads = Vec::new();
         fast.enrich_quality_reusing_unmodified(
-            |p| {
-                fast_reads.push(p.to_owned());
-                match p {
-                    "src/a.rs" => Some(src_a.to_owned()),
-                    "src/b.rs" => Some(src_b_new.to_owned()),
-                    _ => None,
-                }
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| {
+                        fast_reads.push(p.to_owned());
+                        match p {
+                            "src/a.rs" => Some((p.to_owned(), src_a.to_owned())),
+                            "src/b.rs" => Some((p.to_owned(), src_b_new.to_owned())),
+                            _ => None,
+                        }
+                    })
+                    .collect()
             },
             None,
             &changed,
