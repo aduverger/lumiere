@@ -438,6 +438,22 @@ fn compute_propagation_cost_condensed(
     total_reachable as f64 / (n * n) as f64
 }
 
+fn intern_node<'a>(
+    id: &'a str,
+    id_to_idx: &mut BTreeMap<&'a str, usize>,
+    idx_to_id: &mut Vec<&'a str>,
+    adj: &mut Vec<Vec<usize>>,
+) -> usize {
+    if let Some(&idx) = id_to_idx.get(id) {
+        return idx;
+    }
+    let idx = idx_to_id.len();
+    id_to_idx.insert(id, idx);
+    idx_to_id.push(id);
+    adj.push(Vec::new());
+    idx
+}
+
 pub fn compute_graph_erosion(
     callable_nodes: &[(&str, &SymbolQuality)],
     all_node_ids: &[&str],
@@ -469,31 +485,17 @@ pub fn compute_graph_erosion(
 
     let mut id_to_idx: BTreeMap<&str, usize> = BTreeMap::new();
     let mut idx_to_id: Vec<&str> = Vec::with_capacity(all_node_ids.len());
+    let mut adj: Vec<Vec<usize>> = Vec::with_capacity(all_node_ids.len());
     for &id in all_node_ids {
-        let next = idx_to_id.len();
-        if id_to_idx.entry(id).or_insert(next) == &next {
-            idx_to_id.push(id);
-        }
+        intern_node(id, &mut id_to_idx, &mut idx_to_id, &mut adj);
     }
     for &(from, to) in edges {
-        for id in [from, to] {
-            let next = idx_to_id.len();
-            if id_to_idx.entry(id).or_insert(next) == &next {
-                idx_to_id.push(id);
-            }
-        }
+        let u = intern_node(from, &mut id_to_idx, &mut idx_to_id, &mut adj);
+        let v = intern_node(to, &mut id_to_idx, &mut idx_to_id, &mut adj);
+        adj[u].push(v);
     }
 
     let n = idx_to_id.len();
-    let mut adj: Vec<Vec<usize>> = vec![Vec::new(); n];
-    let mut dense_edges: Vec<(usize, usize)> = Vec::with_capacity(edges.len());
-    for &(from, to) in edges {
-        if let (Some(&u), Some(&v)) = (id_to_idx.get(from), id_to_idx.get(to)) {
-            adj[u].push(v);
-            dense_edges.push((u, v));
-        }
-    }
-
     let sccs = DenseTarjan::new(&adj).run();
     let mut node_scc = vec![0_usize; n];
     for (scc_idx, comp) in sccs.iter().enumerate() {
@@ -505,12 +507,19 @@ pub fn compute_graph_erosion(
             }
         }
     }
-    if !dense_edges.is_empty() {
-        let cyclic_edges = dense_edges
+    if !edges.is_empty() {
+        let cyclic_edges: usize = adj
             .iter()
-            .filter(|&&(u, v)| node_scc[u] == node_scc[v] && sccs[node_scc[u]].len() >= 2)
-            .count();
-        erosion.cyclic_dependency_mass = cyclic_edges as f64 / dense_edges.len() as f64;
+            .enumerate()
+            .map(|(u, neighbors)| {
+                let scc_u = node_scc[u];
+                if sccs[scc_u].len() < 2 {
+                    return 0;
+                }
+                neighbors.iter().filter(|&&v| node_scc[v] == scc_u).count()
+            })
+            .sum();
+        erosion.cyclic_dependency_mass = cyclic_edges as f64 / edges.len() as f64;
     }
 
     erosion.propagation_cost = compute_propagation_cost_condensed(&adj, &sccs, &node_scc);

@@ -13,7 +13,7 @@ use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::{DiffPaneGeometry, DiffRenderInput, OverlayCache};
 
 use super::scene::{CardRole, ImpactCard, ImpactScene};
-use super::ProjectionSession;
+use super::{scroll_range_into_view, ProjectionSession};
 
 fn render_impact_header(frame: &mut Frame, area: Rect, state: &crate::ui::state::AppState) {
     let stacked = state.session.stacked();
@@ -302,11 +302,8 @@ fn render_text_fallback(
     proj.visual_max_scroll_y = max_scroll;
     if proj.visual_focus_dirty {
         if let Some((top, bottom)) = focused_span {
-            if top < proj.visual_scroll_y {
-                proj.visual_scroll_y = top;
-            } else if bottom > proj.visual_scroll_y.saturating_add(inner.height) {
-                proj.visual_scroll_y = bottom.saturating_sub(inner.height);
-            }
+            proj.visual_scroll_y =
+                scroll_range_into_view(proj.visual_scroll_y, top, bottom, inner.height);
         }
         proj.visual_focus_dirty = false;
     }

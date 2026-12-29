@@ -140,19 +140,14 @@ fn is_ignored_metadata_event(path: &Path, metadata_roots: &[PathBuf]) -> bool {
         let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
             continue;
         };
-        // Ignore transient Git lockfiles (e.g. `packed-refs.lock` touched by `git worktree add`).
-        if comps.clone().next().is_none()
-            && Path::new(first)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        // Ignore direct bare `worktrees` dir and transient Git lockfiles (e.g. `packed-refs.lock`).
+        if comps.next().is_none()
+            && (first == "worktrees"
+                || Path::new(first)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("lock")))
         {
             return true;
-        }
-        if first == "worktrees" {
-            let second = comps.next().and_then(|c| c.as_os_str().to_str());
-            if second.is_none_or(|s| s.starts_with("lumiere-impact-wt-")) {
-                return true;
-            }
         }
     }
     false

@@ -702,13 +702,7 @@ fn read_commit_blobs(git_dir: &Path, oid: &str, paths: &[&str]) -> HashMap<Strin
     else {
         return out;
     };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return out;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        drop(stdin);
+    let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
         let _ = child.kill();
         let _ = child.wait();
         return out;
@@ -732,21 +726,21 @@ fn read_commit_blobs(git_dir: &Path, oid: &str, paths: &[&str]) -> HashMap<Strin
             if read_len == 0 {
                 break;
             }
-            let parts: Vec<&str> = header.split_whitespace().collect();
-            if parts.len() == 3 && parts[1] == "blob" {
-                let Ok(size) = parts[2].parse::<usize>() else {
-                    break;
-                };
-                let mut buf = vec![0_u8; size];
-                if reader.read_exact(&mut buf).is_err() {
-                    break;
-                }
-                let mut nl = [0_u8; 1];
-                if reader.read_exact(&mut nl).is_err() {
-                    break;
-                }
-                out.insert(path.to_owned(), String::from_utf8_lossy(&buf).into_owned());
+            let mut parts = header.split_whitespace();
+            let (Some(_), Some("blob"), Some(size_str), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            let Ok(size) = size_str.parse::<usize>() else {
+                break;
+            };
+            let mut buf = vec![0_u8; size];
+            let mut nl = [0_u8; 1];
+            if reader.read_exact(&mut buf).is_err() || reader.read_exact(&mut nl).is_err() {
+                break;
             }
+            out.insert(path.to_owned(), String::from_utf8_lossy(&buf).into_owned());
         }
         let _ = writer.join();
     });
@@ -758,9 +752,9 @@ fn read_snapshot_files(
     job: &ImpactJob,
     tree_ref: &TreeRef,
     changed_by_path: &HashMap<&str, &str>,
-    only_changed: bool,
     paths: &[&str],
 ) -> HashMap<String, String> {
+    let only_changed = job.mode == ImpactMode::Fast;
     let mut out = HashMap::with_capacity(paths.len());
     let mut unmodified: Vec<&str> = Vec::new();
     for &path in paths {
@@ -892,11 +886,11 @@ fn extract_enriched_graph(
     changed_by_path: &HashMap<&str, &str>,
     reusable: Option<&BTreeMap<String, SymbolNode>>,
     changed_paths: &HashSet<&str>,
-    only_changed: bool,
 ) -> CallGraph {
+    let only_changed = job.mode == ImpactMode::Fast;
     let mut graph = extract_call_graph(index);
     graph.enrich_quality_reusing_unmodified(
-        |paths| read_snapshot_files(job, tree_ref, changed_by_path, only_changed, paths),
+        |paths| read_snapshot_files(job, tree_ref, changed_by_path, paths),
         reusable,
         changed_paths,
         only_changed,
@@ -913,8 +907,7 @@ fn enrich_graph_pair(
     new_by_path: &HashMap<&str, &str>,
     changed_paths: &HashSet<&str>,
 ) -> (CallGraph, CallGraph) {
-    let only_changed = job.mode == ImpactMode::Fast;
-    if only_changed {
+    if job.mode == ImpactMode::Fast {
         return thread::scope(|scope| {
             let before_h = scope.spawn(|| {
                 extract_enriched_graph(
@@ -924,7 +917,6 @@ fn enrich_graph_pair(
                     old_by_path,
                     None,
                     changed_paths,
-                    true,
                 )
             });
             let after = extract_enriched_graph(
@@ -934,7 +926,6 @@ fn enrich_graph_pair(
                 new_by_path,
                 None,
                 changed_paths,
-                true,
             );
             let before = before_h.join().unwrap_or_default();
             (before, after)
@@ -948,13 +939,13 @@ fn enrich_graph_pair(
         (before, after)
     });
     before.enrich_quality_reusing_unmodified(
-        |paths| read_snapshot_files(job, before_ref, old_by_path, false, paths),
+        |paths| read_snapshot_files(job, before_ref, old_by_path, paths),
         None,
         changed_paths,
         false,
     );
     after.enrich_quality_reusing_unmodified(
-        |paths| read_snapshot_files(job, &job.after_ref, new_by_path, false, paths),
+        |paths| read_snapshot_files(job, &job.after_ref, new_by_path, paths),
         Some(&before.nodes),
         changed_paths,
         false,
@@ -1094,6 +1085,18 @@ fn load_indexed_graphs(
         .clone()
         .map_or_else(|| job.before_ref.clone(), TreeRef::Commit);
 
+    let mut ctx = SnapshotContext {
+        job,
+        spec: &spec,
+        binary: &binary,
+        cache_root: cache_root.as_deref(),
+        before_oid: before_resolved.as_deref(),
+        opts: IndexerRunOpts {
+            cargo_target_dir: cargo_target.as_deref(),
+            rust_threads: None,
+        },
+    };
+
     if let (Some(key), Some(entry)) = (&before_cache_key, cached_before.as_mut()) {
         if &entry.key == key {
             if only_changed {
@@ -1104,17 +1107,6 @@ fn load_indexed_graphs(
                 outer: cancel,
                 local: &local_abort,
             };
-            let ctx = SnapshotContext {
-                job,
-                spec: &spec,
-                binary: &binary,
-                cache_root: cache_root.as_deref(),
-                before_oid: before_resolved.as_deref(),
-                opts: IndexerRunOpts {
-                    cargo_target_dir: cargo_target.as_deref(),
-                    rust_threads: None,
-                },
-            };
             let after_index = load_or_index_snapshot_cancellable(&ctx, &job.after_ref, &signal)?;
             let before = entry.graph.clone();
             let after = extract_enriched_graph(
@@ -1124,7 +1116,6 @@ fn load_indexed_graphs(
                 new_by_path,
                 (!only_changed).then_some(&before.nodes),
                 changed_paths,
-                only_changed,
             );
             return Ok((before, after));
         }
@@ -1135,17 +1126,7 @@ fn load_indexed_graphs(
             .as_deref()
             .is_some_and(|root| scip_cache_path(root, &job.repo_common_dir, oid, &spec).is_file())
     });
-    let ctx = SnapshotContext {
-        job,
-        spec: &spec,
-        binary: &binary,
-        cache_root: cache_root.as_deref(),
-        before_oid: before_resolved.as_deref(),
-        opts: IndexerRunOpts {
-            cargo_target_dir: cargo_target.as_deref(),
-            rust_threads: parallel_rust_threads(before_on_disk),
-        },
-    };
+    ctx.opts.rust_threads = parallel_rust_threads(before_on_disk);
     let (before_index, after_index) =
         load_before_and_after_indices(&ctx, &before_ref_resolved, cancel)?;
     let (before, after) = enrich_graph_pair(

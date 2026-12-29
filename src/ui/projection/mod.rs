@@ -22,6 +22,21 @@ use self::navigator::ImpactNavigator;
 use self::pixels::GraphicsProbe;
 use self::scene::ImpactScene;
 
+pub(crate) const fn scroll_range_into_view(
+    scroll: u16,
+    start: u16,
+    end: u16,
+    view_len: u16,
+) -> u16 {
+    if start < scroll {
+        start
+    } else if end > scroll.saturating_add(view_len) {
+        end.saturating_sub(view_len)
+    } else {
+        scroll
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionLaunchConfig {
     pub enabled: bool,
@@ -447,20 +462,12 @@ impl ProjectionSession {
         let top = card.area.y.saturating_add(offset.y);
         let bottom = top.saturating_add(card.area.height);
 
-        if left < self.visual_scroll_x {
-            self.visual_scroll_x = left;
-        } else if right > self.visual_scroll_x.saturating_add(pane.width) {
-            self.visual_scroll_x = right.saturating_sub(pane.width);
-        }
-        if top < self.visual_scroll_y {
-            self.visual_scroll_y = top;
-        } else if bottom > self.visual_scroll_y.saturating_add(pane.height) {
-            self.visual_scroll_y = bottom.saturating_sub(pane.height);
-        }
         let max_x = cache.scene.size.width.saturating_sub(pane.width);
         let max_y = cache.scene.size.height.saturating_sub(pane.height);
-        self.visual_scroll_x = self.visual_scroll_x.min(max_x);
-        self.visual_scroll_y = self.visual_scroll_y.min(max_y);
+        self.visual_scroll_x =
+            scroll_range_into_view(self.visual_scroll_x, left, right, pane.width).min(max_x);
+        self.visual_scroll_y =
+            scroll_range_into_view(self.visual_scroll_y, top, bottom, pane.height).min(max_y);
     }
 
     pub(crate) fn pan_visual(&mut self, dx: i32, dy: i32) {
