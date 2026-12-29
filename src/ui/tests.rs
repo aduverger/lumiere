@@ -4190,7 +4190,9 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
     assert_eq!(app.state.session.canonical_hunk_index(0), 1);
-    assert!(terminal_text(&terminal).contains("lines hidden · z full file"));
+    let rendered = terminal_text(&terminal);
+    assert!(rendered.contains("lines hidden"));
+    assert!(!rendered.contains("z full file"));
 
     // Pressing `m` marks canonical hunk 1 (not displayed index 0) and persists its canonical
     // fingerprint so reopening the review restores hunk 1 rather than dropping it.

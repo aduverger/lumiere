@@ -85,10 +85,8 @@ pub fn separator_line(label: &str, width: usize, t: &theme::Theme) -> Line<'stat
 pub fn hidden_lines_label(hidden_lines: usize, kind: HiddenLinesKind) -> String {
     match kind {
         HiddenLinesKind::Unchanged => format!("⋯ {hidden_lines} unchanged lines"),
-        HiddenLinesKind::Filtered if hidden_lines == 1 => {
-            "⋯ 1 line hidden · z full file".to_string()
-        }
-        HiddenLinesKind::Filtered => format!("⋯ {hidden_lines} lines hidden · z full file"),
+        HiddenLinesKind::Filtered if hidden_lines == 1 => "⋯ 1 line hidden".to_string(),
+        HiddenLinesKind::Filtered => format!("⋯ {hidden_lines} lines hidden"),
     }
 }
 

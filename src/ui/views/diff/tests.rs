@@ -563,7 +563,8 @@ fn test_render_filtered_hunks_and_main_top_inset_across_split_and_unified() {
 
     // Split view renders the honest filtered separator label.
     let (split_screen, _) = render_state(&mut state, 140, 24);
-    assert!(split_screen.contains("lines hidden · z full file"));
+    assert!(split_screen.contains("lines hidden"));
+    assert!(!split_screen.contains("z full file"));
     assert!(!split_screen.contains("unchanged lines"));
     assert!(split_screen.contains("edited 18"));
     assert!(!split_screen.contains("edited 4"));
@@ -571,7 +572,8 @@ fn test_render_filtered_hunks_and_main_top_inset_across_split_and_unified() {
     // Unified view automatically shares the same filtered rows and separator label.
     state.set_diff_layout(DiffLayout::Unified);
     let (unified_screen, _) = render_state(&mut state, 100, 24);
-    assert!(unified_screen.contains("lines hidden · z full file"));
+    assert!(unified_screen.contains("lines hidden"));
+    assert!(!unified_screen.contains("z full file"));
     assert!(unified_screen.contains("edited 18"));
     assert!(!unified_screen.contains("edited 4"));
 
