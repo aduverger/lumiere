@@ -50,7 +50,7 @@ pub enum CargoTargetMode {
 pub enum IndexerError {
     #[error(
         "Impact analysis couldn't detect a supported project (Cargo.toml, tsconfig.json, \
-         package.json, go.mod, pyproject.toml). Configure `[projections.impact] indexer = [...]` \
+         go.mod, pyproject.toml). Configure `[projections.impact] indexer = [...]` \
          in config.toml."
     )]
     UnsupportedProject,
@@ -156,9 +156,9 @@ const BUILTIN_INDEXERS: &[BuiltinIndexer] = &[
         install_hint: "rustup component add rust-analyzer",
     },
     BuiltinIndexer {
-        markers: &["tsconfig.json", "package.json"],
+        markers: &["tsconfig.json"],
         builtin: BuiltinLanguage::TypeScript,
-        language: "TypeScript/JavaScript",
+        language: "TypeScript",
         program: "scip-typescript",
         args: &["index", "--no-progress-bar", "--output", "{output}"],
         install_hint: "npm install -g @sourcegraph/scip-typescript",

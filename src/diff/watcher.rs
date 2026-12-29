@@ -101,8 +101,51 @@ impl WatchedTree {
     }
 }
 
+fn ignored_metadata_roots(spec: &WatchSpec) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    for meta in &spec.metadata_non_recursive {
+        if !dirs.contains(meta) {
+            dirs.push(meta.clone());
+        }
+        if let Ok(canon) = fs::canonicalize(meta) {
+            if !dirs.contains(&canon) {
+                dirs.push(canon);
+            }
+        }
+    }
+    dirs
+}
+
+fn is_ignored_metadata_event(path: &Path, metadata_roots: &[PathBuf]) -> bool {
+    for meta_root in metadata_roots {
+        let Ok(rel) = path.strip_prefix(meta_root) else {
+            continue;
+        };
+        let mut comps = rel.components();
+        let Some(first) = comps.next().and_then(|c| c.as_os_str().to_str()) else {
+            continue;
+        };
+        // Ignore transient Git lockfiles (e.g. `packed-refs.lock` touched by `git worktree add`).
+        if comps.clone().next().is_none()
+            && Path::new(first)
+                .extension()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+        {
+            return true;
+        }
+        if first == "worktrees" {
+            let second = comps.next().and_then(|c| c.as_os_str().to_str());
+            if second.is_none_or(|s| s.starts_with("lumiere-impact-wt-")) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Watch a repository described by `spec` and report relative changed paths.
 pub fn setup_watcher(spec: WatchSpec) -> Option<(WatchHandle, Receiver<WatchEvent>)> {
+    let metadata_roots = ignored_metadata_roots(&spec);
     let (changed_path_tx, changed_path_rx) = mpsc::channel::<PathBuf>();
     let mut watcher = RecommendedWatcher::new(
         move |result: notify::Result<notify::Event>| {
@@ -110,6 +153,9 @@ pub fn setup_watcher(spec: WatchSpec) -> Option<(WatchHandle, Receiver<WatchEven
                 return;
             };
             for path in event.paths {
+                if is_ignored_metadata_event(&path, &metadata_roots) {
+                    continue;
+                }
                 let _ = changed_path_tx.send(path);
             }
         },
@@ -373,7 +419,28 @@ mod tests {
     #[cfg(target_os = "linux")]
     fn test_what_git_writes_on_a_commit_or_checkout_is_reported() {
         let (_root, root_path, backend) = repository_with_an_ignored_folder();
+        git(&root_path, &["config", "user.email", "test@example.com"]);
+        git(&root_path, &["config", "user.name", "Test User"]);
+        git(&root_path, &["add", "."]);
+        git(&root_path, &["commit", "-m", "init"]);
         let (_handle, events) = setup_watcher(backend.watch_spec()).expect("watcher");
+
+        // Creating and removing Lumiere's own temporary detached worktree must not trigger
+        // a watch reload (even when `.git/worktrees` is created and removed in the process).
+        let wt_parent = tempfile::tempdir().expect("temp worktree parent");
+        let wt_path = wt_parent.path().join("lumiere-impact-wt-test");
+        let run_git = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .current_dir(&root_path)
+                .args(args)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        let wt_str = wt_path.to_str().expect("utf8 path");
+        run_git(&["worktree", "add", "--detach", "--quiet", wt_str, "HEAD"]);
+        run_git(&["worktree", "remove", "--force", wt_str]);
+        assert_eq!(changed_files(&events), None);
 
         fs::write(root_path.join(".git/index"), "").expect("write the index");
         assert_eq!(
