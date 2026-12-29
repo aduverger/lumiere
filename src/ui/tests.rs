@@ -4343,8 +4343,7 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.projections = init_projections(
         ProjectionLaunchConfig {
             enabled: true,
-            indexer: None,
-            precomputed_scip: None,
+            ..ProjectionLaunchConfig::default()
         },
         &mut app.state,
         &backend,

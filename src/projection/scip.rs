@@ -350,21 +350,74 @@ fn try_reuse_file_quality(
     true
 }
 
+struct FileQualityTask {
+    path: String,
+    source: String,
+    symbols: Vec<(String, usize, usize, bool)>,
+}
+
+fn analyze_file_quality_batch(tasks: &[FileQualityTask]) -> Vec<(String, SymbolQuality)> {
+    let mut parser = Parser::new();
+    let mut results = Vec::new();
+    for task in tasks {
+        let tree = parse_source_tree_with(&mut parser, &task.path, &task.source);
+        let lines: Vec<&str> = task.source.lines().collect();
+        for (id, start_line, end_line, single_call_out) in &task.symbols {
+            let mut quality = analyze_symbol_in_tree_lines(
+                tree.as_ref(),
+                &task.source,
+                &lines,
+                *start_line,
+                *end_line,
+            );
+            quality.trivial_wrapper &= *single_call_out;
+            results.push((id.clone(), quality));
+        }
+    }
+    results
+}
+
+fn run_file_quality_tasks(tasks: &[FileQualityTask]) -> Vec<(String, SymbolQuality)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(tasks.len());
+    if workers <= 1 || tasks.len() < 4 {
+        return analyze_file_quality_batch(tasks);
+    }
+    let chunk_size = tasks.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || analyze_file_quality_batch(chunk)))
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                all.extend(part);
+            }
+        }
+        all
+    })
+}
+
 impl CallGraph {
     #[cfg(test)]
     /// Populates per-symbol Tree-sitter quality metrics (parsing each source file at most once)
     /// and graph-level erosion metrics (SCC cycles, duplicate bodies, propagation cost).
     pub fn enrich_quality(&mut self, read_file: impl FnMut(&str) -> Option<String>) {
-        self.enrich_quality_reusing_unmodified(read_file, None, &HashSet::new());
+        self.enrich_quality_reusing_unmodified(read_file, None, &HashSet::new(), false);
     }
 
-    /// Populates per-symbol Tree-sitter quality metrics while reusing previously computed
-    /// `SymbolQuality` for unmodified files whose symbol locations and fan-out match `reusable`.
+    /// Populates per-symbol Tree-sitter quality metrics in parallel across files.
+    /// When `only_changed` is `true` (`ImpactMode::Fast`), only files in `changed_paths`
+    /// are parsed by Tree-sitter; otherwise untouched files reuse matching `SymbolQuality`
+    /// from `reusable` when available.
     pub(crate) fn enrich_quality_reusing_unmodified(
         &mut self,
         mut read_file: impl FnMut(&str) -> Option<String>,
         reusable: Option<&BTreeMap<String, SymbolNode>>,
         changed_paths: &HashSet<&str>,
+        only_changed: bool,
     ) {
         let mut calls_out: BTreeMap<&str, usize> = BTreeMap::new();
         for edge in self.edges.values().filter(|e| e.kind == EdgeKind::Calls) {
@@ -373,7 +426,9 @@ impl CallGraph {
 
         let mut node_ids_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (id, node) in &self.nodes {
-            if node.kind.is_callable() {
+            if node.kind.is_callable()
+                && (!only_changed || changed_paths.contains(node.path.as_str()))
+            {
                 node_ids_by_path
                     .entry(node.path.clone())
                     .or_default()
@@ -381,9 +436,10 @@ impl CallGraph {
             }
         }
 
-        let mut parser = Parser::new();
+        let mut tasks = Vec::new();
         for (path, ids) in node_ids_by_path {
-            if let Some(prev_nodes) = reusable.filter(|_| !changed_paths.contains(path.as_str())) {
+            let can_reuse = !only_changed && !changed_paths.contains(path.as_str());
+            if let Some(prev_nodes) = reusable.filter(|_| can_reuse) {
                 if try_reuse_file_quality(&mut self.nodes, &ids, prev_nodes) {
                     continue;
                 }
@@ -391,20 +447,24 @@ impl CallGraph {
             let Some(source) = read_file(&path) else {
                 continue;
             };
-            let tree = parse_source_tree_with(&mut parser, &path, &source);
-            let lines: Vec<&str> = source.lines().collect();
-            for id in ids {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    let mut quality = analyze_symbol_in_tree_lines(
-                        tree.as_ref(),
-                        &source,
-                        &lines,
-                        node.start_line,
-                        node.end_line,
-                    );
-                    quality.trivial_wrapper &= calls_out.get(id.as_str()).copied() == Some(1);
-                    node.quality = quality;
-                }
+            let symbols = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let node = self.nodes.get(&id)?;
+                    let single_call = calls_out.get(id.as_str()).copied() == Some(1);
+                    Some((id, node.start_line, node.end_line, single_call))
+                })
+                .collect();
+            tasks.push(FileQualityTask {
+                path,
+                source,
+                symbols,
+            });
+        }
+
+        for (id, quality) in run_file_quality_tasks(&tasks) {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.quality = quality;
             }
         }
 
@@ -853,6 +913,7 @@ mod tests {
             },
             Some(&before.nodes),
             &changed,
+            false,
         );
 
         assert_eq!(read_paths, vec!["src/b.rs"]);
@@ -860,5 +921,25 @@ mod tests {
         let (id_b, _) = normalize_symbol(sym_b);
         assert_eq!(after.nodes[&id_a].quality, before.nodes[&id_a].quality);
         assert!(after.nodes[&id_b].quality.complexity > before.nodes[&id_b].quality.complexity);
+
+        // `only_changed = true` (`ImpactMode::Fast`) skips untouched files even without `reusable`.
+        let mut fast = extract_call_graph(&index);
+        let mut fast_reads = Vec::new();
+        fast.enrich_quality_reusing_unmodified(
+            |p| {
+                fast_reads.push(p.to_owned());
+                match p {
+                    "src/a.rs" => Some(src_a.to_owned()),
+                    "src/b.rs" => Some(src_b_new.to_owned()),
+                    _ => None,
+                }
+            },
+            None,
+            &changed,
+            true,
+        );
+        assert_eq!(fast_reads, vec!["src/b.rs"]);
+        assert_eq!(fast.nodes[&id_b].quality, after.nodes[&id_b].quality);
+        assert_eq!(fast.nodes[&id_a].quality.body_hash, 0);
     }
 }

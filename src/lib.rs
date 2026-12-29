@@ -161,6 +161,8 @@ fn build_projection_launch_config(
         || precomputed_scip.is_some();
     ProjectionLaunchConfig {
         enabled,
+        mode: config.projections.impact.mode,
+        cargo_target: config.projections.impact.cargo_target,
         indexer: config.projections.impact.indexer.clone(),
         precomputed_scip,
     }

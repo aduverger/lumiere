@@ -8,7 +8,10 @@ use std::path::PathBuf;
 use ratatui::layout::Size;
 
 use crate::diff::{DiffSide, DiffSource, HunkLineSpan};
-use crate::projection::{ChangedFileSnapshot, ImpactJob, ImpactModel, ImpactWorker, TierFileSlice};
+use crate::projection::{
+    CargoTargetMode, ChangedFileSnapshot, ImpactJob, ImpactMode, ImpactModel, ImpactWorker,
+    TierFileSlice,
+};
 use crate::ui::state::AppState;
 use crate::vcs::{TreeRef, VcsBackend};
 
@@ -22,6 +25,8 @@ use self::scene::ImpactScene;
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionLaunchConfig {
     pub enabled: bool,
+    pub mode: ImpactMode,
+    pub cargo_target: CargoTargetMode,
     pub indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
 }
@@ -63,6 +68,8 @@ pub(crate) struct ProjectionSession {
     pub(crate) visual_scroll_x: u16,
     pub(crate) visual_scroll_y: u16,
     pub(crate) graphics: GraphicsProbe,
+    mode: ImpactMode,
+    cargo_target: CargoTargetMode,
     override_indexer: Option<Vec<String>>,
     precomputed_scip: Option<(PathBuf, PathBuf)>,
     worker: Option<ImpactWorker>,
@@ -87,6 +94,8 @@ impl ProjectionSession {
             visual_scroll_x: 0,
             visual_scroll_y: 0,
             graphics: GraphicsProbe::Unprobed,
+            mode: config.mode,
+            cargo_target: config.cargo_target,
             override_indexer: config.indexer,
             precomputed_scip: config.precomputed_scip,
             worker: None,
@@ -289,6 +298,8 @@ impl ProjectionSession {
             before_ref,
             after_ref,
             changed_files,
+            mode: self.mode,
+            cargo_target: self.cargo_target,
             override_indexer: self.override_indexer.clone(),
             precomputed_scip: self.precomputed_scip.clone(),
             cache_root: None,

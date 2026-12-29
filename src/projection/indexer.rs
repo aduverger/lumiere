@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
+use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 
@@ -18,8 +19,32 @@ use super::scip::{extract_call_graph, parse_scip_index, CallGraph, ScipIndex, Sy
 
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_WORKING_TREE_CACHE_FILES: usize = 4;
-const RUST_ANALYZER_FAST_CONFIG: &str = r#"{"cargo":{"noDeps":true}}"#;
-const RUST_ANALYZER_FAST_FINGERPRINT_TAG: &str = "rust-nodeps-v1";
+const RUST_ANALYZER_FAST_CONFIG: &str = r#"{"cargo":{"noDeps":true,"sysroot":null}}"#;
+const RUST_ANALYZER_FAST_FINGERPRINT_TAG: &str = "rust-fast-v1";
+
+/// Speed vs completeness preset for Impact indexing and AST quality analysis.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum ImpactMode {
+    /// Skips third-party dependencies and Rust sysroot during indexing and runs Tree-sitter
+    /// quality analysis only on changed files.
+    #[default]
+    Fast,
+    /// Runs full dependency + sysroot indexing and whole-repository Tree-sitter quality analysis.
+    Full,
+}
+
+/// Where built-in Rust indexing stores Cargo build-script and proc-macro artifacts.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "kebab-case")]
+pub enum CargoTargetMode {
+    /// Reuses `$CARGO_TARGET_DIR` if set, otherwise `<repo>/target` (zero warmup on built repos).
+    #[default]
+    Repo,
+    /// Uses an isolated Lumiere cache directory (`~/.cache/lumiere/projections/cargo-target/<repo>`)
+    /// so indexing never locks or writes into `<repo>/target`.
+    Cache,
+}
 
 #[derive(Error, Debug)]
 pub enum IndexerError {
@@ -65,13 +90,15 @@ pub enum BuiltinLanguage {
 pub struct IndexerSpec {
     pub language: &'static str,
     pub builtin: Option<BuiltinLanguage>,
+    pub mode: ImpactMode,
     pub program: String,
     pub args: Vec<String>,
     pub install_hint: Option<&'static str>,
 }
 
 impl IndexerSpec {
-    /// Deterministic short hash of this indexer command so switching indexers invalidates cached files.
+    /// Deterministic short hash of this indexer command so switching indexers or modes
+    /// invalidates cached files.
     #[must_use]
     pub fn fingerprint(&self) -> String {
         let mut hasher = Sha256::new();
@@ -80,11 +107,15 @@ impl IndexerSpec {
             hasher.update([0]);
             hasher.update(arg.as_bytes());
         }
-        if self.builtin == Some(BuiltinLanguage::Rust) {
+        if self.uses_rust_fast_config() {
             hasher.update([0]);
             hasher.update(RUST_ANALYZER_FAST_FINGERPRINT_TAG.as_bytes());
         }
         short_hex(hasher)
+    }
+
+    const fn uses_rust_fast_config(&self) -> bool {
+        matches!(self.builtin, Some(BuiltinLanguage::Rust)) && matches!(self.mode, ImpactMode::Fast)
     }
 
     fn expand_args(&self, output_path: &Path) -> (Vec<String>, bool) {
@@ -155,6 +186,7 @@ const BUILTIN_INDEXERS: &[BuiltinIndexer] = &[
 pub fn resolve_indexer(
     repo_root: &Path,
     override_cmd: Option<&[String]>,
+    mode: ImpactMode,
 ) -> Result<IndexerSpec, IndexerError> {
     if let Some(cmd) = override_cmd {
         let Some((program, rest)) = cmd.split_first() else {
@@ -163,6 +195,7 @@ pub fn resolve_indexer(
         return Ok(IndexerSpec {
             language: "custom project",
             builtin: None,
+            mode,
             program: program.clone(),
             args: rest.to_vec(),
             install_hint: None,
@@ -178,6 +211,7 @@ pub fn resolve_indexer(
             return Ok(IndexerSpec {
                 language: entry.language,
                 builtin: Some(entry.builtin),
+                mode,
                 program: entry.program.to_owned(),
                 args: entry.args.iter().map(|&arg| arg.to_owned()).collect(),
                 install_hint: Some(entry.install_hint),
@@ -275,7 +309,7 @@ pub fn scip_cache_path(
         .join(format!("{safe_commit}-{indexer_key}.scip"))
 }
 
-/// Dedicated Lumiere-owned `CARGO_TARGET_DIR` for built-in Rust indexing so historical
+/// Dedicated Lumiere-owned `CARGO_TARGET_DIR` for isolated Rust indexing so historical
 /// worktrees and background refreshes never lock or dirty `<repo>/target`.
 #[must_use]
 pub fn rust_cargo_target_dir(cache_root: &Path, repo_common_dir: &Path) -> PathBuf {
@@ -286,6 +320,21 @@ pub fn rust_cargo_target_dir(cache_root: &Path, repo_common_dir: &Path) -> PathB
         cache_root
     };
     base.join("cargo-target").join(repo_key)
+}
+
+fn resolve_cargo_target_dir(job: &ImpactJob, cache_root: Option<&Path>) -> Option<PathBuf> {
+    match job.cargo_target {
+        CargoTargetMode::Repo => {
+            if std::env::var_os("CARGO_TARGET_DIR").is_some_and(|v| !v.is_empty()) {
+                None
+            } else {
+                Some(job.repo_root.join("target"))
+            }
+        }
+        CargoTargetMode::Cache => {
+            cache_root.map(|root| rust_cargo_target_dir(root, &job.repo_common_dir))
+        }
+    }
 }
 
 fn working_tree_cache_path(
@@ -515,11 +564,13 @@ fn run_indexer_to_bytes(
     let output_file = out_dir.path().join("index.scip");
     let (mut args, substituted) = spec.expand_args(&output_file);
 
-    if spec.builtin == Some(BuiltinLanguage::Rust) {
+    if spec.uses_rust_fast_config() {
         let cfg_path = out_dir.path().join("ra-scip-config.json");
         fs::write(&cfg_path, RUST_ANALYZER_FAST_CONFIG)?;
         args.push("--config-path".to_owned());
         args.push(cfg_path.to_string_lossy().into_owned());
+    }
+    if spec.builtin == Some(BuiltinLanguage::Rust) {
         if let Some(threads) = opts.rust_threads {
             args.push("--num-threads".to_owned());
             args.push(threads.to_string());
@@ -613,6 +664,8 @@ pub struct ImpactJob {
     pub before_ref: TreeRef,
     pub after_ref: TreeRef,
     pub changed_files: Vec<ChangedFileSnapshot>,
+    pub mode: ImpactMode,
+    pub cargo_target: CargoTargetMode,
     pub override_indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
     pub cache_root: Option<PathBuf>,
@@ -633,9 +686,7 @@ pub fn load_or_index_snapshot(
         local: &never,
     };
     let cache_root = job.cache_root.clone().or_else(default_cache_root);
-    let cargo_target = cache_root
-        .as_deref()
-        .map(|root| rust_cargo_target_dir(root, &job.repo_common_dir));
+    let cargo_target = resolve_cargo_target_dir(job, cache_root.as_deref());
     let opts = IndexerRunOpts {
         cargo_target_dir: cargo_target.as_deref(),
         rust_threads: None,
@@ -732,6 +783,7 @@ fn extract_enriched_graph(
     changed_by_path: &HashMap<&str, &str>,
     reusable: Option<&BTreeMap<String, SymbolNode>>,
     changed_paths: &HashSet<&str>,
+    only_changed: bool,
 ) -> CallGraph {
     let mut graph = extract_call_graph(index);
     graph.enrich_quality_reusing_unmodified(
@@ -739,38 +791,107 @@ fn extract_enriched_graph(
             if let Some(&content) = changed_by_path.get(path) {
                 return Some(content.to_owned());
             }
+            if only_changed {
+                return None;
+            }
             fs::read_to_string(repo_root.join(path)).ok()
         },
         reusable,
         changed_paths,
+        only_changed,
     );
     graph
 }
 
-fn load_graph_from_scip_file(
-    path: &Path,
+fn enrich_graph_pair(
+    before_index: &ScipIndex,
+    after_index: &ScipIndex,
     repo_root: &Path,
-    changed_by_path: &HashMap<&str, &str>,
-    reusable: Option<&BTreeMap<String, SymbolNode>>,
+    old_by_path: &HashMap<&str, &str>,
+    new_by_path: &HashMap<&str, &str>,
     changed_paths: &HashSet<&str>,
-) -> Result<CallGraph, IndexerError> {
-    let bytes = fs::read(path)?;
-    let index = parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)?;
-    Ok(extract_enriched_graph(
-        &index,
-        repo_root,
-        changed_by_path,
-        reusable,
+    only_changed: bool,
+) -> (CallGraph, CallGraph) {
+    if only_changed {
+        return thread::scope(|scope| {
+            let before_h = scope.spawn(|| {
+                extract_enriched_graph(
+                    before_index,
+                    repo_root,
+                    old_by_path,
+                    None,
+                    changed_paths,
+                    true,
+                )
+            });
+            let after = extract_enriched_graph(
+                after_index,
+                repo_root,
+                new_by_path,
+                None,
+                changed_paths,
+                true,
+            );
+            let before = before_h.join().unwrap_or_default();
+            (before, after)
+        });
+    }
+
+    let (mut before, mut after) = thread::scope(|scope| {
+        let before_h = scope.spawn(|| extract_call_graph(before_index));
+        let after = extract_call_graph(after_index);
+        let before = before_h.join().unwrap_or_default();
+        (before, after)
+    });
+    before.enrich_quality_reusing_unmodified(
+        |path| {
+            if let Some(&content) = old_by_path.get(path) {
+                return Some(content.to_owned());
+            }
+            fs::read_to_string(repo_root.join(path)).ok()
+        },
+        None,
         changed_paths,
-    ))
+        false,
+    );
+    after.enrich_quality_reusing_unmodified(
+        |path| {
+            if let Some(&content) = new_by_path.get(path) {
+                return Some(content.to_owned());
+            }
+            fs::read_to_string(repo_root.join(path)).ok()
+        },
+        Some(&before.nodes),
+        changed_paths,
+        false,
+    );
+    (before, after)
 }
 
-/// Cached `before` graph keyed by `(commit_sha, indexer_fingerprint)` so `--watch` refreshes
-/// only re-index `after` (`WorkingTree`) without re-parsing or re-analyzing `before`.
+fn load_precomputed_scip_indices(
+    before_path: &Path,
+    after_path: &Path,
+) -> Result<(ScipIndex, ScipIndex), IndexerError> {
+    let parse_file = |path: &Path| -> Result<ScipIndex, IndexerError> {
+        let bytes = fs::read(path)?;
+        parse_scip_index(&bytes).map_err(IndexerError::InvalidIndex)
+    };
+    let (before_res, after_res) = thread::scope(|scope| {
+        let bh = scope.spawn(|| parse_file(before_path));
+        let ar = parse_file(after_path);
+        let br = bh.join().unwrap_or(Err(IndexerError::Cancelled));
+        (br, ar)
+    });
+    Ok((before_res?, after_res?))
+}
+
+/// Cached `before` graph keyed by `(commit_sha, indexer_fingerprint, mode)` so `--watch`
+/// refreshes only re-index `after` (`WorkingTree`) without re-parsing or re-analyzing `before`.
 #[derive(Clone, Debug)]
 pub struct CachedBeforeGraph {
     pub key: String,
     pub graph: CallGraph,
+    pub enriched_paths: HashSet<String>,
 }
 
 #[expect(
@@ -837,6 +958,30 @@ fn load_before_and_after_indices(
     Ok((before_res?, after_res?))
 }
 
+fn enrich_missing_before_paths(
+    entry: &mut CachedBeforeGraph,
+    old_by_path: &HashMap<&str, &str>,
+    changed_paths: &HashSet<&str>,
+) {
+    let missing: HashSet<&str> = changed_paths
+        .iter()
+        .copied()
+        .filter(|&p| !entry.enriched_paths.contains(p))
+        .collect();
+    if missing.is_empty() {
+        return;
+    }
+    entry.graph.enrich_quality_reusing_unmodified(
+        |path| old_by_path.get(path).copied().map(str::to_owned),
+        None,
+        &missing,
+        true,
+    );
+    entry
+        .enriched_paths
+        .extend(missing.into_iter().map(str::to_owned));
+}
+
 fn load_indexed_graphs(
     job: &ImpactJob,
     old_by_path: &HashMap<&str, &str>,
@@ -845,20 +990,23 @@ fn load_indexed_graphs(
     cached_before: &mut Option<CachedBeforeGraph>,
     cancel: &AtomicBool,
 ) -> Result<(CallGraph, CallGraph), IndexerError> {
-    let spec = resolve_indexer(&job.repo_root, job.override_indexer.as_deref())?;
+    let spec = resolve_indexer(&job.repo_root, job.override_indexer.as_deref(), job.mode)?;
     let binary = ensure_indexer_available(&spec)?;
     let cache_root = job.cache_root.clone().or_else(default_cache_root);
-    let cargo_target = cache_root
-        .as_deref()
-        .map(|root| rust_cargo_target_dir(root, &job.repo_common_dir));
+    let cargo_target = resolve_cargo_target_dir(job, cache_root.as_deref());
+    let only_changed = job.mode == ImpactMode::Fast;
 
     let before_resolved = match (&job.before_ref, job.git_dir.as_deref()) {
         (TreeRef::Commit(rev), Some(git_dir)) => Some(resolve_commit_oid(git_dir, rev)?),
         _ => None,
     };
+    let mode_tag = match job.mode {
+        ImpactMode::Fast => "fast",
+        ImpactMode::Full => "full",
+    };
     let before_cache_key = before_resolved.as_deref().map(|oid| {
         format!(
-            "{}:{oid}:{}",
+            "{}:{oid}:{}:{mode_tag}",
             repo_cache_key(&job.repo_common_dir),
             spec.fingerprint()
         )
@@ -867,8 +1015,11 @@ fn load_indexed_graphs(
         .clone()
         .map_or_else(|| job.before_ref.clone(), TreeRef::Commit);
 
-    if let (Some(key), Some(entry)) = (&before_cache_key, cached_before.as_ref()) {
+    if let (Some(key), Some(entry)) = (&before_cache_key, cached_before.as_mut()) {
         if &entry.key == key {
+            if only_changed {
+                enrich_missing_before_paths(entry, old_by_path, changed_paths);
+            }
             let local_abort = AtomicBool::new(false);
             let signal = CancelSignal {
                 outer: cancel,
@@ -893,8 +1044,9 @@ fn load_indexed_graphs(
                 &after_index,
                 &job.repo_root,
                 new_by_path,
-                Some(&before.nodes),
+                (!only_changed).then_some(&before.nodes),
                 changed_paths,
+                only_changed,
             );
             return Ok((before, after));
         }
@@ -910,26 +1062,22 @@ fn load_indexed_graphs(
         cargo_target.as_deref(),
         cancel,
     )?;
-    let before = extract_enriched_graph(
+    let (before, after) = enrich_graph_pair(
         &before_index,
+        &after_index,
         &job.repo_root,
         old_by_path,
-        None,
+        new_by_path,
         changed_paths,
+        only_changed,
     );
     if let Some(key) = before_cache_key {
         *cached_before = Some(CachedBeforeGraph {
             key,
             graph: before.clone(),
+            enriched_paths: changed_paths.iter().map(|&p| p.to_owned()).collect(),
         });
     }
-    let after = extract_enriched_graph(
-        &after_index,
-        &job.repo_root,
-        new_by_path,
-        Some(&before.nodes),
-        changed_paths,
-    );
     Ok((before, after))
 }
 
@@ -959,42 +1107,44 @@ pub(crate) fn run_impact_job_cancellable(
         .map(|f| (f.path.as_str(), f.new_content.as_str()))
         .collect();
     let changed_paths: HashSet<&str> = job.changed_files.iter().map(|f| f.path.as_str()).collect();
+    let only_changed = job.mode == ImpactMode::Fast;
 
-    let (before_graph, after_graph) = if let Some((before_path, after_path)) = &job.precomputed_scip
-    {
-        let before = load_graph_from_scip_file(
-            before_path,
-            &job.repo_root,
-            &old_by_path,
-            None,
-            &changed_paths,
-        )?;
-        let after = load_graph_from_scip_file(
-            after_path,
-            &job.repo_root,
-            &new_by_path,
-            Some(&before.nodes),
-            &changed_paths,
-        )?;
-        (before, after)
-    } else {
-        load_indexed_graphs(
-            job,
-            &old_by_path,
-            &new_by_path,
-            &changed_paths,
-            cached_before,
-            cancel,
-        )?
-    };
-
-    let spans = DiffLineSpans::from_file_contents(job.changed_files.iter().map(|f| {
-        (
-            f.path.as_str(),
-            f.old_content.as_str(),
-            f.new_content.as_str(),
-        )
-    }));
+    let (graphs_res, spans) = thread::scope(|scope| {
+        let spans_h = scope.spawn(|| {
+            DiffLineSpans::from_file_contents(job.changed_files.iter().map(|f| {
+                (
+                    f.path.as_str(),
+                    f.old_content.as_str(),
+                    f.new_content.as_str(),
+                )
+            }))
+        });
+        let graphs_res = if let Some((before_path, after_path)) = &job.precomputed_scip {
+            load_precomputed_scip_indices(before_path, after_path).map(|(bi, ai)| {
+                enrich_graph_pair(
+                    &bi,
+                    &ai,
+                    &job.repo_root,
+                    &old_by_path,
+                    &new_by_path,
+                    &changed_paths,
+                    only_changed,
+                )
+            })
+        } else {
+            load_indexed_graphs(
+                job,
+                &old_by_path,
+                &new_by_path,
+                &changed_paths,
+                cached_before,
+                cancel,
+            )
+        };
+        let spans = spans_h.join().unwrap_or_default();
+        (graphs_res, spans)
+    });
+    let (before_graph, after_graph) = graphs_res?;
     Ok(ImpactModel::build(&before_graph, &after_graph, &spans))
 }
 
@@ -1025,19 +1175,23 @@ mod tests {
     fn detects_language_indexers_and_respects_override() {
         let dir = tempfile::tempdir().expect("tempdir");
         assert!(matches!(
-            resolve_indexer(dir.path(), None),
+            resolve_indexer(dir.path(), None, ImpactMode::Fast),
             Err(IndexerError::UnsupportedProject)
         ));
 
         fs::write(dir.path().join("Cargo.toml"), "[package]\nname = \"x\"\n").unwrap();
-        let rust = resolve_indexer(dir.path(), None).expect("rust");
+        let rust = resolve_indexer(dir.path(), None, ImpactMode::Fast).expect("rust");
         assert_eq!(rust.program, "rust-analyzer");
         assert_eq!(rust.language, "Rust");
         assert!(rust.install_hint.unwrap().contains("rustup"));
 
+        let rust_full = resolve_indexer(dir.path(), None, ImpactMode::Full).expect("rust full");
+        assert_ne!(rust.fingerprint(), rust_full.fingerprint());
+
         let custom = resolve_indexer(
             dir.path(),
             Some(&["my-indexer".to_owned(), "--out={output}".to_owned()]),
+            ImpactMode::Fast,
         )
         .expect("custom");
         assert_eq!(custom.program, "my-indexer");
@@ -1046,21 +1200,27 @@ mod tests {
         let ts_dir = tempfile::tempdir().expect("tempdir");
         fs::write(ts_dir.path().join("tsconfig.json"), "{}").unwrap();
         assert_eq!(
-            resolve_indexer(ts_dir.path(), None).unwrap().program,
+            resolve_indexer(ts_dir.path(), None, ImpactMode::Fast)
+                .unwrap()
+                .program,
             "scip-typescript"
         );
 
         let go_dir = tempfile::tempdir().expect("tempdir");
         fs::write(go_dir.path().join("go.mod"), "module example.com/a\n").unwrap();
         assert_eq!(
-            resolve_indexer(go_dir.path(), None).unwrap().program,
+            resolve_indexer(go_dir.path(), None, ImpactMode::Fast)
+                .unwrap()
+                .program,
             "scip-go"
         );
 
         let py_dir = tempfile::tempdir().expect("tempdir");
         fs::write(py_dir.path().join("pyproject.toml"), "[project]\n").unwrap();
         assert_eq!(
-            resolve_indexer(py_dir.path(), None).unwrap().program,
+            resolve_indexer(py_dir.path(), None, ImpactMode::Fast)
+                .unwrap()
+                .program,
             "scip-python"
         );
 
@@ -1068,6 +1228,7 @@ mod tests {
         let missing = IndexerSpec {
             language: "Rust",
             builtin: Some(BuiltinLanguage::Rust),
+            mode: ImpactMode::Fast,
             program: "lumiere-nonexistent-indexer-bin-xyz".to_owned(),
             args: Vec::new(),
             install_hint: Some("rustup component add rust-analyzer"),
@@ -1078,8 +1239,8 @@ mod tests {
         assert!(msg.contains("rustup component add rust-analyzer"));
         assert!(!msg.contains("SCIP"));
 
-        // Built-in Rust spec must have a distinct cache fingerprint from a manual override with
-        // identical raw args because built-in Rust applies `--config-path` (`noDeps: true`).
+        // Built-in Rust fast spec must have a distinct cache fingerprint from a manual override
+        // with identical raw args because built-in fast Rust passes `--config-path`.
         let manual_rust = resolve_indexer(
             dir.path(),
             Some(&[
@@ -1089,6 +1250,7 @@ mod tests {
                 "--output".to_owned(),
                 "{output}".to_owned(),
             ]),
+            ImpactMode::Fast,
         )
         .expect("manual rust");
         assert_ne!(rust.fingerprint(), manual_rust.fingerprint());
@@ -1103,6 +1265,7 @@ mod tests {
         let spec_a = IndexerSpec {
             language: "Rust",
             builtin: None,
+            mode: ImpactMode::Fast,
             program: "indexer-a".to_owned(),
             args: vec!["--output".to_owned(), "{output}".to_owned()],
             install_hint: None,
@@ -1110,6 +1273,7 @@ mod tests {
         let spec_b = IndexerSpec {
             language: "Rust",
             builtin: None,
+            mode: ImpactMode::Fast,
             program: "indexer-b".to_owned(),
             args: vec!["--output".to_owned(), "{output}".to_owned()],
             install_hint: None,
@@ -1134,6 +1298,8 @@ mod tests {
             before_ref: TreeRef::Commit(head.clone()),
             after_ref: TreeRef::WorkingTree,
             changed_files: Vec::new(),
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Repo,
             override_indexer: None,
             precomputed_scip: None,
             cache_root: Some(cache_dir.path().to_path_buf()),
@@ -1182,6 +1348,8 @@ mod tests {
                 old_content: before_src.to_owned(),
                 new_content: after_src.to_owned(),
             }],
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Repo,
             override_indexer: None,
             precomputed_scip: Some((before_path, after_path)),
             cache_root: None,
@@ -1225,15 +1393,12 @@ mod tests {
 
         let count_file = scratch.path().join("invocations.log");
         let script = scratch.path().join("fake-indexer.sh");
-        fs::write(
-            &script,
-            format!(
-                "#!/bin/sh\necho \"$PWD\" >> \"{}\"\ncp \"{}\" \"$1\"\n",
-                count_file.display(),
-                fixture_scip.display()
-            ),
-        )
-        .unwrap();
+        let body = format!(
+            "#!/bin/sh\necho \"$PWD\" >> \"{}\"\ncp \"{}\" \"$1\"\n",
+            count_file.display(),
+            fixture_scip.display()
+        );
+        fs::write(&script, body).unwrap();
         fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
 
         let cache_dir = scratch.path().join("cache");
@@ -1248,6 +1413,8 @@ mod tests {
                 old_content: before_src.to_owned(),
                 new_content: after_src.to_owned(),
             }],
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Cache,
             override_indexer: Some(vec![
                 script.to_string_lossy().into_owned(),
                 "{output}".to_owned(),
@@ -1323,13 +1490,10 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn temp_worktree_links_shared_deps_and_rust_uses_dedicated_cargo_target_and_nodeps() {
-        use std::os::unix::fs::PermissionsExt;
-
+    fn temp_worktree_links_shared_deps_and_prunes_working_tree_cache() {
         let (repo_dir, backend) =
             init_git_repo("src/index.ts", "export function f() { return 1; }\n");
         let head = backend.resolve_ref("HEAD").unwrap();
-        // Create gitignored dependency dirs in main repo.
         fs::create_dir_all(repo_dir.path().join("node_modules/pkg")).unwrap();
         fs::write(repo_dir.path().join("node_modules/pkg/ok.txt"), "keep").unwrap();
         fs::create_dir_all(repo_dir.path().join(".venv/bin")).unwrap();
@@ -1345,7 +1509,29 @@ mod tests {
         assert!(repo_dir.path().join("node_modules/pkg/ok.txt").is_file());
         assert!(repo_dir.path().join(".venv/bin/py").is_file());
 
-        // Built-in Rust indexer must pass dedicated CARGO_TARGET_DIR and `--config-path` with noDeps.
+        let scratch = tempfile::tempdir().expect("scratch");
+        let prune_dir = scratch.path().join("prune");
+        fs::create_dir_all(&prune_dir).unwrap();
+        for i in 0..7 {
+            fs::write(prune_dir.join(format!("wt-{i:04}-abc.scip")), b"x").unwrap();
+        }
+        fs::write(prune_dir.join("deadbeef-abc.scip"), b"keep-commit").unwrap();
+        prune_working_tree_cache(&prune_dir, MAX_WORKING_TREE_CACHE_FILES);
+        let remaining_wt = fs::read_dir(&prune_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().starts_with("wt-"))
+            .count();
+        assert_eq!(remaining_wt, MAX_WORKING_TREE_CACHE_FILES);
+        assert!(prune_dir.join("deadbeef-abc.scip").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rust_indexer_respects_impact_mode_and_cargo_target_mode() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (repo_dir, _backend) = init_git_repo("src/lib.rs", "pub fn f() -> i32 { 1 }\n");
         let scratch = tempfile::tempdir().expect("scratch");
         let args_log = scratch.path().join("args.log");
         let env_log = scratch.path().join("env.log");
@@ -1387,6 +1573,7 @@ mod tests {
         let rust_spec = IndexerSpec {
             language: "Rust",
             builtin: Some(BuiltinLanguage::Rust),
+            mode: ImpactMode::Fast,
             program: "rust-analyzer".to_owned(),
             args: vec![
                 "scip".to_owned(),
@@ -1420,20 +1607,47 @@ mod tests {
         assert!(logged_args.contains("--config-path"));
         assert!(logged_args.contains("--num-threads\n2"));
 
-        // Verify working-tree cache pruning caps stale `wt-*.scip` files.
-        let prune_dir = scratch.path().join("prune");
-        fs::create_dir_all(&prune_dir).unwrap();
-        for i in 0..7 {
-            fs::write(prune_dir.join(format!("wt-{i:04}-abc.scip")), b"x").unwrap();
-        }
-        fs::write(prune_dir.join("deadbeef-abc.scip"), b"keep-commit").unwrap();
-        prune_working_tree_cache(&prune_dir, MAX_WORKING_TREE_CACHE_FILES);
-        let remaining_wt = fs::read_dir(&prune_dir)
+        // `ImpactMode::Full` omits `--config-path` so rust-analyzer loads full deps + sysroot.
+        let mut full_spec = rust_spec;
+        full_spec.mode = ImpactMode::Full;
+        let _ = run_indexer_to_bytes(&full_spec, &fake_ra, repo_dir.path(), &opts, &cancel)
+            .expect("run fake ra full");
+        assert!(!fs::read_to_string(&args_log)
             .unwrap()
-            .filter_map(Result::ok)
-            .filter(|e| e.file_name().to_string_lossy().starts_with("wt-"))
-            .count();
-        assert_eq!(remaining_wt, MAX_WORKING_TREE_CACHE_FILES);
-        assert!(prune_dir.join("deadbeef-abc.scip").is_file());
+            .contains("--config-path"));
+    }
+
+    #[test]
+    fn cargo_target_mode_switches_between_repo_target_and_cache_dir() {
+        let (repo_dir, backend) = init_git_repo("src/lib.rs", "pub fn f() -> i32 { 1 }\n");
+        let scratch = tempfile::tempdir().expect("scratch");
+        let cache_root = scratch.path().join("projections/scip");
+        let target_dir = rust_cargo_target_dir(&cache_root, repo_dir.path());
+        assert!(target_dir.starts_with(scratch.path().join("projections/cargo-target")));
+
+        let mut job = ImpactJob {
+            repo_root: repo_dir.path().to_path_buf(),
+            repo_common_dir: repo_dir.path().to_path_buf(),
+            git_dir: backend.git_dir(),
+            before_ref: TreeRef::Empty,
+            after_ref: TreeRef::WorkingTree,
+            changed_files: Vec::new(),
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Repo,
+            override_indexer: None,
+            precomputed_scip: None,
+            cache_root: Some(cache_root.clone()),
+        };
+        if std::env::var_os("CARGO_TARGET_DIR").is_none() {
+            assert_eq!(
+                resolve_cargo_target_dir(&job, Some(&cache_root)),
+                Some(repo_dir.path().join("target"))
+            );
+        }
+        job.cargo_target = CargoTargetMode::Cache;
+        assert_eq!(
+            resolve_cargo_target_dir(&job, Some(&cache_root)),
+            Some(target_dir)
+        );
     }
 }
