@@ -284,11 +284,12 @@ impl ProjectionSession {
         });
         if let Some(idx) = nearest {
             self.focused_card = idx;
+            self.visual_focus_dirty = true;
         }
     }
 
     pub(crate) fn view_picker_items(&self) -> Vec<String> {
-        let impact_label = if self.indexing {
+        let impact_label = if self.is_indexing_or_pending() {
             "Impact  (indexing…)"
         } else if self.error.is_some() && self.model.is_none() {
             "Impact  (unavailable)"

@@ -1086,10 +1086,11 @@ impl<'a> App<'a> {
         }
 
         let mut refresh_error_notice = None;
+        let mut watch_flushed = false;
         let mut worker_updated = false;
         if let Some(ref mut proj) = self.projections {
             if proj.flush_due_watch_refresh(Instant::now(), &mut self.state, self.backend) {
-                self.dirty = true;
+                watch_flushed = true;
             }
             if proj.poll_worker() {
                 if let Some(err) = proj.error.as_deref().filter(|_| proj.model.is_some()) {
@@ -1099,10 +1100,12 @@ impl<'a> App<'a> {
                 worker_updated = true;
             }
         }
-        if worker_updated {
+        if watch_flushed || worker_updated {
             self.sync_projection_picker_modal();
-            self.sync_impact_hunk_filter();
             self.dirty = true;
+        }
+        if worker_updated {
+            self.sync_impact_hunk_filter();
         }
         if let Some(notice) = refresh_error_notice {
             self.set_notice(notice);
