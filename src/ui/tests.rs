@@ -4796,8 +4796,33 @@ fn test_impact_job_resolves_real_endpoints_for_jj_eager_diffs() {
     let Some(repo) = JjRepoGuard::new() else {
         return;
     };
+    let proj = ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        start_in_impact: true,
+        ..ProjectionLaunchConfig::default()
+    });
+
+    // Fresh jj repo before any commit: `@-` resolves to jj's all-zero virtual root(),
+    // which must map to `TreeRef::Empty` rather than being passed to Git.
     std::fs::create_dir_all(repo.dir.join("src")).unwrap();
     std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    assert!(jj(&repo.dir, &["status"]));
+    let fresh_backend = JjBackend::new(&repo.dir).expect("jj backend");
+    let fresh_query = DiffQuery::default();
+    let (fresh_diffs, fresh_source) = load_lazy_file_diffs(&fresh_query, &fresh_backend);
+    let fresh_session = RepoSession::for_repo_lazy(
+        fresh_query,
+        DiffSettings::default(),
+        fresh_diffs,
+        fresh_source,
+        &fresh_backend,
+    );
+    let mut fresh_state = AppState::from_session(fresh_session, UiSettings::default(), true, None);
+    let fresh_job = proj.build_impact_job(&mut fresh_state, &fresh_backend);
+    assert_eq!(fresh_job.before_ref, TreeRef::Empty);
+    assert_eq!(fresh_job.after_ref, TreeRef::WorkingTree);
+
+    // After committing, `@-` resolves to a real Git commit OID.
     assert!(jj(&repo.dir, &["commit", "-m", "init"]));
     std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n").unwrap();
     assert!(jj(&repo.dir, &["status"]));
@@ -4811,11 +4836,6 @@ fn test_impact_job_resolves_real_endpoints_for_jj_eager_diffs() {
     let mut state = AppState::from_session(session, UiSettings::default(), true, None);
     assert!(matches!(state.session.diff_source, DiffSource::Eager));
 
-    let proj = ProjectionSession::new(ProjectionLaunchConfig {
-        enabled: true,
-        start_in_impact: true,
-        ..ProjectionLaunchConfig::default()
-    });
     let job = proj.build_impact_job(&mut state, &backend);
     assert_eq!(job.before_ref, TreeRef::Commit(expected_parent));
     assert_eq!(job.after_ref, TreeRef::WorkingTree);

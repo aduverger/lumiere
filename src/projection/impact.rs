@@ -9,6 +9,7 @@ use super::scip::{CallEdge, CallGraph, EdgeKind, SymbolKind, SymbolNode};
 /// `+added` / `-deleted` line counts to enclosing SCIP symbols without shelling out to `git`.
 #[derive(Clone, Debug, Default)]
 pub struct DiffLineSpans {
+    pub files: BTreeSet<String>,
     pub added: BTreeMap<String, BTreeSet<usize>>,
     pub deleted: BTreeMap<String, BTreeSet<usize>>,
 }
@@ -21,6 +22,7 @@ impl DiffLineSpans {
     ) -> Self {
         let mut spans = Self::default();
         for (path, old, new) in files {
+            spans.files.insert(path.to_owned());
             let (added, deleted) = diff_file_line_spans(old, new);
             if !added.is_empty() {
                 spans.added.insert(path.to_owned(), added);
@@ -30,6 +32,15 @@ impl DiffLineSpans {
             }
         }
         spans
+    }
+
+    fn includes_file(&self, path: &str) -> bool {
+        if self.files.is_empty() && self.added.is_empty() && self.deleted.is_empty() {
+            return true;
+        }
+        self.files.contains(path)
+            || self.added.contains_key(path)
+            || self.deleted.contains_key(path)
     }
 
     fn count_in_span(
@@ -374,16 +385,26 @@ fn classify_symbol_change(
     });
 
     let (change_kind, primary, hunk_spans) = match (before, after) {
-        (None, Some(a)) => (
-            ChangeKind::Added,
-            a,
-            vec![(DiffSide::New, a.start_line..=a.end_line)],
-        ),
-        (Some(b), None) => (
-            ChangeKind::Removed,
-            b,
-            vec![(DiffSide::Old, b.start_line..=b.end_line)],
-        ),
+        (None, Some(a)) => {
+            if !spans.includes_file(&a.path) {
+                return None;
+            }
+            (
+                ChangeKind::Added,
+                a,
+                vec![(DiffSide::New, a.start_line..=a.end_line)],
+            )
+        }
+        (Some(b), None) => {
+            if !spans.includes_file(&b.path) {
+                return None;
+            }
+            (
+                ChangeKind::Removed,
+                b,
+                vec![(DiffSide::Old, b.start_line..=b.end_line)],
+            )
+        }
         (Some(b), Some(a)) => {
             let changed = b.signature != a.signature
                 || b.path != a.path
@@ -702,11 +723,41 @@ pub fn run(x: i32) {
 
         let mut before = extract_call_graph(&make_doc(5, 7, 9));
         before.enrich_quality(|_| Some(before_src.to_owned()));
-        let mut after = extract_call_graph(&make_doc(2, 4, 6));
-        after.enrich_quality(|_| Some(after_src.to_owned()));
+
+        // Add an after-only symbol in a file outside the diff (e.g. gitignored generated code
+        // or a file excluded by `--file`): it must remain an unchanged symbol with no tier slice.
+        let sym_gen = "rust-analyzer cargo app 0.1.0 generated/gen_fn().";
+        let gen_doc = encode_document(
+            "src/generated.rs",
+            &[encode_occurrence(&[0, 7, 13], &[0, 0, 1, 1], sym_gen, DEF)],
+            &[encode_symbol_info(sym_gen, 17, "gen_fn", "pub fn gen_fn()")],
+        );
+        let auth_after_doc = encode_document(
+            "src/auth.rs",
+            &[
+                encode_occurrence(&[0, 7, 13], &[0, 0, 2, 1], sym_guard, DEF),
+                encode_occurrence(&[4, 7, 10], &[4, 0, 6, 1], sym_swap, DEF),
+            ],
+            &[
+                encode_symbol_info(sym_guard, 17, "verify", "pub fn verify(ok: bool) -> i32"),
+                encode_symbol_info(sym_swap, 17, "run", "pub fn run(x: i32)"),
+            ],
+        );
+        let mut after = extract_call_graph(
+            &parse_scip_index(&encode_index(&[auth_after_doc, gen_doc])).expect("parse after"),
+        );
+        after.enrich_quality(|p| (p == "src/auth.rs").then(|| after_src.to_owned()));
 
         let spans = DiffLineSpans::from_file_contents([("src/auth.rs", before_src, after_src)]);
         let model = ImpactModel::build(&before, &after, &spans);
+
+        let (gen_id, _) = crate::projection::scip::normalize_symbol(sym_gen);
+        assert!(model.symbols[&gen_id].change.is_none());
+        assert!(model
+            .tiers
+            .iter()
+            .flat_map(|t| &t.files)
+            .all(|f| f.path != "src/generated.rs"));
 
         // Pure-deletion hunk in `verify` must remain visible when passed to `hide_unselected_hunks`.
         let (guard_id, _) = crate::projection::scip::normalize_symbol(sym_guard);

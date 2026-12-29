@@ -284,9 +284,15 @@ impl ProjectionSession {
             ),
         };
         let resolve_tree = |tree: TreeRef| match tree {
-            TreeRef::Commit(rev) => backend
-                .resolve_ref(&rev)
-                .map_or(TreeRef::Commit(rev), TreeRef::Commit),
+            TreeRef::Commit(rev) => {
+                let resolved = backend.resolve_ref(&rev).unwrap_or(rev);
+                // Jujutsu represents the virtual root commit as all-zero hex; Git has no such object.
+                if !resolved.is_empty() && resolved.bytes().all(|b| b == b'0') {
+                    TreeRef::Empty
+                } else {
+                    TreeRef::Commit(resolved)
+                }
+            }
             other => other,
         };
         let before_ref = resolve_tree(raw_before);
