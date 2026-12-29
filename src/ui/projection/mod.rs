@@ -7,7 +7,7 @@ use std::path::PathBuf;
 
 use ratatui::layout::Size;
 
-use crate::diff::DiffSource;
+use crate::diff::{DiffSide, DiffSource, HunkLineSpan};
 use crate::projection::{ChangedFileSnapshot, ImpactJob, ImpactModel, ImpactWorker, TierFileSlice};
 use crate::ui::state::AppState;
 use crate::vcs::{TreeRef, VcsBackend};
@@ -24,6 +24,13 @@ pub struct ProjectionLaunchConfig {
     pub enabled: bool,
     pub indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct FocusedSymbolAnchor {
+    pub(crate) path: String,
+    pub(crate) start_line: usize,
+    pub(crate) hunk_spans: Vec<HunkLineSpan>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -152,6 +159,87 @@ impl ProjectionSession {
             .and_then(|id| self.model.as_ref()?.symbols.get(id))
             .map(|sym| sym.start_line);
         Some((slice.path.clone(), focused_line.or(fallback_line)))
+    }
+
+    /// Returns the diff anchor `(path, start_line, hunk_spans)` for the currently focused card in
+    /// the Call Graph, falling back to the active slice's top symbol if no scene is built yet.
+    pub(crate) fn focused_symbol_anchor(&self) -> Option<FocusedSymbolAnchor> {
+        let model = self.model.as_ref()?;
+        if let Some(card) = self
+            .scene_cache
+            .as_ref()
+            .and_then(|c| c.scene.cards.get(self.focused_card))
+        {
+            if let Some(sym) = model.symbols.get(&card.symbol_id) {
+                return Some(FocusedSymbolAnchor {
+                    path: sym.path.clone(),
+                    start_line: sym.start_line,
+                    hunk_spans: sym
+                        .change
+                        .as_ref()
+                        .map_or_else(Vec::new, |c| c.hunk_spans.clone()),
+                });
+            }
+            if !card.path.is_empty() {
+                return Some(FocusedSymbolAnchor {
+                    path: card.path.clone(),
+                    start_line: card.start_line,
+                    hunk_spans: Vec::new(),
+                });
+            }
+        }
+        let slice = self.active_slice()?;
+        let sym = slice
+            .symbol_ids
+            .first()
+            .and_then(|id| model.symbols.get(id))?;
+        Some(FocusedSymbolAnchor {
+            path: sym.path.clone(),
+            start_line: sym.start_line,
+            hunk_spans: sym
+                .change
+                .as_ref()
+                .map_or_else(Vec::new, |c| c.hunk_spans.clone()),
+        })
+    }
+
+    /// Moves `focused_card` to the Call Graph card corresponding to `(path, side, line)`.
+    pub(crate) fn focus_card_for_line(&mut self, path: &str, side: DiffSide, line: usize) {
+        let (Some(model), Some(cache)) = (self.model.as_ref(), self.scene_cache.as_ref()) else {
+            return;
+        };
+        let cards = &cache.scene.cards;
+        let exact = cards.iter().position(|card| {
+            card.path == path
+                && model.symbols.get(&card.symbol_id).is_some_and(|sym| {
+                    sym.change.as_ref().is_some_and(|change| {
+                        change
+                            .hunk_spans
+                            .iter()
+                            .any(|(s, r)| *s == side && r.contains(&line))
+                    })
+                })
+        });
+        let enclosing = exact.or_else(|| {
+            cards.iter().position(|card| {
+                card.path == path
+                    && model
+                        .symbols
+                        .get(&card.symbol_id)
+                        .is_some_and(|sym| sym.start_line <= line && line <= sym.end_line)
+            })
+        });
+        let nearest = enclosing.or_else(|| {
+            cards
+                .iter()
+                .enumerate()
+                .filter(|(_, card)| card.path == path)
+                .min_by_key(|(_, card)| card.start_line.abs_diff(line))
+                .map(|(idx, _)| idx)
+        });
+        if let Some(idx) = nearest {
+            self.focused_card = idx;
+        }
     }
 
     pub(crate) fn view_picker_items(&self) -> Vec<String> {

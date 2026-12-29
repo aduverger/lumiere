@@ -48,8 +48,8 @@ use crate::diff::github::{
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
     load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
-    validate_reference, ContextConfig, DiffLayout, DiffQuery, DiffSettings, DiffSource, FileDiff,
-    StatsUpdate,
+    validate_reference, ChangeType, ContextConfig, DiffLayout, DiffQuery, DiffSettings, DiffSource,
+    FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -61,7 +61,9 @@ use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
-use crate::ui::projection::{render_impact_frame, ActiveView, ImpactPaneMode, ProjectionSession};
+use crate::ui::projection::{
+    render_impact_frame, ActiveView, FocusedSymbolAnchor, ImpactPaneMode, ProjectionSession,
+};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
@@ -584,38 +586,175 @@ impl<'a> App<'a> {
         }
     }
 
-    pub(in crate::ui) fn set_active_view(&mut self, view: ActiveView) {
-        let Some(ref mut proj) = self.projections else {
+    fn focused_diff_hunk_location(&mut self) -> Option<(String, crate::diff::DiffSide, usize)> {
+        use crate::diff::DiffSide;
+        let filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)?
+            .filename
+            .clone();
+        self.state.ensure_cache();
+        let hunk_idx = match self.state.diff_focus {
+            Some(DiffFocus::Hunk(idx)) => idx,
+            _ => 0,
+        };
+        let row_idx = *self.state.active_hunks().get(hunk_idx)?;
+        let rows = self.state.active_rows();
+        let row = rows.get(row_idx)?;
+        let (side, line) = row
+            .line_number(DiffSide::New)
+            .map(|n| (DiffSide::New, n))
+            .or_else(|| row.line_number(DiffSide::Old).map(|o| (DiffSide::Old, o)))?;
+        Some((filename, side, line))
+    }
+
+    fn focus_hunk_for_anchor(&mut self, anchor: &FocusedSymbolAnchor) {
+        use crate::diff::DiffSide;
+        self.state.ensure_cache();
+        let hunks = self.state.active_hunks();
+        if hunks.is_empty() {
+            return;
+        }
+        let rows = self.state.active_rows();
+        let mut span_match = None;
+        let mut nearest = (0usize, usize::MAX);
+
+        for (hunk_idx, &start_row) in hunks.iter().enumerate() {
+            let end_row = hunks.get(hunk_idx + 1).copied().unwrap_or(rows.len());
+            if let Some(line) = rows.get(start_row).and_then(|r| {
+                r.line_number(DiffSide::New)
+                    .or_else(|| r.line_number(DiffSide::Old))
+            }) {
+                let dist = line.abs_diff(anchor.start_line);
+                if dist < nearest.1 {
+                    nearest = (hunk_idx, dist);
+                }
+            }
+            if span_match.is_none()
+                && hunk_overlaps_spans(rows, start_row..end_row, &anchor.hunk_spans)
+            {
+                span_match = Some(hunk_idx);
+            }
+        }
+
+        let target_hunk = span_match.unwrap_or(nearest.0);
+        let target_row = hunks[target_hunk];
+        self.state.diff_focus = Some(DiffFocus::Hunk(target_hunk));
+        self.state.scroll = target_row.saturating_sub(2).min(u16::MAX as usize) as u16;
+    }
+
+    fn focus_file_for_anchor(&mut self, anchor: &FocusedSymbolAnchor) {
+        let Some(file_idx) = self
+            .state
+            .session
+            .file_diffs
+            .iter()
+            .position(|f| f.filename == anchor.path)
+        else {
             return;
         };
-        if proj.active_view == view {
+        if self.state.current_file != file_idx {
+            self.state.select_file_loaded(file_idx, self.backend);
+        }
+        self.focus_hunk_for_anchor(anchor);
+    }
+
+    pub(in crate::ui) fn set_active_view(&mut self, view: ActiveView) {
+        let Some(prev_view) = self.projections.as_ref().map(|p| p.active_view) else {
+            return;
+        };
+        if prev_view == view {
             return;
         }
-        proj.active_view = view;
-        self.state.clear_selection();
-        if view == ActiveView::Impact
-            && !proj.has_requested_impact()
-            && !self.state.session.file_diffs.is_empty()
-        {
-            proj.start_or_refresh_impact(&mut self.state, self.backend);
+        let from_visual_anchor = (prev_view == ActiveView::Impact && self.is_impact_visual())
+            .then(|| {
+                self.projections
+                    .as_ref()
+                    .and_then(ProjectionSession::focused_symbol_anchor)
+            })
+            .flatten();
+        let from_diff_loc = if from_visual_anchor.is_none() {
+            self.focused_diff_hunk_location()
+        } else {
+            None
+        };
+
+        if let Some(ref mut proj) = self.projections {
+            proj.active_view = view;
+            self.state.clear_selection();
+            if view == ActiveView::Impact
+                && !proj.has_requested_impact()
+                && !self.state.session.file_diffs.is_empty()
+            {
+                proj.start_or_refresh_impact(&mut self.state, self.backend);
+            }
         }
         self.sync_impact_hunk_filter();
+
+        if view == ActiveView::CodeDiff {
+            if let Some(anchor) = from_visual_anchor {
+                self.focus_file_for_anchor(&anchor);
+            } else if let Some((path, side, line)) = from_diff_loc {
+                self.focus_hunk_for_anchor(&FocusedSymbolAnchor {
+                    path,
+                    start_line: line,
+                    hunk_spans: vec![(side, line..=line)],
+                });
+            }
+        } else if let Some((path, side, line)) = from_diff_loc {
+            if let Some(ref mut proj) = self.projections {
+                proj.focus_card_for_line(&path, side, line);
+            }
+        }
         self.dirty = true;
     }
 
     pub(in crate::ui) fn toggle_impact_diff_mode(&mut self) {
-        let Some(ref mut proj) = self.projections else {
+        let Some(next_mode) = self
+            .projections
+            .as_ref()
+            .filter(|p| p.is_impact_active() && p.active_slice().is_some())
+            .map(|p| match p.pane_mode {
+                ImpactPaneMode::Visual => ImpactPaneMode::CodeDiff,
+                ImpactPaneMode::CodeDiff => ImpactPaneMode::Visual,
+            })
+        else {
             return;
         };
-        if !proj.is_impact_active() || proj.active_slice().is_none() {
-            return;
+        let from_visual_anchor = (next_mode == ImpactPaneMode::CodeDiff)
+            .then(|| {
+                self.projections
+                    .as_ref()
+                    .and_then(ProjectionSession::focused_symbol_anchor)
+            })
+            .flatten();
+        let from_diff_loc = (next_mode == ImpactPaneMode::Visual)
+            .then(|| self.focused_diff_hunk_location())
+            .flatten();
+
+        if let Some(ref mut proj) = self.projections {
+            proj.pane_mode = next_mode;
         }
-        proj.pane_mode = match proj.pane_mode {
-            ImpactPaneMode::Visual => ImpactPaneMode::CodeDiff,
-            ImpactPaneMode::CodeDiff => ImpactPaneMode::Visual,
-        };
         self.state.clear_selection();
         self.sync_impact_hunk_filter();
+
+        if let Some(anchor) = from_visual_anchor {
+            let current_filename = self
+                .state
+                .session
+                .file_diffs
+                .get(self.state.current_file)
+                .map(|f| f.filename.as_str());
+            if current_filename == Some(anchor.path.as_str()) {
+                self.focus_hunk_for_anchor(&anchor);
+            }
+        } else if let Some((path, side, line)) = from_diff_loc {
+            if let Some(ref mut proj) = self.projections {
+                proj.focus_card_for_line(&path, side, line);
+            }
+        }
         self.dirty = true;
     }
 
@@ -1203,6 +1342,31 @@ impl<'a> App<'a> {
         }
         Ok(())
     }
+}
+
+fn hunk_overlaps_spans(
+    rows: crate::diff::DiffRows<'_>,
+    row_range: std::ops::Range<usize>,
+    spans: &[crate::diff::HunkLineSpan],
+) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    for row_idx in row_range {
+        let Some(row) = rows.get(row_idx) else {
+            break;
+        };
+        if row.change_type() == ChangeType::Equal {
+            continue;
+        }
+        if spans
+            .iter()
+            .any(|(side, range)| row.line_number(*side).is_some_and(|n| range.contains(&n)))
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn init_projections(

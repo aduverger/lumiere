@@ -4556,6 +4556,7 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(!visual_txt.contains("High impact ›"));
 
     // 4. `]` advances card focus in Visual mode; `e`/`o` target the active Impact slice (not stale `current_file`).
+    // Switching to Code Diff (`,`) while focused on neighbor card `orders::submit` jumps directly to `orders/mod.rs`.
     assert_eq!(
         app.active_external_target(),
         Some(("payments/mod.rs".to_owned(), Some(4)))
@@ -4566,6 +4567,18 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     ));
     app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
     assert_eq!(app.projections.as_ref().unwrap().focused_card, 1);
+    app.handle_event(key(KeyCode::Char(','), KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_active());
+    assert_eq!(
+        app.state.session.file_diffs[app.state.current_file].filename,
+        "orders/mod.rs"
+    );
+    app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    assert!(app.is_impact_active());
+    // Returning from `orders/mod.rs` keeps card 1 (`orders::submit`) focused; `[` steps back to card 0.
+    assert_eq!(app.projections.as_ref().unwrap().focused_card, 1);
+    app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
+    assert_eq!(app.projections.as_ref().unwrap().focused_card, 0);
 
     // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched (no top scope bar).
     app.handle_event(key(KeyCode::Char('D'), KeyModifiers::NONE), screen);
@@ -4650,10 +4663,11 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
     );
 
-    // 12. `,` cycles back to Code Diff and clears hunk_filter.
+    // 12. `,` cycles back to Code Diff, clears hunk_filter, and preserves focus on canonical hunk 1 (`format_cents`).
     app.handle_event(key(KeyCode::Char(','), KeyModifiers::NONE), screen);
     assert!(!app.is_impact_active());
     assert_eq!(app.state.active_hunks().len(), 2);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(1)));
 
     // 12b. Entering `v` line-select in Code Diff and switching to Impact Visual clears line_select.
     app.handle_event(key(KeyCode::Char('2'), KeyModifiers::NONE), screen);
