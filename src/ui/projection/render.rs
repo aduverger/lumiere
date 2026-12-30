@@ -13,7 +13,19 @@ use crate::ui::views::header::render_stacked_header;
 use crate::ui::views::{DiffPaneGeometry, DiffRenderInput, OverlayCache};
 
 use super::scene::{CardRole, ImpactCard, ImpactScene};
-use super::ProjectionSession;
+use super::{scroll_range_into_view, ProjectionSession};
+
+fn render_impact_header(frame: &mut Frame, area: Rect, state: &crate::ui::state::AppState) {
+    let stacked = state.session.stacked();
+    render_stacked_header(
+        frame,
+        area,
+        state.session.current_stacked_entry(),
+        stacked.map_or(0, |s| s.index),
+        stacked.map_or(0, crate::session::StackedState::len),
+        state.session.vcs_name,
+    );
+}
 
 /// Renders the complete Impact view (either Pixel/Text Call Graph or Tier-Filtered Code Diff).
 pub(crate) fn render_impact_frame(
@@ -27,15 +39,7 @@ pub(crate) fn render_impact_frame(
     let base_geom = DiffPaneGeometry::for_state(state, frame.area());
 
     if let Some(header_area) = base_geom.header {
-        let stacked = state.session.stacked();
-        render_stacked_header(
-            frame,
-            header_area,
-            state.session.current_stacked_entry(),
-            stacked.map_or(0, |s| s.index),
-            stacked.map_or(0, crate::session::StackedState::len),
-            state.session.vcs_name,
-        );
+        render_impact_header(frame, header_area, state);
     }
 
     if let Some(sidebar_area) = base_geom.sidebar {
@@ -44,7 +48,7 @@ pub(crate) fn render_impact_frame(
             sidebar_area,
             state.focused_panel,
             proj.model.as_ref(),
-            proj.indexing,
+            proj.is_indexing_or_pending(),
         );
     }
 
@@ -123,25 +127,30 @@ fn render_visual_pane(
     }
 
     if proj.model.is_none() {
-        render_visual_status_message(frame, inner, proj.indexing, proj.error.as_deref(), t);
+        render_visual_status_message(
+            frame,
+            inner,
+            proj.is_indexing_or_pending(),
+            proj.error.as_deref(),
+            t,
+        );
         return;
     }
 
-    let scene = proj.ensure_scene(inner.as_size()).cloned();
-    let Some(scene) = scene else {
+    let Some(scene) = proj
+        .ensure_scene(inner.as_size())
+        .filter(|s| !s.cards.is_empty())
+        .cloned()
+    else {
         render_visual_status_message(frame, inner, false, None, t);
         return;
     };
-    if scene.cards.is_empty() {
-        render_visual_status_message(frame, inner, false, None, t);
-        return;
-    }
 
     let focus_idx = proj.focused_card.min(scene.cards.len().saturating_sub(1));
-    let viewport = Position::new(proj.visual_scroll_x, proj.visual_scroll_y);
     let model_generation = proj.model_generation();
 
-    if !suppress_graphics {
+    if !suppress_graphics && proj.graphics.canvas_mut().is_some() {
+        let viewport = proj.prepare_graphics_viewport(&scene, inner.as_size());
         if let Some(canvas) = proj.graphics.canvas_mut() {
             if canvas
                 .draw_scene(frame, inner, &scene, viewport, focus_idx, model_generation)
@@ -152,15 +161,7 @@ fn render_visual_pane(
         }
     }
 
-    render_text_fallback(
-        frame,
-        inner,
-        &scene,
-        focus_idx,
-        proj.visual_scroll_y,
-        proj.model.as_ref(),
-        t,
-    );
+    render_text_fallback(frame, inner, &scene, focus_idx, proj, t);
 }
 
 fn render_visual_status_message(
@@ -232,11 +233,11 @@ fn render_text_fallback(
     inner: Rect,
     scene: &ImpactScene,
     focus_idx: usize,
-    scroll_y: u16,
-    model: Option<&ImpactModel>,
+    proj: &mut ProjectionSession,
     t: &Theme,
 ) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut focused_span: Option<(u16, u16)> = None;
 
     lines.push(Line::from(Span::styled(
         "  CHANGED SYMBOLS",
@@ -248,7 +249,11 @@ fn render_text_fallback(
         .enumerate()
         .filter(|(_, c)| c.role == CardRole::Subject)
     {
+        let start = lines.len() as u16;
         push_text_card_lines(&mut lines, card, idx == focus_idx, scene, t);
+        if idx == focus_idx {
+            focused_span = Some((start, lines.len() as u16));
+        }
     }
 
     let has_neighbors = scene.cards.iter().any(|c| c.role == CardRole::Neighbor);
@@ -264,11 +269,15 @@ fn render_text_fallback(
             .enumerate()
             .filter(|(_, c)| c.role == CardRole::Neighbor)
         {
+            let start = lines.len() as u16;
             push_text_card_lines(&mut lines, card, idx == focus_idx, scene, t);
+            if idx == focus_idx {
+                focused_span = Some((start, lines.len() as u16));
+            }
         }
     }
 
-    if let Some(m) = model {
+    if let Some(m) = proj.model.as_ref() {
         if m.after_erosion.cyclic_dependency_mass > 0.0
             || !m.after_erosion.duplicate_nodes.is_empty()
         {
@@ -285,9 +294,20 @@ fn render_text_fallback(
         }
     }
 
+    let max_scroll = (lines.len() as u16).saturating_sub(inner.height);
+    proj.visual_max_scroll_y = max_scroll;
+    if proj.visual_focus_dirty {
+        if let Some((top, bottom)) = focused_span {
+            proj.visual_scroll_y =
+                scroll_range_into_view(proj.visual_scroll_y, top, bottom, inner.height);
+        }
+        proj.visual_focus_dirty = false;
+    }
+    proj.visual_scroll_y = proj.visual_scroll_y.min(max_scroll);
+
     frame.render_widget(
         Paragraph::new(lines)
-            .scroll((scroll_y, 0))
+            .scroll((proj.visual_scroll_y, 0))
             .style(Style::default().bg(t.ui.bg)),
         inner,
     );

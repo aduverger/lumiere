@@ -1,7 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
+
+use tree_sitter::Parser;
 
 use super::quality::{
-    analyze_symbol_in_tree, compute_graph_erosion, parse_source_tree, GraphErosion, SymbolQuality,
+    analyze_symbol_in_tree_lines, compute_graph_erosion, parse_source_tree_with, GraphErosion,
+    SymbolQuality,
 };
 
 #[derive(Clone, Debug, Default)]
@@ -175,42 +178,72 @@ fn parse_signature_doc(bytes: &[u8]) -> Result<String, String> {
     Ok(String::new())
 }
 
-fn parse_symbol_info(bytes: &[u8]) -> Result<ScipSymbolInfo, String> {
-    let mut info = ScipSymbolInfo::default();
+fn parse_symbol_info(bytes: &[u8]) -> Result<Option<ScipSymbolInfo>, String> {
+    let mut symbol_raw: &[u8] = &[];
+    let mut kind = 0_i32;
+    let mut display_raw: &[u8] = &[];
+    let mut sig_raw: Option<&[u8]> = None;
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         match (tag >> 3, tag & 7) {
-            (1, 2) => info.symbol = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into(),
-            (5, 0) => info.kind = read_varint(bytes, &mut pos)? as i32,
-            (6, 2) => {
-                info.display_name = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into();
-            }
-            (7, 2) => info.signature = parse_signature_doc(read_bytes(bytes, &mut pos)?)?,
+            (1, 2) => symbol_raw = read_bytes(bytes, &mut pos)?,
+            (5, 0) => kind = read_varint(bytes, &mut pos)? as i32,
+            (6, 2) => display_raw = read_bytes(bytes, &mut pos)?,
+            (7, 2) => sig_raw = Some(read_bytes(bytes, &mut pos)?),
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
-    Ok(info)
+    if symbol_raw.is_empty() || symbol_raw.starts_with(b"local ") {
+        return Ok(None);
+    }
+    let signature = match sig_raw {
+        Some(raw) => parse_signature_doc(raw)?,
+        None => String::new(),
+    };
+    Ok(Some(ScipSymbolInfo {
+        symbol: String::from_utf8_lossy(symbol_raw).into_owned(),
+        kind,
+        display_name: String::from_utf8_lossy(display_raw).into_owned(),
+        signature,
+    }))
 }
 
-fn parse_occurrence(bytes: &[u8]) -> Result<ScipOccurrence, String> {
-    let mut occ = ScipOccurrence::default();
+fn parse_occurrence(bytes: &[u8]) -> Result<Option<ScipOccurrence>, String> {
+    let mut symbol_raw: &[u8] = &[];
+    let mut symbol_roles = 0_i32;
+    let mut range_packed: Option<&[u8]> = None;
+    let mut enclosing_packed: Option<&[u8]> = None;
+    let mut range_unpacked = Vec::new();
+    let mut enclosing_unpacked = Vec::new();
     let mut pos = 0;
     while pos < bytes.len() {
         let tag = read_varint(bytes, &mut pos)?;
         match (tag >> 3, tag & 7) {
-            (1, 2) => read_packed_i32s(read_bytes(bytes, &mut pos)?, &mut occ.range)?,
-            (1, 0) => occ.range.push(read_varint(bytes, &mut pos)? as i32),
-            (2, 2) => occ.symbol = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into(),
-            (3, 0) => occ.symbol_roles = read_varint(bytes, &mut pos)? as i32,
-            (7, 2) => read_packed_i32s(read_bytes(bytes, &mut pos)?, &mut occ.enclosing_range)?,
-            (7, 0) => occ
-                .enclosing_range
-                .push(read_varint(bytes, &mut pos)? as i32),
+            (1, 2) => range_packed = Some(read_bytes(bytes, &mut pos)?),
+            (1, 0) => range_unpacked.push(read_varint(bytes, &mut pos)? as i32),
+            (2, 2) => symbol_raw = read_bytes(bytes, &mut pos)?,
+            (3, 0) => symbol_roles = read_varint(bytes, &mut pos)? as i32,
+            (7, 2) => enclosing_packed = Some(read_bytes(bytes, &mut pos)?),
+            (7, 0) => enclosing_unpacked.push(read_varint(bytes, &mut pos)? as i32),
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
-    Ok(occ)
+    if symbol_raw.is_empty() || symbol_raw.starts_with(b"local ") {
+        return Ok(None);
+    }
+    if let Some(raw) = range_packed {
+        read_packed_i32s(raw, &mut range_unpacked)?;
+    }
+    if let Some(raw) = enclosing_packed {
+        read_packed_i32s(raw, &mut enclosing_unpacked)?;
+    }
+    Ok(Some(ScipOccurrence {
+        range: range_unpacked,
+        enclosing_range: enclosing_unpacked,
+        symbol: String::from_utf8_lossy(symbol_raw).into_owned(),
+        symbol_roles,
+    }))
 }
 
 fn parse_document(bytes: &[u8]) -> Result<ScipDocument, String> {
@@ -222,12 +255,16 @@ fn parse_document(bytes: &[u8]) -> Result<ScipDocument, String> {
             (1, 2) => {
                 doc.relative_path = String::from_utf8_lossy(read_bytes(bytes, &mut pos)?).into();
             }
-            (2, 2) => doc
-                .occurrences
-                .push(parse_occurrence(read_bytes(bytes, &mut pos)?)?),
-            (3, 2) => doc
-                .symbols
-                .push(parse_symbol_info(read_bytes(bytes, &mut pos)?)?),
+            (2, 2) => {
+                if let Some(occ) = parse_occurrence(read_bytes(bytes, &mut pos)?)? {
+                    doc.occurrences.push(occ);
+                }
+            }
+            (3, 2) => {
+                if let Some(sym) = parse_symbol_info(read_bytes(bytes, &mut pos)?)? {
+                    doc.symbols.push(sym);
+                }
+            }
             (_, wt) => skip_field(bytes, &mut pos, wt)?,
         }
     }
@@ -287,10 +324,112 @@ pub struct CallGraph {
     pub erosion: GraphErosion,
 }
 
+fn try_reuse_file_quality(
+    nodes: &mut BTreeMap<String, SymbolNode>,
+    ids: &[String],
+    prev_nodes: &BTreeMap<String, SymbolNode>,
+) -> bool {
+    let all_match = ids.iter().all(|id| {
+        matches!(
+            (nodes.get(id), prev_nodes.get(id)),
+            (Some(cur), Some(prev))
+                if cur.path == prev.path
+                    && cur.start_line == prev.start_line
+                    && cur.end_line == prev.end_line
+                    && cur.fan_out == prev.fan_out
+        )
+    });
+    if !all_match {
+        return false;
+    }
+    for id in ids {
+        if let (Some(cur), Some(prev)) = (nodes.get_mut(id), prev_nodes.get(id)) {
+            cur.quality = prev.quality.clone();
+        }
+    }
+    true
+}
+
+struct FileQualityTask {
+    path: String,
+    source: String,
+    symbols: Vec<(String, usize, usize, bool)>,
+}
+
+fn analyze_file_quality_batch(tasks: &[FileQualityTask]) -> Vec<(String, SymbolQuality)> {
+    let mut parser = Parser::new();
+    let mut results = Vec::new();
+    for task in tasks {
+        let tree = parse_source_tree_with(&mut parser, &task.path, &task.source);
+        let lines: Vec<&str> = task.source.lines().collect();
+        for (id, start_line, end_line, single_call_out) in &task.symbols {
+            let mut quality = analyze_symbol_in_tree_lines(
+                tree.as_ref(),
+                &task.source,
+                &lines,
+                *start_line,
+                *end_line,
+            );
+            quality.trivial_wrapper &= *single_call_out;
+            results.push((id.clone(), quality));
+        }
+    }
+    results
+}
+
+fn run_file_quality_tasks(tasks: &[FileQualityTask]) -> Vec<(String, SymbolQuality)> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(tasks.len());
+    if workers <= 1 || tasks.len() < 4 {
+        return analyze_file_quality_batch(tasks);
+    }
+    let chunk_size = tasks.len().div_ceil(workers);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = tasks
+            .chunks(chunk_size)
+            .map(|chunk| scope.spawn(move || analyze_file_quality_batch(chunk)))
+            .collect();
+        let mut all = Vec::new();
+        for handle in handles {
+            if let Ok(part) = handle.join() {
+                all.extend(part);
+            }
+        }
+        all
+    })
+}
+
 impl CallGraph {
+    #[cfg(test)]
     /// Populates per-symbol Tree-sitter quality metrics (parsing each source file at most once)
     /// and graph-level erosion metrics (SCC cycles, duplicate bodies, propagation cost).
     pub fn enrich_quality(&mut self, mut read_file: impl FnMut(&str) -> Option<String>) {
+        self.enrich_quality_reusing_unmodified(
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| read_file(p).map(|s| (p.to_owned(), s)))
+                    .collect()
+            },
+            None,
+            &HashSet::new(),
+            false,
+        );
+    }
+
+    /// Populates per-symbol Tree-sitter quality metrics in parallel across files.
+    /// When `only_changed` is `true` (`ImpactMode::Fast`), only files in `changed_paths`
+    /// are parsed by Tree-sitter; otherwise untouched files reuse matching `SymbolQuality`
+    /// from `reusable` when available. `read_files` receives all non-reused paths at once
+    /// so commit snapshots can batch-read blobs in a single VCS call.
+    pub(crate) fn enrich_quality_reusing_unmodified(
+        &mut self,
+        read_files: impl FnOnce(&[&str]) -> HashMap<String, String>,
+        reusable: Option<&BTreeMap<String, SymbolNode>>,
+        changed_paths: &HashSet<&str>,
+        only_changed: bool,
+    ) {
         let mut calls_out: BTreeMap<&str, usize> = BTreeMap::new();
         for edge in self.edges.values().filter(|e| e.kind == EdgeKind::Calls) {
             *calls_out.entry(edge.from.as_str()).or_default() += 1;
@@ -298,7 +437,9 @@ impl CallGraph {
 
         let mut node_ids_by_path: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for (id, node) in &self.nodes {
-            if node.kind.is_callable() {
+            if node.kind.is_callable()
+                && (!only_changed || changed_paths.contains(node.path.as_str()))
+            {
                 node_ids_by_path
                     .entry(node.path.clone())
                     .or_default()
@@ -306,22 +447,47 @@ impl CallGraph {
             }
         }
 
+        let mut to_fetch: Vec<(String, Vec<String>)> = Vec::new();
         for (path, ids) in node_ids_by_path {
-            let Some(source) = read_file(&path) else {
+            let can_reuse = !only_changed && !changed_paths.contains(path.as_str());
+            if let Some(prev_nodes) = reusable.filter(|_| can_reuse) {
+                if try_reuse_file_quality(&mut self.nodes, &ids, prev_nodes) {
+                    continue;
+                }
+            }
+            to_fetch.push((path, ids));
+        }
+
+        let path_refs: Vec<&str> = to_fetch.iter().map(|(p, _)| p.as_str()).collect();
+        let mut sources = if path_refs.is_empty() {
+            HashMap::new()
+        } else {
+            read_files(&path_refs)
+        };
+
+        let mut tasks = Vec::new();
+        for (path, ids) in to_fetch {
+            let Some(source) = sources.remove(&path) else {
                 continue;
             };
-            let tree = parse_source_tree(&path, &source);
-            for id in ids {
-                if let Some(node) = self.nodes.get_mut(&id) {
-                    let mut quality = analyze_symbol_in_tree(
-                        tree.as_ref(),
-                        &source,
-                        node.start_line,
-                        node.end_line,
-                    );
-                    quality.trivial_wrapper &= calls_out.get(id.as_str()).copied() == Some(1);
-                    node.quality = quality;
-                }
+            let symbols = ids
+                .into_iter()
+                .filter_map(|id| {
+                    let node = self.nodes.get(&id)?;
+                    let single_call = calls_out.get(id.as_str()).copied() == Some(1);
+                    Some((id, node.start_line, node.end_line, single_call))
+                })
+                .collect();
+            tasks.push(FileQualityTask {
+                path,
+                source,
+                symbols,
+            });
+        }
+
+        for (id, quality) in run_file_quality_tasks(&tasks) {
+            if let Some(node) = self.nodes.get_mut(&id) {
+                node.quality = quality;
             }
         }
 
@@ -507,8 +673,11 @@ pub fn extract_call_graph(index: &ScipIndex) -> CallGraph {
     let Definitions {
         raw_to_id,
         mut nodes,
-        callable_spans_by_file,
+        mut callable_spans_by_file,
     } = collect_definitions(index);
+    for spans in callable_spans_by_file.values_mut() {
+        spans.sort_unstable_by_key(|(start, _, _)| *start);
+    }
     let mut edges = BTreeMap::new();
 
     for doc in &index.documents {
@@ -527,7 +696,8 @@ pub fn extract_call_graph(index: &ScipIndex) -> CallGraph {
             };
             let caller = spans
                 .iter()
-                .filter(|(s, e, _)| ref_line >= *s && ref_line <= *e)
+                .take_while(|(s, _, _)| *s <= ref_line)
+                .filter(|(_, e, _)| ref_line <= *e)
                 .min_by_key(|(s, e, _)| e - s)
                 .map(|(_, _, id)| id);
             let Some(caller_id) = caller.filter(|c| *c != callee_id) else {
@@ -707,6 +877,135 @@ mod tests {
         // Corrupt or truncated protobuf payloads return Err without panicking.
         for bad in [&[0x80u8][..], &[0x12, 0x05, 0x01][..], &[0x0e][..]] {
             assert!(parse_scip_index(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn parser_skips_local_symbols_and_reuses_unmodified_file_quality() {
+        let sym_a = "rust-analyzer cargo app 0.1.0 a/unchanged().";
+        let sym_b = "rust-analyzer cargo app 0.1.0 b/changed().";
+        let doc_a = encode_document(
+            "src/a.rs",
+            &[
+                encode_occurrence(&[0, 0, 9], &[0, 0, 2, 1], sym_a, ROLE_DEFINITION),
+                encode_occurrence(&[1, 4, 5], &[], "local 0", ROLE_DEFINITION),
+                encode_occurrence(&[1, 8, 9], &[], "local 0", 0),
+            ],
+            &[
+                encode_symbol_info(sym_a, 17, "unchanged", "pub fn unchanged()"),
+                encode_symbol_info("local 0", 0, "x", ""),
+            ],
+        );
+        let doc_b = encode_document(
+            "src/b.rs",
+            &[encode_occurrence(
+                &[0, 0, 7],
+                &[0, 0, 2, 1],
+                sym_b,
+                ROLE_DEFINITION,
+            )],
+            &[encode_symbol_info(sym_b, 17, "changed", "pub fn changed()")],
+        );
+        let bytes = encode_index(&[doc_a, doc_b]);
+        let index = parse_scip_index(&bytes).expect("decode scip");
+        assert_eq!(index.documents[0].occurrences.len(), 1);
+        assert_eq!(index.documents[0].symbols.len(), 1);
+
+        let src_a = "pub fn unchanged() {\n    let x = 1;\n}\n";
+        let src_b_old = "pub fn changed() {\n    let y = 1;\n}\n";
+        let src_b_new = "pub fn changed() {\n    if true { let y = 2; }\n}\n";
+
+        let mut before = extract_call_graph(&index);
+        before.enrich_quality(|p| match p {
+            "src/a.rs" => Some(src_a.to_owned()),
+            "src/b.rs" => Some(src_b_old.to_owned()),
+            _ => None,
+        });
+
+        let mut after = extract_call_graph(&index);
+        let mut read_paths = Vec::new();
+        let changed = HashSet::from(["src/b.rs"]);
+        after.enrich_quality_reusing_unmodified(
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| {
+                        read_paths.push(p.to_owned());
+                        match p {
+                            "src/a.rs" => Some((p.to_owned(), src_a.to_owned())),
+                            "src/b.rs" => Some((p.to_owned(), src_b_new.to_owned())),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            },
+            Some(&before.nodes),
+            &changed,
+            false,
+        );
+
+        assert_eq!(read_paths, vec!["src/b.rs"]);
+        let (id_a, _) = normalize_symbol(sym_a);
+        let (id_b, _) = normalize_symbol(sym_b);
+        assert_eq!(after.nodes[&id_a].quality, before.nodes[&id_a].quality);
+        assert!(after.nodes[&id_b].quality.complexity > before.nodes[&id_b].quality.complexity);
+
+        // `only_changed = true` (`ImpactMode::Fast`) skips untouched files even without `reusable`.
+        let mut fast = extract_call_graph(&index);
+        let mut fast_reads = Vec::new();
+        fast.enrich_quality_reusing_unmodified(
+            |paths| {
+                paths
+                    .iter()
+                    .filter_map(|&p| {
+                        fast_reads.push(p.to_owned());
+                        match p {
+                            "src/a.rs" => Some((p.to_owned(), src_a.to_owned())),
+                            "src/b.rs" => Some((p.to_owned(), src_b_new.to_owned())),
+                            _ => None,
+                        }
+                    })
+                    .collect()
+            },
+            None,
+            &changed,
+            true,
+        );
+        assert_eq!(fast_reads, vec!["src/b.rs"]);
+        assert_eq!(fast.nodes[&id_b].quality, after.nodes[&id_b].quality);
+        assert_eq!(fast.nodes[&id_a].quality.body_hash, 0);
+    }
+
+    #[test]
+    fn parallel_file_quality_enrichment_populates_all_files() {
+        let mut docs = Vec::new();
+        let mut expected_ids = Vec::new();
+        for i in 0..5 {
+            let sym = format!("rust-analyzer cargo app 0.1.0 m{i}/work{i}().");
+            docs.push(encode_document(
+                &format!("src/m{i}.rs"),
+                &[encode_occurrence(
+                    &[0, 0, 5],
+                    &[0, 0, 2, 1],
+                    &sym,
+                    ROLE_DEFINITION,
+                )],
+                &[encode_symbol_info(
+                    &sym,
+                    17,
+                    &format!("work{i}"),
+                    &format!("pub fn work{i}()"),
+                )],
+            ));
+            expected_ids.push(normalize_symbol(&sym).0);
+        }
+        let multi_idx = parse_scip_index(&encode_index(&docs)).expect("decode multi");
+        let mut multi_graph = extract_call_graph(&multi_idx);
+        multi_graph.enrich_quality(|_| {
+            Some("pub fn work() {\n    if true { let x = 1; }\n}\n".to_owned())
+        });
+        for id in &expected_ids {
+            assert_eq!(multi_graph.nodes[id].quality.complexity, 2);
         }
     }
 }

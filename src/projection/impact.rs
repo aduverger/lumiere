@@ -9,6 +9,7 @@ use super::scip::{CallEdge, CallGraph, EdgeKind, SymbolKind, SymbolNode};
 /// `+added` / `-deleted` line counts to enclosing SCIP symbols without shelling out to `git`.
 #[derive(Clone, Debug, Default)]
 pub struct DiffLineSpans {
+    pub files: BTreeSet<String>,
     pub added: BTreeMap<String, BTreeSet<usize>>,
     pub deleted: BTreeMap<String, BTreeSet<usize>>,
 }
@@ -21,6 +22,7 @@ impl DiffLineSpans {
     ) -> Self {
         let mut spans = Self::default();
         for (path, old, new) in files {
+            spans.files.insert(path.to_owned());
             let (added, deleted) = diff_file_line_spans(old, new);
             if !added.is_empty() {
                 spans.added.insert(path.to_owned(), added);
@@ -30,6 +32,10 @@ impl DiffLineSpans {
             }
         }
         spans
+    }
+
+    fn includes_file(&self, path: &str) -> bool {
+        self.files.contains(path)
     }
 
     fn count_in_span(
@@ -373,6 +379,11 @@ fn classify_symbol_change(
         DiffLineSpans::count_in_span(&spans.deleted, &b.path, b.start_line, b.end_line)
     });
 
+    let primary_candidate = after.or(before)?;
+    if !spans.includes_file(&primary_candidate.path) {
+        return None;
+    }
+
     let (change_kind, primary, hunk_spans) = match (before, after) {
         (None, Some(a)) => (
             ChangeKind::Added,
@@ -680,8 +691,8 @@ pub fn run(x: i32) {
     refund(x);
 }
 ";
-        let make_doc = |guard_end: i32, swap_start: i32, swap_end: i32| {
-            let doc = encode_document(
+        let make_auth_doc = |guard_end: i32, swap_start: i32, swap_end: i32| {
+            encode_document(
                 "src/auth.rs",
                 &[
                     encode_occurrence(&[0, 7, 13], &[0, 0, guard_end, 1], sym_guard, DEF),
@@ -696,13 +707,16 @@ pub fn run(x: i32) {
                     encode_symbol_info(sym_guard, 17, "verify", "pub fn verify(ok: bool) -> i32"),
                     encode_symbol_info(sym_swap, 17, "run", "pub fn run(x: i32)"),
                 ],
-            );
-            parse_scip_index(&encode_index(&[doc])).expect("parse")
+            )
         };
 
-        let mut before = extract_call_graph(&make_doc(5, 7, 9));
+        let mut before = extract_call_graph(
+            &parse_scip_index(&encode_index(&[make_auth_doc(5, 7, 9)])).expect("parse before"),
+        );
         before.enrich_quality(|_| Some(before_src.to_owned()));
-        let mut after = extract_call_graph(&make_doc(2, 4, 6));
+        let mut after = extract_call_graph(
+            &parse_scip_index(&encode_index(&[make_auth_doc(2, 4, 6)])).expect("parse after"),
+        );
         after.enrich_quality(|_| Some(after_src.to_owned()));
 
         let spans = DiffLineSpans::from_file_contents([("src/auth.rs", before_src, after_src)]);
@@ -729,5 +743,48 @@ pub fn run(x: i32) {
         let swap_change = model.symbols[&swap_id].change.as_ref().expect("run");
         assert_eq!(swap_change.edit_kind, EditKind::Modify);
         assert!(!swap_change.flags.iter().any(|f| f == "move"));
+    }
+
+    #[test]
+    fn symbols_in_files_outside_diff_stay_unchanged() {
+        const DEF: i32 = 1;
+        let sym_gen = "rust-analyzer cargo app 0.1.0 generated/gen_fn().";
+        let sym_sig = "rust-analyzer cargo app 0.1.0 generated/sig_fn().";
+        let before_doc = encode_document(
+            "src/generated.rs",
+            &[encode_occurrence(&[3, 7, 13], &[3, 0, 4, 1], sym_sig, DEF)],
+            &[encode_symbol_info(
+                sym_sig,
+                17,
+                "sig_fn",
+                "pub fn sig_fn(a: i32)",
+            )],
+        );
+        let after_doc = encode_document(
+            "src/generated.rs",
+            &[
+                encode_occurrence(&[0, 7, 13], &[0, 0, 1, 1], sym_gen, DEF),
+                encode_occurrence(&[3, 7, 13], &[3, 0, 4, 1], sym_sig, DEF),
+            ],
+            &[
+                encode_symbol_info(sym_gen, 17, "gen_fn", "pub fn gen_fn()"),
+                encode_symbol_info(sym_sig, 17, "sig_fn", "pub fn sig_fn(a: i32, b: bool)"),
+            ],
+        );
+        let before = extract_call_graph(&parse_scip_index(&encode_index(&[before_doc])).unwrap());
+        let after = extract_call_graph(&parse_scip_index(&encode_index(&[after_doc])).unwrap());
+
+        // Covers both non-empty diff on another file (`--file`) and binary-only empty diff.
+        for spans in [
+            DiffLineSpans::from_file_contents([("src/auth.rs", "fn a() {}", "fn a() { 1 }")]),
+            DiffLineSpans::default(),
+        ] {
+            let model = ImpactModel::build(&before, &after, &spans);
+            let (gen_id, _) = crate::projection::scip::normalize_symbol(sym_gen);
+            let (sig_id, _) = crate::projection::scip::normalize_symbol(sym_sig);
+            assert!(model.symbols[&gen_id].change.is_none());
+            assert!(model.symbols[&sig_id].change.is_none());
+            assert!(model.tiers.is_empty());
+        }
     }
 }

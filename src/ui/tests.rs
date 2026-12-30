@@ -4343,8 +4343,7 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.projections = init_projections(
         ProjectionLaunchConfig {
             enabled: true,
-            indexer: None,
-            precomputed_scip: None,
+            ..ProjectionLaunchConfig::default()
         },
         &mut app.state,
         &backend,
@@ -4580,6 +4579,24 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('['), KeyModifiers::NONE), screen);
     assert_eq!(app.projections.as_ref().unwrap().focused_card, 0);
 
+    // 4b. Panning clamps to content bounds and focus stepping brings off-screen cards into view.
+    let short_rect = Rect::new(0, 0, 120, 8);
+    let mut short_terminal =
+        Terminal::new(TestBackend::new(short_rect.width, short_rect.height)).unwrap();
+    app.draw(&mut short_terminal).unwrap();
+    for _ in 0..20 {
+        app.handle_event(key(KeyCode::Char('j'), KeyModifiers::NONE), short_rect);
+    }
+    let proj_ref = app.projections.as_ref().unwrap();
+    assert!(proj_ref.visual_max_scroll_y > 0);
+    assert!(proj_ref.visual_scroll_y <= proj_ref.visual_max_scroll_y);
+    app.projections.as_mut().unwrap().visual_scroll_y = 0;
+    app.projections.as_mut().unwrap().focused_card = 0;
+    app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), short_rect);
+    app.draw(&mut short_terminal).unwrap();
+    assert!(app.projections.as_ref().unwrap().visual_scroll_y > 0);
+    app.draw(&mut terminal).unwrap();
+
     // 5. `D` toggles [2] to Tier-Filtered Code Diff while keeping [1] Impact untouched (no top scope bar).
     app.handle_event(key(KeyCode::Char('D'), KeyModifiers::NONE), screen);
     assert!(!app.is_impact_visual());
@@ -4590,6 +4607,14 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     assert!(diff_txt.contains("lines hidden"));
     assert!(!diff_txt.contains("z full file"));
     assert_eq!(app.state.active_hunks().len(), 1);
+
+    // 5b. `--watch` reload leaving the active Impact slice intact preserves scroll and hunk focus.
+    app.state.scroll = 2;
+    app.state.h_scroll = 4;
+    app.reload_diff(None, false);
+    assert_eq!(app.state.scroll, 2);
+    assert_eq!(app.state.h_scroll, 4);
+    assert_eq!(app.state.diff_focus, Some(DiffFocus::Hunk(0)));
 
     // 6. `z` toggles full file (both hunks visible) and back to tier hunks.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
@@ -4657,7 +4682,10 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
 
     // 11. Simulating a `--watch` model rebuild preserves the active `(DeepHelper, payments/mod.rs)` scope.
-    app.projections.as_mut().unwrap().set_model_for_test(model);
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_model_for_test(model.clone());
     assert_eq!(
         app.projections.as_ref().unwrap().navigator.active_slice,
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
@@ -4722,6 +4750,63 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     app.handle_event(key(KeyCode::Char('r'), KeyModifiers::NONE), screen);
     assert!(app.state.session.needs_reload);
 
+    // 12e2. Burst of `--watch` reloads debounces Impact indexing (0 jobs during burst, 1 after quiet),
+    // while switching from Code Diff to Impact flushes a pending watch refresh immediately.
+    let gen_before_burst = app.projections.as_ref().unwrap().latest_worker_generation();
+    let watched = HashSet::from(["payments/mod.rs".to_owned()]);
+    app.reload_diff(Some(&watched), false);
+    app.reload_diff(Some(&watched), false);
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst
+    );
+    assert!(app.projections.as_ref().unwrap().is_indexing_or_pending());
+    assert!(!app.projections.as_mut().unwrap().flush_due_watch_refresh(
+        Instant::now(),
+        &mut app.state,
+        app.backend,
+    ));
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst
+    );
+    let flushed = app.projections.as_mut().unwrap().flush_due_watch_refresh(
+        Instant::now() + projection::IMPACT_WATCH_DEBOUNCE,
+        &mut app.state,
+        app.backend,
+    );
+    assert!(flushed);
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_before_burst + 1
+    );
+
+    // Watch reload while in Code Diff queues a pending refresh; returning to Impact flushes immediately.
+    app.handle_event(key(KeyCode::Char(','), KeyModifiers::NONE), screen);
+    assert!(!app.is_impact_active());
+    let gen_in_code_diff = app.projections.as_ref().unwrap().latest_worker_generation();
+    app.reload_diff(Some(&watched), false);
+    assert!(app
+        .projections
+        .as_ref()
+        .unwrap()
+        .has_pending_watch_refresh());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_in_code_diff
+    );
+    app.handle_event(key(KeyCode::Char('.'), KeyModifiers::NONE), screen);
+    assert!(app.is_impact_active());
+    assert!(!app
+        .projections
+        .as_ref()
+        .unwrap()
+        .has_pending_watch_refresh());
+    assert_eq!(
+        app.projections.as_ref().unwrap().latest_worker_generation(),
+        gen_in_code_diff + 1
+    );
+
     // 12f. Stepping stacked commits via `navigate_stacked_commit` resets Impact state and enqueues one job.
     let head_sha = backend.resolve_ref("HEAD").unwrap();
     app.state.session.enter_stacked_mode(
@@ -4757,6 +4842,18 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     );
     app.state.session.exit_stacked_mode();
 
+    // 12g. Refresh failure while a model is already loaded keeps the loaded model and view intact.
+    app.projections.as_mut().unwrap().set_model_for_test(model);
+    app.projections
+        .as_mut()
+        .unwrap()
+        .set_refresh_error_for_test("syntax error mid-edit");
+    app.draw(&mut terminal).unwrap();
+    let refresh_err_txt = terminal_text(&terminal);
+    assert!(refresh_err_txt.contains("[1] Impact"));
+    assert!(refresh_err_txt.contains("payments/mod.rs"));
+    assert!(!refresh_err_txt.contains("Impact analysis unavailable"));
+
     // 13. Missing-indexer error state displays gracefully in Visual mode and disables `e` when no slice is active.
     app.projections
         .as_mut()
@@ -4771,4 +4868,82 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
     let err_txt = terminal_text(&terminal);
     assert!(err_txt.contains("Impact analysis unavailable"));
     assert!(err_txt.contains("rustup component add rust-analyzer"));
+}
+
+#[test]
+fn test_impact_job_resolves_empty_before_for_unborn_git_head() {
+    use crate::vcs::test_utils::git;
+    use crate::vcs::{GitBackend, TreeRef};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    git(dir.path(), &["init"]);
+    std::fs::create_dir_all(dir.path().join("src")).unwrap();
+    std::fs::write(dir.path().join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+
+    let backend = GitBackend::new(dir.path()).expect("git backend");
+    let query = DiffQuery::default();
+    let (diffs, source) = load_lazy_file_diffs(&query, &backend);
+    let session =
+        RepoSession::for_repo_lazy(query, DiffSettings::default(), diffs, source, &backend);
+    let mut state = AppState::from_session(session, UiSettings::default(), true, None);
+    let proj = ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        ..ProjectionLaunchConfig::default()
+    });
+    let job = proj.build_impact_job(&mut state, &backend);
+    assert_eq!(job.before_ref, TreeRef::Empty);
+    assert_eq!(job.after_ref, TreeRef::WorkingTree);
+}
+
+#[cfg(feature = "jj")]
+#[test]
+fn test_impact_job_resolves_real_endpoints_for_jj_eager_diffs() {
+    use crate::vcs::test_utils::{jj, JjRepoGuard};
+    use crate::vcs::{JjBackend, TreeRef};
+
+    let Some(repo) = JjRepoGuard::new() else {
+        return;
+    };
+    let proj = ProjectionSession::new(ProjectionLaunchConfig {
+        enabled: true,
+        ..ProjectionLaunchConfig::default()
+    });
+
+    // Fresh jj repo before any commit: `@-` resolves to jj's all-zero virtual root(),
+    // which must map to `TreeRef::Empty` rather than being passed to Git.
+    std::fs::create_dir_all(repo.dir.join("src")).unwrap();
+    std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
+    assert!(jj(&repo.dir, &["status"]));
+    let fresh_backend = JjBackend::new(&repo.dir).expect("jj backend");
+    let fresh_query = DiffQuery::default();
+    let (fresh_diffs, fresh_source) = load_lazy_file_diffs(&fresh_query, &fresh_backend);
+    let fresh_session = RepoSession::for_repo_lazy(
+        fresh_query,
+        DiffSettings::default(),
+        fresh_diffs,
+        fresh_source,
+        &fresh_backend,
+    );
+    let mut fresh_state = AppState::from_session(fresh_session, UiSettings::default(), true, None);
+    let fresh_job = proj.build_impact_job(&mut fresh_state, &fresh_backend);
+    assert_eq!(fresh_job.before_ref, TreeRef::Empty);
+    assert_eq!(fresh_job.after_ref, TreeRef::WorkingTree);
+
+    // After committing, `@-` resolves to a real Git commit OID.
+    assert!(jj(&repo.dir, &["commit", "-m", "init"]));
+    std::fs::write(repo.dir.join("src/lib.rs"), "pub fn f() -> i32 { 2 }\n").unwrap();
+    assert!(jj(&repo.dir, &["status"]));
+
+    let backend = JjBackend::new(&repo.dir).expect("jj backend");
+    let expected_parent = backend.resolve_ref("@-").expect("resolve @-");
+    let query = DiffQuery::default();
+    let (diffs, source) = load_lazy_file_diffs(&query, &backend);
+    let session =
+        RepoSession::for_repo_lazy(query, DiffSettings::default(), diffs, source, &backend);
+    let mut state = AppState::from_session(session, UiSettings::default(), true, None);
+    assert!(matches!(state.session.diff_source, DiffSource::Eager));
+
+    let job = proj.build_impact_job(&mut state, &backend);
+    assert_eq!(job.before_ref, TreeRef::Commit(expected_parent));
+    assert_eq!(job.after_ref, TreeRef::WorkingTree);
 }

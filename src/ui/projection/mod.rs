@@ -4,13 +4,21 @@ mod render;
 mod scene;
 
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use ratatui::layout::Size;
 
-use crate::diff::{DiffSide, DiffSource, HunkLineSpan};
-use crate::projection::{ChangedFileSnapshot, ImpactJob, ImpactModel, ImpactWorker, TierFileSlice};
+use crate::diff::{resolve_diff_tree_pair, DiffSide, DiffSource, HunkLineSpan};
+use crate::projection::{
+    CargoTargetMode, ChangedFileSnapshot, ImpactJob, ImpactMode, ImpactModel, ImpactWorker,
+    TierFileSlice,
+};
 use crate::ui::state::AppState;
 use crate::vcs::{TreeRef, VcsBackend};
+
+/// Trailing quiet window before `--watch` reloads kick off a fresh Impact indexer run,
+/// preventing wasted CPU while a coding agent streams a burst of edits.
+pub(crate) const IMPACT_WATCH_DEBOUNCE: Duration = Duration::from_secs(2);
 
 pub(crate) use self::navigator::{ImpactPickerEntry, SliceKey};
 pub(crate) use self::render::render_impact_frame;
@@ -19,9 +27,26 @@ use self::navigator::ImpactNavigator;
 use self::pixels::GraphicsProbe;
 use self::scene::ImpactScene;
 
+pub(crate) const fn scroll_range_into_view(
+    scroll: u16,
+    start: u16,
+    end: u16,
+    view_len: u16,
+) -> u16 {
+    if start < scroll {
+        start
+    } else if end > scroll.saturating_add(view_len) {
+        end.saturating_sub(view_len)
+    } else {
+        scroll
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProjectionLaunchConfig {
     pub enabled: bool,
+    pub mode: ImpactMode,
+    pub cargo_target: CargoTargetMode,
     pub indexer: Option<Vec<String>>,
     pub precomputed_scip: Option<(PathBuf, PathBuf)>,
 }
@@ -62,11 +87,17 @@ pub(crate) struct ProjectionSession {
     pub(crate) focused_card: usize,
     pub(crate) visual_scroll_x: u16,
     pub(crate) visual_scroll_y: u16,
+    pub(crate) visual_max_scroll_y: u16,
+    pub(crate) visual_focus_dirty: bool,
+    pub(crate) applied_diff_slice: Option<SliceKey>,
     pub(crate) graphics: GraphicsProbe,
+    mode: ImpactMode,
+    cargo_target: CargoTargetMode,
     override_indexer: Option<Vec<String>>,
     precomputed_scip: Option<(PathBuf, PathBuf)>,
     worker: Option<ImpactWorker>,
     requested_once: bool,
+    pending_watch_refresh: Option<Instant>,
     min_generation: u64,
     model_generation: u64,
     scene_cache: Option<CachedImpactScene>,
@@ -86,11 +117,17 @@ impl ProjectionSession {
             focused_card: 0,
             visual_scroll_x: 0,
             visual_scroll_y: 0,
+            visual_max_scroll_y: 0,
+            visual_focus_dirty: false,
+            applied_diff_slice: None,
             graphics: GraphicsProbe::Unprobed,
+            mode: config.mode,
+            cargo_target: config.cargo_target,
             override_indexer: config.indexer,
             precomputed_scip: config.precomputed_scip,
             worker: None,
             requested_once: false,
+            pending_watch_refresh: None,
             min_generation: 0,
             model_generation: 0,
             scene_cache: None,
@@ -136,6 +173,14 @@ impl ProjectionSession {
 
     pub(crate) fn has_requested_impact(&self) -> bool {
         self.requested_once
+    }
+
+    pub(crate) fn has_pending_watch_refresh(&self) -> bool {
+        self.pending_watch_refresh.is_some()
+    }
+
+    pub(crate) fn is_indexing_or_pending(&self) -> bool {
+        self.indexing || self.pending_watch_refresh.is_some()
     }
 
     pub(crate) fn active_slice(&self) -> Option<&TierFileSlice> {
@@ -239,11 +284,12 @@ impl ProjectionSession {
         });
         if let Some(idx) = nearest {
             self.focused_card = idx;
+            self.visual_focus_dirty = true;
         }
     }
 
     pub(crate) fn view_picker_items(&self) -> Vec<String> {
-        let impact_label = if self.indexing {
+        let impact_label = if self.is_indexing_or_pending() {
             "Impact  (indexing…)"
         } else if self.error.is_some() && self.model.is_none() {
             "Impact  (unavailable)"
@@ -260,16 +306,38 @@ impl ProjectionSession {
         }
     }
 
-    pub(crate) fn start_or_refresh_impact(
-        &mut self,
+    pub(crate) fn build_impact_job(
+        &self,
         state: &mut AppState,
         backend: &dyn VcsBackend,
-    ) {
+    ) -> ImpactJob {
         state.ensure_all_loaded(backend);
-        let (before_ref, after_ref) = match &state.session.diff_source {
+        let (raw_before, raw_after) = match &state.session.diff_source {
             DiffSource::Vcs { from, to } => (from.clone(), to.clone()),
-            DiffSource::Eager => (TreeRef::Empty, TreeRef::WorkingTree),
+            DiffSource::Eager => resolve_diff_tree_pair(
+                state.session.vcs_query().reference.as_ref(),
+                state.session.current_stacked_entry(),
+                backend,
+            ),
         };
+        let resolve_tree = |tree: TreeRef| match tree {
+            TreeRef::Commit(rev) => match backend.resolve_ref(&rev) {
+                Ok(resolved) => {
+                    // Jujutsu represents the virtual root commit as all-zero hex; Git has no such object.
+                    if !resolved.is_empty() && resolved.bytes().all(|b| b == b'0') {
+                        TreeRef::Empty
+                    } else {
+                        TreeRef::Commit(resolved)
+                    }
+                }
+                // Unborn Git HEAD has no commit yet; compare against an empty tree just like ordinary diff.
+                Err(_) if rev == backend.working_copy_parent_ref() => TreeRef::Empty,
+                Err(_) => TreeRef::Commit(rev),
+            },
+            other => other,
+        };
+        let before_ref = resolve_tree(raw_before);
+        let after_ref = resolve_tree(raw_after);
         let changed_files: Vec<ChangedFileSnapshot> = state
             .session
             .file_diffs
@@ -282,24 +350,62 @@ impl ProjectionSession {
             })
             .collect();
 
-        let job = ImpactJob {
+        ImpactJob {
             repo_root: backend.working_tree_root().to_path_buf(),
             repo_common_dir: backend.repository_common_dir().to_path_buf(),
             git_dir: backend.git_dir(),
             before_ref,
             after_ref,
             changed_files,
+            mode: self.mode,
+            cargo_target: self.cargo_target,
+            skip_working_tree_cache: state.session.vcs_query().file_filter.is_some(),
             override_indexer: self.override_indexer.clone(),
             precomputed_scip: self.precomputed_scip.clone(),
             cache_root: None,
-        };
+        }
+    }
 
+    pub(crate) fn start_or_refresh_impact(
+        &mut self,
+        state: &mut AppState,
+        backend: &dyn VcsBackend,
+    ) {
+        self.pending_watch_refresh = None;
+        let job = self.build_impact_job(state, backend);
         let worker = self.worker.get_or_insert_with(ImpactWorker::new);
         let gen = worker.request(job);
         self.min_generation = self.min_generation.max(gen);
         self.requested_once = true;
         self.indexing = true;
         self.error = None;
+    }
+
+    /// Defers a `--watch` refresh until edits stay quiet for [`IMPACT_WATCH_DEBOUNCE`],
+    /// invalidating any stale in-flight run so bursts of agent edits spawn at most one index.
+    pub(crate) fn schedule_watch_refresh(&mut self, now: Instant) {
+        self.invalidate_inflight();
+        self.pending_watch_refresh = Some(now + IMPACT_WATCH_DEBOUNCE);
+        self.error = None;
+    }
+
+    /// Starts a deferred `--watch` refresh once its quiet deadline has elapsed.
+    pub(crate) fn flush_due_watch_refresh(
+        &mut self,
+        now: Instant,
+        state: &mut AppState,
+        backend: &dyn VcsBackend,
+    ) -> bool {
+        if self.pending_watch_refresh.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.pending_watch_refresh = None;
+        if state.session.file_diffs.is_empty() {
+            self.clear_for_empty_diff();
+            return true;
+        }
+        self.start_or_refresh_impact(state, backend);
+        true
     }
 
     fn invalidate_inflight(&mut self) {
@@ -314,12 +420,11 @@ impl ProjectionSession {
         self.invalidate_inflight();
         self.model = None;
         self.error = None;
-        self.scene_cache = None;
         self.navigator = ImpactNavigator::default();
-        self.focused_card = 0;
-        self.visual_scroll_x = 0;
-        self.visual_scroll_y = 0;
+        self.reset_visual_focus();
+        self.applied_diff_slice = None;
         self.requested_once = false;
+        self.pending_watch_refresh = None;
         self.indexing = false;
     }
 
@@ -364,6 +469,8 @@ impl ProjectionSession {
         self.focused_card = 0;
         self.visual_scroll_x = 0;
         self.visual_scroll_y = 0;
+        self.visual_max_scroll_y = 0;
+        self.visual_focus_dirty = false;
         self.scene_cache = None;
     }
 
@@ -377,6 +484,47 @@ impl ProjectionSession {
         } else {
             self.focused_card = self.focused_card.saturating_sub(1);
         }
+        self.visual_focus_dirty = true;
+        self.scroll_focused_card_into_view_graphics();
+    }
+
+    pub(crate) fn scroll_focused_card_into_view_graphics(&mut self) {
+        let Some(cache) = self.scene_cache.as_ref() else {
+            return;
+        };
+        let Some(card) = cache.scene.cards.get(self.focused_card) else {
+            return;
+        };
+        let pane = cache.pane_size;
+        let offset = cache.scene.card_offset(pane);
+        let left = card.area.x.saturating_add(offset.x);
+        let right = left.saturating_add(card.area.width);
+        let top = card.area.y.saturating_add(offset.y);
+        let bottom = top.saturating_add(card.area.height);
+
+        let max_x = cache.scene.size.width.saturating_sub(pane.width);
+        let max_y = cache.scene.size.height.saturating_sub(pane.height);
+        self.visual_scroll_x =
+            scroll_range_into_view(self.visual_scroll_x, left, right, pane.width).min(max_x);
+        self.visual_scroll_y =
+            scroll_range_into_view(self.visual_scroll_y, top, bottom, pane.height).min(max_y);
+    }
+
+    pub(crate) fn prepare_graphics_viewport(
+        &mut self,
+        scene: &ImpactScene,
+        inner: Size,
+    ) -> ratatui::layout::Position {
+        let max_x = scene.size.width.saturating_sub(inner.width);
+        let max_y = scene.size.height.saturating_sub(inner.height);
+        self.visual_max_scroll_y = max_y;
+        if self.visual_focus_dirty {
+            self.scroll_focused_card_into_view_graphics();
+            self.visual_focus_dirty = false;
+        }
+        self.visual_scroll_x = self.visual_scroll_x.min(max_x);
+        self.visual_scroll_y = self.visual_scroll_y.min(max_y);
+        ratatui::layout::Position::new(self.visual_scroll_x, self.visual_scroll_y)
     }
 
     pub(crate) fn pan_visual(&mut self, dx: i32, dy: i32) {
@@ -390,6 +538,12 @@ impl ProjectionSession {
         } else {
             self.visual_scroll_y = self.visual_scroll_y.saturating_sub((-dy) as u16);
         }
+        if let Some(cache) = self.scene_cache.as_ref() {
+            let max_x = cache.scene.size.width.saturating_sub(cache.pane_size.width);
+            self.visual_scroll_x = self.visual_scroll_x.min(max_x);
+        }
+        self.visual_scroll_y = self.visual_scroll_y.min(self.visual_max_scroll_y);
+        self.visual_focus_dirty = false;
     }
 
     pub(crate) fn ensure_scene(&mut self, pane_size: Size) -> Option<&ImpactScene> {
@@ -451,5 +605,11 @@ impl ProjectionSession {
         self.indexing = false;
         self.requested_once = true;
         self.scene_cache = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_refresh_error_for_test(&mut self, error: impl Into<String>) {
+        self.error = Some(error.into());
+        self.indexing = false;
     }
 }

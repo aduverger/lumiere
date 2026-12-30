@@ -550,17 +550,25 @@ impl<'a> App<'a> {
             .filter(|proj| proj.is_impact_code_diff())
             .and_then(|proj| {
                 let slice = proj.active_slice()?;
+                let key = proj.navigator.active_slice.clone()?;
                 let file_idx = self
                     .state
                     .session
                     .file_diffs
                     .iter()
                     .position(|f| f.filename == slice.path)?;
-                Some((file_idx, slice.hunk_spans.clone()))
+                Some((key, file_idx, slice.hunk_spans.clone()))
             });
 
         match active_target {
-            Some((file_idx, spans)) => {
+            Some((slice_key, file_idx, spans)) => {
+                let slice_changed = self
+                    .projections
+                    .as_ref()
+                    .is_none_or(|p| p.applied_diff_slice.as_ref() != Some(&slice_key));
+                if let Some(ref mut proj) = self.projections {
+                    proj.applied_diff_slice = Some(slice_key);
+                }
                 let file_changed = self.state.current_file != file_idx;
                 if file_changed {
                     self.state.select_file_loaded(file_idx, self.backend);
@@ -569,16 +577,34 @@ impl<'a> App<'a> {
                     .state
                     .session
                     .set_diff_scope(Some((file_idx, DiffScope::Filtered(spans))));
-                if file_changed || filter_changed {
+                if file_changed || slice_changed {
                     self.state.scroll = 0;
                     self.state.h_scroll = 0;
                     self.state.clear_selection();
                     self.state.ensure_cache();
                     let hunks_len = self.state.active_hunks().len();
                     self.state.diff_focus = (hunks_len > 0).then_some(DiffFocus::Hunk(0));
+                } else if filter_changed {
+                    // Same slice re-applied after a `--watch` reload: preserve scroll & focus.
+                    self.state.ensure_cache();
+                    let max_scroll = self
+                        .state
+                        .active_rows()
+                        .len()
+                        .saturating_sub(1)
+                        .min(usize::from(u16::MAX)) as u16;
+                    self.state.scroll = self.state.scroll.min(max_scroll);
+                    let hunks_len = self.state.active_hunks().len();
+                    if let Some(DiffFocus::Hunk(idx)) = self.state.diff_focus {
+                        self.state.diff_focus =
+                            (hunks_len > 0).then(|| DiffFocus::Hunk(idx.min(hunks_len - 1)));
+                    }
                 }
             }
             None => {
+                if let Some(ref mut proj) = self.projections {
+                    proj.applied_diff_slice = None;
+                }
                 if self.state.session.set_diff_scope(None) {
                     self.state.clear_selection();
                     self.state.ensure_cache();
@@ -688,7 +714,7 @@ impl<'a> App<'a> {
             proj.active_view = view;
             self.state.clear_selection();
             if view == ActiveView::Impact
-                && !proj.has_requested_impact()
+                && (!proj.has_requested_impact() || proj.has_pending_watch_refresh())
                 && !self.state.session.file_diffs.is_empty()
             {
                 proj.start_or_refresh_impact(&mut self.state, self.backend);
@@ -860,12 +886,16 @@ impl<'a> App<'a> {
         }
     }
 
-    fn refresh_projections_after_reload(&mut self) {
+    fn refresh_projections_after_reload(&mut self, from_watch: bool) {
         if let Some(ref mut proj) = self.projections {
             if self.state.session.file_diffs.is_empty() {
                 proj.clear_for_empty_diff();
             } else if proj.is_impact_active() || proj.has_requested_impact() {
-                proj.start_or_refresh_impact(&mut self.state, self.backend);
+                if from_watch {
+                    proj.schedule_watch_refresh(Instant::now());
+                } else {
+                    proj.start_or_refresh_impact(&mut self.state, self.backend);
+                }
             }
         }
         self.sync_projection_picker_modal();
@@ -931,7 +961,7 @@ impl<'a> App<'a> {
                 );
             }
             if refresh_projections {
-                self.refresh_projections_after_reload();
+                self.refresh_projections_after_reload(changed_files.is_some());
             }
         }
         self.dirty = true;
@@ -1055,14 +1085,30 @@ impl<'a> App<'a> {
             self.dirty = true;
         }
 
-        if self
-            .projections
-            .as_mut()
-            .is_some_and(ProjectionSession::poll_worker)
-        {
+        let mut refresh_error_notice = None;
+        let mut watch_flushed = false;
+        let mut worker_updated = false;
+        if let Some(ref mut proj) = self.projections {
+            if proj.flush_due_watch_refresh(Instant::now(), &mut self.state, self.backend) {
+                watch_flushed = true;
+            }
+            if proj.poll_worker() {
+                if let Some(err) = proj.error.as_deref().filter(|_| proj.model.is_some()) {
+                    let first_line = err.lines().next().unwrap_or(err);
+                    refresh_error_notice = Some(format!("impact refresh failed: {first_line}"));
+                }
+                worker_updated = true;
+            }
+        }
+        if watch_flushed || worker_updated {
             self.sync_projection_picker_modal();
-            self.sync_impact_hunk_filter();
             self.dirty = true;
+        }
+        if worker_updated {
+            self.sync_impact_hunk_filter();
+        }
+        if let Some(notice) = refresh_error_notice {
+            self.set_notice(notice);
         }
 
         self.poll_agent_worker();

@@ -29,7 +29,7 @@ const MODULE_DAG: &[(&str, &[&str])] = &[
     ("search", &["diff"]),
     ("session", &["vcs", "diff", "review", "search"]),
     ("cli", &["vcs", "review", "skill"]),
-    ("config", &["cli", "diff", "error", "review"]),
+    ("config", &["cli", "diff", "error", "projection", "review"]),
     (
         "ui",
         &[

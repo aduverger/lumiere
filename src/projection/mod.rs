@@ -10,7 +10,7 @@ pub use self::impact::{EditKind, SymbolChange, TierGroup};
 pub use self::quality::{GraphErosion, SymbolQuality};
 pub use self::{
     impact::{ChangeKind, ImpactEdge, ImpactModel, ImpactSymbol, ImpactTier, TierFileSlice},
-    indexer::{ChangedFileSnapshot, ImpactJob},
+    indexer::{CargoTargetMode, ChangedFileSnapshot, ImpactJob, ImpactMode},
     scip::{EdgeKind, SymbolKind},
     worker::ImpactWorker,
 };

@@ -7,6 +7,7 @@ use serde::Deserialize;
 use crate::cli::{Cli, LayoutMode, ViewMode};
 use crate::diff::{DiffLayout, DiffSettings, DEFAULT_TAB_WIDTH, HUNK_CONTEXT_ROWS};
 use crate::error::LumiereError;
+use crate::projection::{CargoTargetMode, ImpactMode};
 use crate::review::agent::{AgentHostKind, HeadlessPermissions};
 
 pub const DEFAULT_SCROLL_LINES: usize = 3;
@@ -68,6 +69,8 @@ pub struct AgentConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct ImpactProjectionConfig {
     pub enabled: bool,
+    pub mode: ImpactMode,
+    pub cargo_target: CargoTargetMode,
     pub indexer: Option<Vec<String>>,
 }
 
@@ -262,6 +265,8 @@ headless_agy = true
 
 [projections.impact]
 enabled = true
+mode = "full"
+cargo_target = "cache"
 indexer = ["rust-analyzer", "scip", ".", "--output", "{output}"]
 
 [keys]
@@ -288,6 +293,11 @@ next_file = ["}", "alt+down"]
         );
         assert!(config.agent.headless_agy);
         assert!(config.projections.impact.enabled);
+        assert_eq!(config.projections.impact.mode, ImpactMode::Full);
+        assert_eq!(
+            config.projections.impact.cargo_target,
+            CargoTargetMode::Cache
+        );
         assert_eq!(
             config.projections.impact.indexer.as_deref(),
             Some(
@@ -320,6 +330,8 @@ next_file = ["}", "alt+down"]
         assert_eq!(empty.agent.headless_permissions, HeadlessPermissions::Auto);
         assert!(!empty.agent.headless_agy);
         assert!(!empty.projections.impact.enabled);
+        assert_eq!(empty.projections.impact.mode, ImpactMode::Fast);
+        assert_eq!(empty.projections.impact.cargo_target, CargoTargetMode::Repo);
         assert_eq!(empty.projections.impact.indexer, None);
         assert_eq!(empty.diff_settings(None), DiffSettings::default());
     }
@@ -380,6 +392,8 @@ next_file = ["}", "alt+down"]
             "[projections]\nunknown_section = 1",
             "[projections]\ndefault = \"unknown\"",
             "[projections.impact]\nunknown_option = true",
+            "[projections.impact]\nmode = \"turbo\"",
+            "[projections.impact]\ncargo_target = \"tmp\"",
             "[projections.impact]\nindexer = []",
             "[projections.impact]\nindexer = [\"  \"]",
             "not = [valid toml",

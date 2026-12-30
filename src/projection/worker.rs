@@ -174,6 +174,7 @@ mod tests {
     use std::sync::Barrier;
     use std::time::Duration;
 
+    use crate::projection::{CargoTargetMode, ImpactMode};
     use crate::vcs::TreeRef;
 
     use super::*;
@@ -186,6 +187,9 @@ mod tests {
             before_ref: TreeRef::Empty,
             after_ref: TreeRef::WorkingTree,
             changed_files: Vec::new(),
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: None,
             precomputed_scip: None,
             cache_root: None,
@@ -292,6 +296,9 @@ mod tests {
             before_ref: TreeRef::Commit("HEAD".to_owned()),
             after_ref: TreeRef::WorkingTree,
             changed_files: Vec::new(),
+            mode: ImpactMode::Fast,
+            cargo_target: CargoTargetMode::Cache,
+            skip_working_tree_cache: false,
             override_indexer: Some(vec![
                 slow_script.to_string_lossy().into_owned(),
                 "{output}".to_owned(),
