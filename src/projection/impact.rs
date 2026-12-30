@@ -724,14 +724,13 @@ pub fn run(x: i32) {
         let (guard_id, _) = crate::projection::scip::normalize_symbol(sym_guard);
         let guard_change = model.symbols[&guard_id].change.as_ref().expect("verify");
         let full_rows = compute_side_by_side(before_src, after_src, DEFAULT_TAB_WIDTH);
-        let (filtered, canonical) = hide_unselected_hunks(
+        let filtered = hide_unselected_hunks(
             full_rows,
             HUNK_CONTEXT_ROWS,
             false,
             &guard_change.hunk_spans,
             |_| false,
         );
-        assert_eq!(canonical, vec![0]);
         assert_eq!(find_hunk_starts(&filtered).len(), 1);
         assert!(filtered
             .iter()
