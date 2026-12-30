@@ -4196,11 +4196,23 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     assert_eq!(app.state.active_hunks().len(), 3);
     let hunk1_fp = app.state.session.hunk_fingerprint(1).unwrap().clone();
 
+    // An open thread anchored on hunk 0 (line 4) must NOT leak hunk 0 into a DiffScope::Filtered
+    // targeting hunk 1 (line 20).
+    app.state.add_thread(
+        "a.rs".to_string(),
+        AnnotationTarget::LineRange {
+            side: DiffSide::New,
+            start_line: 4,
+            end_line: 4,
+        },
+        "comment on hunk 0".to_string(),
+    );
+
     // Filter to hunk 1 (line 20): only diff is invalidated; highlighters & ASTs stay cached.
-    assert!(app
-        .state
-        .session
-        .set_hunk_filter(Some((0, vec![(DiffSide::New, 19..=21)]))));
+    assert!(app.state.session.set_diff_scope(Some((
+        0,
+        crate::diff::DiffScope::Filtered(vec![(DiffSide::New, 19..=21)]),
+    ))));
     assert_eq!(
         app.state.session.file_cache_presence(0),
         (false, true, true)
@@ -4211,6 +4223,7 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     let rendered = terminal_text(&terminal);
     assert!(rendered.contains("lines hidden"));
     assert!(!rendered.contains("z full file"));
+    assert!(!rendered.contains("fn line 4 edited"));
 
     // Pressing `m` marks hunk 1 by its content+context HunkFingerprint (not displayed index 0)
     // and persists so reopening the review restores hunk 1 rather than dropping it.

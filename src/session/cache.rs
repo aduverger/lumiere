@@ -275,7 +275,12 @@ mod tests {
             let _ = writeln!(new, "let b_{i} = {};", i + 1);
         }
         let diff = FileDiff::from_contents(format!("file_{file_index}.rs"), old, new);
-        ComputedDiff::build(&diff, &DiffSettings::default(), Vec::new(), Vec::new())
+        ComputedDiff::build(
+            &diff,
+            &DiffSettings::default(),
+            Vec::new(),
+            crate::diff::DiffScope::FullFile,
+        )
     }
 
     #[test]

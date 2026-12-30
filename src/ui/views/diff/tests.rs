@@ -555,9 +555,10 @@ fn test_render_filtered_hunks_and_main_top_inset_across_split_and_unified() {
     state.set_diff_layout(DiffLayout::Split);
     state.ensure_cache();
     let full_hunk1_fp = state.session.hunk_fingerprint(1).unwrap().clone();
-    state
-        .session
-        .set_hunk_filter(Some((0, vec![(DiffSide::New, 17..=19)])));
+    state.session.set_diff_scope(Some((
+        0,
+        crate::diff::DiffScope::Filtered(vec![(DiffSide::New, 17..=19)]),
+    )));
     state.ensure_cache();
 
     assert_eq!(state.active_hunks().len(), 1);

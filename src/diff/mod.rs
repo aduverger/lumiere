@@ -22,7 +22,8 @@ pub use context::ContextConfig;
 pub use github::PrInfo;
 pub use rows::{
     ActiveDiffLayout, ChangeType, ComputedDiff, DiffFullscreen, DiffLayout, DiffLine, DiffRowRef,
-    DiffRows, DiffSide, HiddenLinesKind, HunkLineSpan, InlineSegment, LineStats, UnifiedRow,
+    DiffRows, DiffScope, DiffSide, HiddenLinesKind, HunkLineSpan, InlineSegment, LineStats,
+    UnifiedRow,
 };
 
 /// Pure VCS diff selection query (independent of UI, theme, or agent settings).

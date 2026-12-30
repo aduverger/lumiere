@@ -8,7 +8,7 @@ use crate::diff::highlight::{too_large_to_parse, FileHighlighter};
 use crate::diff::{
     count_added_removed, get_current_branch, load_file_content, load_lazy_file_diffs_with_warning,
     load_lazy_stacked_entry_diffs, load_selected_file_contents, resolve_stacked_entries,
-    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
+    ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffScope, DiffSettings, DiffSide,
     DiffSource, FileDiff, HunkFingerprint, HunkLineSpan, LineStats, PrInfo,
 };
 use crate::review::{
@@ -45,7 +45,7 @@ pub struct RepoSession {
     pub review_store_error: Option<String>,
     pub(super) last_seen_head: Option<String>,
     pub(super) file_cache: FileCache,
-    hunk_filter: Option<(usize, Vec<HunkLineSpan>)>,
+    diff_scope: Option<(usize, DiffScope)>,
     pub search_state: SearchState,
 }
 
@@ -133,7 +133,7 @@ impl RepoSession {
             review_store_error: None,
             last_seen_head: None,
             file_cache: FileCache::default(),
-            hunk_filter: None,
+            diff_scope: None,
             search_state: SearchState::default(),
         }
     }
@@ -368,22 +368,24 @@ impl RepoSession {
         }
     }
 
-    pub fn hunk_filter_for(&self, file_index: usize) -> &[HunkLineSpan] {
-        match &self.hunk_filter {
-            Some((idx, spans)) if *idx == file_index => spans.as_slice(),
-            _ => &[],
+    pub fn diff_scope_for(&self, file_index: usize) -> &DiffScope {
+        static FULL_FILE: DiffScope = DiffScope::FullFile;
+        match &self.diff_scope {
+            Some((idx, scope)) if *idx == file_index => scope,
+            _ => &FULL_FILE,
         }
     }
 
-    /// Sets or clears an optional per-file hunk filter, invalidating only the affected
+    /// Sets or clears an optional per-file [`DiffScope`], invalidating only the affected
     /// file's computed diff rows while keeping syntax highlighters and ASTs warm.
-    pub fn set_hunk_filter(&mut self, filter: Option<(usize, Vec<HunkLineSpan>)>) -> bool {
-        if self.hunk_filter == filter {
+    pub fn set_diff_scope(&mut self, scope: Option<(usize, DiffScope)>) -> bool {
+        let normalized = scope.filter(|(_, s)| !s.is_full_file());
+        if self.diff_scope == normalized {
             return false;
         }
-        let previous_file = self.hunk_filter.as_ref().map(|(idx, _)| *idx);
-        let next_file = filter.as_ref().map(|(idx, _)| *idx);
-        self.hunk_filter = filter;
+        let previous_file = self.diff_scope.as_ref().map(|(idx, _)| *idx);
+        let next_file = normalized.as_ref().map(|(idx, _)| *idx);
+        self.diff_scope = normalized;
         for idx in [previous_file, next_file].into_iter().flatten() {
             self.file_cache.clear_diff(idx);
         }
@@ -413,7 +415,7 @@ impl RepoSession {
 
     pub fn cached_diff_for(&self, file_index: usize) -> bool {
         self.file_cache.diff(file_index).is_some_and(|c| {
-            c.settings == self.diff_settings && c.filter_spans == self.hunk_filter_for(file_index)
+            c.settings == self.diff_settings && c.scope == *self.diff_scope_for(file_index)
         })
     }
 
@@ -430,8 +432,8 @@ impl RepoSession {
     pub fn build_rows(&mut self, file_index: usize) {
         let diff = &self.file_diffs[file_index];
         let pinned_ranges = self.thread_line_ranges(file_index);
-        let filter_spans = self.hunk_filter_for(file_index).to_vec();
-        let computed = ComputedDiff::build(diff, &self.diff_settings, pinned_ranges, filter_spans);
+        let scope = self.diff_scope_for(file_index).clone();
+        let computed = ComputedDiff::build(diff, &self.diff_settings, pinned_ranges, scope);
         self.file_cache.set_diff(file_index, computed);
         self.search_state.invalidate();
     }
@@ -753,7 +755,7 @@ impl RepoSession {
         }
 
         self.file_diffs = file_diffs;
-        self.hunk_filter = None;
+        self.diff_scope = None;
         self.invalidate_cache();
         (self.total_added, self.total_removed, self.stats_ready) =
             initial_total_stats(&self.file_diffs, &self.diff_source);
