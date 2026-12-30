@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -143,7 +141,7 @@ struct DiffRowCtx<'a> {
     commented_side: Option<DiffSide>,
     focused_thread_span: Option<(usize, usize, DiffSide)>,
     hunks: &'a [usize],
-    viewed_hunks: &'a HashSet<usize>,
+    viewed_hunks: &'a [bool],
     ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
     old_highlighted: HighlightedFile<'a>,
@@ -187,7 +185,6 @@ fn resolve_row_focus_and_style(
     );
     let hunk_viewed = !row_ctx.whole_file_single_panel
         && is_row_hunk_viewed(
-            row_ctx.input.state,
             row_ctx.hunks,
             row_ctx.viewed_hunks,
             line_idx,
@@ -671,7 +668,7 @@ fn draw_diff_panes(
 pub(super) fn render_diff_panes(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     overlay_cache: &mut OverlayCache,
 ) -> FrameHitMap {
     let state = ctx.input.state;

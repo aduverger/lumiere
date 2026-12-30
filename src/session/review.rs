@@ -139,7 +139,11 @@ impl RepoSession {
             }
             if !entry.hunks.is_empty() {
                 let current_fps = self.hunk_fingerprints_for_file(idx);
-                let matched = match_viewed_hunks(&current_fps, &entry.hunks);
+                let matched: HashSet<HunkFingerprint> =
+                    match_viewed_hunks(&current_fps, &entry.hunks)
+                        .into_iter()
+                        .filter_map(|i| current_fps.get(i).cloned())
+                        .collect();
                 if !matched.is_empty() {
                     self.viewed_hunks.insert(diff.filename.clone(), matched);
                 }
@@ -162,13 +166,7 @@ impl RepoSession {
                 let hunks = self
                     .viewed_hunks
                     .get(&diff.filename)
-                    .filter(|set| !set.is_empty())
-                    .map(|set| {
-                        let fps = self.hunk_fingerprints_for_file(idx);
-                        set.iter()
-                            .filter_map(|&hunk_idx| fps.get(hunk_idx).cloned())
-                            .collect()
-                    })
+                    .map(|set| set.iter().cloned().collect())
                     .unwrap_or_default();
                 Some((
                     diff.filename.clone(),
@@ -222,7 +220,7 @@ impl RepoSession {
     pub fn toggle_hunk_viewed(
         &mut self,
         file_index: usize,
-        hunk_idx: usize,
+        fingerprint: HunkFingerprint,
         backend: Option<&dyn VcsBackend>,
     ) -> bool {
         let Some(filename) = self.file_diffs.get(file_index).map(|d| d.filename.clone()) else {
@@ -230,10 +228,10 @@ impl RepoSession {
         };
         let now_viewed = {
             let entry = self.viewed_hunks.entry(filename.clone()).or_default();
-            if entry.remove(&hunk_idx) {
+            if entry.remove(&fingerprint) {
                 false
             } else {
-                entry.insert(hunk_idx);
+                entry.insert(fingerprint);
                 true
             }
         };

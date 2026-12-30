@@ -3,8 +3,6 @@ mod split;
 mod tests;
 mod unified;
 
-use std::collections::HashSet;
-
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -264,7 +262,7 @@ fn selection_footer_for(
 fn render_diff_content(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     overlay_cache: &mut OverlayCache,
     t: &theme::Theme,
 ) -> FrameHitMap {
@@ -342,12 +340,20 @@ pub fn render_diff_main_and_footer(
         t.ui.text_muted
     });
 
-    let empty_viewed_hunks = HashSet::new();
-    let viewed_hunks = state
+    let viewed_hunks: Vec<bool> = state
         .session
         .viewed_hunks
         .get(&diff.filename)
-        .unwrap_or(&empty_viewed_hunks);
+        .filter(|set| !set.is_empty())
+        .map(|set| {
+            state
+                .session
+                .hunk_fingerprints_ref()
+                .iter()
+                .map(|fp| set.contains(fp))
+                .collect()
+        })
+        .unwrap_or_default();
     let panel_ctx = PanelFrameCtx {
         geometry,
         input,
@@ -357,7 +363,7 @@ pub fn render_diff_main_and_footer(
         border_style,
     };
 
-    let mut hit_map = render_diff_content(frame, &panel_ctx, viewed_hunks, overlay_cache, t);
+    let mut hit_map = render_diff_content(frame, &panel_ctx, &viewed_hunks, overlay_cache, t);
 
     if let Some(sidebar_area) = geometry.sidebar {
         let top_inset = geometry.main.y > sidebar_area.y;
@@ -507,15 +513,15 @@ fn is_in_focused_hunk(
 }
 
 fn is_row_hunk_viewed(
-    state: &AppState,
     hunks: &[usize],
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     line_idx: usize,
     change_type: ChangeType,
 ) -> bool {
-    !matches!(change_type, ChangeType::Equal)
+    !viewed_hunks.is_empty()
+        && !matches!(change_type, ChangeType::Equal)
         && hunks
             .iter()
             .rposition(|&h| h <= line_idx)
-            .is_some_and(|idx| viewed_hunks.contains(&state.session.canonical_hunk_index(idx)))
+            .is_some_and(|idx| viewed_hunks.get(idx).copied().unwrap_or(false))
 }

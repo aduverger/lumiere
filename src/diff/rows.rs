@@ -3,8 +3,9 @@ use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 use super::{
-    compute_line_stats, compute_side_by_side, find_hunk_starts, hide_unchanged_rows,
-    hide_unselected_hunks, project_unified_rows, DiffSettings, FileDiff,
+    compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, find_hunk_starts,
+    hide_unchanged_rows, hide_unselected_hunks, project_unified_rows, DiffSettings, FileDiff,
+    HunkFingerprint,
 };
 
 /// Side and inclusive 1-based line range used to pin or filter diff hunks.
@@ -335,9 +336,6 @@ pub struct ComputedDiff {
     pub settings: DiffSettings,
     pub rows: Vec<DiffLine>,
     pub hunks: Vec<usize>,
-    /// Maps each displayed hunk index to its canonical (unfiltered) hunk index.
-    /// Empty when unfiltered (identity mapping).
-    canonical_hunk_indices: Vec<usize>,
     pub stats: LineStats,
     pub max_old_width: usize,
     pub max_new_width: usize,
@@ -345,6 +343,7 @@ pub struct ComputedDiff {
     pub filter_spans: Vec<HunkLineSpan>,
     estimated_bytes: usize,
     unified: OnceLock<UnifiedDiff>,
+    fingerprints: OnceLock<Vec<HunkFingerprint>>,
 }
 
 fn inline_segments_bytes(segments: Option<&Vec<InlineSegment>>) -> usize {
@@ -359,13 +358,11 @@ impl ComputedDiff {
         self.estimated_bytes
     }
 
-    /// Maps a displayed hunk index to its canonical (unfiltered) hunk index in the file.
-    #[must_use]
-    pub fn canonical_hunk_index(&self, displayed_idx: usize) -> usize {
-        self.canonical_hunk_indices
-            .get(displayed_idx)
-            .copied()
-            .unwrap_or(displayed_idx)
+    /// Lazily computes content+context fingerprints for each displayed hunk, aligned 1:1 with
+    /// [`Self::hunks`] (and `unified().hunks`).
+    pub fn hunk_fingerprints(&self) -> &[HunkFingerprint] {
+        self.fingerprints
+            .get_or_init(|| compute_hunk_fingerprints(&self.rows, &self.hunks))
     }
 
     pub fn unified(&self) -> &UnifiedDiff {
@@ -395,14 +392,13 @@ impl ComputedDiff {
         let mut rows =
             compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
         let stats = compute_line_stats(&rows);
-        let mut canonical_hunk_indices = Vec::new();
         if settings.hunks_only {
             let always_shown = |row: &DiffLine| row.matches_any_span(&pinned_ranges);
             if filter_spans.is_empty() {
                 rows = hide_unchanged_rows(rows, settings.hunk_context, always_shown);
             } else {
                 let whole_file_single_hunk = diff.is_new_file() || diff.is_deleted_file();
-                (rows, canonical_hunk_indices) = hide_unselected_hunks(
+                rows = hide_unselected_hunks(
                     rows,
                     settings.hunk_context,
                     whole_file_single_hunk,
@@ -414,9 +410,8 @@ impl ComputedDiff {
         let hunks = find_hunk_starts(&rows);
         let mut max_old_width = 0usize;
         let mut max_new_width = 0usize;
-        let mut estimated_bytes = rows.capacity() * size_of::<DiffLine>()
-            + hunks.capacity() * size_of::<usize>()
-            + canonical_hunk_indices.capacity() * size_of::<usize>();
+        let mut estimated_bytes =
+            rows.capacity() * size_of::<DiffLine>() + hunks.capacity() * size_of::<usize>();
         for row in &rows {
             if let Some((_, text)) = &row.old_line {
                 estimated_bytes += text.capacity();
@@ -443,7 +438,6 @@ impl ComputedDiff {
             settings: settings.clone(),
             rows,
             hunks,
-            canonical_hunk_indices,
             stats,
             max_old_width,
             max_new_width,
@@ -451,6 +445,7 @@ impl ComputedDiff {
             filter_spans,
             estimated_bytes,
             unified: OnceLock::new(),
+            fingerprints: OnceLock::new(),
         }
     }
 }

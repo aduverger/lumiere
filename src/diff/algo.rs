@@ -491,7 +491,7 @@ fn push_filtered_hidden_run(result: &mut Vec<DiffLine>, hidden_run: &mut Vec<Dif
 
 /// Filters `rows` to keep only hunks overlapping `selected_spans` (plus surrounding `context`
 /// rows and any `always_shown` rows), collapsing omitted lines into separators that report
-/// whether any changes were hidden. Returns `(filtered_rows, canonical_hunk_indices)`.
+/// whether any changes were hidden.
 ///
 /// Falls back to [`hide_unchanged_rows`] if `selected_spans` is empty or matches nothing.
 pub fn hide_unselected_hunks(
@@ -500,9 +500,9 @@ pub fn hide_unselected_hunks(
     whole_file_single_hunk: bool,
     selected_spans: &[HunkLineSpan],
     always_shown: impl Fn(&DiffLine) -> bool,
-) -> (Vec<DiffLine>, Vec<usize>) {
+) -> Vec<DiffLine> {
     if rows.is_empty() || selected_spans.is_empty() {
-        return (hide_unchanged_rows(rows, context, always_shown), Vec::new());
+        return hide_unchanged_rows(rows, context, always_shown);
     }
     let mut shown: Vec<bool> = rows.iter().map(&always_shown).collect();
     if !mark_selected_hunks(
@@ -512,43 +512,22 @@ pub fn hide_unselected_hunks(
         selected_spans,
         &mut shown,
     ) {
-        return (hide_unchanged_rows(rows, context, always_shown), Vec::new());
+        return hide_unchanged_rows(rows, context, always_shown);
     }
 
     let mut result = Vec::new();
-    let mut canonical_hunks = Vec::new();
     let mut hidden_run: Vec<DiffLine> = Vec::new();
-    let mut in_canonical_hunk = false;
-    let mut next_canonical_hunk = 0usize;
-    let mut in_displayed_hunk = false;
 
     for (row, is_shown) in rows.into_iter().zip(shown) {
-        let is_change = !matches!(row.change_type, ChangeType::Equal);
-        if is_change && !in_canonical_hunk {
-            in_canonical_hunk = true;
-            next_canonical_hunk += 1;
-        } else if !is_change {
-            in_canonical_hunk = false;
-        }
-
         if is_shown {
-            if !hidden_run.is_empty() {
-                push_filtered_hidden_run(&mut result, &mut hidden_run);
-                in_displayed_hunk = false;
-            }
-            if is_change && !in_displayed_hunk {
-                canonical_hunks.push(next_canonical_hunk - 1);
-                in_displayed_hunk = true;
-            } else if !is_change {
-                in_displayed_hunk = false;
-            }
+            push_filtered_hidden_run(&mut result, &mut hidden_run);
             result.push(row);
         } else {
             hidden_run.push(row);
         }
     }
     push_filtered_hidden_run(&mut result, &mut hidden_run);
-    (result, canonical_hunks)
+    result
 }
 
 pub fn hunk_lines_on(
@@ -1091,17 +1070,23 @@ mod tests {
         let old = numbered_lines(40, &[]);
         let new = numbered_lines(40, &[5, 20, 35]);
         let full = compute_side_by_side(&old, &new, 4);
+        let full_fps = compute_hunk_fingerprints(&full, &find_hunk_starts(&full));
 
-        // Selecting only hunk 1 (line 20) hides hunks 0 and 2 behind Filtered separators.
-        let (filtered, canonical) = hide_unselected_hunks(
+        // Selecting only hunk 1 (line 20) hides hunks 0 and 2 behind Filtered separators and
+        // preserves hunk 1's exact HunkFingerprint.
+        let filtered = hide_unselected_hunks(
             full,
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 19..=21)],
             |_| false,
         );
-        assert_eq!(canonical, vec![1]);
-        assert_eq!(find_hunk_starts(&filtered).len(), 1);
+        let filtered_hunks = find_hunk_starts(&filtered);
+        assert_eq!(filtered_hunks.len(), 1);
+        assert_eq!(
+            compute_hunk_fingerprints(&filtered, &filtered_hunks),
+            vec![full_fps[1].clone()]
+        );
         let filtered_seps: Vec<_> = filtered
             .iter()
             .filter(|r| r.hidden_lines > 0)
@@ -1117,15 +1102,19 @@ mod tests {
 
         // A pinned thread on line 5 keeps hunk 0 whole alongside selected hunk 1.
         let full_with_pin = compute_side_by_side(&old, &new, 4);
-        let (pinned, canonical_pinned) = hide_unselected_hunks(
+        let pinned = hide_unselected_hunks(
             full_with_pin,
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 20..=20)],
             |row| row.line_number(DiffSide::New) == Some(5),
         );
-        assert_eq!(canonical_pinned, vec![0, 1]);
-        assert_eq!(find_hunk_starts(&pinned).len(), 2);
+        let pinned_hunks = find_hunk_starts(&pinned);
+        assert_eq!(pinned_hunks.len(), 2);
+        assert_eq!(
+            compute_hunk_fingerprints(&pinned, &pinned_hunks),
+            vec![full_fps[0].clone(), full_fps[1].clone()]
+        );
         // The gap between hunk 0 (lines 2..=8) and hunk 1 (lines 17..=23) is pure unchanged lines;
         // the trailing gap (lines 24..=40) hides hunk 2 so it must be Filtered.
         let pin_seps: Vec<_> = pinned
@@ -1144,14 +1133,14 @@ mod tests {
         // Whole-file newly added file: filter around lines 15..=17 with context=3 -> lines 12..=20.
         let added_new = numbered_lines(30, &[]);
         let added_rows = compute_side_by_side("", &added_new, 4);
-        let (added_filtered, added_canonical) = hide_unselected_hunks(
+        let added_filtered = hide_unselected_hunks(
             added_rows,
             HUNK_CONTEXT_ROWS,
             true,
             &[(DiffSide::New, 15..=17)],
             |_| false,
         );
-        assert_eq!(added_canonical, vec![0]);
+        assert_eq!(find_hunk_starts(&added_filtered).len(), 1);
         assert_eq!(added_filtered[0].hidden_lines, 11);
         assert_eq!(added_filtered[0].hidden_kind, HiddenLinesKind::Filtered);
         assert_eq!(added_filtered[1].line_number(DiffSide::New), Some(12));
@@ -1172,14 +1161,13 @@ mod tests {
         // Span on unchanged lines (no overlapping hunk): shows those lines as context and
         // still hides unrelated hunks behind Filtered separators without slicing into them.
         let unchanged_span_rows = compute_side_by_side(&old, &new, 4);
-        let (ctx_only, ctx_canonical) = hide_unselected_hunks(
+        let ctx_only = hide_unselected_hunks(
             unchanged_span_rows,
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 12..=14)],
             |_| false,
         );
-        assert!(ctx_canonical.is_empty());
         assert!(find_hunk_starts(&ctx_only).is_empty());
         assert!(ctx_only
             .iter()
@@ -1196,14 +1184,13 @@ mod tests {
 
         // Out-of-bounds span that matches zero rows falls back to showing all hunks.
         let stale_rows = compute_side_by_side(&old, &new, 4);
-        let (fallback, fallback_canonical) = hide_unselected_hunks(
+        let fallback = hide_unselected_hunks(
             stale_rows,
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 999..=1000)],
             |_| false,
         );
-        assert!(fallback_canonical.is_empty());
         assert_eq!(find_hunk_starts(&fallback).len(), 3);
 
         // A 1-line filtered-out change must still collapse behind a 1-line Filtered separator,
@@ -1211,11 +1198,11 @@ mod tests {
         let one_line_old = "a\nb\nc\nd\ne\n";
         let one_line_new = "A\nb\nc\nd\nE\n";
         let one_line_rows = compute_side_by_side(one_line_old, one_line_new, 4);
-        let (one_filtered, one_canonical) =
+        let one_filtered =
             hide_unselected_hunks(one_line_rows, 3, false, &[(DiffSide::New, 5..=5)], |_| {
                 false
             });
-        assert_eq!(one_canonical, vec![1]);
+        assert_eq!(find_hunk_starts(&one_filtered).len(), 1);
         assert_eq!(one_filtered[0].hidden_lines, 1);
         assert_eq!(one_filtered[0].hidden_kind, HiddenLinesKind::Filtered);
 
@@ -1223,28 +1210,26 @@ mod tests {
         // context must stop at changed rows without slicing preceding or cascading following hunks.
         let close_old = numbered_lines(9, &[]);
         let close_new = numbered_lines(9, &[2, 4, 6]);
-        let (mid_filtered, mid_canonical) = hide_unselected_hunks(
+        let mid_filtered = hide_unselected_hunks(
             compute_side_by_side(&close_old, &close_new, 4),
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 4..=4)],
             |_| false,
         );
-        assert_eq!(mid_canonical, vec![1]);
         assert_eq!(find_hunk_starts(&mid_filtered).len(), 1);
         assert!(mid_filtered
             .iter()
             .all(|r| r.line_number(DiffSide::New) != Some(2)
                 && r.line_number(DiffSide::New) != Some(6)));
 
-        let (first_filtered, first_canonical) = hide_unselected_hunks(
+        let first_filtered = hide_unselected_hunks(
             compute_side_by_side(&close_old, &close_new, 4),
             HUNK_CONTEXT_ROWS,
             false,
             &[(DiffSide::New, 2..=2)],
             |_| false,
         );
-        assert_eq!(first_canonical, vec![0]);
         assert_eq!(find_hunk_starts(&first_filtered).len(), 1);
         assert!(first_filtered
             .iter()

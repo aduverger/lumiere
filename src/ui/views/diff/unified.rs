@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -57,7 +55,7 @@ struct UnifiedRowCtx<'a> {
     focused_hunk: Option<usize>,
     focused_thread_span: Option<(usize, usize, DiffSide)>,
     hunks: &'a [usize],
-    viewed_hunks: &'a HashSet<usize>,
+    viewed_hunks: &'a [bool],
     ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
     old_highlighted: HighlightedFile<'a>,
@@ -206,13 +204,8 @@ fn resolve_unified_row_flags(
     let state = row_ctx.input.state;
     let row_side = diff_line.unified_side();
     let change_type = diff_line.change_type();
-    let hunk_viewed = is_row_hunk_viewed(
-        state,
-        row_ctx.hunks,
-        row_ctx.viewed_hunks,
-        line_idx,
-        change_type,
-    );
+    let hunk_viewed =
+        is_row_hunk_viewed(row_ctx.hunks, row_ctx.viewed_hunks, line_idx, change_type);
     let focus_bar = match row_ctx.focused_thread_span {
         Some((s, e, side)) => {
             line_idx >= s && line_idx <= e && diff_line.line_number(side).is_some()
@@ -343,7 +336,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
 pub(super) fn render_unified_diff_pane(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     overlay_cache: &mut OverlayCache,
 ) -> FrameHitMap {
     let state = ctx.input.state;

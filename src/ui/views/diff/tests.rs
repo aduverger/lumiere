@@ -553,13 +553,15 @@ fn test_render_filtered_hunks_and_main_top_inset_across_split_and_unified() {
         None,
     );
     state.set_diff_layout(DiffLayout::Split);
+    state.ensure_cache();
+    let full_hunk1_fp = state.session.hunk_fingerprint(1).unwrap().clone();
     state
         .session
         .set_hunk_filter(Some((0, vec![(DiffSide::New, 17..=19)])));
     state.ensure_cache();
 
     assert_eq!(state.active_hunks().len(), 1);
-    assert_eq!(state.session.canonical_hunk_index(0), 1);
+    assert_eq!(state.session.hunk_fingerprint(0), Some(&full_hunk1_fp));
 
     // Split view renders the honest filtered separator label.
     let (split_screen, _) = render_state(&mut state, 140, 24);

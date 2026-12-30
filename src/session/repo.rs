@@ -9,7 +9,7 @@ use crate::diff::{
     count_added_removed, get_current_branch, load_file_content, load_lazy_file_diffs_with_warning,
     load_lazy_stacked_entry_diffs, load_selected_file_contents, resolve_stacked_entries,
     ComputedDiff, DiffFullscreen, DiffLine, DiffQuery, DiffRows, DiffSettings, DiffSide,
-    DiffSource, FileDiff, HunkLineSpan, LineStats, PrInfo,
+    DiffSource, FileDiff, HunkFingerprint, HunkLineSpan, LineStats, PrInfo,
 };
 use crate::review::{
     resolve_review_target, AnnotationTarget, ReviewStore, StoreStamp, Thread, ViewedScope,
@@ -37,7 +37,7 @@ pub struct RepoSession {
     pub total_removed: usize,
     pub stats_ready: bool,
     pub viewed_files: HashSet<usize>,
-    pub viewed_hunks: HashMap<String, HashSet<usize>>,
+    pub viewed_hunks: HashMap<String, HashSet<HunkFingerprint>>,
     stacked_viewed_files: HashMap<String, HashSet<String>>,
     pub threads: Vec<Thread>,
     pub(super) review_store: Option<ReviewStore>,
@@ -391,10 +391,24 @@ impl RepoSession {
         true
     }
 
-    pub fn canonical_hunk_index(&self, displayed_idx: usize) -> usize {
+    pub fn hunk_fingerprints_ref(&self) -> &[HunkFingerprint] {
         self.file_cache
             .active_diff()
-            .map_or(displayed_idx, |c| c.canonical_hunk_index(displayed_idx))
+            .map_or(&[], ComputedDiff::hunk_fingerprints)
+    }
+
+    pub fn hunk_fingerprint(&self, displayed_idx: usize) -> Option<&HunkFingerprint> {
+        self.hunk_fingerprints_ref().get(displayed_idx)
+    }
+
+    pub fn hunk_index_for_fingerprint(&self, fp: &HunkFingerprint) -> Option<usize> {
+        let fps = self.hunk_fingerprints_ref();
+        fps.iter()
+            .position(|candidate| candidate == fp)
+            .or_else(|| {
+                fps.iter()
+                    .position(|candidate| candidate.change == fp.change)
+            })
     }
 
     pub fn cached_diff_for(&self, file_index: usize) -> bool {

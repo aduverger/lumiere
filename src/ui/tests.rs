@@ -504,16 +504,26 @@ fn test_viewed_files_hunks_directory_toggle_and_edit_invalidation_persist() {
 
     // Reopen with no edits: `a.rs`, `dir/x.rs`, `dir/y.rs`, and `a.rs` hunk 0 all stay viewed.
     {
-        let reopened = open_session(&backend);
+        let mut reopened = open_session(&backend);
         assert!(is_viewed(&reopened, "a.rs"));
         assert!(is_viewed(&reopened, "dir/x.rs"));
         assert!(is_viewed(&reopened, "dir/y.rs"));
+        let a_idx = reopened
+            .state
+            .session
+            .file_diffs
+            .iter()
+            .position(|d| d.filename == "a.rs")
+            .unwrap();
+        reopened.state.select_file_loaded(a_idx, &backend);
+        reopened.state.ensure_cache();
+        let a_hunk0 = reopened.state.session.hunk_fingerprint(0).unwrap().clone();
         assert!(reopened
             .state
             .session
             .viewed_hunks
             .get("a.rs")
-            .is_some_and(|hunks| hunks.contains(&0)));
+            .is_some_and(|hunks| hunks.contains(&a_hunk0)));
     }
 
     // Edit `dir/x.rs` and `a.rs` while closed; untouched `dir/y.rs` stays viewed.
@@ -616,12 +626,15 @@ fn test_stacked_commits_persist_viewed_files_and_hunks_independently() {
         .unwrap();
     assert!(reopened.state.session.viewed_files.contains(&b_idx));
     assert!(!reopened.state.session.viewed_files.contains(&a_idx));
+    reopened.state.select_file_loaded(a_idx, &backend);
+    reopened.state.ensure_cache();
+    let a_hunk0 = reopened.state.session.hunk_fingerprint(0).unwrap().clone();
     assert!(reopened
         .state
         .session
         .viewed_hunks
         .get("a.rs")
-        .is_some_and(|hunks| hunks.contains(&0)));
+        .is_some_and(|hunks| hunks.contains(&a_hunk0)));
 }
 
 #[test]
@@ -825,12 +838,13 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
         // Move to hunk 1 (bottom), mark it viewed (`m`), then mark the whole file viewed (`Space`).
         app.handle_event(key(KeyCode::Char(']'), KeyModifiers::NONE), screen);
         assert_eq!(app.state.focused_hunk(), Some(1));
+        let bottom_fp = app.state.session.hunk_fingerprint(1).unwrap().clone();
         app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
         app.handle_event(key(KeyCode::Char(' '), KeyModifiers::NONE), screen);
         assert!(app.state.session.viewed_files.contains(&0));
         assert_eq!(
             app.state.session.viewed_hunks.get("b.rs"),
-            Some(&HashSet::from([1]))
+            Some(&HashSet::from([bottom_fp]))
         );
     }
 
@@ -841,12 +855,14 @@ fn test_viewed_hunk_survives_edits_and_line_shifts_in_another_hunk() {
         + "fn bottom() {\n    bottom_new();\n}\n";
     std::fs::write(p.join("b.rs"), &v2).unwrap();
 
-    let reopened = open_session(&backend);
+    let mut reopened = open_session(&backend);
+    reopened.state.ensure_cache();
+    let reopened_bottom_fp = reopened.state.session.hunk_fingerprint(1).unwrap().clone();
     // Whole file unmarks so reviewer visits the new edit, while untouched bottom hunk stays viewed!
     assert!(!reopened.state.session.viewed_files.contains(&0));
     assert_eq!(
         reopened.state.session.viewed_hunks.get("b.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([reopened_bottom_fp]))
     );
 }
 
@@ -3972,12 +3988,13 @@ fn test_unified_layout_auto_resize_toggle_selection_and_search() {
             .and_then(|r| r.line_number(DiffSide::New)),
         Some(top_line_before)
     );
+    let hunk0_fp = app.state.session.hunk_fingerprint(0).unwrap().clone();
     assert!(app
         .state
         .session
         .viewed_hunks
         .get("a.rs")
-        .is_some_and(|set| set.contains(&0)));
+        .is_some_and(|set| set.contains(&hunk0_fp)));
 }
 
 #[test]
@@ -4177,6 +4194,7 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.session.file_cache_presence(0), (true, true, true));
     assert_eq!(app.state.active_hunks().len(), 3);
+    let hunk1_fp = app.state.session.hunk_fingerprint(1).unwrap().clone();
 
     // Filter to hunk 1 (line 20): only diff is invalidated; highlighters & ASTs stay cached.
     assert!(app
@@ -4189,48 +4207,48 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     );
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
-    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    assert_eq!(app.state.session.hunk_fingerprint(0), Some(&hunk1_fp));
     let rendered = terminal_text(&terminal);
     assert!(rendered.contains("lines hidden"));
     assert!(!rendered.contains("z full file"));
 
-    // Pressing `m` marks canonical hunk 1 (not displayed index 0) and persists its canonical
-    // fingerprint so reopening the review restores hunk 1 rather than dropping it.
+    // Pressing `m` marks hunk 1 by its content+context HunkFingerprint (not displayed index 0)
+    // and persists so reopening the review restores hunk 1 rather than dropping it.
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([hunk1_fp.clone()]))
     );
     let reopened = open_session(&backend);
     assert_eq!(
         reopened.state.session.viewed_hunks.get("a.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([hunk1_fp.clone()]))
     );
 
-    // Pressing `z` switches to full file: all 3 hunks visible, focus follows canonical hunk 1,
-    // and pressing `m` in full-file view toggles canonical hunk 1 (not hunk 0).
+    // Pressing `z` switches to full file: all 3 hunks visible, focus follows hunk 1 by fingerprint,
+    // and pressing `m` in full-file view toggles hunk 1 (not hunk 0).
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 3);
     assert_eq!(app.state.focused_hunk(), Some(1));
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([hunk1_fp.clone()]))
     );
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert!(!app.state.session.viewed_hunks.contains_key("a.rs"));
     assert_eq!(app.state.focused_hunk(), Some(1));
 
-    // Pressing `z` again restores the filtered hunk view with focus mapped back to hunk 0
-    // (canonical hunk 1), and `m` re-marks canonical hunk 1.
+    // Pressing `z` again restores the filtered hunk view with focus mapped back to displayed hunk 0
+    // (same HunkFingerprint), and `m` re-marks hunk 1.
     app.handle_event(key(KeyCode::Char('z'), KeyModifiers::NONE), screen);
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
     assert_eq!(app.state.focused_hunk(), Some(0));
-    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    assert_eq!(app.state.session.hunk_fingerprint(0), Some(&hunk1_fp));
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.session.viewed_hunks.get("a.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([hunk1_fp]))
     );
 }
