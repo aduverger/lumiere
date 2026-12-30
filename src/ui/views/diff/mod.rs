@@ -3,8 +3,6 @@ mod split;
 mod tests;
 mod unified;
 
-use std::collections::HashSet;
-
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -264,7 +262,7 @@ fn selection_footer_for(
 fn render_diff_content(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     overlay_cache: &mut OverlayCache,
     t: &theme::Theme,
 ) -> FrameHitMap {
@@ -291,16 +289,7 @@ pub fn render_diff(
     overlay_cache: &mut OverlayCache,
 ) -> FrameHitMap {
     let state = input.state;
-    let diff = &state.session.file_diffs[state.current_file];
-    let area = frame.area();
-    let t = theme::get();
-    let h_scroll = if state.ui_settings.wrap {
-        0
-    } else {
-        state.h_scroll
-    };
-
-    let geometry = DiffPaneGeometry::for_state(state, area);
+    let geometry = DiffPaneGeometry::for_state(state, frame.area());
     if let Some(header_area) = geometry.header {
         let stacked = state.session.stacked();
         render_stacked_header(
@@ -315,6 +304,29 @@ pub fn render_diff(
     if let Some(sidebar_area) = geometry.sidebar {
         render_sidebar(frame, sidebar_area, state);
     }
+    let footer_viewed = state.session.viewed_files.contains(&state.current_file);
+    render_diff_main_and_footer(frame, input, &geometry, footer_viewed, overlay_cache)
+}
+
+/// Renders the diff pane(s) and footer for a caller-supplied [`DiffPaneGeometry`],
+/// allowing alternate `[1]` navigators or top scope bars above `[2]` to reuse the exact
+/// same split/unified diff renderer and hit-testing.
+pub fn render_diff_main_and_footer(
+    frame: &mut Frame,
+    input: &DiffRenderInput<'_>,
+    geometry: &DiffPaneGeometry,
+    footer_viewed: bool,
+    overlay_cache: &mut OverlayCache,
+) -> FrameHitMap {
+    let state = input.state;
+    let diff = &state.session.file_diffs[state.current_file];
+    let area = frame.area();
+    let t = theme::get();
+    let h_scroll = if state.ui_settings.wrap {
+        0
+    } else {
+        state.h_scroll
+    };
 
     let is_focused = state.focused_panel == FocusedPanel::DiffView;
     let border_style = Style::default().fg(if is_focused {
@@ -328,14 +340,22 @@ pub fn render_diff(
         t.ui.text_muted
     });
 
-    let empty_viewed_hunks = HashSet::new();
-    let viewed_hunks = state
+    let viewed_hunks: Vec<bool> = state
         .session
         .viewed_hunks
         .get(&diff.filename)
-        .unwrap_or(&empty_viewed_hunks);
+        .filter(|set| !set.is_empty())
+        .map(|set| {
+            state
+                .session
+                .hunk_fingerprints_ref()
+                .iter()
+                .map(|fp| set.contains(fp))
+                .collect()
+        })
+        .unwrap_or_default();
     let panel_ctx = PanelFrameCtx {
-        geometry: &geometry,
+        geometry,
         input,
         diff,
         h_scroll,
@@ -343,10 +363,17 @@ pub fn render_diff(
         border_style,
     };
 
-    let mut hit_map = render_diff_content(frame, &panel_ctx, viewed_hunks, overlay_cache, t);
+    let mut hit_map = render_diff_content(frame, &panel_ctx, &viewed_hunks, overlay_cache, t);
 
-    if state.show_sidebar {
-        draw_sidebar_junctions(frame, geometry.main, t.ui.border_focused, !is_focused);
+    if let Some(sidebar_area) = geometry.sidebar {
+        let top_inset = geometry.main.y > sidebar_area.y;
+        draw_sidebar_junctions(
+            frame,
+            geometry.main,
+            t.ui.border_focused,
+            !is_focused,
+            top_inset,
+        );
     }
 
     let line_stats = if diff.is_binary {
@@ -354,7 +381,7 @@ pub fn render_diff(
     } else {
         state.session.line_stats()
     };
-    let selection = selection_footer_for(state, &geometry, input.editor.is_some());
+    let selection = selection_footer_for(state, geometry, input.editor.is_some());
     hit_map.footer_hits = render_footer(
         frame,
         geometry.footer,
@@ -363,8 +390,7 @@ pub fn render_diff(
             repo_name: input.repo_name,
             commit_ref: input.commit_ref,
             watching: state.session.watching,
-            current_file: state.current_file,
-            viewed_files: &state.session.viewed_files,
+            viewed: footer_viewed,
             line_stats_added: line_stats.added,
             line_stats_removed: line_stats.removed,
             focus: footer_focus_for(state, diff),
@@ -383,13 +409,14 @@ fn draw_sidebar_junctions(
     main_area: Rect,
     border_color: Color,
     recolor_shared_edge: bool,
+    top_inset: bool,
 ) {
     let junction_x = main_area.x;
     let top_y = main_area.y;
     let bottom_y = main_area.y + main_area.height.saturating_sub(1);
     let buf = frame.buffer_mut();
     if let Some(cell) = buf.cell_mut(Position::new(junction_x, top_y)) {
-        cell.set_char('┬');
+        cell.set_char(if top_inset { '├' } else { '┬' });
         cell.set_fg(border_color);
     }
     if recolor_shared_edge {
@@ -487,13 +514,14 @@ fn is_in_focused_hunk(
 
 fn is_row_hunk_viewed(
     hunks: &[usize],
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     line_idx: usize,
     change_type: ChangeType,
 ) -> bool {
-    !matches!(change_type, ChangeType::Equal)
+    !viewed_hunks.is_empty()
+        && !matches!(change_type, ChangeType::Equal)
         && hunks
             .iter()
             .rposition(|&h| h <= line_idx)
-            .is_some_and(|idx| viewed_hunks.contains(&idx))
+            .is_some_and(|idx| viewed_hunks.get(idx).copied().unwrap_or(false))
 }

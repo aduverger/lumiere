@@ -3,9 +3,36 @@ use std::ops::RangeInclusive;
 use std::sync::OnceLock;
 
 use super::{
-    compute_line_stats, compute_side_by_side, find_hunk_starts, hide_unchanged_rows,
-    project_unified_rows, DiffSettings, FileDiff,
+    compute_hunk_fingerprints, compute_line_stats, compute_side_by_side, find_hunk_starts,
+    hide_unchanged_rows, hide_unselected_hunks, project_unified_rows, DiffSettings, FileDiff,
+    HunkFingerprint,
 };
+
+/// Side and inclusive 1-based line range used to pin or filter diff hunks.
+pub type HunkLineSpan = (DiffSide, RangeInclusive<usize>);
+
+/// File-level display scope controlling which hunks and pinned thread anchors appear in a diff.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DiffScope {
+    /// Show every hunk in the file and pin all thread anchors.
+    #[default]
+    FullFile,
+    /// Show only hunks overlapping these spans, pinning only thread anchors that overlap them.
+    Filtered(Vec<HunkLineSpan>),
+}
+
+impl DiffScope {
+    #[must_use]
+    pub const fn is_full_file(&self) -> bool {
+        matches!(self, Self::FullFile)
+    }
+}
+
+fn spans_overlap(a: &HunkLineSpan, spans: &[HunkLineSpan]) -> bool {
+    spans.iter().any(|(side, range)| {
+        *side == a.0 && a.1.start() <= range.end() && range.start() <= a.1.end()
+    })
+}
 
 #[derive(Clone, Debug)]
 pub struct InlineSegment {
@@ -34,6 +61,16 @@ impl DiffSide {
     }
 }
 
+/// Reason a separator row hides lines in the diff view.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenLinesKind {
+    /// Unchanged lines folded outside hunk context (`z` hunks-only).
+    #[default]
+    Unchanged,
+    /// Lines hidden by an active hunk filter (may contain hunks outside the active scope).
+    Filtered,
+}
+
 #[derive(Debug)]
 pub struct DiffLine {
     pub old_line: Option<(usize, String)>,
@@ -41,12 +78,21 @@ pub struct DiffLine {
     pub change_type: ChangeType,
     pub old_segments: Option<Vec<InlineSegment>>,
     pub new_segments: Option<Vec<InlineSegment>>,
-    /// Above zero on a separator row standing for folded unchanged lines.
+    /// Above zero on a separator row standing for folded lines.
     pub hidden_lines: usize,
+    pub hidden_kind: HiddenLinesKind,
 }
 
 impl DiffLine {
     pub fn separator(hidden_lines: usize) -> Self {
+        Self::separator_with_kind(hidden_lines, HiddenLinesKind::Unchanged)
+    }
+
+    pub fn filtered_separator(hidden_lines: usize) -> Self {
+        Self::separator_with_kind(hidden_lines, HiddenLinesKind::Filtered)
+    }
+
+    fn separator_with_kind(hidden_lines: usize, hidden_kind: HiddenLinesKind) -> Self {
         Self {
             old_line: None,
             new_line: None,
@@ -54,6 +100,7 @@ impl DiffLine {
             old_segments: None,
             new_segments: None,
             hidden_lines,
+            hidden_kind,
         }
     }
 
@@ -62,6 +109,13 @@ impl DiffLine {
             DiffSide::Old => self.old_line.as_ref().map(|(n, _)| *n),
             DiffSide::New => self.new_line.as_ref().map(|(n, _)| *n),
         }
+    }
+
+    pub fn matches_any_span(&self, spans: &[HunkLineSpan]) -> bool {
+        spans.iter().any(|(side, lines)| {
+            self.line_number(*side)
+                .is_some_and(|line| lines.contains(&line))
+        })
     }
 }
 
@@ -207,6 +261,14 @@ impl<'a> DiffRowRef<'a> {
     }
 
     #[must_use]
+    pub const fn hidden_kind(&self) -> HiddenLinesKind {
+        match self.mode {
+            RowMode::Full => self.row.hidden_kind,
+            RowMode::DeleteOnly | RowMode::InsertOnly => HiddenLinesKind::Unchanged,
+        }
+    }
+
+    #[must_use]
     pub const fn line(&self, side: DiffSide) -> Option<&'a (usize, String)> {
         match side {
             DiffSide::Old => self.old_line(),
@@ -300,9 +362,11 @@ pub struct ComputedDiff {
     pub stats: LineStats,
     pub max_old_width: usize,
     pub max_new_width: usize,
-    pub pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+    pub pinned_ranges: Vec<HunkLineSpan>,
+    pub scope: DiffScope,
     estimated_bytes: usize,
     unified: OnceLock<UnifiedDiff>,
+    fingerprints: OnceLock<Vec<HunkFingerprint>>,
 }
 
 fn inline_segments_bytes(segments: Option<&Vec<InlineSegment>>) -> usize {
@@ -315,6 +379,13 @@ fn inline_segments_bytes(segments: Option<&Vec<InlineSegment>>) -> usize {
 impl ComputedDiff {
     pub const fn estimated_bytes(&self) -> usize {
         self.estimated_bytes
+    }
+
+    /// Lazily computes content+context fingerprints for each displayed hunk, aligned 1:1 with
+    /// [`Self::hunks`] (and `unified().hunks`).
+    pub fn hunk_fingerprints(&self) -> &[HunkFingerprint] {
+        self.fingerprints
+            .get_or_init(|| compute_hunk_fingerprints(&self.rows, &self.hunks))
     }
 
     pub fn unified(&self) -> &UnifiedDiff {
@@ -338,18 +409,35 @@ impl ComputedDiff {
     pub fn build(
         diff: &FileDiff,
         settings: &DiffSettings,
-        pinned_ranges: Vec<(DiffSide, RangeInclusive<usize>)>,
+        pinned_ranges: Vec<HunkLineSpan>,
+        scope: DiffScope,
     ) -> Self {
         let mut rows =
             compute_side_by_side(&diff.old_content, &diff.new_content, settings.tab_width);
         let stats = compute_line_stats(&rows);
         if settings.hunks_only {
-            rows = hide_unchanged_rows(rows, settings.hunk_context, |row| {
-                pinned_ranges.iter().any(|(side, lines)| {
-                    row.line_number(*side)
-                        .is_some_and(|line| lines.contains(&line))
-                })
-            });
+            match &scope {
+                DiffScope::FullFile => {
+                    let always_shown = |row: &DiffLine| row.matches_any_span(&pinned_ranges);
+                    rows = hide_unchanged_rows(rows, settings.hunk_context, always_shown);
+                }
+                DiffScope::Filtered(spans) => {
+                    let scoped_pins: Vec<HunkLineSpan> = pinned_ranges
+                        .iter()
+                        .filter(|pin| spans_overlap(pin, spans))
+                        .cloned()
+                        .collect();
+                    let always_shown = |row: &DiffLine| row.matches_any_span(&scoped_pins);
+                    let whole_file_single_hunk = diff.is_new_file() || diff.is_deleted_file();
+                    rows = hide_unselected_hunks(
+                        rows,
+                        settings.hunk_context,
+                        whole_file_single_hunk,
+                        spans,
+                        always_shown,
+                    );
+                }
+            }
         }
         let hunks = find_hunk_starts(&rows);
         let mut max_old_width = 0usize;
@@ -386,8 +474,10 @@ impl ComputedDiff {
             max_old_width,
             max_new_width,
             pinned_ranges,
+            scope,
             estimated_bytes,
             unified: OnceLock::new(),
+            fingerprints: OnceLock::new(),
         }
     }
 }

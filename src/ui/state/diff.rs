@@ -490,6 +490,9 @@ impl AppState {
             return;
         }
         let scroll = self.scroll as usize;
+        let focused_hunk_fp = self
+            .focused_hunk()
+            .and_then(|hunk| self.session.hunk_fingerprint(hunk).cloned());
         let focused_row = match self.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk)) => self.active_hunks().get(*hunk).copied(),
             Some(DiffFocus::Thread(id)) => self
@@ -501,6 +504,12 @@ impl AppState {
         }
         .filter(|row| (scroll..scroll + visible_rows).contains(row));
         self.rebuild_rows_keeping_in_place(focused_row.unwrap_or(scroll));
+        if let Some(fp) = focused_hunk_fp {
+            self.diff_focus = self
+                .session
+                .hunk_index_for_fingerprint(&fp)
+                .map(DiffFocus::Hunk);
+        }
     }
 
     pub fn update_search_matches(&mut self) {

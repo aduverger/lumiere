@@ -313,8 +313,10 @@ fn test_threads_persist_and_pick_up_external_replies() {
     // External viewed update and `clear()` refresh viewed files/hunks when `sync_viewed_files` is true,
     // while `sync_viewed_files = false` (PR mode) preserves in-memory `viewed_files`.
     let mut peer = open_state();
+    peer.ensure_cache();
+    let hunk0_fp = peer.session.hunk_fingerprint(0).unwrap().clone();
     peer.set_files_viewed(&[0], true, None);
-    assert!(peer.session.toggle_hunk_viewed(0, 0, None));
+    assert!(peer.session.toggle_hunk_viewed(0, hunk0_fp.clone(), None));
 
     assert!(state.reload_review_if_changed(None, true));
     assert!(state.session.viewed_files.contains(&0));
@@ -322,7 +324,7 @@ fn test_threads_persist_and_pick_up_external_replies() {
         .session
         .viewed_hunks
         .get("a.rs")
-        .is_some_and(|hunks| hunks.contains(&0)));
+        .is_some_and(|hunks| hunks.contains(&hunk0_fp)));
 
     ReviewStore::for_repository(dir.path(), target.clone())
         .unwrap()
@@ -336,7 +338,7 @@ fn test_threads_persist_and_pick_up_external_replies() {
     // With `sync_viewed_files = false` (PR mode), external clear drops hunks but leaves GitHub-synced `viewed_files`.
     let mut peer_pr = open_state();
     peer_pr.set_files_viewed(&[0], true, None);
-    assert!(peer_pr.session.toggle_hunk_viewed(0, 0, None));
+    assert!(peer_pr.session.toggle_hunk_viewed(0, hunk0_fp, None));
     let mut pr_state = open_state();
     pr_state.session.viewed_files.insert(0);
     ReviewStore::for_repository(dir.path(), target)
@@ -524,8 +526,10 @@ fn test_reload_unmarks_changed_files_in_review_store_and_handles_corrupt_store()
         ReviewStore::in_state_dir(state_dir.path(), repo_dir.path(), target.clone()),
         None,
     );
+    state.ensure_cache();
+    let hunk0_fp = state.session.hunk_fingerprint(0).unwrap().clone();
     state.set_files_viewed(&[0, 1], true, None);
-    assert!(state.session.toggle_hunk_viewed(0, 0, None));
+    assert!(state.session.toggle_hunk_viewed(0, hunk0_fp, None));
 
     // Watch reload with `a.rs` modified unmarks the file and invalidates the modified hunk.
     state.reload(

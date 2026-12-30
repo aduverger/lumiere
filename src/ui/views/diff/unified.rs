@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use ratatui::{
     prelude::*,
     widgets::{Block, Borders, Paragraph},
@@ -57,7 +55,7 @@ struct UnifiedRowCtx<'a> {
     focused_hunk: Option<usize>,
     focused_thread_span: Option<(usize, usize, DiffSide)>,
     hunks: &'a [usize],
-    viewed_hunks: &'a HashSet<usize>,
+    viewed_hunks: &'a [bool],
     ann_index_ranges: &'a [(usize, usize, DiffSide)],
     input: &'a DiffRenderInput<'a>,
     old_highlighted: HighlightedFile<'a>,
@@ -246,7 +244,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
     let bg = t.ui.bg;
     let hidden_lines = diff_line.hidden_lines();
     if hidden_lines > 0 {
-        let label = hidden_lines_label(hidden_lines);
+        let label = hidden_lines_label(hidden_lines, diff_line.hidden_kind());
         buffers
             .lines
             .push(separator_line(&label, row_ctx.row_target_width, t));
@@ -338,7 +336,7 @@ fn push_unified_diff_row<'s, 'c, 'a, 'e>(
 pub(super) fn render_unified_diff_pane(
     frame: &mut Frame,
     ctx: &PanelFrameCtx<'_>,
-    viewed_hunks: &HashSet<usize>,
+    viewed_hunks: &[bool],
     overlay_cache: &mut OverlayCache,
 ) -> FrameHitMap {
     let state = ctx.input.state;
