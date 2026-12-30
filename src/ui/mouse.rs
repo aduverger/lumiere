@@ -175,7 +175,11 @@ impl App<'_> {
         } else if rect_contains(geometry.main, mouse.column, mouse.row)
             && !self.state.session.file_diffs.is_empty()
         {
-            self.handle_diff_left_click(mouse, geometry);
+            if self.is_impact_visual() {
+                self.state.focused_panel = FocusedPanel::DiffView;
+            } else {
+                self.handle_diff_left_click(mouse, geometry);
+            }
         } else if mouse.column >= geometry.main.x {
             self.state.focused_panel = FocusedPanel::DiffView;
         }
@@ -283,7 +287,11 @@ impl App<'_> {
         {
             self.handle_navigator_scroll_y(scroll_delta);
         } else if rect_contains(geometry.main, mouse.column, mouse.row) {
-            if scroll_delta > 0 {
+            if self.is_impact_visual() {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(0, scroll_delta);
+                }
+            } else if scroll_delta > 0 {
                 let target = (self.state.scroll as usize).saturating_add(scroll_delta as usize);
                 self.state.scroll = self.clamp_scroll(target, term_size);
             } else {
@@ -313,7 +321,11 @@ impl App<'_> {
         {
             self.handle_navigator_scroll_x(h_delta, term_size.width);
         } else if rect_contains(geometry.main, mouse.column, mouse.row) {
-            if self.state.ui_settings.wrap {
+            if self.is_impact_visual() {
+                if let Some(ref mut proj) = self.projections {
+                    proj.pan_visual(h_delta, 0);
+                }
+            } else if self.state.ui_settings.wrap {
                 self.state.h_scroll = 0;
             } else if h_delta > 0 {
                 self.state.h_scroll = self.state.h_scroll.saturating_add(h_delta as u16);

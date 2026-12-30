@@ -6,11 +6,14 @@ mod line_select;
 mod markdown;
 mod mouse;
 mod program_status;
+mod projection;
 mod spinner;
 pub(crate) mod state;
 mod text;
 pub(crate) mod theme;
 pub(crate) mod views;
+
+pub use self::projection::ProjectionLaunchConfig;
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{self, IsTerminal, Write};
@@ -45,8 +48,8 @@ use crate::diff::github::{
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
     load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
-    validate_reference, ContextConfig, DiffLayout, DiffQuery, DiffSettings, DiffSource, FileDiff,
-    StatsUpdate,
+    validate_reference, ChangeType, ContextConfig, DiffLayout, DiffQuery, DiffScope, DiffSettings,
+    DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -58,13 +61,16 @@ use crate::ui::coordinates::FrameHitMap;
 use crate::ui::editor::AnnotationEditor;
 use crate::ui::keybindings::{Action, KeyBindingSpec, KeyMap};
 use crate::ui::program_status::{ProgramStatus, ProgramStatusTracker};
+use crate::ui::projection::{
+    render_impact_frame, ActiveView, FocusedSymbolAnchor, ImpactPaneMode, ProjectionSession,
+};
 use crate::ui::spinner::Spinner;
 use crate::ui::state::{AppState, DiffFocus};
 use crate::ui::text::count_of;
 use crate::ui::theme::ThemePreset;
 use crate::ui::views::{
     render_diff, render_empty_state, DiffPaneGeometry, DiffRenderInput, Modal, ModalContent,
-    OverlayCache, ReviewStatus,
+    OverlayCache, PickerKind, ReviewStatus,
 };
 use crate::vcs::{CommitReference, StackedEntry, VcsBackend};
 
@@ -320,6 +326,7 @@ pub struct UiLaunchOptions {
     pub agent_target: Option<String>,
     pub headless_permissions: HeadlessPermissions,
     pub headless_agy: bool,
+    pub projections: ProjectionLaunchConfig,
 }
 
 impl Default for UiLaunchOptions {
@@ -340,6 +347,7 @@ impl Default for UiLaunchOptions {
             agent_target: None,
             headless_permissions: HeadlessPermissions::default(),
             headless_agy: false,
+            projections: ProjectionLaunchConfig::default(),
         }
     }
 }
@@ -415,6 +423,7 @@ pub(crate) struct App<'a> {
     pub(crate) agent: AgentLink,
     pub(crate) hit_map: FrameHitMap,
     pub(crate) overlay_cache: OverlayCache,
+    pub(crate) projections: Option<ProjectionSession>,
     pub(crate) notice: Option<(String, Instant)>,
     pub(crate) noticed_file: Option<String>,
     pub(crate) dirty: bool,
@@ -482,6 +491,8 @@ impl<'a> App<'a> {
         );
         let agent = AgentLink::connect(host, review_scope, review_path, options.agent_target);
 
+        let projections = init_projections(options.projections, &mut state, backend);
+
         let (stats_tx, stats_rx) = mpsc::channel();
         let mut app = Self {
             state,
@@ -501,12 +512,253 @@ impl<'a> App<'a> {
             agent,
             hit_map: FrameHitMap::default(),
             overlay_cache: OverlayCache::default(),
+            projections,
             notice: None,
             noticed_file: None,
             dirty: true,
         };
         app.start_stats_job();
         app
+    }
+
+    pub(in crate::ui) fn projections_enabled(&self) -> bool {
+        self.projections.is_some()
+    }
+
+    pub(in crate::ui) fn is_impact_active(&self) -> bool {
+        self.projections
+            .as_ref()
+            .is_some_and(ProjectionSession::is_impact_active)
+    }
+
+    pub(in crate::ui) fn is_impact_visual(&self) -> bool {
+        let current_filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|f| f.filename.as_str());
+        self.projections
+            .as_ref()
+            .is_some_and(|p| p.is_impact_visual_for_file(current_filename))
+    }
+
+    pub(in crate::ui) fn sync_impact_hunk_filter(&mut self) {
+        let active_target = self
+            .projections
+            .as_ref()
+            .filter(|proj| proj.is_impact_code_diff())
+            .and_then(|proj| {
+                let slice = proj.active_slice()?;
+                let file_idx = self
+                    .state
+                    .session
+                    .file_diffs
+                    .iter()
+                    .position(|f| f.filename == slice.path)?;
+                Some((file_idx, slice.hunk_spans.clone()))
+            });
+
+        match active_target {
+            Some((file_idx, spans)) => {
+                let file_changed = self.state.current_file != file_idx;
+                if file_changed {
+                    self.state.select_file_loaded(file_idx, self.backend);
+                }
+                let filter_changed = self
+                    .state
+                    .session
+                    .set_diff_scope(Some((file_idx, DiffScope::Filtered(spans))));
+                if file_changed || filter_changed {
+                    self.state.scroll = 0;
+                    self.state.h_scroll = 0;
+                    self.state.clear_selection();
+                    self.state.ensure_cache();
+                    let hunks_len = self.state.active_hunks().len();
+                    self.state.diff_focus = (hunks_len > 0).then_some(DiffFocus::Hunk(0));
+                }
+            }
+            None => {
+                if self.state.session.set_diff_scope(None) {
+                    self.state.clear_selection();
+                    self.state.ensure_cache();
+                    let hunks_len = self.state.active_hunks().len();
+                    self.state.diff_focus = (hunks_len > 0).then_some(DiffFocus::Hunk(0));
+                }
+            }
+        }
+    }
+
+    fn focused_diff_hunk_location(&mut self) -> Option<(String, crate::diff::DiffSide, usize)> {
+        use crate::diff::DiffSide;
+        let filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)?
+            .filename
+            .clone();
+        self.state.ensure_cache();
+        let hunk_idx = match self.state.diff_focus {
+            Some(DiffFocus::Hunk(idx)) => idx,
+            _ => 0,
+        };
+        let row_idx = *self.state.active_hunks().get(hunk_idx)?;
+        let rows = self.state.active_rows();
+        let row = rows.get(row_idx)?;
+        let (side, line) = row
+            .line_number(DiffSide::New)
+            .map(|n| (DiffSide::New, n))
+            .or_else(|| row.line_number(DiffSide::Old).map(|o| (DiffSide::Old, o)))?;
+        Some((filename, side, line))
+    }
+
+    fn focus_hunk_for_anchor(&mut self, anchor: &FocusedSymbolAnchor) {
+        use crate::diff::DiffSide;
+        self.state.ensure_cache();
+        let hunks = self.state.active_hunks();
+        if hunks.is_empty() {
+            return;
+        }
+        let rows = self.state.active_rows();
+        let mut span_match = None;
+        let mut nearest = (0usize, usize::MAX);
+
+        for (hunk_idx, &start_row) in hunks.iter().enumerate() {
+            let end_row = hunks.get(hunk_idx + 1).copied().unwrap_or(rows.len());
+            if let Some(line) = rows.get(start_row).and_then(|r| {
+                r.line_number(DiffSide::New)
+                    .or_else(|| r.line_number(DiffSide::Old))
+            }) {
+                let dist = line.abs_diff(anchor.start_line);
+                if dist < nearest.1 {
+                    nearest = (hunk_idx, dist);
+                }
+            }
+            if span_match.is_none()
+                && hunk_overlaps_spans(rows, start_row..end_row, &anchor.hunk_spans)
+            {
+                span_match = Some(hunk_idx);
+            }
+        }
+
+        let target_hunk = span_match.unwrap_or(nearest.0);
+        let target_row = hunks[target_hunk];
+        self.state.diff_focus = Some(DiffFocus::Hunk(target_hunk));
+        self.state.scroll = target_row.saturating_sub(2).min(u16::MAX as usize) as u16;
+    }
+
+    fn focus_file_for_anchor(&mut self, anchor: &FocusedSymbolAnchor) {
+        let Some(file_idx) = self
+            .state
+            .session
+            .file_diffs
+            .iter()
+            .position(|f| f.filename == anchor.path)
+        else {
+            return;
+        };
+        if self.state.current_file != file_idx {
+            self.state.select_file_loaded(file_idx, self.backend);
+        }
+        self.focus_hunk_for_anchor(anchor);
+    }
+
+    pub(in crate::ui) fn set_active_view(&mut self, view: ActiveView) {
+        let Some(prev_view) = self.projections.as_ref().map(|p| p.active_view) else {
+            return;
+        };
+        if prev_view == view {
+            return;
+        }
+        let from_visual_anchor = (prev_view == ActiveView::Impact && self.is_impact_visual())
+            .then(|| {
+                self.projections
+                    .as_ref()
+                    .and_then(ProjectionSession::focused_symbol_anchor)
+            })
+            .flatten();
+        let from_diff_loc = if from_visual_anchor.is_none() {
+            self.focused_diff_hunk_location()
+        } else {
+            None
+        };
+
+        if let Some(ref mut proj) = self.projections {
+            proj.active_view = view;
+            self.state.clear_selection();
+            if view == ActiveView::Impact
+                && !proj.has_requested_impact()
+                && !self.state.session.file_diffs.is_empty()
+            {
+                proj.start_or_refresh_impact(&mut self.state, self.backend);
+            }
+        }
+        self.sync_impact_hunk_filter();
+
+        if view == ActiveView::CodeDiff {
+            if let Some(anchor) = from_visual_anchor {
+                self.focus_file_for_anchor(&anchor);
+            } else if let Some((path, side, line)) = from_diff_loc {
+                self.focus_hunk_for_anchor(&FocusedSymbolAnchor {
+                    path,
+                    start_line: line,
+                    hunk_spans: vec![(side, line..=line)],
+                });
+            }
+        } else if let Some((path, side, line)) = from_diff_loc {
+            if let Some(ref mut proj) = self.projections {
+                proj.focus_card_for_line(&path, side, line);
+            }
+        }
+        self.dirty = true;
+    }
+
+    pub(in crate::ui) fn toggle_impact_diff_mode(&mut self) {
+        let Some(next_mode) = self
+            .projections
+            .as_ref()
+            .filter(|p| p.is_impact_active() && p.active_slice().is_some())
+            .map(|p| match p.pane_mode {
+                ImpactPaneMode::Visual => ImpactPaneMode::CodeDiff,
+                ImpactPaneMode::CodeDiff => ImpactPaneMode::Visual,
+            })
+        else {
+            return;
+        };
+        let from_visual_anchor = (next_mode == ImpactPaneMode::CodeDiff)
+            .then(|| {
+                self.projections
+                    .as_ref()
+                    .and_then(ProjectionSession::focused_symbol_anchor)
+            })
+            .flatten();
+        let from_diff_loc = (next_mode == ImpactPaneMode::Visual)
+            .then(|| self.focused_diff_hunk_location())
+            .flatten();
+
+        if let Some(ref mut proj) = self.projections {
+            proj.pane_mode = next_mode;
+        }
+        self.state.clear_selection();
+        self.sync_impact_hunk_filter();
+
+        if let Some(anchor) = from_visual_anchor {
+            let current_filename = self
+                .state
+                .session
+                .file_diffs
+                .get(self.state.current_file)
+                .map(|f| f.filename.as_str());
+            if current_filename == Some(anchor.path.as_str()) {
+                self.focus_hunk_for_anchor(&anchor);
+            }
+        } else if let Some((path, side, line)) = from_diff_loc {
+            if let Some(ref mut proj) = self.projections {
+                proj.focus_card_for_line(&path, side, line);
+            }
+        }
+        self.dirty = true;
     }
 
     #[must_use]
@@ -608,10 +860,58 @@ impl<'a> App<'a> {
         }
     }
 
+    fn refresh_projections_after_reload(&mut self) {
+        if let Some(ref mut proj) = self.projections {
+            if self.state.session.file_diffs.is_empty() {
+                proj.clear_for_empty_diff();
+            } else if proj.is_impact_active() || proj.has_requested_impact() {
+                proj.start_or_refresh_impact(&mut self.state, self.backend);
+            }
+        }
+        self.sync_projection_picker_modal();
+        self.sync_impact_hunk_filter();
+    }
+
+    fn sync_projection_picker_modal(&mut self) {
+        let Some(ref proj) = self.projections else {
+            return;
+        };
+        if let Some(Modal {
+            content:
+                ModalContent::Select {
+                    kind: PickerKind::Projection,
+                    items,
+                    ..
+                },
+        }) = self.active_modal.as_mut()
+        {
+            *items = proj.view_picker_items();
+        }
+    }
+
+    pub(in crate::ui) fn reload_diff_for_new_source(&mut self) -> ReloadOutcome {
+        let outcome = self.reload_diff_internal(None, false, false);
+        if let Some(ref mut proj) = self.projections {
+            proj.reset_for_new_source(&mut self.state, self.backend);
+        }
+        self.sync_projection_picker_modal();
+        self.sync_impact_hunk_filter();
+        outcome
+    }
+
     pub(crate) fn reload_diff(
         &mut self,
         changed_files: Option<&HashSet<String>>,
         save_stacked_before: bool,
+    ) -> ReloadOutcome {
+        self.reload_diff_internal(changed_files, save_stacked_before, true)
+    }
+
+    fn reload_diff_internal(
+        &mut self,
+        changed_files: Option<&HashSet<String>>,
+        save_stacked_before: bool,
+        refresh_projections: bool,
     ) -> ReloadOutcome {
         let outcome =
             self.state
@@ -629,6 +929,9 @@ impl<'a> App<'a> {
                     &self.state.session.file_diffs,
                     self.state.session.diff_settings.tab_width,
                 );
+            }
+            if refresh_projections {
+                self.refresh_projections_after_reload();
             }
         }
         self.dirty = true;
@@ -679,7 +982,7 @@ impl<'a> App<'a> {
 
         self.state.session.set_compare_reference(reference);
         self.pending_watch_event = None;
-        let outcome = self.reload_diff(None, false);
+        let outcome = self.reload_diff_for_new_source();
 
         let notice = outcome.warning.unwrap_or_else(|| {
             match self.state.session.vcs_query().reference.as_ref() {
@@ -701,7 +1004,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.exit_stacked_mode();
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_for_new_source();
                 if self.state.session.is_pr() {
                     self.sync_pr_viewed_if_unstacked();
                 }
@@ -724,7 +1027,7 @@ impl<'a> App<'a> {
                 self.state.session.save_stacked_viewed_files();
                 self.state.session.enter_stacked_mode(entries, index);
                 self.pending_watch_event = None;
-                self.reload_diff(None, false);
+                self.reload_diff_for_new_source();
                 let label = match &entry {
                     StackedEntry::Commit(c) => {
                         format!("commit {}/{total} · {}", index + 1, c.short_id)
@@ -749,6 +1052,16 @@ impl<'a> App<'a> {
                 let open_id = view.thread_id.clone();
                 self.state.session.mark_thread_read(&open_id);
             }
+            self.dirty = true;
+        }
+
+        if self
+            .projections
+            .as_mut()
+            .is_some_and(ProjectionSession::poll_worker)
+        {
+            self.sync_projection_picker_modal();
+            self.sync_impact_hunk_filter();
             self.dirty = true;
         }
 
@@ -820,7 +1133,19 @@ impl<'a> App<'a> {
         }
     }
 
+    fn clear_direct_kitty_if_needed(&mut self, suppress_graphics: bool) {
+        if self.state.session.file_diffs.is_empty() || !self.is_impact_visual() || suppress_graphics
+        {
+            if let Some(ref mut proj) = self.projections {
+                proj.clear_direct_kitty_if_visible();
+            }
+        }
+    }
+
     fn draw<B: Backend>(&mut self, terminal: &mut Terminal<B>) -> Result<(), B::Error> {
+        let suppress_graphics = self.active_modal.is_some();
+        self.clear_direct_kitty_if_needed(suppress_graphics);
+
         if self.state.session.file_diffs.is_empty() {
             let repo_name = self
                 .workspace_session
@@ -893,18 +1218,21 @@ impl<'a> App<'a> {
         let mut modal_editor_rect = None;
 
         terminal.draw(|frame| {
-            hit_map = render_diff(
+            let render_input = DiffRenderInput {
+                state: &self.state,
+                repo_name,
+                commit_ref,
+                old_highlighter: old_hl,
+                new_highlighter: new_hl,
+                editor: inline_editor,
+                review: &review_status,
+            };
+            hit_map = render_main_view(
                 frame,
-                &DiffRenderInput {
-                    state: &self.state,
-                    repo_name,
-                    commit_ref,
-                    old_highlighter: old_hl,
-                    new_highlighter: new_hl,
-                    editor: inline_editor,
-                    review: &review_status,
-                },
+                self.projections.as_mut(),
+                &render_input,
                 &mut self.overlay_cache,
+                suppress_graphics,
             );
 
             if let Some(ref mut modal) = self.active_modal {
@@ -925,13 +1253,34 @@ impl<'a> App<'a> {
         Ok(())
     }
 
-    fn run_external_editor(&mut self) {
-        let Some(diff) = self.state.session.file_diffs.get(self.state.current_file) else {
-            return;
-        };
-        let filename = diff.filename.clone();
-        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
+    pub(in crate::ui) fn active_external_filename(&self) -> Option<&str> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(|p| p.active_slice().map(|s| s.path.as_str()));
+        }
+        self.state
+            .session
+            .file_diffs
+            .get(self.state.current_file)
+            .map(|d| d.filename.as_str())
+    }
 
+    pub(in crate::ui) fn active_external_target(&mut self) -> Option<(String, Option<usize>)> {
+        if self.is_impact_visual() {
+            return self
+                .projections
+                .as_ref()
+                .and_then(ProjectionSession::active_slice_target);
+        }
+        let filename = self
+            .state
+            .session
+            .file_diffs
+            .get(self.state.current_file)?
+            .filename
+            .clone();
         let line_arg = match self.state.diff_focus.as_ref() {
             Some(DiffFocus::Hunk(hunk_idx)) => {
                 let hunk_idx = *hunk_idx;
@@ -958,6 +1307,14 @@ impl<'a> App<'a> {
                 }),
             None => None,
         };
+        Some((filename, line_arg))
+    }
+
+    fn run_external_editor(&mut self) {
+        let Some((filename, line_arg)) = self.active_external_target() else {
+            return;
+        };
+        let editor = std::env::var("EDITOR").unwrap_or_else(|_| "vim".to_string());
 
         let words = editor_words(&editor);
         let mut cmd = std::process::Command::new(&words[0]);
@@ -987,6 +1344,61 @@ impl<'a> App<'a> {
             session.mark_parked_sent();
         }
         Ok(())
+    }
+}
+
+fn hunk_overlaps_spans(
+    rows: crate::diff::DiffRows<'_>,
+    row_range: std::ops::Range<usize>,
+    spans: &[crate::diff::HunkLineSpan],
+) -> bool {
+    if spans.is_empty() {
+        return false;
+    }
+    for row_idx in row_range {
+        let Some(row) = rows.get(row_idx) else {
+            break;
+        };
+        if row.change_type() == ChangeType::Equal {
+            continue;
+        }
+        if spans
+            .iter()
+            .any(|(side, range)| row.line_number(*side).is_some_and(|n| range.contains(&n)))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn init_projections(
+    config: ProjectionLaunchConfig,
+    state: &mut AppState,
+    backend: &dyn VcsBackend,
+) -> Option<ProjectionSession> {
+    if !config.enabled {
+        return None;
+    }
+    let mut proj = ProjectionSession::new(config);
+    if !state.session.file_diffs.is_empty() {
+        proj.start_or_refresh_impact(state, backend);
+    }
+    Some(proj)
+}
+
+fn render_main_view(
+    frame: &mut Frame,
+    projections: Option<&mut ProjectionSession>,
+    render_input: &DiffRenderInput<'_>,
+    overlay_cache: &mut OverlayCache,
+    suppress_graphics: bool,
+) -> FrameHitMap {
+    match projections {
+        Some(proj) if proj.is_impact_active() => {
+            render_impact_frame(frame, proj, render_input, overlay_cache, suppress_graphics)
+        }
+        _ => render_diff(frame, render_input, overlay_cache),
     }
 }
 
@@ -1023,6 +1435,9 @@ fn resolve_review_scope(
 
 fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
     let mut guard = TerminalGuard::enter()?;
+    if let Some(ref mut proj) = app.projections {
+        proj.probe_graphics_once();
+    }
     let mut status_tracker = ProgramStatusTracker::new();
 
     'main: loop {
@@ -1049,6 +1464,9 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
                 LoopAction::Continue => {}
                 LoopAction::Quit => break 'main,
                 LoopAction::OpenExternalEditor => {
+                    if let Some(ref mut proj) = app.projections {
+                        proj.clear_direct_kitty_if_visible();
+                    }
                     guard.suspend()?;
                     status_tracker.reset();
                     app.run_external_editor();
@@ -1059,6 +1477,9 @@ fn run_loop(mut app: App<'_>) -> Result<(), LumiereError> {
         }
     }
 
+    if let Some(ref mut proj) = app.projections {
+        proj.clear_direct_kitty_if_visible();
+    }
     drop(guard);
 
     if app.send_annotations_on_exit {

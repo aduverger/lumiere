@@ -118,13 +118,6 @@ pub struct CoreConfig {
     pub diff: DiffConfig,
     pub annotations: AnnotationsConfig,
     pub agent: AgentConfig,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "projection config consumed by PR 3 TUI launch wiring"
-        )
-    )]
     pub projections: ProjectionsConfig,
     pub raw_keys: toml::Table,
 }
@@ -385,6 +378,7 @@ next_file = ["}", "alt+down"]
             "[diff]\nscroll_lines = 0",
             "[annotations]\nmax_inline_rows = 2",
             "[projections]\nunknown_section = 1",
+            "[projections]\ndefault = \"unknown\"",
             "[projections.impact]\nunknown_option = true",
             "[projections.impact]\nindexer = []",
             "[projections.impact]\nindexer = [\"  \"]",

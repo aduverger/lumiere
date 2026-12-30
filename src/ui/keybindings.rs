@@ -79,6 +79,10 @@ pub enum Action {
     ResolveThread,
     ThreadsInbox,
     SendComments,
+    ProjectionPicker,
+    ProjectionDiff,
+    PrevProjection,
+    NextProjection,
 }
 
 impl Action {
@@ -132,6 +136,10 @@ impl Action {
             Self::ResolveThread => "resolve_thread",
             Self::ThreadsInbox => "threads_inbox",
             Self::SendComments => "send_comments",
+            Self::ProjectionPicker => "projection_picker",
+            Self::ProjectionDiff => "projection_diff",
+            Self::PrevProjection => "prev_projection",
+            Self::NextProjection => "next_projection",
         }
     }
 }
@@ -463,6 +471,10 @@ const DEFAULT_BINDINGS: &[(Action, &[KeyBinding])] = &[
     (Action::ResolveThread, &[single_char('x')]),
     (Action::ThreadsInbox, &[single_char('I')]),
     (Action::SendComments, &[single_char('s')]),
+    (Action::ProjectionPicker, &[single_char('P')]),
+    (Action::ProjectionDiff, &[single_char('D')]),
+    (Action::PrevProjection, &[single_char(',')]),
+    (Action::NextProjection, &[single_char('.')]),
 ];
 
 #[derive(Clone, Debug)]
@@ -672,14 +684,45 @@ impl KeyMap {
         }
     }
 
-    pub fn help_sections(&self) -> Vec<KeyBindSection> {
-        vec![
+    pub fn help_sections(&self, projections_enabled: bool) -> Vec<KeyBindSection> {
+        let mut sections = vec![
             self.help_general_section(),
             self.help_diff_section(),
             self.help_sidebar_section(),
             self.help_search_section(),
             self.help_threads_section(),
-        ]
+        ];
+        if projections_enabled {
+            sections.push(self.help_projections_section());
+        }
+        sections
+    }
+
+    fn help_projections_section(&self) -> KeyBindSection {
+        KeyBindSection {
+            title: "Projections",
+            bindings: vec![
+                self.help_one(Action::ProjectionPicker, "Switch view (Code Diff / Impact)"),
+                self.help_pair(
+                    Action::PrevProjection,
+                    Action::NextProjection,
+                    "Previous / next view",
+                ),
+                self.help_one(
+                    Action::ProjectionDiff,
+                    "Toggle Impact call graph / filtered code diff",
+                ),
+                self.help_pair(
+                    Action::PrevHunk,
+                    Action::NextHunk,
+                    "Focus prev / next card in call graph",
+                ),
+                self.help_one(
+                    Action::ToggleHunksOnly,
+                    "This tier's hunks / full file (in filtered diff)",
+                ),
+            ],
+        }
     }
 
     fn help_general_section(&self) -> KeyBindSection {
