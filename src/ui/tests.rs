@@ -4212,7 +4212,7 @@ fn test_hunk_filter_marks_canonical_hunk_preserves_cache_and_toggles_full_file()
     // Filter to hunk 1 (line 20): only diff is invalidated; highlighters & ASTs stay cached.
     assert!(app.state.session.set_diff_scope(Some((
         0,
-        crate::diff::DiffScope::Filtered(vec![(DiffSide::New, 19..=21)]),
+        DiffScope::Filtered(vec![(DiffSide::New, 19..=21)]),
     ))));
     assert_eq!(
         app.state.session.file_cache_presence(0),
@@ -4629,15 +4629,15 @@ fn test_impact_projection_visual_and_filtered_code_diff_workflow() {
         Some((ImpactTier::DeepHelper, "payments/mod.rs".to_owned()))
     );
 
-    // 10b. Pressing `m` in the DeepHelper slice (line 30 -> canonical hunk 1, displayed hunk 0)
-    // marks canonical hunk 1 rather than hunk 0.
+    // 10b. Pressing `m` in the DeepHelper slice (line 30 -> displayed hunk 0)
+    // marks that hunk by its HunkFingerprint so it stays viewed when returning to full Code Diff.
     app.draw(&mut terminal).unwrap();
     assert_eq!(app.state.active_hunks().len(), 1);
-    assert_eq!(app.state.session.canonical_hunk_index(0), 1);
+    let deep_fp = app.state.session.hunk_fingerprint(0).unwrap().clone();
     app.handle_event(key(KeyCode::Char('m'), KeyModifiers::NONE), screen);
     assert_eq!(
         app.state.session.viewed_hunks.get("payments/mod.rs"),
-        Some(&HashSet::from([1]))
+        Some(&HashSet::from([deep_fp]))
     );
 
     // 10c. Clicking a tier header row in [1] Impact collapses and re-expands that tier.

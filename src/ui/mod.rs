@@ -48,8 +48,8 @@ use crate::diff::github::{
 use crate::diff::watcher::{setup_watcher, WatchEvent, WatchHandle};
 use crate::diff::{
     load_lazy_file_diffs, load_lazy_stacked_entry_diffs, resolve_stacked_entries, spawn_stats_job,
-    validate_reference, ChangeType, ContextConfig, DiffLayout, DiffQuery, DiffSettings, DiffSource,
-    FileDiff, StatsUpdate,
+    validate_reference, ChangeType, ContextConfig, DiffLayout, DiffQuery, DiffScope, DiffSettings,
+    DiffSource, FileDiff, StatsUpdate,
 };
 use crate::error::LumiereError;
 use crate::review::agent::{
@@ -565,7 +565,10 @@ impl<'a> App<'a> {
                 if file_changed {
                     self.state.select_file_loaded(file_idx, self.backend);
                 }
-                let filter_changed = self.state.session.set_hunk_filter(Some((file_idx, spans)));
+                let filter_changed = self
+                    .state
+                    .session
+                    .set_diff_scope(Some((file_idx, DiffScope::Filtered(spans))));
                 if file_changed || filter_changed {
                     self.state.scroll = 0;
                     self.state.h_scroll = 0;
@@ -576,7 +579,7 @@ impl<'a> App<'a> {
                 }
             }
             None => {
-                if self.state.session.set_hunk_filter(None) {
+                if self.state.session.set_diff_scope(None) {
                     self.state.clear_selection();
                     self.state.ensure_cache();
                     let hunks_len = self.state.active_hunks().len();
