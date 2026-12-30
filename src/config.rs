@@ -64,6 +64,19 @@ pub struct AgentConfig {
     pub headless_agy: bool,
 }
 
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ImpactProjectionConfig {
+    pub enabled: bool,
+    pub indexer: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProjectionsConfig {
+    pub impact: ImpactProjectionConfig,
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 struct RawConfig {
@@ -74,6 +87,7 @@ struct RawConfig {
     diff: DiffConfig,
     annotations: AnnotationsConfig,
     agent: AgentConfig,
+    projections: ProjectionsConfig,
     keys: toml::Table,
 }
 
@@ -87,6 +101,7 @@ impl Default for RawConfig {
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
             agent: AgentConfig::default(),
+            projections: ProjectionsConfig::default(),
             keys: toml::Table::new(),
         }
     }
@@ -103,6 +118,14 @@ pub struct CoreConfig {
     pub diff: DiffConfig,
     pub annotations: AnnotationsConfig,
     pub agent: AgentConfig,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "projection config consumed by PR 3 TUI launch wiring"
+        )
+    )]
+    pub projections: ProjectionsConfig,
     pub raw_keys: toml::Table,
 }
 
@@ -116,6 +139,7 @@ impl Default for CoreConfig {
             diff: DiffConfig::default(),
             annotations: AnnotationsConfig::default(),
             agent: AgentConfig::default(),
+            projections: ProjectionsConfig::default(),
             raw_keys: toml::Table::new(),
         }
     }
@@ -161,6 +185,13 @@ impl CoreConfig {
                 "annotations.max_inline_rows must be at least 3".to_string(),
             ));
         }
+        if let Some(indexer) = &raw.projections.impact.indexer {
+            if indexer.is_empty() || indexer[0].trim().is_empty() {
+                return Err(LumiereError::InvalidConfiguration(
+                    "projections.impact.indexer must specify a command".to_string(),
+                ));
+            }
+        }
 
         Ok(Self {
             theme: raw.theme,
@@ -170,6 +201,7 @@ impl CoreConfig {
             diff: raw.diff,
             annotations: raw.annotations,
             agent: raw.agent,
+            projections: raw.projections,
             raw_keys: raw.keys,
         })
     }
@@ -235,6 +267,10 @@ max_anchor_preview_lines = 4
 headless_permissions = "read-only"
 headless_agy = true
 
+[projections.impact]
+enabled = true
+indexer = ["rust-analyzer", "scip", ".", "--output", "{output}"]
+
 [keys]
 compare = "B"
 next_file = ["}", "alt+down"]
@@ -258,6 +294,20 @@ next_file = ["}", "alt+down"]
             HeadlessPermissions::ReadOnly
         );
         assert!(config.agent.headless_agy);
+        assert!(config.projections.impact.enabled);
+        assert_eq!(
+            config.projections.impact.indexer.as_deref(),
+            Some(
+                [
+                    "rust-analyzer".to_owned(),
+                    "scip".to_owned(),
+                    ".".to_owned(),
+                    "--output".to_owned(),
+                    "{output}".to_owned(),
+                ]
+                .as_slice()
+            )
+        );
         assert_eq!(config.raw_keys.len(), 2);
 
         let diff = config.diff_settings(None);
@@ -276,6 +326,8 @@ next_file = ["}", "alt+down"]
         assert!(empty.sidebar);
         assert_eq!(empty.agent.headless_permissions, HeadlessPermissions::Auto);
         assert!(!empty.agent.headless_agy);
+        assert!(!empty.projections.impact.enabled);
+        assert_eq!(empty.projections.impact.indexer, None);
         assert_eq!(empty.diff_settings(None), DiffSettings::default());
     }
 
@@ -332,6 +384,10 @@ next_file = ["}", "alt+down"]
             "[diff]\ntab_width = 0",
             "[diff]\nscroll_lines = 0",
             "[annotations]\nmax_inline_rows = 2",
+            "[projections]\nunknown_section = 1",
+            "[projections.impact]\nunknown_option = true",
+            "[projections.impact]\nindexer = []",
+            "[projections.impact]\nindexer = [\"  \"]",
             "not = [valid toml",
         ] {
             assert!(
