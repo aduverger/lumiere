@@ -745,4 +745,58 @@ mod tests {
         assert!(FileHighlighter::new("all:\n\techo hi\n", "Makefile").is_empty());
         assert!(FileHighlighter::new("plain text\n", "README").is_empty());
     }
+
+    #[test]
+    fn test_csharp_doc_comments_locals_modern_syntax_and_injections() {
+        let code = concat!(
+            "namespace App;\n",
+            "/// <summary>Pet union.</summary>\n",
+            "public union Pet(Cat, Dog);\n",
+            "public class Service {\n",
+            "    int Compute(int count) {\n",
+            "        var where = count + 1;\n",
+            "        // lang=json\n",
+            "        var payload = \"\"\"{\"ok\": 42}\"\"\";\n",
+            "#if DEBUG\n",
+            "        return where;\n",
+            "#else\n",
+            "        return 0;\n",
+            "#endif\n",
+            "    }\n",
+            "}\n",
+        );
+        let hl = FileHighlighter::new(code, "Service.cs");
+        assert_lines_reconstruct(&hl, code, "Service.cs");
+
+        let expected: &[(usize, &str, HighlightKind)] = &[
+            (1, "App", HighlightKind::Module),
+            (2, "///", HighlightKind::Comment),
+            (2, "Pet union", HighlightKind::Comment),
+            (3, "union", HighlightKind::Keyword),
+            (3, "Pet", HighlightKind::Type),
+            (3, "Cat", HighlightKind::Type),
+            (5, "count", HighlightKind::VariableParameter),
+            (6, "count", HighlightKind::VariableParameter),
+            (8, "\"ok\"", HighlightKind::VariableMember),
+            (8, "42", HighlightKind::Number),
+            (9, "DEBUG", HighlightKind::Number),
+            (12, "return 0;", HighlightKind::Comment),
+        ];
+
+        for &(line, needle, kind) in expected {
+            let tokens: Vec<_> = hl.line_tokens(code, line).collect();
+            assert!(
+                tokens
+                    .iter()
+                    .any(|s| s.text.contains(needle) && s.kind == Some(kind)),
+                "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
+            );
+        }
+
+        assert!(
+            !hl.line_tokens(code, 6)
+                .any(|s| s.text == "where" && s.kind == Some(HighlightKind::Keyword)),
+            "contextual `where` identifier should not be highlighted as a keyword"
+        );
+    }
 }

@@ -3,12 +3,15 @@ use std::sync::OnceLock;
 use tree_sitter_highlight::HighlightConfiguration;
 
 use super::queries::{
-    BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSHARP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS,
-    GO_HIGHLIGHTS, HTML_HIGHLIGHTS, JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS,
-    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS,
-    TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+    BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS, GO_HIGHLIGHTS, HTML_HIGHLIGHTS,
+    JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS, MD_INLINE_HIGHLIGHTS,
+    PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS, TSX_HIGHLIGHTS,
+    TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
 };
 
+const CSHARP_HIGHLIGHTS: &str = tree_sitter_c_sharp::HIGHLIGHTS_QUERY;
+const CSHARP_INJECTIONS: &str = tree_sitter_c_sharp::INJECTIONS_QUERY;
+const CSHARP_LOCALS: &str = tree_sitter_c_sharp::LOCALS_QUERY;
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
 const JAVA_HIGHLIGHTS: &str = tree_sitter_java::HIGHLIGHTS_QUERY;
 
@@ -195,11 +198,14 @@ const GO_CONTEXT_KINDS: &[&str] = &[
 
 const CSHARP_CONTEXT_KINDS: &[&str] = &[
     "namespace_declaration",
+    "file_scoped_namespace_declaration",
     "class_declaration",
     "struct_declaration",
     "interface_declaration",
     "enum_declaration",
     "record_declaration",
+    "union_declaration",
+    "extension_declaration",
     "method_declaration",
     "constructor_declaration",
     "property_declaration",
@@ -236,6 +242,7 @@ struct LanguageSpec {
     grammar: fn() -> tree_sitter::Language,
     highlights: &'static str,
     injections: &'static str,
+    locals: &'static str,
     context_kinds: &'static [&'static str],
     config: OnceLock<Option<LanguageConfig>>,
     context: OnceLock<Option<LanguageContext>>,
@@ -256,6 +263,7 @@ impl LanguageSpec {
             grammar,
             highlights,
             injections: "",
+            locals: "",
             context_kinds,
             config: OnceLock::new(),
             context: OnceLock::new(),
@@ -272,6 +280,11 @@ impl LanguageSpec {
         self
     }
 
+    const fn with_locals(mut self, locals: &'static str) -> Self {
+        self.locals = locals;
+        self
+    }
+
     fn config(&self) -> Option<&LanguageConfig> {
         self.config
             .get_or_init(|| {
@@ -280,7 +293,7 @@ impl LanguageSpec {
                     self.name,
                     self.highlights,
                     self.injections,
-                    "",
+                    self.locals,
                 )
                 .ok()
                 .map(|mut config| {
@@ -437,7 +450,9 @@ static LANGUAGES: [LanguageSpec; 20] = [
         || tree_sitter_c_sharp::LANGUAGE.into(),
         CSHARP_HIGHLIGHTS,
         CSHARP_CONTEXT_KINDS,
-    ),
+    )
+    .with_injections(CSHARP_INJECTIONS)
+    .with_locals(CSHARP_LOCALS),
     LanguageSpec::new(
         &["rb"],
         "ruby",

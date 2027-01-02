@@ -322,4 +322,46 @@ mod tests {
         let lines: Vec<usize> = ctx.iter().map(|line| line.line_number).collect();
         assert_eq!(lines, vec![2, 3]);
     }
+
+    #[test]
+    fn test_csharp_file_scoped_namespace_union_and_extension_contexts() {
+        let config = ContextConfig::default();
+
+        let union_source = concat!(
+            "namespace Demo;\n",
+            "\n",
+            "public union Shape(Circle, Rect)\n",
+            "{\n",
+            "    public int Area()\n",
+            "    {\n",
+            "        return 1;\n",
+            "    }\n",
+            "}\n",
+        );
+        let union_tree = parse_tree("Shape.cs", union_source).expect("parse union");
+        let union_ctx =
+            compute_context_lines(union_source, "Shape.cs", Some(&union_tree), 6, &config, 4);
+        let union_lines: Vec<usize> = union_ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(union_lines, vec![1, 3, 5]);
+
+        let ext_source = concat!(
+            "namespace Demo;\n",
+            "\n",
+            "public static class StringExt\n",
+            "{\n",
+            "    extension(string value)\n",
+            "    {\n",
+            "        public int Len()\n",
+            "        {\n",
+            "            return value.Length;\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let ext_tree = parse_tree("StringExt.cs", ext_source).expect("parse extension");
+        let ext_ctx =
+            compute_context_lines(ext_source, "StringExt.cs", Some(&ext_tree), 8, &config, 4);
+        let ext_lines: Vec<usize> = ext_ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(ext_lines, vec![1, 3, 5, 7]);
+    }
 }
