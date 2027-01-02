@@ -745,4 +745,67 @@ mod tests {
         assert!(FileHighlighter::new("all:\n\techo hi\n", "Makefile").is_empty());
         assert!(FileHighlighter::new("plain text\n", "README").is_empty());
     }
+
+    #[test]
+    fn test_csharp_doc_comments_modern_syntax_and_injections() {
+        let code = concat!(
+            "namespace App;\n",
+            "/// <summary>Pet union.</summary>\n",
+            "public union Pet(Cat, Dog);\n",
+            "public record Order(Address Address, Address Shipping);\n",
+            "public class Service {\n",
+            "    int Compute(int count) {\n",
+            "        var where = count + 1;\n",
+            "        // lang=json\n",
+            "        var payload = \"\"\"{\"ok\": 42}\"\"\";\n",
+            "#if DEBUG\n",
+            "        return where;\n",
+            "#else\n",
+            "        return 0;\n",
+            "#endif\n",
+            "    }\n",
+            "}\n",
+        );
+        let hl = FileHighlighter::new(code, "Service.cs");
+        assert_lines_reconstruct(&hl, code, "Service.cs");
+
+        let expected: &[(usize, &str, HighlightKind)] = &[
+            (1, "App", HighlightKind::Module),
+            (2, "///", HighlightKind::Comment),
+            (2, "Pet union", HighlightKind::Comment),
+            (3, "union", HighlightKind::Keyword),
+            (3, "Pet", HighlightKind::Type),
+            (3, "Cat", HighlightKind::Type),
+            (6, "count", HighlightKind::VariableParameter),
+            (9, "\"ok\"", HighlightKind::VariableMember),
+            (9, "42", HighlightKind::Number),
+            (10, "DEBUG", HighlightKind::Number),
+            (13, "return 0;", HighlightKind::Comment),
+        ];
+
+        for &(line, needle, kind) in expected {
+            let tokens: Vec<_> = hl.line_tokens(code, line).collect();
+            assert!(
+                tokens
+                    .iter()
+                    .any(|s| s.text.contains(needle) && s.kind == Some(kind)),
+                "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
+            );
+        }
+
+        let record_type_count = hl
+            .line_tokens(code, 4)
+            .filter(|s| s.text == "Address" && s.kind == Some(HighlightKind::Type))
+            .count();
+        assert_eq!(
+            record_type_count, 2,
+            "positional record type annotations must stay Type even when a parameter shares the name"
+        );
+
+        assert!(
+            !hl.line_tokens(code, 7)
+                .any(|s| s.text == "where" && s.kind == Some(HighlightKind::Keyword)),
+            "contextual `where` identifier should not be highlighted as a keyword"
+        );
+    }
 }
