@@ -11,7 +11,6 @@ use super::queries::{
 
 const CSHARP_HIGHLIGHTS: &str = tree_sitter_c_sharp::HIGHLIGHTS_QUERY;
 const CSHARP_INJECTIONS: &str = tree_sitter_c_sharp::INJECTIONS_QUERY;
-const CSHARP_LOCALS: &str = tree_sitter_c_sharp::LOCALS_QUERY;
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
 const JAVA_HIGHLIGHTS: &str = tree_sitter_java::HIGHLIGHTS_QUERY;
 
@@ -242,7 +241,6 @@ struct LanguageSpec {
     grammar: fn() -> tree_sitter::Language,
     highlights: &'static str,
     injections: &'static str,
-    locals: &'static str,
     context_kinds: &'static [&'static str],
     config: OnceLock<Option<LanguageConfig>>,
     context: OnceLock<Option<LanguageContext>>,
@@ -263,7 +261,6 @@ impl LanguageSpec {
             grammar,
             highlights,
             injections: "",
-            locals: "",
             context_kinds,
             config: OnceLock::new(),
             context: OnceLock::new(),
@@ -280,11 +277,6 @@ impl LanguageSpec {
         self
     }
 
-    const fn with_locals(mut self, locals: &'static str) -> Self {
-        self.locals = locals;
-        self
-    }
-
     fn config(&self) -> Option<&LanguageConfig> {
         self.config
             .get_or_init(|| {
@@ -293,7 +285,7 @@ impl LanguageSpec {
                     self.name,
                     self.highlights,
                     self.injections,
-                    self.locals,
+                    "",
                 )
                 .ok()
                 .map(|mut config| {
@@ -451,8 +443,7 @@ static LANGUAGES: [LanguageSpec; 20] = [
         CSHARP_HIGHLIGHTS,
         CSHARP_CONTEXT_KINDS,
     )
-    .with_injections(CSHARP_INJECTIONS)
-    .with_locals(CSHARP_LOCALS),
+    .with_injections(CSHARP_INJECTIONS),
     LanguageSpec::new(
         &["rb"],
         "ruby",

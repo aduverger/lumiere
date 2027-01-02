@@ -747,11 +747,12 @@ mod tests {
     }
 
     #[test]
-    fn test_csharp_doc_comments_locals_modern_syntax_and_injections() {
+    fn test_csharp_doc_comments_modern_syntax_and_injections() {
         let code = concat!(
             "namespace App;\n",
             "/// <summary>Pet union.</summary>\n",
             "public union Pet(Cat, Dog);\n",
+            "public record Order(Address Address, Address Shipping);\n",
             "public class Service {\n",
             "    int Compute(int count) {\n",
             "        var where = count + 1;\n",
@@ -775,12 +776,11 @@ mod tests {
             (3, "union", HighlightKind::Keyword),
             (3, "Pet", HighlightKind::Type),
             (3, "Cat", HighlightKind::Type),
-            (5, "count", HighlightKind::VariableParameter),
             (6, "count", HighlightKind::VariableParameter),
-            (8, "\"ok\"", HighlightKind::VariableMember),
-            (8, "42", HighlightKind::Number),
-            (9, "DEBUG", HighlightKind::Number),
-            (12, "return 0;", HighlightKind::Comment),
+            (9, "\"ok\"", HighlightKind::VariableMember),
+            (9, "42", HighlightKind::Number),
+            (10, "DEBUG", HighlightKind::Number),
+            (13, "return 0;", HighlightKind::Comment),
         ];
 
         for &(line, needle, kind) in expected {
@@ -793,8 +793,17 @@ mod tests {
             );
         }
 
+        let record_type_count = hl
+            .line_tokens(code, 4)
+            .filter(|s| s.text == "Address" && s.kind == Some(HighlightKind::Type))
+            .count();
+        assert_eq!(
+            record_type_count, 2,
+            "positional record type annotations must stay Type even when a parameter shares the name"
+        );
+
         assert!(
-            !hl.line_tokens(code, 6)
+            !hl.line_tokens(code, 7)
                 .any(|s| s.text == "where" && s.kind == Some(HighlightKind::Keyword)),
             "contextual `where` identifier should not be highlighted as a keyword"
         );
