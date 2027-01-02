@@ -4,9 +4,9 @@ use tree_sitter_highlight::HighlightConfiguration;
 
 use super::queries::{
     BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS, GO_HIGHLIGHTS, HTML_HIGHLIGHTS,
-    JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS, MD_INLINE_HIGHLIGHTS,
-    PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS, TSX_HIGHLIGHTS,
-    TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+    JSON_HIGHLIGHTS, JS_HIGHLIGHTS, KOTLIN_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS,
+    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, SWIFT_HIGHLIGHTS,
+    TOML_HIGHLIGHTS, TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
 };
 
 const CSHARP_HIGHLIGHTS: &str = tree_sitter_c_sharp::HIGHLIGHTS_QUERY;
@@ -219,6 +219,49 @@ const CSHARP_CONTEXT_KINDS: &[&str] = &[
     "lock_statement",
 ];
 
+const KOTLIN_CONTEXT_KINDS: &[&str] = &[
+    "class_declaration",
+    "object_declaration",
+    "companion_object",
+    "object_literal",
+    "function_declaration",
+    "secondary_constructor",
+    "anonymous_initializer",
+    "property_declaration",
+    "getter",
+    "setter",
+    "for_statement",
+    "while_statement",
+    "do_while_statement",
+    "if_expression",
+    "when_expression",
+    "try_expression",
+    "lambda_literal",
+    "anonymous_function",
+];
+
+const SWIFT_CONTEXT_KINDS: &[&str] = &[
+    "class_declaration",
+    "protocol_declaration",
+    "function_declaration",
+    "init_declaration",
+    "deinit_declaration",
+    "subscript_declaration",
+    "property_declaration",
+    "computed_getter",
+    "computed_setter",
+    "willset_clause",
+    "didset_clause",
+    "for_statement",
+    "while_statement",
+    "repeat_while_statement",
+    "if_statement",
+    "guard_statement",
+    "switch_statement",
+    "do_statement",
+    "lambda_literal",
+];
+
 pub struct LanguageConfig {
     pub config: HighlightConfiguration,
 }
@@ -322,7 +365,7 @@ impl LanguageSpec {
 
 /// Unified Tree-sitter language registry initialized lazily per language so opening
 /// one file only compiles the grammar it needs.
-static LANGUAGES: [LanguageSpec; 20] = [
+static LANGUAGES: [LanguageSpec; 22] = [
     LanguageSpec::new(
         &["ts", "mts", "cts"],
         "typescript",
@@ -496,6 +539,20 @@ static LANGUAGES: [LanguageSpec; 20] = [
         CPP_HIGHLIGHTS,
         &[],
     ),
+    LanguageSpec::new(
+        &["kt", "kts"],
+        "kotlin",
+        || tree_sitter_kotlin_ng::LANGUAGE.into(),
+        KOTLIN_HIGHLIGHTS,
+        KOTLIN_CONTEXT_KINDS,
+    ),
+    LanguageSpec::new(
+        &["swift"],
+        "swift",
+        || tree_sitter_swift::LANGUAGE.into(),
+        SWIFT_HIGHLIGHTS,
+        SWIFT_CONTEXT_KINDS,
+    ),
 ];
 
 fn spec_for_file(filename: &str) -> Option<&'static LanguageSpec> {
@@ -619,6 +676,12 @@ mod tests {
             "shell",
             "zsh",
             "golang",
+            "kt",
+            "kts",
+            "kotlin",
+            "Kotlin",
+            "swift",
+            "Swift",
         ] {
             assert!(
                 config_for_language(tag).is_some(),

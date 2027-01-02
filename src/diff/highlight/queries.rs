@@ -1223,3 +1223,620 @@ pub const CPP_HIGHLIGHTS: &str = r##"
 ";" @punctuation.delimiter
 ":" @punctuation.delimiter
 "##;
+
+pub const KOTLIN_HIGHLIGHTS: &str = r#"
+; Comments
+(line_comment) @comment
+(block_comment) @comment
+(shebang) @comment
+
+; Strings and characters
+(string_content) @string
+(character_literal) @string
+"\"" @string
+"\"\"\"" @string
+"\"\"\"\"" @string
+(escape_sequence) @string.special
+(interpolation "$" @punctuation.delimiter)
+(interpolation "${" @punctuation.bracket "}" @punctuation.bracket)
+
+; Numbers and built-in constants
+(number_literal) @number
+(float_literal) @number
+((identifier) @constant.builtin
+ (#any-of? @constant.builtin "true" "false" "null"))
+((identifier) @constant
+ (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+
+; Built-in variables and labels
+(this_expression) @variable.builtin
+(super_expression) @variable.builtin
+(label) @label
+(return_expression label: (identifier) @label)
+
+; Packages and imports
+(package_header (qualified_identifier (identifier) @module))
+(import (qualified_identifier (identifier) @module))
+((import (qualified_identifier (identifier) @type))
+ (#match? @type "^[A-Z]"))
+(import "as" (identifier) @type)
+
+; Types
+(class_declaration name: (identifier) @type)
+(object_declaration name: (identifier) @type)
+(companion_object name: (identifier) @type)
+(type_alias type: (identifier) @type)
+(type_parameter (identifier) @type)
+(type_constraint (identifier) @type)
+(user_type (identifier) @type)
+(enum_entry (identifier) @constant)
+"dynamic" @type.builtin
+
+; Annotations
+(annotation
+  "@" @attribute
+  (user_type (identifier) @attribute))
+(annotation
+  "@" @attribute
+  (constructor_invocation (user_type (identifier) @attribute)))
+(annotation (use_site_target) @attribute)
+(file_annotation
+  "@" @attribute
+  "file" @attribute
+  (user_type (identifier) @attribute))
+(file_annotation
+  "@" @attribute
+  "file" @attribute
+  (constructor_invocation (user_type (identifier) @attribute)))
+
+; Parameters and properties
+(parameter (identifier) @variable.parameter)
+(class_parameter (identifier) @variable.parameter)
+(class_parameter ["val" "var"] (identifier) @variable.member)
+(value_argument (identifier) @variable.parameter "=")
+(class_body (property_declaration (variable_declaration (identifier) @variable.member)))
+((navigation_expression . (identifier) @type)
+ (#match? @type "^[A-Z][a-zA-Z0-9_]*[a-z]"))
+(navigation_expression (identifier) @variable.member .)
+
+; Functions and calls
+(function_declaration name: (identifier) @function)
+(class_body (function_declaration name: (identifier) @function.method))
+(call_expression (identifier) @function)
+(call_expression (navigation_expression (identifier) @function.method .))
+(infix_expression . (_) (identifier) @function.method)
+(callable_reference "::" (identifier) @function)
+
+; Modifiers and keywords
+(class_modifier) @keyword
+(function_modifier) @keyword
+(property_modifier) @keyword
+(visibility_modifier) @keyword
+(inheritance_modifier) @keyword
+(member_modifier) @keyword
+(parameter_modifier) @keyword
+(reification_modifier) @keyword
+(platform_modifier) @keyword
+(variance_modifier) @keyword
+(type_modifiers "suspend" @keyword)
+(primary_constructor "constructor" @keyword)
+(secondary_constructor "constructor" @keyword)
+(getter "get" @keyword)
+(setter "set" @keyword)
+
+[
+  "package"
+  "import"
+  "as"
+  "as?"
+  "class"
+  "interface"
+  "object"
+  "companion"
+  "fun"
+  "val"
+  "var"
+  "typealias"
+  "init"
+  "by"
+  "where"
+  "if"
+  "else"
+  "when"
+  "for"
+  "in"
+  "!in"
+  "while"
+  "do"
+  "try"
+  "catch"
+  "finally"
+  "return"
+  "return@"
+  "throw"
+  "is"
+  "!is"
+] @keyword
+
+((identifier) @keyword
+ (#any-of? @keyword "break" "continue"))
+
+; Operators
+[
+  "="
+  "+="
+  "-="
+  "*="
+  "/="
+  "%="
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "++"
+  "--"
+  "!"
+  "!!"
+  "||"
+  "&&"
+  "!="
+  "!=="
+  "=="
+  "==="
+  ">"
+  ">="
+  "<="
+  "<"
+  "?:"
+  ".."
+  "..<"
+  "->"
+  "?"
+  "&"
+] @operator
+
+; Punctuation
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+(type_arguments ["<" ">"] @punctuation.bracket)
+(type_parameters ["<" ">"] @punctuation.bracket)
+
+[
+  ","
+  ";"
+  "."
+  "?."
+  "::"
+  ":"
+] @punctuation.delimiter
+"#;
+
+/*
+Portions of `SWIFT_HIGHLIGHTS` are adapted from tree-sitter-swift 0.7.8
+`queries/highlights.scm` and remapped to Lumiere's supported capture names.
+
+Upstream project: https://github.com/alex-pinkus/tree-sitter-swift
+
+MIT License
+
+Copyright (c) 2021 alex-pinkus
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/
+pub const SWIFT_HIGHLIGHTS: &str = r#"
+[
+  "."
+  ";"
+  ":"
+  ","
+] @punctuation.delimiter
+
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+; Identifiers
+(type_identifier) @type
+
+[
+  (self_expression)
+  (super_expression)
+] @variable.builtin
+
+; Keywords
+[
+  "func"
+  "deinit"
+  "macro"
+] @keyword
+
+[
+  "public"
+  "private"
+  "internal"
+  "fileprivate"
+  "infix"
+  "postfix"
+  "prefix"
+  "mutating"
+  "nonmutating"
+  "static"
+  "dynamic"
+  "optional"
+  "distributed"
+  "inout"
+  "@escaping"
+  "@autoclosure"
+] @keyword
+
+[
+  (visibility_modifier)
+  (member_modifier)
+  (function_modifier)
+  (property_modifier)
+  (parameter_modifier)
+  (inheritance_modifier)
+  (property_behavior_modifier)
+  (mutation_modifier)
+] @keyword
+
+(simple_identifier) @variable
+
+(module_selector) @module
+
+(function_declaration
+  (simple_identifier) @function.method)
+
+(protocol_function_declaration
+  name: (simple_identifier) @function.method)
+
+(init_declaration
+  "init" @constructor)
+
+(parameter
+  external_name: (simple_identifier) @variable.parameter)
+
+(parameter
+  name: (simple_identifier) @variable.parameter)
+
+(type_parameter
+  (type_identifier) @variable.parameter)
+
+(inheritance_constraint
+  (identifier
+    (simple_identifier) @variable.parameter))
+
+(equality_constraint
+  (identifier
+    (simple_identifier) @variable.parameter))
+
+[
+  "protocol"
+  "extension"
+  "indirect"
+  "nonisolated"
+  "override"
+  "convenience"
+  "required"
+  "associatedtype"
+  "precedencegroup"
+  "operator"
+  "some"
+  "any"
+  "weak"
+  "unowned"
+  "unowned(safe)"
+  "unowned(unsafe)"
+  "didSet"
+  "willSet"
+  "get"
+  "_modify"
+  "borrow"
+  "mutate"
+  "_read"
+  "yielding"
+  "subscript"
+  "let"
+  "var"
+  "is"
+  "as"
+  "as?"
+  "as!"
+  "case"
+  "fallthrough"
+  "yield"
+  (throws)
+  (where_keyword)
+  (default_keyword)
+  (getter_specifier)
+  (setter_specifier)
+  (modify_specifier)
+  (else)
+  (as_operator)
+] @keyword
+
+[
+  "enum"
+  "struct"
+  "class"
+  "typealias"
+] @keyword
+
+[
+  "async"
+  "await"
+] @keyword
+
+"import" @keyword
+
+[
+  "for"
+  "while"
+  "repeat"
+  "continue"
+  "break"
+] @keyword
+
+[
+  "guard"
+  "if"
+  "switch"
+] @keyword
+
+"return" @keyword
+
+[
+  "do"
+  "try"
+  (try_operator)
+  (throw_keyword)
+  (catch_keyword)
+] @keyword
+
+"init" @constructor
+
+"self" @variable.builtin
+
+[
+  "true"
+  "false"
+] @constant.builtin
+
+; Keywords that are matched in context
+(for_statement
+  "in" @keyword)
+
+(lambda_literal
+  "in" @keyword)
+
+(class_declaration
+  declaration_kind: "actor" @keyword)
+
+(unsafe_expression
+  "unsafe" @keyword)
+
+[
+  (type_parameter_pack
+    "each" @keyword)
+  (value_parameter_pack
+    "each" @keyword)
+]
+
+(discard_statement
+  "discard" @keyword)
+
+(consume_expression
+  [
+    "consume"
+    "copy"
+  ] @keyword)
+
+; Incomplete code, where the surrounding node may be missing
+(ERROR
+  "actor" @keyword)
+
+(ERROR
+  [
+    "in"
+  ] @keyword)
+
+(shebang_line) @keyword
+
+(class_body
+  (property_declaration
+    (pattern
+      (simple_identifier) @variable.member)))
+
+(protocol_property_declaration
+  (pattern
+    (simple_identifier) @variable.member))
+
+(navigation_expression
+  (navigation_suffix
+    (simple_identifier) @variable.member))
+
+(value_argument
+  name: (value_argument_label
+    (simple_identifier) @variable.member))
+
+(modifiers
+  (attribute
+    "@" @attribute
+    (user_type
+      (type_identifier) @attribute)))
+
+; Function calls
+(call_expression
+  (simple_identifier) @function)
+
+(call_expression
+  (navigation_expression
+    (navigation_suffix
+      (simple_identifier) @function)))
+
+(call_expression
+  (prefix_expression
+    (simple_identifier) @function))
+
+(call_expression
+  (scoped_identifier
+    (simple_identifier) @function))
+
+((navigation_expression
+  (simple_identifier) @type)
+  (#match? @type "^[A-Z]"))
+
+(directive) @keyword
+
+[
+  (diagnostic)
+  (availability_condition)
+  (playground_literal)
+  (key_path_string_expression)
+  (selector_expression)
+  (external_macro_definition)
+] @function.macro
+
+(special_literal) @constant
+
+(ternary_expression
+  [
+    "?"
+    ":"
+  ] @keyword)
+
+(statement_label) @label
+
+; Comments
+[
+  (comment)
+  (multiline_comment)
+] @comment
+
+; String literals
+(line_str_text) @string
+
+(str_escaped_char) @string.special
+
+(multi_line_str_text) @string
+
+(raw_str_part) @string
+
+(raw_str_end_part) @string
+
+(line_string_literal
+  [
+    "\\("
+    ")"
+  ] @punctuation)
+
+(multi_line_string_literal
+  [
+    "\\("
+    ")"
+  ] @punctuation)
+
+(raw_str_interpolation
+  [
+    (raw_str_interpolation_start)
+    ")"
+  ] @punctuation)
+
+[
+  "\""
+  "\"\"\""
+] @string
+
+; Basic literals
+[
+  (integer_literal)
+  (hex_literal)
+  (oct_literal)
+  (bin_literal)
+] @number
+
+(real_literal) @number
+
+(boolean_literal) @constant.builtin
+
+(nil_literal) @constant.builtin
+
+; Regex literals
+(regex_literal) @string.special
+
+; Operators
+(custom_operator) @operator
+
+[
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "="
+  "+="
+  "-="
+  "*="
+  "/="
+  "<"
+  ">"
+  "<<"
+  ">>"
+  "<="
+  ">="
+  "++"
+  "--"
+  "^"
+  "&"
+  "&&"
+  "|"
+  "||"
+  "~"
+  "%="
+  "!="
+  "!=="
+  "=="
+  "==="
+  "?"
+  "??"
+  "->"
+  "..<"
+  "..."
+  (bang)
+] @operator
+
+(type_arguments
+  [
+    "<"
+    ">"
+  ] @punctuation.bracket)
+"#;

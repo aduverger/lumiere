@@ -476,6 +476,8 @@ mod tests {
             ("zig", "pub fn main() void { const x = 1; }\n"),
             ("c", "int main(void) { return 0; }\n"),
             ("cpp", "int main() { return 0; }\n"),
+            ("kt", "fun main() { val x = 1 }\n"),
+            ("swift", "func main() { let x = 1 }\n"),
         ];
 
         let tested: Vec<&str> = samples.iter().map(|(ext, _)| *ext).collect();
@@ -525,6 +527,20 @@ mod tests {
                 "const bad = `unclosed\nfunction ok(): string { return \"hi\"; }\n",
                 2,
                 "function",
+                HighlightKind::Keyword,
+            ),
+            (
+                "broken.kt",
+                "val bad = ;\nfun ok(x: Int): Int { return x }\n",
+                2,
+                "fun",
+                HighlightKind::Keyword,
+            ),
+            (
+                "broken.swift",
+                "let bad = @@@ ???\nfunc ok(x: Int) -> Int { return x }\n",
+                2,
+                "func",
                 HighlightKind::Keyword,
             ),
         ];
@@ -807,5 +823,146 @@ mod tests {
                 .any(|s| s.text == "where" && s.kind == Some(HighlightKind::Keyword)),
             "contextual `where` identifier should not be highlighted as a keyword"
         );
+    }
+
+    #[test]
+    fn test_kotlin_highlighting_syntax_and_kts() {
+        let code = concat!(
+            "package com.example.app\n",
+            "import kotlinx.coroutines.delay\n",
+            "/** Formats a greeting. */\n",
+            "@Deprecated(\"use greetV2\")\n",
+            "data class User(val id: Int, name: String) {\n",
+            "    suspend fun greet(count: Int): String {\n",
+            "        val active = true\n",
+            "        val label = \"Hi $name (${this.id + count})\"\n",
+            "        return when {\n",
+            "            active -> this.format(label)\n",
+            "            else -> Status.None.toString()\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let hl = FileHighlighter::new(code, "User.kt");
+        assert_lines_reconstruct(&hl, code, "User.kt");
+
+        let expected: &[(usize, &str, HighlightKind)] = &[
+            (1, "package", HighlightKind::Keyword),
+            (1, "example", HighlightKind::Module),
+            (2, "import", HighlightKind::Keyword),
+            (3, "Formats a greeting", HighlightKind::Comment),
+            (4, "Deprecated", HighlightKind::Attribute),
+            (4, "use greetV2", HighlightKind::String),
+            (5, "data", HighlightKind::Keyword),
+            (5, "class", HighlightKind::Keyword),
+            (5, "User", HighlightKind::Type),
+            (5, "id", HighlightKind::VariableMember),
+            (5, "Int", HighlightKind::Type),
+            (5, "name", HighlightKind::VariableParameter),
+            (6, "suspend", HighlightKind::Keyword),
+            (6, "fun", HighlightKind::Keyword),
+            (6, "greet", HighlightKind::Function),
+            (6, "count", HighlightKind::VariableParameter),
+            (7, "true", HighlightKind::Number),
+            (8, "Hi ", HighlightKind::String),
+            (8, "id", HighlightKind::VariableMember),
+            (9, "when", HighlightKind::Keyword),
+            (10, "this", HighlightKind::VariableBuiltin),
+            (10, "format", HighlightKind::Function),
+            (11, "Status", HighlightKind::Type),
+            (11, "toString", HighlightKind::Function),
+        ];
+
+        for &(line, needle, kind) in expected {
+            let tokens: Vec<_> = hl.line_tokens(code, line).collect();
+            assert!(
+                tokens
+                    .iter()
+                    .any(|s| s.text.contains(needle) && s.kind == Some(kind)),
+                "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
+            );
+        }
+
+        assert!(
+            !hl.line_tokens(code, 8)
+                .any(|s| s.text == "name" && s.kind == Some(HighlightKind::String)),
+            "interpolated identifier `$name` should not be styled as plain string text"
+        );
+
+        let kts = "plugins {\n    kotlin(\"jvm\") version \"2.1.0\"\n}\n";
+        let kts_hl = FileHighlighter::new(kts, "build.gradle.kts");
+        assert_lines_reconstruct(&kts_hl, kts, "build.gradle.kts");
+        assert!(kts_hl
+            .line_tokens(kts, 2)
+            .any(|s| s.text == "kotlin" && s.kind == Some(HighlightKind::Function)));
+
+        let md = "```kotlin\nval ready = false\n```\n";
+        let md_hl = FileHighlighter::new(md, "README.md");
+        assert!(md_hl
+            .line_tokens(md, 2)
+            .any(|s| s.text == "val" && s.kind == Some(HighlightKind::Keyword)));
+        assert!(md_hl
+            .line_tokens(md, 2)
+            .any(|s| s.text == "false" && s.kind == Some(HighlightKind::Number)));
+    }
+
+    #[test]
+    fn test_swift_highlighting_syntax() {
+        let code = concat!(
+            "import Foundation\n",
+            "/// Greets a user asynchronously.\n",
+            "@MainActor\n",
+            "struct Greeter {\n",
+            "    let greeting: String\n",
+            "    func greet(name: String, loud: Bool = true) async throws -> String {\n",
+            "        guard !name.isEmpty else { return \"none\" }\n",
+            "        let msg = \"\\(self.greeting): \\(name)\"\n",
+            "        return loud ? msg.uppercased() : msg\n",
+            "    }\n",
+            "}\n",
+        );
+        let hl = FileHighlighter::new(code, "Greeter.swift");
+        assert_lines_reconstruct(&hl, code, "Greeter.swift");
+
+        let expected: &[(usize, &str, HighlightKind)] = &[
+            (1, "import", HighlightKind::Keyword),
+            (2, "Greets a user", HighlightKind::Comment),
+            (3, "MainActor", HighlightKind::Attribute),
+            (4, "struct", HighlightKind::Keyword),
+            (4, "Greeter", HighlightKind::Type),
+            (5, "greeting", HighlightKind::VariableMember),
+            (5, "String", HighlightKind::Type),
+            (6, "func", HighlightKind::Keyword),
+            (6, "greet", HighlightKind::Function),
+            (6, "name", HighlightKind::VariableParameter),
+            (6, "true", HighlightKind::Number),
+            (6, "async", HighlightKind::Keyword),
+            (6, "throws", HighlightKind::Keyword),
+            (7, "guard", HighlightKind::Keyword),
+            (7, "isEmpty", HighlightKind::VariableMember),
+            (7, "none", HighlightKind::String),
+            (8, "self", HighlightKind::VariableBuiltin),
+            (8, "greeting", HighlightKind::VariableMember),
+            (9, "uppercased", HighlightKind::Function),
+        ];
+
+        for &(line, needle, kind) in expected {
+            let tokens: Vec<_> = hl.line_tokens(code, line).collect();
+            assert!(
+                tokens
+                    .iter()
+                    .any(|s| s.text.contains(needle) && s.kind == Some(kind)),
+                "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
+            );
+        }
+
+        let md = "```swift\nlet ok = false\n```\n";
+        let md_hl = FileHighlighter::new(md, "README.md");
+        assert!(md_hl
+            .line_tokens(md, 2)
+            .any(|s| s.text == "let" && s.kind == Some(HighlightKind::Keyword)));
+        assert!(md_hl
+            .line_tokens(md, 2)
+            .any(|s| s.text == "false" && s.kind == Some(HighlightKind::Number)));
     }
 }

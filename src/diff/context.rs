@@ -290,6 +290,18 @@ mod tests {
                 3,
                 &[1, 2, 3],
             ),
+            (
+                "kt",
+                "class C {\n    fun m(x: Int): Int {\n        if (x > 0) {\n            return x\n        }\n        return 0\n    }\n}\n",
+                3,
+                &[1, 2, 3],
+            ),
+            (
+                "swift",
+                "struct S {\n    func m(x: Int) -> Int {\n        if x > 0 {\n            return x\n        }\n        return 0\n    }\n}\n",
+                3,
+                &[1, 2, 3],
+            ),
         ];
 
         let tested: Vec<&str> = cases.iter().map(|(ext, _, _, _)| *ext).collect();
@@ -363,5 +375,76 @@ mod tests {
             compute_context_lines(ext_source, "StringExt.cs", Some(&ext_tree), 8, &config, 4);
         let ext_lines: Vec<usize> = ext_ctx.iter().map(|line| line.line_number).collect();
         assert_eq!(ext_lines, vec![1, 3, 5, 7]);
+    }
+
+    #[test]
+    fn test_kotlin_and_swift_nested_contexts() {
+        let config = ContextConfig::default();
+
+        let kt_source = concat!(
+            "class Store {\n",
+            "    companion object {\n",
+            "        fun find(id: Int): String {\n",
+            "            return when (id) {\n",
+            "                0 -> \"root\"\n",
+            "                else -> \"other\"\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let kt_tree = parse_tree("Store.kt", kt_source).expect("parse kotlin");
+        let kt_ctx = compute_context_lines(kt_source, "Store.kt", Some(&kt_tree), 4, &config, 4);
+        let kt_lines: Vec<usize> = kt_ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(kt_lines, vec![1, 2, 3, 4]);
+
+        let swift_source = concat!(
+            "actor Cache {\n",
+            "    var summary: String {\n",
+            "        get {\n",
+            "            do {\n",
+            "                return \"ok\"\n",
+            "            }\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let swift_tree = parse_tree("Cache.swift", swift_source).expect("parse swift");
+        let swift_ctx = compute_context_lines(
+            swift_source,
+            "Cache.swift",
+            Some(&swift_tree),
+            4,
+            &config,
+            4,
+        );
+        let swift_lines: Vec<usize> = swift_ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(swift_lines, vec![1, 2, 3, 4]);
+
+        let swift_ext_source = concat!(
+            "protocol Greetable {\n",
+            "    func greet() -> String\n",
+            "}\n",
+            "extension String: Greetable {\n",
+            "    func greet() -> String {\n",
+            "        switch self {\n",
+            "        default:\n",
+            "            return self\n",
+            "        }\n",
+            "    }\n",
+            "}\n",
+        );
+        let swift_ext_tree = parse_tree("Greetable.swift", swift_ext_source).expect("parse swift");
+        let swift_ext_ctx = compute_context_lines(
+            swift_ext_source,
+            "Greetable.swift",
+            Some(&swift_ext_tree),
+            7,
+            &config,
+            4,
+        );
+        let swift_ext_lines: Vec<usize> =
+            swift_ext_ctx.iter().map(|line| line.line_number).collect();
+        assert_eq!(swift_ext_lines, vec![4, 5, 6]);
     }
 }
