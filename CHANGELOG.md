@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.12](https://github.com/aduverger/lumiere/compare/v0.4.11...v0.4.12) - 2027-01-02
+
+### Added
+
+- *(highlight)* add Kotlin and Swift syntax highlighting and sticky context ([#248](https://github.com/aduverger/lumiere/pull/248))
+- *(highlight)* adopt tree-sitter-c-sharp 0.25 queries and sticky contexts ([#247](https://github.com/aduverger/lumiere/pull/247))
+- *(herdr)* add native Herdr plugin ([#237](https://github.com/aduverger/lumiere/pull/237))
+
+### Other
+
+- *(deps)* bump tree-sitter-c-sharp from 0.24.0 to 0.25.0 in the tree-sitter group ([#242](https://github.com/aduverger/lumiere/pull/242))
+- *(deps)* bump notify from 9.0.0 to 9.0.1 in the minor-and-patch group ([#243](https://github.com/aduverger/lumiere/pull/243))
+- Update README.md
+
 ## [0.4.11](https://github.com/aduverger/lumiere/compare/v0.4.10...v0.4.11) - 2026-12-25
 
 ### Added
