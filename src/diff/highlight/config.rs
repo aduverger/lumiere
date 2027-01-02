@@ -4,18 +4,20 @@ use tree_sitter_highlight::HighlightConfiguration;
 
 use super::queries::{
     BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS, GO_HIGHLIGHTS, HTML_HIGHLIGHTS,
-    JSON_HIGHLIGHTS, JS_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS, MD_INLINE_HIGHLIGHTS,
-    PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS, TSX_HIGHLIGHTS,
-    TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+    JSON_HIGHLIGHTS, JS_HIGHLIGHTS, KOTLIN_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS,
+    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS,
+    TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
 };
 
 const CSHARP_HIGHLIGHTS: &str = tree_sitter_c_sharp::HIGHLIGHTS_QUERY;
 const CSHARP_INJECTIONS: &str = tree_sitter_c_sharp::INJECTIONS_QUERY;
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
 const JAVA_HIGHLIGHTS: &str = tree_sitter_java::HIGHLIGHTS_QUERY;
+const SWIFT_HIGHLIGHTS: &str = tree_sitter_swift::HIGHLIGHTS_QUERY;
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
+    "boolean",
     "comment",
     "constant",
     "constant.builtin",
@@ -25,6 +27,7 @@ pub const HIGHLIGHT_NAMES: &[&str] = &[
     "function.method",
     "function.macro",
     "keyword",
+    "keyword.function",
     "label",
     "markup.code",
     "markup.delimiter",
@@ -94,9 +97,9 @@ pub enum HighlightKind {
 pub fn highlight_kind(index: usize) -> HighlightKind {
     match HIGHLIGHT_NAMES.get(index) {
         Some(&"comment") => HighlightKind::Comment,
-        Some(&"keyword") => HighlightKind::Keyword,
+        Some(&"keyword" | &"keyword.function") => HighlightKind::Keyword,
         Some(&"string" | &"string.special") => HighlightKind::String,
-        Some(&"number" | &"constant" | &"constant.builtin") => HighlightKind::Number,
+        Some(&"number" | &"boolean" | &"constant" | &"constant.builtin") => HighlightKind::Number,
         Some(&"function" | &"function.builtin" | &"function.method") => HighlightKind::Function,
         Some(&"function.macro") => HighlightKind::FunctionMacro,
         Some(&"type" | &"type.builtin" | &"constructor") => HighlightKind::Type,
@@ -219,6 +222,49 @@ const CSHARP_CONTEXT_KINDS: &[&str] = &[
     "lock_statement",
 ];
 
+const KOTLIN_CONTEXT_KINDS: &[&str] = &[
+    "class_declaration",
+    "object_declaration",
+    "companion_object",
+    "object_literal",
+    "function_declaration",
+    "secondary_constructor",
+    "anonymous_initializer",
+    "property_declaration",
+    "getter",
+    "setter",
+    "for_statement",
+    "while_statement",
+    "do_while_statement",
+    "if_expression",
+    "when_expression",
+    "try_expression",
+    "lambda_literal",
+    "anonymous_function",
+];
+
+const SWIFT_CONTEXT_KINDS: &[&str] = &[
+    "class_declaration",
+    "protocol_declaration",
+    "function_declaration",
+    "init_declaration",
+    "deinit_declaration",
+    "subscript_declaration",
+    "property_declaration",
+    "computed_getter",
+    "computed_setter",
+    "willset_clause",
+    "didset_clause",
+    "for_statement",
+    "while_statement",
+    "repeat_while_statement",
+    "if_statement",
+    "guard_statement",
+    "switch_statement",
+    "do_statement",
+    "lambda_literal",
+];
+
 pub struct LanguageConfig {
     pub config: HighlightConfiguration,
 }
@@ -322,7 +368,7 @@ impl LanguageSpec {
 
 /// Unified Tree-sitter language registry initialized lazily per language so opening
 /// one file only compiles the grammar it needs.
-static LANGUAGES: [LanguageSpec; 20] = [
+static LANGUAGES: [LanguageSpec; 22] = [
     LanguageSpec::new(
         &["ts", "mts", "cts"],
         "typescript",
@@ -496,6 +542,20 @@ static LANGUAGES: [LanguageSpec; 20] = [
         CPP_HIGHLIGHTS,
         &[],
     ),
+    LanguageSpec::new(
+        &["kt", "kts"],
+        "kotlin",
+        || tree_sitter_kotlin_ng::LANGUAGE.into(),
+        KOTLIN_HIGHLIGHTS,
+        KOTLIN_CONTEXT_KINDS,
+    ),
+    LanguageSpec::new(
+        &["swift"],
+        "swift",
+        || tree_sitter_swift::LANGUAGE.into(),
+        SWIFT_HIGHLIGHTS,
+        SWIFT_CONTEXT_KINDS,
+    ),
 ];
 
 fn spec_for_file(filename: &str) -> Option<&'static LanguageSpec> {
@@ -619,6 +679,12 @@ mod tests {
             "shell",
             "zsh",
             "golang",
+            "kt",
+            "kts",
+            "kotlin",
+            "Kotlin",
+            "swift",
+            "Swift",
         ] {
             assert!(
                 config_for_language(tag).is_some(),

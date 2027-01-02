@@ -1223,3 +1223,198 @@ pub const CPP_HIGHLIGHTS: &str = r##"
 ";" @punctuation.delimiter
 ":" @punctuation.delimiter
 "##;
+
+pub const KOTLIN_HIGHLIGHTS: &str = r#"
+; Comments
+(line_comment) @comment
+(block_comment) @comment
+(shebang) @comment
+
+; Strings and characters
+(string_content) @string
+(character_literal) @string
+"\"" @string
+"\"\"\"" @string
+"\"\"\"\"" @string
+(escape_sequence) @string.special
+(interpolation "$" @punctuation.delimiter)
+(interpolation "${" @punctuation.bracket "}" @punctuation.bracket)
+
+; Numbers and built-in constants
+(number_literal) @number
+(float_literal) @number
+((identifier) @constant.builtin
+ (#any-of? @constant.builtin "true" "false" "null"))
+((identifier) @constant
+ (#match? @constant "^[A-Z][A-Z0-9_]+$"))
+
+; Built-in variables and labels
+(this_expression) @variable.builtin
+(super_expression) @variable.builtin
+(label) @label
+(return_expression label: (identifier) @label)
+
+; Packages and imports
+(package_header (qualified_identifier (identifier) @module))
+(import (qualified_identifier (identifier) @module))
+((import (qualified_identifier (identifier) @type))
+ (#match? @type "^[A-Z]"))
+(import "as" (identifier) @type)
+
+; Types
+(class_declaration name: (identifier) @type)
+(object_declaration name: (identifier) @type)
+(companion_object name: (identifier) @type)
+(type_alias type: (identifier) @type)
+(type_parameter (identifier) @type)
+(type_constraint (identifier) @type)
+(user_type (identifier) @type)
+(enum_entry (identifier) @constant)
+"dynamic" @type.builtin
+
+; Annotations
+(annotation
+  "@" @attribute
+  (user_type (identifier) @attribute))
+(annotation
+  "@" @attribute
+  (constructor_invocation (user_type (identifier) @attribute)))
+(annotation (use_site_target) @attribute)
+(file_annotation
+  "@" @attribute
+  "file" @attribute
+  (user_type (identifier) @attribute))
+(file_annotation
+  "@" @attribute
+  "file" @attribute
+  (constructor_invocation (user_type (identifier) @attribute)))
+
+; Parameters and properties
+(parameter (identifier) @variable.parameter)
+(class_parameter (identifier) @variable.parameter . ":")
+(class_parameter ["val" "var"] . (identifier) @variable.member . ":")
+(value_argument (identifier) @variable.parameter "=")
+(class_body (property_declaration (variable_declaration (identifier) @variable.member)))
+((navigation_expression . (identifier) @type)
+ (#match? @type "^[A-Z][a-zA-Z0-9_]*[a-z]"))
+(navigation_expression (identifier) @variable.member .)
+
+; Functions and calls
+(function_declaration name: (identifier) @function)
+(class_body (function_declaration name: (identifier) @function.method))
+(call_expression (identifier) @function)
+(call_expression (navigation_expression (identifier) @function.method .))
+(infix_expression . (_) . (identifier) @function.method)
+(callable_reference "::" (identifier) @function)
+
+; Modifiers and keywords
+(class_modifier) @keyword
+(function_modifier) @keyword
+(property_modifier) @keyword
+(visibility_modifier) @keyword
+(inheritance_modifier) @keyword
+(member_modifier) @keyword
+(parameter_modifier) @keyword
+(reification_modifier) @keyword
+(platform_modifier) @keyword
+(variance_modifier) @keyword
+(type_modifiers "suspend" @keyword)
+(primary_constructor "constructor" @keyword)
+(secondary_constructor "constructor" @keyword)
+(getter "get" @keyword)
+(setter "set" @keyword)
+
+[
+  "package"
+  "import"
+  "as"
+  "as?"
+  "class"
+  "interface"
+  "object"
+  "companion"
+  "fun"
+  "val"
+  "var"
+  "typealias"
+  "init"
+  "by"
+  "where"
+  "if"
+  "else"
+  "when"
+  "for"
+  "in"
+  "!in"
+  "while"
+  "do"
+  "try"
+  "catch"
+  "finally"
+  "return"
+  "return@"
+  "throw"
+  "is"
+  "!is"
+] @keyword
+
+((identifier) @keyword
+ (#any-of? @keyword "break" "continue"))
+
+; Operators
+[
+  "="
+  "+="
+  "-="
+  "*="
+  "/="
+  "%="
+  "+"
+  "-"
+  "*"
+  "/"
+  "%"
+  "++"
+  "--"
+  "!"
+  "!!"
+  "||"
+  "&&"
+  "!="
+  "!=="
+  "=="
+  "==="
+  ">"
+  ">="
+  "<="
+  "<"
+  "?:"
+  ".."
+  "..<"
+  "->"
+  "?"
+  "&"
+] @operator
+
+; Punctuation
+[
+  "("
+  ")"
+  "["
+  "]"
+  "{"
+  "}"
+] @punctuation.bracket
+
+(type_arguments ["<" ">"] @punctuation.bracket)
+(type_parameters ["<" ">"] @punctuation.bracket)
+
+[
+  ","
+  ";"
+  "."
+  "?."
+  "::"
+  ":"
+] @punctuation.delimiter
+"#;
