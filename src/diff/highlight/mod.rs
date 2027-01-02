@@ -832,12 +832,13 @@ mod tests {
             "import kotlinx.coroutines.delay\n",
             "/** Formats a greeting. */\n",
             "@Deprecated(\"use greetV2\")\n",
-            "data class User(val id: Int, name: String) {\n",
+            "data class User(val id: Int, val enabled: Boolean = false, name: String = defaultName) {\n",
             "    suspend fun greet(count: Int): String {\n",
-            "        val active = true\n",
+            "        val active = \"ok\" to true\n",
             "        val label = \"Hi $name (${this.id + count})\"\n",
+            "        val range = 0 until count\n",
             "        return when {\n",
-            "            active -> this.format(label)\n",
+            "            active.second -> this.format(label)\n",
             "            else -> Status.None.toString()\n",
             "        }\n",
             "    }\n",
@@ -858,19 +859,23 @@ mod tests {
             (5, "User", HighlightKind::Type),
             (5, "id", HighlightKind::VariableMember),
             (5, "Int", HighlightKind::Type),
+            (5, "enabled", HighlightKind::VariableMember),
+            (5, "false", HighlightKind::Number),
             (5, "name", HighlightKind::VariableParameter),
             (6, "suspend", HighlightKind::Keyword),
             (6, "fun", HighlightKind::Keyword),
             (6, "greet", HighlightKind::Function),
             (6, "count", HighlightKind::VariableParameter),
+            (7, "to", HighlightKind::Function),
             (7, "true", HighlightKind::Number),
             (8, "Hi ", HighlightKind::String),
             (8, "id", HighlightKind::VariableMember),
-            (9, "when", HighlightKind::Keyword),
-            (10, "this", HighlightKind::VariableBuiltin),
-            (10, "format", HighlightKind::Function),
-            (11, "Status", HighlightKind::Type),
-            (11, "toString", HighlightKind::Function),
+            (9, "until", HighlightKind::Function),
+            (10, "when", HighlightKind::Keyword),
+            (11, "this", HighlightKind::VariableBuiltin),
+            (11, "format", HighlightKind::Function),
+            (12, "Status", HighlightKind::Type),
+            (12, "toString", HighlightKind::Function),
         ];
 
         for &(line, needle, kind) in expected {
@@ -884,9 +889,22 @@ mod tests {
         }
 
         assert!(
+            !hl.line_tokens(code, 5).any(|s| s.text == "defaultName"
+                && matches!(
+                    s.kind,
+                    Some(HighlightKind::VariableParameter | HighlightKind::VariableMember)
+                )),
+            "primary constructor default value identifier should not be styled as parameter/member"
+        );
+        assert!(
             !hl.line_tokens(code, 8)
                 .any(|s| s.text == "name" && s.kind == Some(HighlightKind::String)),
             "interpolated identifier `$name` should not be styled as plain string text"
+        );
+        assert!(
+            !hl.line_tokens(code, 9)
+                .any(|s| s.text == "count" && s.kind == Some(HighlightKind::Function)),
+            "infix RHS operand identifier should not be styled as a function"
         );
 
         let kts = "plugins {\n    kotlin(\"jvm\") version \"2.1.0\"\n}\n";
@@ -914,7 +932,7 @@ mod tests {
             "@MainActor\n",
             "struct Greeter {\n",
             "    let greeting: String\n",
-            "    func greet(name: String, loud: Bool = true) async throws -> String {\n",
+            "    func greet(name: String = defaultName, loud: Bool = true) async throws -> String {\n",
             "        guard !name.isEmpty else { return \"none\" }\n",
             "        let msg = \"\\(self.greeting): \\(name)\"\n",
             "        return loud ? msg.uppercased() : msg\n",
@@ -955,6 +973,12 @@ mod tests {
                 "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
             );
         }
+
+        assert!(
+            !hl.line_tokens(code, 6)
+                .any(|s| s.text == "defaultName" && s.kind == Some(HighlightKind::Function)),
+            "default parameter value identifier should not be styled as a function"
+        );
 
         let md = "```swift\nlet ok = false\n```\n";
         let md_hl = FileHighlighter::new(md, "README.md");

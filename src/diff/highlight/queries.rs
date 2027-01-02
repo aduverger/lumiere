@@ -1291,8 +1291,8 @@ pub const KOTLIN_HIGHLIGHTS: &str = r#"
 
 ; Parameters and properties
 (parameter (identifier) @variable.parameter)
-(class_parameter (identifier) @variable.parameter)
-(class_parameter ["val" "var"] (identifier) @variable.member)
+(class_parameter (identifier) @variable.parameter . ":")
+(class_parameter ["val" "var"] . (identifier) @variable.member . ":")
 (value_argument (identifier) @variable.parameter "=")
 (class_body (property_declaration (variable_declaration (identifier) @variable.member)))
 ((navigation_expression . (identifier) @type)
@@ -1304,7 +1304,7 @@ pub const KOTLIN_HIGHLIGHTS: &str = r#"
 (class_body (function_declaration name: (identifier) @function.method))
 (call_expression (identifier) @function)
 (call_expression (navigation_expression (identifier) @function.method .))
-(infix_expression . (_) (identifier) @function.method)
+(infix_expression . (_) . (identifier) @function.method)
 (callable_reference "::" (identifier) @function)
 
 ; Modifiers and keywords
@@ -1514,7 +1514,7 @@ pub const SWIFT_HIGHLIGHTS: &str = r#"
 (module_selector) @module
 
 (function_declaration
-  (simple_identifier) @function.method)
+  name: (simple_identifier) @function.method)
 
 (protocol_function_declaration
   name: (simple_identifier) @function.method)
