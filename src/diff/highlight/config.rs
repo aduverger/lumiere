@@ -5,17 +5,19 @@ use tree_sitter_highlight::HighlightConfiguration;
 use super::queries::{
     BASH_HIGHLIGHTS, CPP_HIGHLIGHTS, CSS_HIGHLIGHTS, C_HIGHLIGHTS, GO_HIGHLIGHTS, HTML_HIGHLIGHTS,
     JSON_HIGHLIGHTS, JS_HIGHLIGHTS, KOTLIN_HIGHLIGHTS, MD_HIGHLIGHTS, MD_INJECTIONS,
-    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, SWIFT_HIGHLIGHTS,
-    TOML_HIGHLIGHTS, TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
+    MD_INLINE_HIGHLIGHTS, PYTHON_HIGHLIGHTS, RUBY_HIGHLIGHTS, RUST_HIGHLIGHTS, TOML_HIGHLIGHTS,
+    TSX_HIGHLIGHTS, TS_HIGHLIGHTS, ZIG_HIGHLIGHTS,
 };
 
 const CSHARP_HIGHLIGHTS: &str = tree_sitter_c_sharp::HIGHLIGHTS_QUERY;
 const CSHARP_INJECTIONS: &str = tree_sitter_c_sharp::INJECTIONS_QUERY;
 const ELIXIR_HIGHLIGHTS: &str = tree_sitter_elixir::HIGHLIGHTS_QUERY;
 const JAVA_HIGHLIGHTS: &str = tree_sitter_java::HIGHLIGHTS_QUERY;
+const SWIFT_HIGHLIGHTS: &str = tree_sitter_swift::HIGHLIGHTS_QUERY;
 
 pub const HIGHLIGHT_NAMES: &[&str] = &[
     "attribute",
+    "boolean",
     "comment",
     "constant",
     "constant.builtin",
@@ -25,6 +27,7 @@ pub const HIGHLIGHT_NAMES: &[&str] = &[
     "function.method",
     "function.macro",
     "keyword",
+    "keyword.function",
     "label",
     "markup.code",
     "markup.delimiter",
@@ -94,9 +97,9 @@ pub enum HighlightKind {
 pub fn highlight_kind(index: usize) -> HighlightKind {
     match HIGHLIGHT_NAMES.get(index) {
         Some(&"comment") => HighlightKind::Comment,
-        Some(&"keyword") => HighlightKind::Keyword,
+        Some(&"keyword" | &"keyword.function") => HighlightKind::Keyword,
         Some(&"string" | &"string.special") => HighlightKind::String,
-        Some(&"number" | &"constant" | &"constant.builtin") => HighlightKind::Number,
+        Some(&"number" | &"boolean" | &"constant" | &"constant.builtin") => HighlightKind::Number,
         Some(&"function" | &"function.builtin" | &"function.method") => HighlightKind::Function,
         Some(&"function.macro") => HighlightKind::FunctionMacro,
         Some(&"type" | &"type.builtin" | &"constructor") => HighlightKind::Type,

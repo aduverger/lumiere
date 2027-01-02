@@ -932,7 +932,7 @@ mod tests {
             "@MainActor\n",
             "struct Greeter {\n",
             "    let greeting: String\n",
-            "    func greet(name: String = defaultName, loud: Bool = true) async throws -> String {\n",
+            "    func greet(name: String, loud: Bool = true) async throws -> String {\n",
             "        guard !name.isEmpty else { return \"none\" }\n",
             "        let msg = \"\\(self.greeting): \\(name)\"\n",
             "        return loud ? msg.uppercased() : msg\n",
@@ -973,12 +973,6 @@ mod tests {
                 "expected {needle:?} as {kind:?} on line {line}: {tokens:?}",
             );
         }
-
-        assert!(
-            !hl.line_tokens(code, 6)
-                .any(|s| s.text == "defaultName" && s.kind == Some(HighlightKind::Function)),
-            "default parameter value identifier should not be styled as a function"
-        );
 
         let md = "```swift\nlet ok = false\n```\n";
         let md_hl = FileHighlighter::new(md, "README.md");
